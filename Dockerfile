@@ -30,7 +30,7 @@ ARG SCCACHE_PREFIX=rust-v1
 COPY Cargo.toml Cargo.lock build.rs ./
 RUN --mount=type=cache,id=control-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=control-cargo-git,target=/usr/local/cargo/git,sharing=locked \
-    cargo fetch --locked
+    RUSTC_WRAPPER= cargo fetch --locked
 COPY migrations ./migrations
 COPY deploy/capability-registry.json deploy/configuration-spec.json ./deploy/
 COPY src ./src

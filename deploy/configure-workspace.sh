@@ -49,6 +49,8 @@ for required in \
   compose/control_tenant_api_database_url \
   derived/rauthy_api_keys.json \
   derived/rauthy_enc_key_active \
+  database/RAUTHY_BOOTSTRAP_ADMIN_EMAIL \
+  database/RAUTHY_BOOTSTRAP_ADMIN_PASSWORD_ARGON2ID \
   application/INVITATION_SIGNING_KEY_ID \
   application/INVITATION_VERIFICATION_PUBLIC_KEYS_JSON \
   recovery/BACKUP_AGE_IDENTITY \
@@ -116,8 +118,8 @@ RAUTHY_ENC_KEY_ACTIVE=$(cat "$resolved_root/derived/rauthy_enc_key_active")
 INVITATION_SIGNING_KEY_ID=$(cat "$resolved_root/application/INVITATION_SIGNING_KEY_ID")
 CONTROL_PRIVACY_LOOKUP_KEY_ID=$(cat "$resolved_root/application/CONTROL_PRIVACY_LOOKUP_KEY_ID")
 CONTROL_PRIVACY_EXPORT_KEY_ID=$(cat "$resolved_root/application/CONTROL_PRIVACY_EXPORT_KEY_ID")
-RAUTHY_BOOTSTRAP_ADMIN_EMAIL=owner+$WORKSPACE@example.test
-CONTROL_OPERATOR_EMAILS=owner+$WORKSPACE@example.test
+RAUTHY_BOOTSTRAP_ADMIN_EMAIL=$(cat "$resolved_root/database/RAUTHY_BOOTSTRAP_ADMIN_EMAIL")
+CONTROL_OPERATOR_EMAILS=$(cat "$resolved_root/database/RAUTHY_BOOTSTRAP_ADMIN_EMAIL")
 CONTROL_RELEASE_ID=workspace-$WORKSPACE-$(git -C "$CONTROL_ROOT" rev-parse --short=16 HEAD)
 EOF
 chmod 0600 "$temporary"

@@ -330,6 +330,7 @@ services:
   control-web:
     build:
       context: ../web
+      secrets: [npmrc]
       args:
         VITE_CONTROL_API_URL: http://localhost:${CONTROL_API_PORT:-8080}
         VITE_OIDC_ISSUER: http://rauthy.localhost:${RAUTHY_HTTP_PORT:-8092}/auth/v1
@@ -681,6 +682,9 @@ services:
     restart: unless-stopped
 
 secrets:
+  # Build-only GitHub Packages credential for control-web. The Dockerfile
+  # mounts it only for npm ci, so its contents never enter an image layer.
+  npmrc: {file: "${NPMRC:-~/.npmrc}"}
   cloudflare_tunnel_token: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/cloudflare_tunnel_token"}
   control_cloudflare_api_token: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_cloudflare_api_token"}
   control_mail_scw_secret_key: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_mail_scw_secret_key"}
