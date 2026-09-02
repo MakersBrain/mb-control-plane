@@ -219,6 +219,50 @@ to 500, as does the inventory AI-image limit when Compose does not override it.
 comma-separated list of at most 100 positive integer tag IDs. Invalid explicit
 values fail worker startup rather than silently falling back.
 
+### Operator invoice extraction CLI
+
+`mb-invoice-extract` extracts PDF, PNG, and JPEG batches into versioned JSON
+without writing to Odoo or Paperless. Provider credentials stay in the private
+document-extraction broker. Provider-backed runs require
+`CONTROL_EXTRACTION_BROKER_URL` and the scoped
+`CONTROL_INVOICE_CLI_BROKER_TOKEN`; locally structured Factur-X/UBL/CII-only
+runs do not contact the broker.
+
+Inspect the maximum provider-page usage before submitting paid work:
+
+```sh
+mb-invoice-extract extract scans/ --group auto --dry-run
+```
+
+Then explicitly authorize the metered run:
+
+```sh
+mb-invoice-extract extract scans/ --group auto --yes --output invoices.json
+```
+
+The container image exposes the same operator tool through the opt-in Compose
+profile. Mount input read-only and keep output on a separate writable mount:
+
+```sh
+docker compose --env-file deploy/.env -f deploy/compose.yml --profile tools run --rm \
+  -v "$PWD/scans:/inputs:ro" -v "$PWD/out:/output" mb-invoice-extract \
+  extract /inputs --group auto --yes --output /output/invoices.json
+```
+
+Use `--group file` when every file is already one invoice, `--group page` for
+one invoice per page/image, or `--manifest docs/examples/invoice-groups.json`
+for deterministic groups. Automatic mode probes every page and may analyze an
+accepted two-page group again. Safe provider fallback can increase the dry-run
+upper bound. A broker restart while provider acceptance is unresolved produces
+`unknown_outcome`; the CLI never creates replacement work automatically.
+`--concurrency` is bounded to 1–16 and defaults to one; broker admission and its
+instance-local page budget remain authoritative across all CLI processes.
+
+The stable aggregate contract is published at
+[`docs/invoice-extraction-output.schema.json`](docs/invoice-extraction-output.schema.json).
+Source bytes, raw OCR text, provider envelopes, credentials, and business
+identifiers are excluded from logs and tracing fields.
+
 Polling never runs faster than two seconds. Azure's successful-analyze and 429
 `Retry-After` values take precedence; a throttled POST is returned to the queue
 and its persisted `next_attempt_at` honors the provider delay (bounded to one

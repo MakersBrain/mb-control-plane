@@ -96,7 +96,6 @@ impl From<sqlx::Error> for ApiError {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use axum::response::IntoResponse as _;
     use tracing::field::{Field, Visit};
     use tracing::{Event, Subscriber};
     use tracing_subscriber::Layer;

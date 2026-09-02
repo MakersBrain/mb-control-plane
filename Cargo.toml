@@ -46,6 +46,10 @@ path = "src/bin/control-mail-gateway.rs"
 name = "control-extension-helper"
 path = "src/bin/control-extension-helper.rs"
 
+[[bin]]
+name = "mb-invoice-extract"
+path = "src/bin/mb-invoice-extract.rs"
+
 [dependencies]
 anyhow = "1"
 aws-lc-rs = "1"
@@ -53,7 +57,9 @@ async-trait = "0.1"
 axum = { version = "0.8", features = ["http2", "macros"] }
 base64 = "0.22"
 bytes = "1"
+clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 libc = "0.2"
 lopdf = "0.44"

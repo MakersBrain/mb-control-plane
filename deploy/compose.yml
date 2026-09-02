@@ -39,6 +39,15 @@ services:
       OTEL_TRACES_SAMPLER: ${OTEL_TRACES_SAMPLER:-parentbased_traceidratio}
       OTEL_TRACES_SAMPLER_ARG: ${OTEL_TRACES_SAMPLER_ARG:-0.1}
       BROKER_TOKEN: "@/run/secrets/document_extraction_token"
+      BROKER_INVOICE_CLI_TOKEN: "@/run/secrets/invoice_cli_broker_token"
+      BROKER_INVOICE_PROVIDER_PRIMARY: azure-document-intelligence
+      BROKER_INVOICE_PROVIDER_FALLBACKS: ""
+      BROKER_INVOICE_JOB_MAX_COUNT: "128"
+      BROKER_INVOICE_JOB_TTL_SECONDS: "3600"
+      BROKER_INVOICE_MAX_CONCURRENCY: "1"
+      BROKER_INVOICE_MIN_SUBMISSION_INTERVAL_MS: "1100"
+      BROKER_INVOICE_PAGE_BUDGET: "1000"
+      BROKER_INVOICE_PAGE_BUDGET_WINDOW_SECONDS: "3600"
       BROKER_AZURE_ENDPOINT: ${AZURE_DOCUMENT_ENDPOINT:-}
       BROKER_AZURE_KEY: "@/run/secrets/azure_document_key"
       BROKER_AZURE_API_VERSION: ${AZURE_DOCUMENT_API_VERSION:-2024-11-30}
@@ -61,6 +70,7 @@ services:
       BROKER_UPCITEMDB_KEY: "@/run/secrets/inventory_upcitemdb_key"
     secrets:
       - document_extraction_token
+      - invoice_cli_broker_token
       - azure_document_key
       - inventory_openai_key
       - inventory_azure_multimodal_key
@@ -71,6 +81,23 @@ services:
       control-migrate: {condition: service_completed_successfully}
     healthcheck: {test: ["CMD", "curl", "--fail", "--silent", "http://localhost:8080/health/live"], interval: 10s, timeout: 3s, retries: 10}
     restart: unless-stopped
+
+  mb-invoice-extract:
+    image: mb-control:local
+    build: {context: ..}
+    profiles: ["tools"]
+    command: ["/usr/local/bin/mb-invoice-extract", "--help"]
+    environment:
+      CONTROL_EXTRACTION_BROKER_URL: http://document-extraction:8080
+      CONTROL_INVOICE_CLI_BROKER_TOKEN: "@/run/secrets/invoice_cli_broker_token"
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_TRACES_SAMPLER: ${OTEL_TRACES_SAMPLER:-parentbased_traceidratio}
+      OTEL_TRACES_SAMPLER_ARG: ${OTEL_TRACES_SAMPLER_ARG:-0.1}
+    secrets:
+      - invoice_cli_broker_token
+    depends_on:
+      document-extraction: {condition: service_healthy}
+    restart: "no"
 
   postgres:
     image: postgres:17-alpine@sha256:742f40ea20b9ff2ff31db5458d127452988a2164df9e17441e191f3b72252193
@@ -685,6 +712,7 @@ secrets:
   control_release_publish_token: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_release_publish_token"}
   odoo_bridge_token: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/odoo_bridge_token"}
   document_extraction_token: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/document_extraction_token"}
+  invoice_cli_broker_token: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/invoice_cli_broker_token"}
   control_rauthy_admin_key: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_rauthy_admin_key"}
   control_rauthy_deployment_key: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_rauthy_deployment_key"}
   azure_document_key: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/azure_document_key"}

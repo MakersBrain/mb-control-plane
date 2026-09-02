@@ -2,6 +2,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use base64::Engine;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -41,6 +42,111 @@ pub struct ExtractionBrokerClient {
     timeout: Duration,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InvoiceCapabilities {
+    pub schema_version: u32,
+    pub broker_instance_id: String,
+    pub providers: Vec<InvoiceProviderCapability>,
+    pub limits: InvoiceJobLimits,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InvoiceProviderCapability {
+    pub id: String,
+    pub model: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub supported_media: Vec<String>,
+    pub maximum_source_bytes: u64,
+    pub maximum_pages: u32,
+    pub page_selection: bool,
+    pub page_probe: bool,
+    pub multi_page: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InvoiceJobLimits {
+    pub maximum_source_bytes: u64,
+    pub maximum_selected_pages: u32,
+    pub maximum_provider_policy: u32,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InvoiceJobTask {
+    Invoice,
+    PageProbe,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InvoiceJobState {
+    Queued,
+    Submitting,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+    UnknownOutcome,
+}
+
+impl InvoiceJobState {
+    pub fn terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Succeeded | Self::Failed | Self::Cancelled | Self::UnknownOutcome
+        )
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InvoiceJobStatusEnvelope {
+    pub schema_version: u32,
+    pub broker_instance_id: String,
+    pub job_key: String,
+    pub state: InvoiceJobState,
+    pub retryable: bool,
+    pub retry_after_seconds: Option<u64>,
+    pub error: Option<InvoiceJobError>,
+    pub result: Option<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InvoiceJobError {
+    pub class: String,
+    pub retryable: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct InvoiceJobCreateRequest<'a> {
+    schema_version: u32,
+    job_key: &'a str,
+    source_sha256: &'a str,
+    task: InvoiceJobTask,
+    mimetype: &'a str,
+    source_base64: String,
+    pages: Option<&'a [u32]>,
+    provider_policy: &'a [String],
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum InvoiceJobClientError {
+    #[error("broker transport failed before a response was received")]
+    Transport,
+    #[error("broker request outcome is unknown")]
+    UnknownOutcome,
+    #[error("broker returned HTTP {0}")]
+    Http(u16),
+    #[error("broker response violated the invoice job contract")]
+    Contract,
+}
+
 impl ExtractionBrokerClient {
     pub fn new(endpoint: &str, token: &str, timeout: Duration) -> anyhow::Result<Self> {
         Self::with_http(shared_http()?, endpoint, token, timeout)
@@ -78,6 +184,112 @@ impl ExtractionBrokerClient {
 
     pub async fn invoice(&self, source: &[u8], mimetype: &str) -> Result<Value, IntegrationError> {
         self.extract("invoice", source, mimetype, None).await
+    }
+
+    pub async fn invoice_capabilities(&self) -> Result<InvoiceCapabilities, InvoiceJobClientError> {
+        let url = self
+            .endpoint
+            .join("/v1/invoice-capabilities")
+            .map_err(|_| InvoiceJobClientError::Contract)?;
+        let response = self
+            .request(reqwest::Method::GET, url)
+            .with_current_trace_context()
+            .send()
+            .await
+            .map_err(|_| InvoiceJobClientError::Transport)?;
+        decode_invoice_response(response).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_invoice_job(
+        &self,
+        job_key: &str,
+        source_sha256: &str,
+        task: InvoiceJobTask,
+        mimetype: &str,
+        source: &[u8],
+        pages: Option<&[u32]>,
+        provider_policy: &[String],
+    ) -> Result<InvoiceJobStatusEnvelope, InvoiceJobClientError> {
+        let url = self
+            .endpoint
+            .join("/v1/invoice-jobs")
+            .map_err(|_| InvoiceJobClientError::Contract)?;
+        let request = InvoiceJobCreateRequest {
+            schema_version: 1,
+            job_key,
+            source_sha256,
+            task,
+            mimetype,
+            source_base64: base64::engine::general_purpose::STANDARD.encode(source),
+            pages,
+            provider_policy,
+        };
+        let response = self
+            .request(reqwest::Method::POST, url)
+            .json(&request)
+            .with_current_trace_context()
+            .send()
+            .await
+            .map_err(|error| {
+                if error.is_timeout() {
+                    InvoiceJobClientError::UnknownOutcome
+                } else {
+                    InvoiceJobClientError::Transport
+                }
+            })?;
+        let status = response.status();
+        let body = bounded_body(response, MAX_RESPONSE_BYTES)
+            .await
+            .map_err(|_| InvoiceJobClientError::Contract)?;
+        if status.is_success() || matches!(status.as_u16(), 429 | 503) {
+            serde_json::from_slice(&body).map_err(|_| InvoiceJobClientError::Contract)
+        } else {
+            Err(InvoiceJobClientError::Http(status.as_u16()))
+        }
+    }
+
+    pub async fn invoice_job(
+        &self,
+        job_key: &str,
+    ) -> Result<InvoiceJobStatusEnvelope, InvoiceJobClientError> {
+        let mut url = self
+            .endpoint
+            .join("/v1/invoice-jobs/")
+            .map_err(|_| InvoiceJobClientError::Contract)?;
+        url.path_segments_mut()
+            .map_err(|_| InvoiceJobClientError::Contract)?
+            .push(job_key);
+        let response = self
+            .request(reqwest::Method::GET, url)
+            .with_current_trace_context()
+            .send()
+            .await
+            .map_err(|_| InvoiceJobClientError::Transport)?;
+        decode_invoice_response(response).await
+    }
+
+    pub async fn delete_invoice_job(
+        &self,
+        job_key: &str,
+    ) -> Result<Option<InvoiceJobStatusEnvelope>, InvoiceJobClientError> {
+        let mut url = self
+            .endpoint
+            .join("/v1/invoice-jobs/")
+            .map_err(|_| InvoiceJobClientError::Contract)?;
+        url.path_segments_mut()
+            .map_err(|_| InvoiceJobClientError::Contract)?
+            .push(job_key);
+        let response = self
+            .request(reqwest::Method::DELETE, url)
+            .with_current_trace_context()
+            .send()
+            .await
+            .map_err(|_| InvoiceJobClientError::Transport)?;
+        if response.status() == reqwest::StatusCode::NO_CONTENT {
+            return Ok(None);
+        }
+        decode_invoice_response(response).await.map(Some)
     }
 
     pub async fn ready(&self) -> Result<(), IntegrationError> {
@@ -236,10 +448,24 @@ impl ExtractionBrokerClient {
     }
 }
 
+async fn decode_invoice_response<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+) -> Result<T, InvoiceJobClientError> {
+    let status = response.status();
+    let body = bounded_body(response, MAX_RESPONSE_BYTES)
+        .await
+        .map_err(|_| InvoiceJobClientError::Contract)?;
+    if !status.is_success() {
+        return Err(InvoiceJobClientError::Http(status.as_u16()));
+    }
+    serde_json::from_slice(&body).map_err(|_| InvoiceJobClientError::Contract)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{header, method, path};
+    use sha2::Digest as _;
+    use wiremock::matchers::{body_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
@@ -314,5 +540,85 @@ mod tests {
                 .await
                 .unwrap_err();
         assert_eq!(error, IntegrationError::Unauthorized);
+    }
+
+    #[tokio::test]
+    async fn invoice_job_client_preserves_typed_admission_envelopes() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/invoice-capabilities"))
+            .and(header("authorization", "Bearer invoice-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "schema_version": 1,
+                "broker_instance_id": "instance-1",
+                "providers": [{
+                    "id": "fixture-provider",
+                    "model": "fixture-model",
+                    "version": "1",
+                    "supported_media": ["image/png"],
+                    "maximum_source_bytes": 1024,
+                    "maximum_pages": 1,
+                    "page_selection": false,
+                    "page_probe": true,
+                    "multi_page": false
+                }],
+                "limits": {
+                    "maximum_source_bytes": 1024,
+                    "maximum_selected_pages": 1,
+                    "maximum_provider_policy": 1
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let source = b"png-fixture";
+        let digest = format!("{:x}", sha2::Sha256::digest(source));
+        let provider_policy = vec!["fixture-provider".into()];
+        Mock::given(method("POST"))
+            .and(path("/v1/invoice-jobs"))
+            .and(header("authorization", "Bearer invoice-token"))
+            .and(body_json(json!({
+                "schema_version": 1,
+                "job_key": "job-1",
+                "source_sha256": digest.clone(),
+                "task": "invoice",
+                "mimetype": "image/png",
+                "source_base64": base64::engine::general_purpose::STANDARD.encode(source),
+                "pages": null,
+                "provider_policy": provider_policy.clone()
+            })))
+            .respond_with(ResponseTemplate::new(429).set_body_json(json!({
+                "schema_version": 1,
+                "broker_instance_id": "instance-1",
+                "job_key": "job-1",
+                "state": "failed",
+                "retryable": true,
+                "retry_after_seconds": 3,
+                "error": {"class": "queue_full", "retryable": true}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client =
+            ExtractionBrokerClient::new(&server.uri(), "invoice-token", Duration::from_secs(2))
+                .unwrap();
+        let capabilities = client.invoice_capabilities().await.unwrap();
+        assert_eq!(capabilities.broker_instance_id, "instance-1");
+        let status = client
+            .create_invoice_job(
+                "job-1",
+                &digest,
+                InvoiceJobTask::Invoice,
+                "image/png",
+                source,
+                None,
+                &provider_policy,
+            )
+            .await
+            .unwrap();
+        assert_eq!(status.state, InvoiceJobState::Failed);
+        assert_eq!(status.retry_after_seconds, Some(3));
+        assert_eq!(status.error.unwrap().class, "queue_full");
     }
 }

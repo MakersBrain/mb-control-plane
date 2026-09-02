@@ -1,18 +1,26 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine;
-use serde::Deserialize;
+use opentelemetry::propagation::Extractor;
+use opentelemetry::trace::TraceContextExt as _;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use tokio::sync::Semaphore;
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::sensitive_headers::SetSensitiveRequestHeadersLayer;
 use tower_http::trace::TraceLayer;
+use tracing::Instrument as _;
+use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
 use crate::integrations::azure::AzureInvoiceClient;
 use crate::integrations::inventory_vision::{InventoryVisionClient, VisionProviderKind};
@@ -22,6 +30,47 @@ const MAX_SOURCE_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_AZURE_API_VERSION: &str = "2024-11-30";
 const DEFAULT_AZURE_POLL_INTERVAL: Duration = Duration::from_millis(2_000);
 const MAX_AZURE_POLL_INTERVAL: Duration = Duration::from_secs(300);
+const INVOICE_JOB_SCHEMA_VERSION: u32 = 1;
+const MAX_INVOICE_JOB_RESULT_BYTES: usize = 4 * 1024 * 1024;
+
+struct BrokerHeaderExtractor<'a>(&'a HeaderMap);
+
+impl Extractor for BrokerHeaderExtractor<'_> {
+    fn get(&self, key: &str) -> Option<&str> {
+        self.0.get(key).and_then(|value| value.to_str().ok())
+    }
+
+    fn keys(&self) -> Vec<&str> {
+        self.0.keys().map(header::HeaderName::as_str).collect()
+    }
+}
+
+fn broker_remote_trace_context(headers: &HeaderMap) -> Result<Option<opentelemetry::Context>, ()> {
+    if !headers.contains_key("traceparent") {
+        return Ok(None);
+    }
+    let context = opentelemetry::global::get_text_map_propagator(|propagator| {
+        propagator.extract(&BrokerHeaderExtractor(headers))
+    });
+    context
+        .span()
+        .span_context()
+        .is_valid()
+        .then_some(context)
+        .ok_or(())
+        .map(Some)
+}
+
+#[derive(Clone, Debug)]
+struct InvoiceJobConfig {
+    token: String,
+    max_count: usize,
+    ttl: Duration,
+    max_concurrency: usize,
+    min_submission_interval: Duration,
+    page_budget: u32,
+    page_budget_window: Duration,
+}
 
 pub struct BrokerConfig {
     pub listen: SocketAddr,
@@ -30,6 +79,8 @@ pub struct BrokerConfig {
     azure_version: String,
     vision: Vec<InventoryVisionClient>,
     product_lookup: Option<UpcItemDbClient>,
+    invoice_provider_policy: Vec<String>,
+    invoice_jobs: InvoiceJobConfig,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -46,13 +97,140 @@ pub struct BrokerState {
     vision: Vec<InventoryVisionClient>,
     product_lookup: Option<UpcItemDbClient>,
     metrics: Mutex<BTreeMap<ProviderMetricKey, ProviderMetric>>,
+    invoice_job_token: String,
+    broker_instance_id: String,
+    invoice_job_config: InvoiceJobConfig,
+    invoice_providers: Vec<Arc<dyn crate::invoice::InvoiceExtractionProvider>>,
+    invoice_provider_policy: Vec<String>,
+    invoice_jobs: Mutex<BTreeMap<String, InvoiceJobEntry>>,
+    invoice_job_semaphore: Arc<Semaphore>,
+    invoice_admission: tokio::sync::Mutex<InvoiceAdmission>,
+    invoice_submission: tokio::sync::Mutex<Option<Instant>>,
+    invoice_accepting: AtomicBool,
+    invoice_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+#[derive(Default)]
+struct InvoiceAdmission {
+    page_reservations: VecDeque<(Instant, u32, String, String)>,
+}
+
+#[derive(Clone)]
+struct InvoiceJobEntry {
+    source_sha256: String,
+    identity: Option<InvoiceJobIdentity>,
+    expires_at: Instant,
+    state: InvoiceJobState,
+    source: Option<Vec<u8>>,
+    result: Option<crate::invoice::ProviderInvoiceResult>,
+    error: Option<InvoiceJobError>,
+    retry_after_seconds: Option<u64>,
+    tombstone: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct InvoiceJobIdentity {
+    source_sha256: String,
+    task: InvoiceJobTask,
+    mimetype: String,
+    pages: Option<Vec<u32>>,
+    page_count: u32,
+    provider_policy: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InvoiceJobTask {
+    Invoice,
+    PageProbe,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InvoiceJobState {
+    Queued,
+    Submitting,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+    UnknownOutcome,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InvoiceJobCreateRequest {
+    pub schema_version: u32,
+    pub job_key: String,
+    pub source_sha256: String,
+    pub task: InvoiceJobTask,
+    pub mimetype: String,
+    pub source_base64: String,
+    #[serde(default)]
+    pub pages: Option<Vec<u32>>,
+    #[serde(default)]
+    pub provider_policy: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InvoiceJobError {
+    pub class: String,
+    pub retryable: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InvoiceJobStatusEnvelope {
+    pub schema_version: u32,
+    pub broker_instance_id: String,
+    pub job_key: String,
+    pub state: InvoiceJobState,
+    pub retryable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<InvoiceJobError>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<crate::invoice::ProviderInvoiceResult>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InvoiceProviderDescriptor {
+    pub id: String,
+    pub model: String,
+    pub version: String,
+    pub supported_media: Vec<String>,
+    pub maximum_source_bytes: u64,
+    pub maximum_pages: u32,
+    pub page_selection: bool,
+    pub page_probe: bool,
+    pub multi_page: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InvoiceJobLimits {
+    pub maximum_source_bytes: u64,
+    pub maximum_selected_pages: u32,
+    pub maximum_provider_policy: u32,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InvoiceCapabilities {
+    pub schema_version: u32,
+    pub broker_instance_id: String,
+    pub providers: Vec<InvoiceProviderDescriptor>,
+    pub limits: InvoiceJobLimits,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct ProviderMetricKey {
-    provider: &'static str,
-    operation: &'static str,
-    outcome: &'static str,
+    provider: String,
+    operation: String,
+    outcome: String,
 }
 
 #[derive(Default)]
@@ -122,6 +300,42 @@ impl BrokerConfig {
                 lookup_key.as_deref(),
             )?)
         };
+        let invoice_primary = broker_configuration("BROKER_INVOICE_PROVIDER_PRIMARY")?
+            .unwrap_or_else(|| "azure-document-intelligence".into());
+        if invoice_primary != "azure-document-intelligence" {
+            anyhow::bail!("BROKER_INVOICE_PROVIDER_PRIMARY is not a supported provider");
+        }
+        let invoice_fallbacks =
+            broker_configuration("BROKER_INVOICE_PROVIDER_FALLBACKS")?.unwrap_or_default();
+        if !invoice_fallbacks.trim().is_empty() {
+            anyhow::bail!("BROKER_INVOICE_PROVIDER_FALLBACKS contains an unsupported provider");
+        }
+        let invoice_provider_policy = vec![invoice_primary];
+        let invoice_jobs = InvoiceJobConfig {
+            token: crate::runtime_secret::required("BROKER_INVOICE_CLI_TOKEN")
+                .map_err(anyhow::Error::msg)?,
+            max_count: bounded_env_usize("BROKER_INVOICE_JOB_MAX_COUNT", 128, 1, 4096)?,
+            ttl: Duration::from_secs(bounded_env_u64(
+                "BROKER_INVOICE_JOB_TTL_SECONDS",
+                3600,
+                60,
+                86400,
+            )?),
+            max_concurrency: bounded_env_usize("BROKER_INVOICE_MAX_CONCURRENCY", 1, 1, 32)?,
+            min_submission_interval: Duration::from_millis(bounded_env_u64(
+                "BROKER_INVOICE_MIN_SUBMISSION_INTERVAL_MS",
+                0,
+                0,
+                300_000,
+            )?),
+            page_budget: bounded_env_u64("BROKER_INVOICE_PAGE_BUDGET", 1000, 1, 1_000_000)? as u32,
+            page_budget_window: Duration::from_secs(bounded_env_u64(
+                "BROKER_INVOICE_PAGE_BUDGET_WINDOW_SECONDS",
+                3600,
+                60,
+                86400,
+            )?),
+        };
         Ok(Self {
             listen: network.listen,
             token,
@@ -129,12 +343,47 @@ impl BrokerConfig {
             azure_version: network.azure_api_version,
             vision,
             product_lookup,
+            invoice_provider_policy,
+            invoice_jobs,
         })
     }
 }
 
+fn bounded_env_u64(name: &str, default: u64, minimum: u64, maximum: u64) -> anyhow::Result<u64> {
+    let value = broker_configuration(name)?
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| value.parse::<u64>())
+        .transpose()
+        .map_err(|error| anyhow::anyhow!("{name} must be an integer: {error}"))?
+        .unwrap_or(default);
+    if !(minimum..=maximum).contains(&value) {
+        anyhow::bail!("{name} must be between {minimum} and {maximum}");
+    }
+    Ok(value)
+}
+
+fn bounded_env_usize(
+    name: &str,
+    default: usize,
+    minimum: usize,
+    maximum: usize,
+) -> anyhow::Result<usize> {
+    let value = bounded_env_u64(name, default as u64, minimum as u64, maximum as u64)?;
+    usize::try_from(value).map_err(anyhow::Error::new)
+}
+
 impl From<BrokerConfig> for BrokerState {
     fn from(config: BrokerConfig) -> Self {
+        let max_concurrency = config.invoice_jobs.max_concurrency;
+        let invoice_providers = config
+            .azure
+            .as_ref()
+            .cloned()
+            .map(|provider| {
+                Arc::new(provider) as Arc<dyn crate::invoice::InvoiceExtractionProvider>
+            })
+            .into_iter()
+            .collect();
         Self {
             token: config.token,
             azure: config.azure,
@@ -142,6 +391,17 @@ impl From<BrokerConfig> for BrokerState {
             vision: config.vision,
             product_lookup: config.product_lookup,
             metrics: Mutex::new(BTreeMap::new()),
+            invoice_job_token: config.invoice_jobs.token.clone(),
+            broker_instance_id: uuid::Uuid::new_v4().to_string(),
+            invoice_job_config: config.invoice_jobs,
+            invoice_providers,
+            invoice_provider_policy: config.invoice_provider_policy,
+            invoice_jobs: Mutex::new(BTreeMap::new()),
+            invoice_job_semaphore: Arc::new(Semaphore::new(max_concurrency)),
+            invoice_admission: tokio::sync::Mutex::new(InvoiceAdmission::default()),
+            invoice_submission: tokio::sync::Mutex::new(None),
+            invoice_accepting: AtomicBool::new(true),
+            invoice_tasks: Mutex::new(Vec::new()),
         }
     }
 }
@@ -196,6 +456,10 @@ fn valid_api_version(value: &str) -> bool {
 }
 
 pub fn app(state: BrokerState) -> Router {
+    app_shared(Arc::new(state))
+}
+
+pub fn app_shared(state: Arc<BrokerState>) -> Router {
     Router::new()
         .route(
             "/health/live",
@@ -205,6 +469,12 @@ pub fn app(state: BrokerState) -> Router {
         .route("/health/vision-ready", get(vision_ready))
         .route("/internal/metrics", get(metrics))
         .route("/v1/extract", post(extract))
+        .route("/v1/invoice-capabilities", get(invoice_capabilities))
+        .route("/v1/invoice-jobs", post(create_invoice_job))
+        .route(
+            "/v1/invoice-jobs/{job_key}",
+            get(get_invoice_job).delete(delete_invoice_job),
+        )
         .route("/v1/inventory-label/vision", post(inventory_vision))
         .route("/v1/products/lookup", post(product_lookup))
         .layer(RequestBodyLimitLayer::new(45 * 1024 * 1024))
@@ -213,20 +483,86 @@ pub fn app(state: BrokerState) -> Router {
         ]))
         .layer(TraceLayer::new_for_http().make_span_with(
             |request: &axum::http::Request<axum::body::Body>| {
-                tracing::info_span!(
+                let span = tracing::info_span!(
                     "broker_http_request",
                     http_request_method = http_method_label(request.method()),
-                    http_route = broker_route_label(request.uri().path())
-                )
+                    http_route = broker_route_label(request.uri().path()),
+                    trace_id = tracing::field::Empty
+                );
+                match broker_remote_trace_context(request.headers()) {
+                    Ok(Some(parent)) => {
+                        let _ = span.set_parent(parent);
+                    }
+                    Ok(None) => {}
+                    Err(()) => tracing::warn!(
+                        parent: &span,
+                        error_class = "trace_parent_rejected",
+                        "inbound broker trace context was rejected"
+                    ),
+                }
+                let context = span.context();
+                let context_span = context.span();
+                let span_context = context_span.span_context();
+                if span_context.is_valid() {
+                    span.record("trace_id", span_context.trace_id().to_string());
+                }
+                span
             },
         ))
-        .with_state(Arc::new(state))
+        .with_state(state)
+}
+
+pub async fn shutdown_invoice_jobs(state: &Arc<BrokerState>, drain_timeout: Duration) {
+    state.invoice_accepting.store(false, Ordering::Release);
+    if let Ok(mut jobs) = state.invoice_jobs.lock() {
+        for entry in jobs.values_mut() {
+            if entry.state == InvoiceJobState::Queued {
+                entry.state = InvoiceJobState::Cancelled;
+                entry.source = None;
+            }
+        }
+    }
+    let handles = state
+        .invoice_tasks
+        .lock()
+        .map(|mut tasks| std::mem::take(&mut *tasks))
+        .unwrap_or_default();
+    let abort_handles = handles
+        .iter()
+        .map(tokio::task::JoinHandle::abort_handle)
+        .collect::<Vec<_>>();
+    let drain = async {
+        for handle in handles {
+            let _ = handle.await;
+        }
+    };
+    if tokio::time::timeout(drain_timeout, drain).await.is_err() {
+        for handle in abort_handles {
+            handle.abort();
+        }
+    }
+    if let Ok(mut jobs) = state.invoice_jobs.lock() {
+        for entry in jobs.values_mut() {
+            if matches!(
+                entry.state,
+                InvoiceJobState::Submitting | InvoiceJobState::Running
+            ) {
+                entry.state = InvoiceJobState::UnknownOutcome;
+                entry.source = None;
+                entry.error = Some(InvoiceJobError {
+                    class: "broker_shutdown".into(),
+                    retryable: false,
+                });
+            }
+        }
+    }
 }
 
 fn http_method_label(method: &Method) -> &'static str {
     match *method {
         Method::GET => "GET",
         Method::POST => "POST",
+        Method::DELETE => "DELETE",
         _ => "other",
     }
 }
@@ -238,9 +574,316 @@ fn broker_route_label(path: &str) -> &'static str {
         "/health/vision-ready" => "/health/vision-ready",
         "/internal/metrics" => "/internal/metrics",
         "/v1/extract" => "/v1/extract",
+        "/v1/invoice-capabilities" => "/v1/invoice-capabilities",
         "/v1/inventory-label/vision" => "/v1/inventory-label/vision",
         "/v1/products/lookup" => "/v1/products/lookup",
+        _ if path.starts_with("/v1/invoice-jobs/") => "/v1/invoice-jobs/{job_key}",
+        "/v1/invoice-jobs" => "/v1/invoice-jobs",
         _ => "unmatched",
+    }
+}
+
+fn public_provider_descriptor(
+    descriptor: &crate::invoice::InvoiceProviderDescriptor,
+) -> InvoiceProviderDescriptor {
+    InvoiceProviderDescriptor {
+        id: descriptor.id.to_string(),
+        model: descriptor.model.clone(),
+        version: descriptor.adapter_version.clone(),
+        supported_media: descriptor
+            .supported_media
+            .iter()
+            .map(|media| match media {
+                crate::invoice::InvoiceMediaType::Pdf => "application/pdf".into(),
+                crate::invoice::InvoiceMediaType::Png => "image/png".into(),
+                crate::invoice::InvoiceMediaType::Jpeg => "image/jpeg".into(),
+            })
+            .collect(),
+        maximum_source_bytes: descriptor.maximum_source_size,
+        maximum_pages: descriptor.maximum_pages,
+        page_selection: descriptor.supports_page_selection,
+        page_probe: descriptor.supports_page_probes,
+        multi_page: descriptor.supports_multi_page,
+    }
+}
+
+async fn invoice_capabilities(
+    State(state): State<Arc<BrokerState>>,
+    headers: HeaderMap,
+) -> Result<Json<InvoiceCapabilities>, StatusCode> {
+    if !authorized(&headers, &state.invoice_job_token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(Json(InvoiceCapabilities {
+        schema_version: INVOICE_JOB_SCHEMA_VERSION,
+        broker_instance_id: state.broker_instance_id.clone(),
+        providers: state
+            .invoice_providers
+            .iter()
+            .map(|provider| public_provider_descriptor(provider.descriptor()))
+            .collect(),
+        limits: InvoiceJobLimits {
+            maximum_source_bytes: MAX_SOURCE_BYTES as u64,
+            maximum_selected_pages: 100,
+            maximum_provider_policy: u32::try_from(state.invoice_provider_policy.len())
+                .unwrap_or(u32::MAX),
+        },
+    }))
+}
+
+async fn create_invoice_job(
+    State(state): State<Arc<BrokerState>>,
+    headers: HeaderMap,
+    Json(request): Json<InvoiceJobCreateRequest>,
+) -> Response {
+    if !authorized(&headers, &state.invoice_job_token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if !state.invoice_accepting.load(Ordering::Acquire) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let (identity, source, page_count) =
+        match validate_invoice_job_request(&request, &state.invoice_provider_policy) {
+            Ok(validated) => validated,
+            Err(status) => return status.into_response(),
+        };
+    if state.invoice_providers.is_empty() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+
+    let now = Instant::now();
+    let mut jobs = match state.invoice_jobs.lock() {
+        Ok(jobs) => jobs,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    jobs.retain(|_, entry| invoice_job_is_retained(entry, now));
+    if let Some(existing) = jobs.get(&request.job_key) {
+        // Tombstones intentionally retain only the key and digest; both a
+        // matching retry and a changed payload remain conflicts after delete.
+        let _digest_matches = existing.source_sha256 == request.source_sha256;
+        if existing.tombstone || existing.identity.as_ref() != Some(&identity) {
+            return StatusCode::CONFLICT.into_response();
+        }
+        return (
+            StatusCode::ACCEPTED,
+            Json(job_envelope(&state, &request.job_key, existing)),
+        )
+            .into_response();
+    }
+    if jobs.len() >= state.invoice_job_config.max_count {
+        return admission_response(&state, &request.job_key, "queue_full", 1);
+    }
+    {
+        let mut admission = match state.invoice_admission.try_lock() {
+            Ok(admission) => admission,
+            Err(_) => return admission_response(&state, &request.job_key, "admission_busy", 1),
+        };
+        while admission
+            .page_reservations
+            .front()
+            .is_some_and(|(at, _, _, _)| {
+                now.saturating_duration_since(*at) >= state.invoice_job_config.page_budget_window
+            })
+        {
+            admission.page_reservations.pop_front();
+        }
+        for provider in &identity.provider_policy {
+            let reserved = admission
+                .page_reservations
+                .iter()
+                .filter(|(_, _, _, reserved_provider)| reserved_provider == provider)
+                .map(|(_, pages, _, _)| u64::from(*pages))
+                .sum::<u64>();
+            if reserved.saturating_add(u64::from(page_count))
+                > u64::from(state.invoice_job_config.page_budget)
+            {
+                let retry_after = admission
+                    .page_reservations
+                    .iter()
+                    .find(|(_, _, _, reserved_provider)| reserved_provider == provider)
+                    .map_or(1, |(at, _, _, _)| {
+                        state
+                            .invoice_job_config
+                            .page_budget_window
+                            .saturating_sub(now.saturating_duration_since(*at))
+                            .as_secs()
+                            .max(1)
+                    });
+                return admission_response(
+                    &state,
+                    &request.job_key,
+                    "page_budget_exhausted",
+                    retry_after,
+                );
+            }
+        }
+        for provider in &identity.provider_policy {
+            admission.page_reservations.push_back((
+                now,
+                page_count,
+                request.job_key.clone(),
+                provider.clone(),
+            ));
+        }
+    }
+    let entry = InvoiceJobEntry {
+        source_sha256: identity.source_sha256.clone(),
+        identity: Some(identity),
+        expires_at: now + state.invoice_job_config.ttl,
+        state: InvoiceJobState::Queued,
+        source: Some(source),
+        result: None,
+        error: None,
+        retry_after_seconds: None,
+        tombstone: false,
+    };
+    let envelope = job_envelope(&state, &request.job_key, &entry);
+    jobs.insert(request.job_key.clone(), entry);
+    drop(jobs);
+    let span = tracing::info_span!(
+        "invoice_broker_job",
+        job_key = %request.job_key,
+        broker_instance_id = %state.broker_instance_id,
+        task = invoice_job_task_label(request.task),
+        job_state = "queued"
+    );
+    let mut tasks = match state.invoice_tasks.lock() {
+        Ok(tasks) => tasks,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    if !state.invoice_accepting.load(Ordering::Acquire) {
+        if let Ok(mut jobs) = state.invoice_jobs.lock()
+            && let Some(entry) = jobs.get_mut(&request.job_key)
+        {
+            entry.state = InvoiceJobState::Cancelled;
+            entry.source = None;
+        }
+        return admission_response_with_status(
+            &state,
+            &request.job_key,
+            "broker_draining",
+            1,
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
+    }
+    let task =
+        tokio::spawn(run_invoice_job(Arc::clone(&state), request.job_key.clone()).instrument(span));
+    tasks.retain(|task| !task.is_finished());
+    tasks.push(task);
+    drop(tasks);
+    (StatusCode::ACCEPTED, Json(envelope)).into_response()
+}
+
+fn admission_response(
+    state: &BrokerState,
+    job_key: &str,
+    class: &str,
+    retry_after: u64,
+) -> Response {
+    admission_response_with_status(
+        state,
+        job_key,
+        class,
+        retry_after,
+        StatusCode::TOO_MANY_REQUESTS,
+    )
+}
+
+fn admission_response_with_status(
+    state: &BrokerState,
+    job_key: &str,
+    class: &str,
+    retry_after: u64,
+    status: StatusCode,
+) -> Response {
+    let body = InvoiceJobStatusEnvelope {
+        schema_version: INVOICE_JOB_SCHEMA_VERSION,
+        broker_instance_id: state.broker_instance_id.clone(),
+        job_key: job_key.to_owned(),
+        state: InvoiceJobState::Failed,
+        retryable: true,
+        retry_after_seconds: Some(retry_after),
+        error: Some(InvoiceJobError {
+            class: class.into(),
+            retryable: true,
+        }),
+        result: None,
+    };
+    let mut response = (status, Json(body)).into_response();
+    if let Ok(value) = retry_after.to_string().parse() {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
+}
+
+async fn get_invoice_job(
+    State(state): State<Arc<BrokerState>>,
+    headers: HeaderMap,
+    Path(job_key): Path<String>,
+) -> Response {
+    if !authorized(&headers, &state.invoice_job_token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let now = Instant::now();
+    let mut jobs = match state.invoice_jobs.lock() {
+        Ok(jobs) => jobs,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    jobs.retain(|_, entry| invoice_job_is_retained(entry, now));
+    match jobs.get(&job_key) {
+        Some(entry) if !entry.tombstone => {
+            Json(job_envelope(&state, &job_key, entry)).into_response()
+        }
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn delete_invoice_job(
+    State(state): State<Arc<BrokerState>>,
+    headers: HeaderMap,
+    Path(job_key): Path<String>,
+) -> Response {
+    if !authorized(&headers, &state.invoice_job_token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let mut jobs = match state.invoice_jobs.lock() {
+        Ok(jobs) => jobs,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let Some(entry) = jobs.get_mut(&job_key) else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    if entry.tombstone {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    match entry.state {
+        InvoiceJobState::Queued => {
+            entry.state = InvoiceJobState::Cancelled;
+            entry.source = None;
+            entry.result = None;
+            entry.error = None;
+            if let Ok(mut admission) = state.invoice_admission.try_lock() {
+                admission
+                    .page_reservations
+                    .retain(|(_, _, reserved_job, _)| reserved_job != &job_key);
+            }
+            (StatusCode::OK, Json(job_envelope(&state, &job_key, entry))).into_response()
+        }
+        InvoiceJobState::Submitting
+        | InvoiceJobState::Running
+        | InvoiceJobState::UnknownOutcome => (
+            StatusCode::CONFLICT,
+            Json(job_envelope(&state, &job_key, entry)),
+        )
+            .into_response(),
+        InvoiceJobState::Succeeded | InvoiceJobState::Failed | InvoiceJobState::Cancelled => {
+            entry.tombstone = true;
+            entry.identity = None;
+            entry.source = None;
+            entry.result = None;
+            entry.error = None;
+            StatusCode::NO_CONTENT.into_response()
+        }
     }
 }
 
@@ -258,19 +901,380 @@ fn record_provider_failure(
     );
 }
 
+fn validate_invoice_job_request(
+    request: &InvoiceJobCreateRequest,
+    configured_provider_policy: &[String],
+) -> Result<(InvoiceJobIdentity, Vec<u8>, u32), StatusCode> {
+    if request.schema_version != INVOICE_JOB_SCHEMA_VERSION
+        || request.job_key.is_empty()
+        || request.job_key.len() > 128
+        || !request
+            .job_key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        || request.source_sha256.len() != 64
+        || !request
+            .source_sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        || !matches!(
+            request.mimetype.as_str(),
+            "image/jpeg" | "image/png" | "application/pdf"
+        )
+        || !provider_policy_is_ordered_subset(&request.provider_policy, configured_provider_policy)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if request.pages.as_ref().is_some_and(|pages| {
+        request.mimetype != "application/pdf"
+            || pages.is_empty()
+            || pages.len() > 100
+            || pages.contains(&0)
+            || pages.windows(2).any(|pair| pair[0] >= pair[1])
+    }) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let source = base64::engine::general_purpose::STANDARD
+        .decode(&request.source_base64)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    if source.is_empty() || source.len() > MAX_SOURCE_BYTES {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let actual_digest = format!("{:x}", Sha256::digest(&source));
+    if actual_digest != request.source_sha256 {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let available_page_count = match request.mimetype.as_str() {
+        "application/pdf" => {
+            let options = lopdf::LoadOptions::with_max_decompressed_size(MAX_SOURCE_BYTES);
+            let document = lopdf::Document::load_mem_with_options(&source, options)
+                .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+            u32::try_from(document.get_pages().len())
+                .ok()
+                .filter(|pages| (1..=100).contains(pages))
+                .ok_or(StatusCode::PAYLOAD_TOO_LARGE)?
+        }
+        _ => 1,
+    };
+    if request.pages.as_ref().is_some_and(|pages| {
+        pages
+            .last()
+            .is_some_and(|page| *page > available_page_count)
+    }) {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let page_count = request
+        .pages
+        .as_ref()
+        .and_then(|pages| u32::try_from(pages.len()).ok())
+        .unwrap_or(available_page_count);
+    let provider_policy = if request.provider_policy.is_empty() {
+        configured_provider_policy.to_vec()
+    } else {
+        request.provider_policy.clone()
+    };
+    if request.task == InvoiceJobTask::PageProbe && page_count != 1 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let identity = InvoiceJobIdentity {
+        source_sha256: request.source_sha256.clone(),
+        task: request.task,
+        mimetype: request.mimetype.clone(),
+        pages: request.pages.clone(),
+        page_count,
+        provider_policy,
+    };
+    Ok((identity, source, page_count))
+}
+
+fn provider_policy_is_ordered_subset(requested: &[String], configured: &[String]) -> bool {
+    let mut search_from = 0;
+    for provider in requested {
+        let Some(relative_index) = configured[search_from..]
+            .iter()
+            .position(|candidate| candidate == provider)
+        else {
+            return false;
+        };
+        search_from = search_from.saturating_add(relative_index).saturating_add(1);
+    }
+    true
+}
+
+fn job_envelope(
+    state: &BrokerState,
+    job_key: &str,
+    entry: &InvoiceJobEntry,
+) -> InvoiceJobStatusEnvelope {
+    InvoiceJobStatusEnvelope {
+        schema_version: INVOICE_JOB_SCHEMA_VERSION,
+        broker_instance_id: state.broker_instance_id.clone(),
+        job_key: job_key.to_owned(),
+        state: entry.state,
+        retryable: entry.error.as_ref().is_some_and(|error| error.retryable),
+        retry_after_seconds: entry.retry_after_seconds,
+        error: entry.error.clone(),
+        result: entry.result.clone(),
+    }
+}
+
+fn invoice_job_is_retained(entry: &InvoiceJobEntry, now: Instant) -> bool {
+    entry.expires_at > now
+        || matches!(
+            entry.state,
+            InvoiceJobState::Queued | InvoiceJobState::Submitting | InvoiceJobState::Running
+        )
+}
+
+async fn run_invoice_job(state: Arc<BrokerState>, job_key: String) {
+    let (identity, source) = {
+        let mut jobs = match state.invoice_jobs.lock() {
+            Ok(jobs) => jobs,
+            Err(_) => return,
+        };
+        let Some(entry) = jobs.get_mut(&job_key) else {
+            return;
+        };
+        if entry.state != InvoiceJobState::Queued {
+            return;
+        }
+        entry.state = InvoiceJobState::Submitting;
+        let Some(source) = entry.source.take() else {
+            return;
+        };
+        let Some(identity) = entry.identity.clone() else {
+            return;
+        };
+        (identity, source)
+    };
+    if let Ok(mut jobs) = state.invoice_jobs.lock()
+        && let Some(entry) = jobs.get_mut(&job_key)
+    {
+        entry.state = InvoiceJobState::Running;
+    }
+    let page_ranges = identity
+        .pages
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|page| {
+            let page = crate::invoice::PageNumber::new(*page).ok()?;
+            crate::invoice::PageRange::new(page, page).ok()
+        })
+        .collect::<Vec<_>>();
+    let page_identity = if identity.task == InvoiceJobTask::PageProbe {
+        let page = identity
+            .pages
+            .as_ref()
+            .and_then(|pages| pages.first().copied())
+            .unwrap_or(1);
+        crate::invoice::PageNumber::new(page)
+            .ok()
+            .map(|page| crate::invoice::PageIdentity {
+                source: job_key.clone(),
+                page,
+            })
+    } else {
+        None
+    };
+    let media_type = match identity.mimetype.as_str() {
+        "application/pdf" => crate::invoice::InvoiceMediaType::Pdf,
+        "image/png" => crate::invoice::InvoiceMediaType::Png,
+        "image/jpeg" => crate::invoice::InvoiceMediaType::Jpeg,
+        _ => return,
+    };
+    let invoice_task = match identity.task {
+        InvoiceJobTask::Invoice => crate::invoice::InvoiceTask::Extract,
+        InvoiceJobTask::PageProbe => crate::invoice::InvoiceTask::PageProbe,
+    };
+    let page_count = identity.page_count;
+    let mut selected_provider = None;
+    let mut outcome = None;
+    for provider_id in &identity.provider_policy {
+        let Some(provider) = state
+            .invoice_providers
+            .iter()
+            .find(|provider| provider.descriptor().id.as_str() == provider_id)
+            .cloned()
+        else {
+            continue;
+        };
+        let descriptor = provider.descriptor();
+        if source.len() as u64 > descriptor.maximum_source_size
+            || !descriptor.supports(media_type, invoice_task, page_count)
+            || (identity.pages.is_some() && !descriptor.supports_page_selection)
+        {
+            continue;
+        }
+        let mut attempt = Err(crate::invoice::InvoiceProviderError::Unavailable);
+        for provider_attempt in 0..3_u32 {
+            wait_for_invoice_submission_slot(&state).await;
+            let permit = match Arc::clone(&state.invoice_job_semaphore)
+                .acquire_owned()
+                .await
+            {
+                Ok(permit) => permit,
+                Err(_) => break,
+            };
+            let started = Instant::now();
+            attempt = provider
+                .analyze(crate::invoice::ProviderInvoiceRequest {
+                    source: &source,
+                    media_type,
+                    task: invoice_task,
+                    page_selection: &page_ranges,
+                    page_identity: page_identity.as_ref(),
+                    content_digest: &identity.source_sha256,
+                })
+                .await;
+            drop(permit);
+            record_provider_metric(
+                &state,
+                descriptor.id.as_str(),
+                match identity.task {
+                    InvoiceJobTask::Invoice => "invoice-job",
+                    InvoiceJobTask::PageProbe => "invoice-page-probe",
+                },
+                if attempt.is_ok() {
+                    "success"
+                } else {
+                    "failure"
+                },
+                started.elapsed(),
+            );
+            let retry_delay = match &attempt {
+                Err(crate::invoice::InvoiceProviderError::RateLimited {
+                    retry_after_seconds,
+                }) if provider_attempt < 2 => Some(
+                    retry_after_seconds
+                        .map(Duration::from_secs)
+                        .unwrap_or(Duration::from_secs(2))
+                        .min(Duration::from_secs(30)),
+                ),
+                Err(crate::invoice::InvoiceProviderError::Unavailable) if provider_attempt < 2 => {
+                    Some(Duration::from_millis(
+                        250_u64.saturating_mul(1_u64 << provider_attempt),
+                    ))
+                }
+                _ => None,
+            };
+            let Some(delay) = retry_delay else {
+                break;
+            };
+            // Provider errors in this branch are known pre-acceptance. Release
+            // the concurrency permit before bounded backoff.
+            tokio::time::sleep(delay).await;
+        }
+        let may_fallback = attempt
+            .as_ref()
+            .is_err_and(crate::invoice::InvoiceProviderError::safe_to_fallback);
+        selected_provider = Some(provider_id.clone());
+        outcome = Some(attempt);
+        if !may_fallback {
+            break;
+        }
+    }
+    let selected_provider = selected_provider.unwrap_or_else(|| "none".into());
+    let outcome = outcome.unwrap_or(Err(crate::invoice::InvoiceProviderError::ContractDrift));
+    drop(source);
+    let completed = match outcome {
+        Ok(result)
+            if serde_json::to_vec(&result)
+                .is_ok_and(|bytes| bytes.len() <= MAX_INVOICE_JOB_RESULT_BYTES) =>
+        {
+            Ok(result)
+        }
+        Ok(_) => Err(("result_too_large", false, None, InvoiceJobState::Failed)),
+        Err(error) => {
+            let class = invoice_provider_error_class(&error);
+            tracing::warn!(provider = %selected_provider, operation = "invoice-job", outcome = "failure", error_class = class, "invoice provider call failed");
+            let retry_after = match &error {
+                crate::invoice::InvoiceProviderError::RateLimited {
+                    retry_after_seconds,
+                } => *retry_after_seconds,
+                _ => None,
+            };
+            let retryable = error.retryable();
+            let terminal_state = if class == "unknown_outcome" {
+                InvoiceJobState::UnknownOutcome
+            } else {
+                InvoiceJobState::Failed
+            };
+            Err((class, retryable, retry_after, terminal_state))
+        }
+    };
+    if let Ok(mut jobs) = state.invoice_jobs.lock()
+        && let Some(entry) = jobs.get_mut(&job_key)
+    {
+        if entry.state == InvoiceJobState::UnknownOutcome {
+            return;
+        }
+        entry.source = None;
+        entry.expires_at = Instant::now() + state.invoice_job_config.ttl;
+        match completed {
+            Ok(result) => {
+                entry.state = InvoiceJobState::Succeeded;
+                entry.result = Some(result);
+            }
+            Err((class, retryable, retry_after_seconds, terminal_state)) => {
+                entry.state = terminal_state;
+                entry.error = Some(InvoiceJobError {
+                    class: class.into(),
+                    retryable,
+                });
+                entry.retry_after_seconds = retry_after_seconds;
+            }
+        }
+    }
+}
+
+fn invoice_job_task_label(task: InvoiceJobTask) -> &'static str {
+    match task {
+        InvoiceJobTask::Invoice => "invoice",
+        InvoiceJobTask::PageProbe => "page_probe",
+    }
+}
+
+fn invoice_provider_error_class(error: &crate::invoice::InvoiceProviderError) -> &'static str {
+    match error {
+        crate::invoice::InvoiceProviderError::Rejected => "rejected",
+        crate::invoice::InvoiceProviderError::Unauthorized => "unauthorized",
+        crate::invoice::InvoiceProviderError::RateLimited { .. } => "rate_limited",
+        crate::invoice::InvoiceProviderError::Unavailable => "upstream_unavailable",
+        crate::invoice::InvoiceProviderError::UnknownOutcome => "unknown_outcome",
+        crate::invoice::InvoiceProviderError::TooLarge => "document_too_large",
+        crate::invoice::InvoiceProviderError::ContractDrift => "contract_drift",
+    }
+}
+
+async fn wait_for_invoice_submission_slot(state: &BrokerState) {
+    let mut last_submission = state.invoice_submission.lock().await;
+    let now = Instant::now();
+    let delay = last_submission.map_or(Duration::ZERO, |last| {
+        state
+            .invoice_job_config
+            .min_submission_interval
+            .saturating_sub(now.saturating_duration_since(last))
+    });
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
+    *last_submission = Some(Instant::now());
+}
+
 fn record_provider_metric(
     state: &BrokerState,
-    provider: &'static str,
-    operation: &'static str,
-    outcome: &'static str,
+    provider: &str,
+    operation: &str,
+    outcome: &str,
     elapsed: Duration,
 ) {
     if let Ok(mut metrics) = state.metrics.lock() {
         let metric = metrics
             .entry(ProviderMetricKey {
-                provider,
-                operation,
-                outcome,
+                provider: provider.into(),
+                operation: operation.into(),
+                outcome: outcome.into(),
             })
             .or_default();
         metric.requests = metric.requests.saturating_add(1);
@@ -320,11 +1324,18 @@ async fn metrics(
     Ok((response_headers, body))
 }
 
-async fn ready(State(state): State<Arc<BrokerState>>) -> StatusCode {
-    if state.azure.is_some() {
-        StatusCode::OK
+async fn ready(State(state): State<Arc<BrokerState>>) -> Response {
+    if state.azure.is_some() && state.invoice_accepting.load(Ordering::Acquire) {
+        (
+            StatusCode::OK,
+            Json(json!({
+                "status": "ready",
+                "broker_instance_id": state.broker_instance_id.as_str(),
+            })),
+        )
+            .into_response()
     } else {
-        StatusCode::SERVICE_UNAVAILABLE
+        StatusCode::SERVICE_UNAVAILABLE.into_response()
     }
 }
 
@@ -648,6 +1659,7 @@ mod tests {
     use axum::http::Request;
     use tower::ServiceExt as _;
     use tracing::field::{Field, Visit};
+    use tracing::instrument::WithSubscriber as _;
     use tracing::{Event, Subscriber};
     use tracing_subscriber::Layer;
     use tracing_subscriber::layer::SubscriberExt as _;
@@ -691,6 +1703,37 @@ mod tests {
         })
     }
 
+    fn test_state(token: &str) -> BrokerState {
+        let invoice_job_config = InvoiceJobConfig {
+            token: "invoice-cli-secret".into(),
+            max_count: 8,
+            ttl: Duration::from_secs(60),
+            max_concurrency: 1,
+            min_submission_interval: Duration::ZERO,
+            page_budget: 100,
+            page_budget_window: Duration::from_secs(60),
+        };
+        BrokerState {
+            token: token.into(),
+            azure: None,
+            azure_version: "fixture".into(),
+            vision: Vec::new(),
+            product_lookup: None,
+            metrics: Mutex::new(BTreeMap::new()),
+            invoice_job_token: invoice_job_config.token.clone(),
+            broker_instance_id: "fixture-instance".into(),
+            invoice_job_config,
+            invoice_providers: Vec::new(),
+            invoice_provider_policy: vec!["azure-document-intelligence".into()],
+            invoice_jobs: Mutex::new(BTreeMap::new()),
+            invoice_job_semaphore: Arc::new(Semaphore::new(1)),
+            invoice_admission: tokio::sync::Mutex::new(InvoiceAdmission::default()),
+            invoice_submission: tokio::sync::Mutex::new(None),
+            invoice_accepting: AtomicBool::new(true),
+            invoice_tasks: Mutex::new(Vec::new()),
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn request_tracing_never_records_broker_secrets_or_model_content() {
         const TOKEN: &str = "broker-bearer-canary-never-log";
@@ -700,50 +1743,46 @@ mod tests {
 
         let recorded = RecordedLogs::default();
         let subscriber = tracing_subscriber::registry().with(recorded.clone());
-        let _subscriber = tracing::subscriber::set_default(subscriber);
-        let router = app(BrokerState {
-            token: TOKEN.into(),
-            azure: None,
-            azure_version: "fixture".into(),
-            vision: Vec::new(),
-            product_lookup: None,
-            metrics: Mutex::new(BTreeMap::new()),
-        });
-        let response = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/v1/extract")
-                    .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        json!({
-                            "task": "invoice",
-                            "mimetype": "image/png",
-                            "source_base64": "cGF5bG9hZA==",
-                            "asset_id": EMAIL,
-                            "prompt": PAYLOAD,
-                            "secret_path": SECRET_PATH
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let unmatched = router
-            .oneshot(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri(SECRET_PATH)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(unmatched.status(), StatusCode::NOT_FOUND);
+        async {
+            let router = app(test_state(TOKEN));
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/v1/extract")
+                        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "task": "invoice",
+                                "mimetype": "image/png",
+                                "source_base64": "cGF5bG9hZA==",
+                                "asset_id": EMAIL,
+                                "prompt": PAYLOAD,
+                                "secret_path": SECRET_PATH
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let unmatched = router
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(SECRET_PATH)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(unmatched.status(), StatusCode::NOT_FOUND);
+        }
+        .with_subscriber(subscriber)
+        .await;
 
         let rendered = recorded.0.lock().unwrap().join("\n");
         assert!(rendered.contains("broker_http_request"));
@@ -839,14 +1878,7 @@ mod tests {
 
     #[test]
     fn provider_metrics_have_only_bounded_privacy_safe_dimensions() {
-        let state = BrokerState {
-            token: "secret".into(),
-            azure: None,
-            azure_version: "fixture".into(),
-            vision: Vec::new(),
-            product_lookup: None,
-            metrics: Mutex::new(BTreeMap::new()),
-        };
+        let state = test_state("secret");
         record_provider_metric(
             &state,
             "upcitemdb",
@@ -912,5 +1944,217 @@ mod tests {
         );
         assert!(requested_vision(&clients, &[]).is_err());
         assert!(requested_vision(&clients, &["claude".into()]).is_err());
+    }
+
+    fn fixture_identity() -> InvoiceJobIdentity {
+        InvoiceJobIdentity {
+            source_sha256: "00".repeat(32),
+            task: InvoiceJobTask::Invoice,
+            mimetype: "image/png".into(),
+            pages: None,
+            page_count: 1,
+            provider_policy: vec!["azure-document-intelligence".into()],
+        }
+    }
+
+    struct FakeInvoiceProvider {
+        descriptor: crate::invoice::InvoiceProviderDescriptor,
+        error: crate::invoice::InvoiceProviderError,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::invoice::InvoiceExtractionProvider for FakeInvoiceProvider {
+        fn descriptor(&self) -> &crate::invoice::InvoiceProviderDescriptor {
+            &self.descriptor
+        }
+
+        async fn analyze(
+            &self,
+            _request: crate::invoice::ProviderInvoiceRequest<'_>,
+        ) -> Result<crate::invoice::ProviderInvoiceResult, crate::invoice::InvoiceProviderError>
+        {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Err(self.error.clone())
+        }
+    }
+
+    fn fake_invoice_provider(
+        id: &str,
+        error: crate::invoice::InvoiceProviderError,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Arc<dyn crate::invoice::InvoiceExtractionProvider> {
+        Arc::new(FakeInvoiceProvider {
+            descriptor: crate::invoice::InvoiceProviderDescriptor {
+                id: crate::invoice::InvoiceProviderId::new(id).unwrap(),
+                model: "fixture".into(),
+                adapter_version: "fixture".into(),
+                schema_version: "1".into(),
+                supported_media: vec![crate::invoice::InvoiceMediaType::Png],
+                maximum_source_size: 1024,
+                maximum_pages: 1,
+                supports_page_selection: false,
+                supports_page_probes: true,
+                supports_multi_page: false,
+            },
+            error,
+            calls,
+        })
+    }
+
+    async fn run_fake_provider_policy(
+        first_error: crate::invoice::InvoiceProviderError,
+    ) -> (InvoiceJobError, usize, usize) {
+        let first_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let second_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut state = test_state("worker-secret");
+        state.invoice_provider_policy = vec!["first".into(), "second".into()];
+        state.invoice_providers = vec![
+            fake_invoice_provider("first", first_error, Arc::clone(&first_calls)),
+            fake_invoice_provider(
+                "second",
+                crate::invoice::InvoiceProviderError::Unauthorized,
+                Arc::clone(&second_calls),
+            ),
+        ];
+        let mut identity = fixture_identity();
+        identity.provider_policy = state.invoice_provider_policy.clone();
+        state.invoice_jobs.lock().unwrap().insert(
+            "fallback-job".into(),
+            InvoiceJobEntry {
+                source_sha256: identity.source_sha256.clone(),
+                identity: Some(identity),
+                expires_at: Instant::now() + Duration::from_secs(60),
+                state: InvoiceJobState::Queued,
+                source: Some(vec![1]),
+                result: None,
+                error: None,
+                retry_after_seconds: None,
+                tombstone: false,
+            },
+        );
+        let state = Arc::new(state);
+        run_invoice_job(Arc::clone(&state), "fallback-job".into()).await;
+        let error = state
+            .invoice_jobs
+            .lock()
+            .unwrap()
+            .get("fallback-job")
+            .and_then(|job| job.error.clone())
+            .unwrap();
+        (
+            error,
+            first_calls.load(Ordering::Relaxed),
+            second_calls.load(Ordering::Relaxed),
+        )
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn provider_fallback_occurs_only_after_safe_known_failure() {
+        let (error, first_calls, second_calls) =
+            run_fake_provider_policy(crate::invoice::InvoiceProviderError::Unavailable).await;
+        assert_eq!(error.class, "unauthorized");
+        assert_eq!((first_calls, second_calls), (3, 1));
+
+        let (error, first_calls, second_calls) =
+            run_fake_provider_policy(crate::invoice::InvoiceProviderError::UnknownOutcome).await;
+        assert_eq!(error.class, "unknown_outcome");
+        assert_eq!((first_calls, second_calls), (1, 0));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn invoice_capabilities_require_only_the_scoped_cli_token() {
+        let router = app(test_state("worker-secret"));
+        let request = |token: &str| {
+            Request::builder()
+                .uri("/v1/invoice-capabilities")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(request("worker-secret"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let response = router.oneshot(request("invoice-cli-secret")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn invoice_job_validation_binds_the_digest_and_pages_to_pdf_inputs() {
+        let providers = vec!["azure-document-intelligence".into()];
+        let source = b"bounded-image-fixture";
+        let digest = format!("{:x}", Sha256::digest(source));
+        let mut request = InvoiceJobCreateRequest {
+            schema_version: 1,
+            job_key: "run_1-group_1-invoice".into(),
+            source_sha256: digest,
+            task: InvoiceJobTask::Invoice,
+            mimetype: "image/png".into(),
+            source_base64: base64::engine::general_purpose::STANDARD.encode(source),
+            pages: None,
+            provider_policy: vec!["azure-document-intelligence".into()],
+        };
+        let (_, decoded, pages) = validate_invoice_job_request(&request, &providers).unwrap();
+        assert_eq!(decoded, source);
+        assert_eq!(pages, 1);
+
+        request.source_sha256 = "00".repeat(32);
+        assert_eq!(
+            validate_invoice_job_request(&request, &providers).unwrap_err(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        request.source_sha256 = format!("{:x}", Sha256::digest(source));
+        request.pages = Some(vec![1]);
+        assert_eq!(
+            validate_invoice_job_request(&request, &providers).unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn terminal_deletion_keeps_a_digest_only_tombstone_and_is_idempotent() {
+        let state = test_state("worker-secret");
+        state.invoice_jobs.lock().unwrap().insert(
+            "stable-job".into(),
+            InvoiceJobEntry {
+                source_sha256: "00".repeat(32),
+                identity: Some(fixture_identity()),
+                expires_at: Instant::now() + Duration::from_secs(60),
+                state: InvoiceJobState::Succeeded,
+                source: None,
+                result: None,
+                error: None,
+                retry_after_seconds: None,
+                tombstone: false,
+            },
+        );
+        let router = app(state);
+        let delete_request = || {
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/v1/invoice-jobs/stable-job")
+                .header(header::AUTHORIZATION, "Bearer invoice-cli-secret")
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(delete_request())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            router.oneshot(delete_request()).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
     }
 }

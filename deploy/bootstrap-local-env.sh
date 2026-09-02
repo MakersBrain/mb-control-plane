@@ -96,6 +96,7 @@ write_secret CONTROL_MAIL_EVENT_TOKEN "$(random_hex)"
 write_secret CONTROL_RELEASE_PUBLISH_TOKEN "$(random_hex)"
 write_secret ODOO_BRIDGE_TOKEN "$(random_hex)"
 write_secret DOCUMENT_EXTRACTION_TOKEN "$(random_hex)"
+write_secret INVOICE_CLI_BROKER_TOKEN "$(random_hex)"
 write_secret CONTROL_RAUTHY_ADMIN_KEY "mb-runtime\$$(random_hex)"
 write_secret CONTROL_RAUTHY_DEPLOYMENT_KEY "mb-deployment\$$(random_hex)"
 write_secret MAIL_WEBHOOK_TOKEN "$(random_hex)"
@@ -212,6 +213,7 @@ chmod 0644 "$invitation_public"
     "CONTROL_RELEASE_ID=control-local-$source_commit" \
     "ODOO_BRIDGE_TOKEN=$(secret_ref ODOO_BRIDGE_TOKEN)" \
     "DOCUMENT_EXTRACTION_TOKEN=$(secret_ref DOCUMENT_EXTRACTION_TOKEN)" \
+    "INVOICE_CLI_BROKER_TOKEN=$(secret_ref INVOICE_CLI_BROKER_TOKEN)" \
     "INVITATION_SIGNING_KEY_ID=$invitation_key_id" \
     "CONTROL_RAUTHY_ADMIN_KEY=$(secret_ref CONTROL_RAUTHY_ADMIN_KEY)" \
     "CONTROL_RAUTHY_DEPLOYMENT_KEY=$(secret_ref CONTROL_RAUTHY_DEPLOYMENT_KEY)" \

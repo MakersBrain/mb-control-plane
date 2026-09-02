@@ -266,6 +266,15 @@
         "prebuilt-read"
       ]
     },
+    "invoice_extract_cli": {
+      "command": [
+        "/usr/local/bin/mb-invoice-extract"
+      ],
+      "private": true,
+      "operator_tool": true,
+      "writes_tenant_systems": false,
+      "provider_credentials_confined_to": "document_extraction_broker"
+    },
     "mail_gateway": {
       "command": [
         "/usr/local/bin/control-mail-gateway"
@@ -393,7 +402,19 @@
     ],
     "document_extraction_broker": [
       "BROKER_LISTEN",
-      "BROKER_TOKEN"
+      "BROKER_TOKEN",
+      "BROKER_INVOICE_CLI_TOKEN",
+      "BROKER_INVOICE_PROVIDER_PRIMARY",
+      "BROKER_INVOICE_JOB_MAX_COUNT",
+      "BROKER_INVOICE_JOB_TTL_SECONDS",
+      "BROKER_INVOICE_MAX_CONCURRENCY",
+      "BROKER_INVOICE_MIN_SUBMISSION_INTERVAL_MS",
+      "BROKER_INVOICE_PAGE_BUDGET",
+      "BROKER_INVOICE_PAGE_BUDGET_WINDOW_SECONDS"
+    ],
+    "invoice_cli": [
+      "CONTROL_EXTRACTION_BROKER_URL",
+      "CONTROL_INVOICE_CLI_BROKER_TOKEN"
     ],
     "mail_gateway": [
       "MAIL_GATEWAY_LISTEN",

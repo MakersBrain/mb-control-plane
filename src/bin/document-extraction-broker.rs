@@ -1,6 +1,10 @@
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
 
-use mb_control_plane::extraction_broker::{BrokerConfig, BrokerState, app};
+use mb_control_plane::extraction_broker::{
+    BrokerConfig, BrokerState, app_shared, shutdown_invoice_jobs,
+};
 
 fn startup_failure(error_class: &'static str) -> ExitCode {
     // The telemetry subscriber is unavailable during early validation. Keep
@@ -34,8 +38,13 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if axum::serve(listener, app(BrokerState::from(config)))
-        .with_graceful_shutdown(mb_control_plane::shutdown_signal())
+    let state = Arc::new(BrokerState::from(config));
+    let shutdown_state = Arc::clone(&state);
+    if axum::serve(listener, app_shared(state))
+        .with_graceful_shutdown(async move {
+            mb_control_plane::shutdown_signal().await;
+            shutdown_invoice_jobs(&shutdown_state, Duration::from_secs(30)).await;
+        })
         .await
         .is_err()
     {

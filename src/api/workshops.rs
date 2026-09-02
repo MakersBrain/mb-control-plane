@@ -876,11 +876,7 @@ pub(super) async fn update_member(
     .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
-        CommandAdmission::Replay {
-            response_body,
-            response_status: _,
-            ..
-        } => {
+        CommandAdmission::Replay { response_body, .. } => {
             let response = response_body.unwrap_or_else(|| json!({"replayed":true}));
             let version = response["version"].as_i64().unwrap_or(expected);
             tx.commit().await?;

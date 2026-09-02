@@ -1219,6 +1219,7 @@ mod tests {
     use axum::http::Request;
     use tower::ServiceExt;
     use tracing::field::{Field, Visit};
+    use tracing::instrument::WithSubscriber as _;
     use tracing::{Event, Subscriber};
     use tracing_subscriber::Layer;
     use tracing_subscriber::layer::SubscriberExt as _;
@@ -1312,63 +1313,66 @@ mod tests {
 
         let recorded = RecordedLogs::default();
         let subscriber = tracing_subscriber::registry().with(recorded.clone());
-        let _subscriber = tracing::subscriber::set_default(subscriber);
-        let provider = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/emails"))
-            .respond_with(ResponseTemplate::new(502).set_body_json(json!({
-                "token": TOKEN,
-                "recipient": EMAIL,
-                "provider_detail": PAYLOAD,
-                "certificate_path": SECRET_PATH
-            })))
-            .expect(1)
-            .mount(&provider)
-            .await;
-        let mut state = test_state(
-            Url::parse(&format!("{}/emails", provider.uri())).unwrap(),
-            reqwest::Client::new(),
-        );
-        state.internal_token = TOKEN.into();
-        let router = app(state);
-        let response = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/v1/mail")
-                    .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        json!({
-                            "delivery_id": Uuid::new_v4(),
-                            "to": "synthetic@example.test",
-                            "template": "odoo-rendered-v1",
-                            "reply_to": EMAIL,
-                            "data": {
-                                "subject": "Safe bounded subject",
-                                "text": PAYLOAD,
-                                "html": format!("<p>{SECRET_PATH}</p>")
-                            }
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-        let unmatched = router
-            .oneshot(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri(SECRET_PATH)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(unmatched.status(), StatusCode::NOT_FOUND);
+        async {
+            let provider = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/emails"))
+                .respond_with(ResponseTemplate::new(502).set_body_json(json!({
+                    "token": TOKEN,
+                    "recipient": EMAIL,
+                    "provider_detail": PAYLOAD,
+                    "certificate_path": SECRET_PATH
+                })))
+                .expect(1)
+                .mount(&provider)
+                .await;
+            let mut state = test_state(
+                Url::parse(&format!("{}/emails", provider.uri())).unwrap(),
+                reqwest::Client::new(),
+            );
+            state.internal_token = TOKEN.into();
+            let router = app(state);
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/v1/mail")
+                        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "delivery_id": Uuid::new_v4(),
+                                "to": "synthetic@example.test",
+                                "template": "odoo-rendered-v1",
+                                "reply_to": EMAIL,
+                                "data": {
+                                    "subject": "Safe bounded subject",
+                                    "text": PAYLOAD,
+                                    "html": format!("<p>{SECRET_PATH}</p>")
+                                }
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            let unmatched = router
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(SECRET_PATH)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(unmatched.status(), StatusCode::NOT_FOUND);
+        }
+        .with_subscriber(subscriber)
+        .await;
 
         let rendered = recorded.0.lock().unwrap().join("\n");
         assert!(rendered.contains("mail_gateway_http_request"));

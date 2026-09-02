@@ -106,6 +106,69 @@ pub fn init(service_name: &'static str) -> anyhow::Result<TelemetryGuard> {
     Ok(TelemetryGuard(provider))
 }
 
+/// CLI telemetry always writes diagnostics to stderr so stdout can remain a
+/// stable machine-readable data channel.
+pub fn init_cli(service_name: &'static str, json: bool) -> anyhow::Result<TelemetryGuard> {
+    opentelemetry::global::set_text_map_propagator(
+        opentelemetry_sdk::propagation::TraceContextPropagator::new(),
+    );
+    let endpoint_configured = [
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+    ]
+    .iter()
+    .any(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()));
+    let provider = if endpoint_configured {
+        let exporter = opentelemetry_otlp::SpanExporter::builder()
+            .with_http()
+            .build()?;
+        Some(
+            SdkTracerProvider::builder()
+                .with_resource(Resource::builder().with_service_name(service_name).build())
+                .with_batch_exporter(exporter)
+                .build(),
+        )
+    } else {
+        None
+    };
+    if json {
+        let otel_layer = provider.as_ref().map(|provider| {
+            tracing_opentelemetry::layer()
+                .with_tracer(provider.tracer(service_name))
+                .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
+                    metadata.is_span()
+                }))
+        });
+        tracing_subscriber::registry()
+            .with(tracing_subscriber::EnvFilter::from_default_env())
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .json()
+                    .with_writer(std::io::stderr),
+            )
+            .with(otel_layer)
+            .try_init()?;
+    } else {
+        let otel_layer = provider.as_ref().map(|provider| {
+            tracing_opentelemetry::layer()
+                .with_tracer(provider.tracer(service_name))
+                .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
+                    metadata.is_span()
+                }))
+        });
+        tracing_subscriber::registry()
+            .with(tracing_subscriber::EnvFilter::from_default_env())
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .compact()
+                    .with_writer(std::io::stderr),
+            )
+            .with(otel_layer)
+            .try_init()?;
+    }
+    Ok(TelemetryGuard(provider))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;

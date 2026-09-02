@@ -53,6 +53,7 @@ RUN --mount=type=secret,id=aws_access_key_id,env=AWS_ACCESS_KEY_ID \
        target/release/control-backup-scheduler \
        target/release/document-extraction-broker \
        target/release/control-extension-helper \
+       target/release/mb-invoice-extract \
        target/release/control-mail-gateway /out/
 
 FROM scratch AS driver-artifact
@@ -75,6 +76,7 @@ COPY --from=builder /out/control-backup-scheduler /usr/local/bin/control-backup-
 COPY --from=builder /out/document-extraction-broker /usr/local/bin/document-extraction-broker
 COPY --from=builder /out/control-mail-gateway /usr/local/bin/control-mail-gateway
 COPY --from=builder /out/control-extension-helper /usr/local/bin/control-extension-helper
+COPY --from=builder /out/mb-invoice-extract /usr/local/bin/mb-invoice-extract
 COPY --from=cosign /ko-app/cosign /usr/local/bin/cosign
 COPY --from=oras /bin/oras /usr/local/bin/oras
 USER 10001:10001
