@@ -1,3 +1,4 @@
+use control_persistence::MigrationError;
 use mb_control_plane::{
     modules::CATALOG,
     persistence::{InitialReleaseActivationError, Store, activate_initial_release},
@@ -5073,12 +5074,10 @@ async fn old_epoch_ledger_fails_closed_without_modification() {
         .migrate()
         .await
         .expect_err("old epoch must fail closed");
-    assert!(
-        error
-            .to_string()
-            .contains("previously applied but has been modified"),
-        "unexpected migration refusal: {error:#}"
-    );
+    assert!(matches!(
+        error.downcast_ref::<MigrationError>(),
+        Some(MigrationError::EmbeddedMigration)
+    ));
     let ledger =
         sqlx::query_as::<_, (i64, Vec<u8>)>("select version,checksum from public._sqlx_migrations")
             .fetch_all(store.pool())

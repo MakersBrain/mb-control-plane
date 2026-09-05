@@ -34,6 +34,17 @@ fi
 
 tab=$(printf '\t')
 selected=0
+deferred_postgres=
+
+run_postgres_target() {
+    test_name=$1
+    if [ "$mode" = list ]; then
+        echo "cargo test --locked --manifest-path Cargo.toml --test $test_name -- --ignored --test-threads=1"
+    elif [ "$mode" = run ]; then
+        cargo test --locked --manifest-path Cargo.toml --test "$test_name" -- --ignored --test-threads=1
+    fi
+}
+
 while IFS="$tab" read -r target destination tranche kind source_inspection; do
     case "$target" in
         ""|'#'*) continue ;;
@@ -69,17 +80,39 @@ while IFS="$tab" read -r target destination tranche kind source_inspection; do
             ;;
     esac
     selected=$((selected + 1))
-    if [ "$mode" = list ]; then
-        echo "cargo test --locked --manifest-path Cargo.toml --test $test_name -- --ignored --test-threads=1"
-    elif [ "$mode" = run ]; then
-        cargo test --locked --manifest-path Cargo.toml --test "$test_name" -- --ignored --test-threads=1
-    fi
+    case "$test_name" in
+        postgres)
+            deferred_postgres=postgres
+            ;;
+        schema_epoch)
+            run_postgres_target schema_epoch
+            [ -z "$deferred_postgres" ] || {
+                run_postgres_target "$deferred_postgres"
+                deferred_postgres=
+            }
+            ;;
+        *) run_postgres_target "$test_name" ;;
+    esac
 done < "$ledger"
+
+[ -z "$deferred_postgres" ] || {
+    echo "$ledger: schema_epoch must follow postgres so the wrapper can run schema isolation first" >&2
+    exit 1
+}
 
 [ "$selected" -gt 0 ] || {
     echo "$ledger: no PostgreSQL integration targets selected" >&2
     exit 1
 }
+
+# Package-owned persistence tests are added as SQL workflows leave the root
+# integration targets. Run every ignored library test after the root PostgreSQL
+# target has installed the shared runtime roles and migrated control_test.
+if [ "$mode" = list ]; then
+    echo "cargo test --locked --manifest-path Cargo.toml --package control-persistence --lib -- --ignored --test-threads=1"
+elif [ "$mode" = run ]; then
+    cargo test --locked --manifest-path Cargo.toml --package control-persistence --lib -- --ignored --test-threads=1
+fi
 
 run_lib_gate() {
     filter=$1
