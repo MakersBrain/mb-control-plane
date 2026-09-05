@@ -40,4 +40,3 @@ src/workers/extraction.rs	control-persistence	extraction	R1	mixed
 src/workers/lifecycle.rs	control-persistence	lifecycle	R1	mixed
 src/workers/privacy.rs	control-persistence	privacy	R1	mixed
 src/workers/release.rs	control-persistence	release	R1	mixed
-src/workers/routes.rs	control-persistence	routes	R1	mixed

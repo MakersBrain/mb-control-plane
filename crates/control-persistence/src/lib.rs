@@ -16,6 +16,18 @@ use control_domain::{IntegrationError, OperationKind};
 use serde::Deserialize;
 
 pub mod api_commands;
+/// Read-only database executor observation for deployment recovery.
+pub mod driver_executor;
+/// Durable forward-only fleet-release reconciliation workflows.
+pub mod driver_fleet_reconciliation;
+/// Administrative PostgreSQL workflows owned by the deployment driver.
+pub mod driver_postgres;
+/// Immutable fleet-release overlay retention claims and completion.
+pub mod driver_release_retention;
+/// Immutable route-set generation retention claims and completion.
+pub mod driver_route_set_retention;
+/// Durable service-runtime facts used by deployment orchestration.
+pub mod driver_services;
 /// Durable email-delivery persistence workflows.
 pub mod email_delivery;
 /// Webshop email-domain reconciliation persistence workflows.
