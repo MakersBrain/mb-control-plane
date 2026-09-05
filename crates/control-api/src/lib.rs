@@ -27,3 +27,6 @@ pub mod webshop;
 
 /// Request ID validation and propagation middleware.
 pub mod request_id;
+
+/// Webshop SMTP configuration workflows and public contracts.
+pub mod smtp;

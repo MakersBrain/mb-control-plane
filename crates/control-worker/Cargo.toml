@@ -8,10 +8,13 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
+control-contracts = { path = "../control-contracts" }
 control-domain = { path = "../control-domain" }
 control-persistence = { path = "../control-persistence" }
 control-runtime-secrets = { path = "../control-runtime-secrets" }
 reqwest.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 time.workspace = true
@@ -21,6 +24,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
+wiremock.workspace = true
 
 [lints]
 workspace = true

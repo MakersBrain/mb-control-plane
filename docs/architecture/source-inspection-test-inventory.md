@@ -49,7 +49,6 @@ wave 5 unless its class lists an earlier prerequisite above.
 |---|---|
 | `src/api/governance.rs` | `privacy_scope_and_export_effect_boundaries_are_explicit` → E — **complete:** executable recording-boundary tests cover per-workshop authorization, commit/read/decrypt order, and failure short-circuiting |
 | `src/backup_scheduler.rs` | `scheduler_binary_is_thin_and_fleet_access_is_explicit` → B/C — **complete:** fleet reads live behind a private typed capability with only the three bounded discovery operations; the public scheduler facade is compiler-checked as a supervisable capability, and the PostgreSQL concurrency test executes fleet discovery followed by transaction-scoped claiming and atomic audit |
-| `src/docker_driver/executor_quiescence.rs` | `release_dispatch_persists_runtime_and_postgres_identity` → E/P |
 | `src/docker_driver/fleet_reconciliation.rs` | `reconciliation_has_no_runtime_mutation_or_job_dispatch_path` → C |
 | `src/docker_driver/generation_retention_scheduler.rs` | `module_has_no_spawn_or_active_registration_surface` → D/R |
 | `src/docker_driver/recovery.rs` | `workshop_owned_recovery_sql_uses_the_tenant_capability` → P/C |
@@ -88,13 +87,12 @@ move them. Regenerate counts with `rg` before each owning wave.
 
 ### `crate::worker` consumers
 
-There are 18 exact consumers. The binary entry point
+There are 16 exact consumers. The binary entry point
 `src/bin/control-worker.rs` calls `mb_control_plane::worker::run`. Production
 cross-module consumers are:
 
 - `src/api.rs`: `secret` (1).
 - `src/api/carrier_secrets.rs`: `service` and `secret` (3 calls).
-- `src/api/smtp.rs`: `service` and `secret` (2).
 - `src/api/platform.rs` and `src/api/internal.rs`:
   `routable_custom_hostnames` (1 each).
 - `src/workers/domains.rs`: `secret` and `driver_request_with_key` (3).
@@ -112,12 +110,12 @@ crate-graph property.
 ### `Store::pool()` consumers
 
 `Store::pool()` is public at `src/persistence.rs:465`. The targeted lexical
-scan finds 267 calls across 26 `src` files (including inline tests):
+scan finds 266 calls across 25 `src` files (including inline tests):
 
 ```text
 api.rs 18; api/carrier_secrets.rs 2; api/domains.rs 1;
 api/email_domains.rs 1; api/governance.rs 14; api/internal.rs 11;
-api/platform.rs 29; api/recovery.rs 1; api/routes.rs 14; api/smtp.rs 1;
+api/platform.rs 29; api/recovery.rs 1; api/routes.rs 14;
 api/webshop.rs 3; api/workshops.rs 6; auth.rs 1; backup_scheduler.rs 8;
 docker_driver.rs 17; docker_driver/recovery.rs 5; worker.rs 24;
 workers/domains.rs 7; workers/email.rs 3; workers/email_domains.rs 1;
@@ -132,12 +130,12 @@ method public.
 
 ### `state.config` consumers
 
-There are 274 field/method occurrences across 23 files:
+There are 273 field/method occurrences across 22 files:
 
 ```text
 api.rs 8; api/carrier_secrets.rs 3; api/domains.rs 2;
 api/email_domains.rs 1; api/internal.rs 1; api/platform.rs 1;
-api/recovery.rs 2; api/smtp.rs 1; api/workshops.rs 4;
+api/recovery.rs 2; api/workshops.rs 4;
 docker_driver.rs 24; docker_driver/docker_client.rs 4;
 docker_driver/gateway.rs 15; docker_driver/postgres.rs 9;
 docker_driver/privacy.rs 3; docker_driver/recovery.rs 86;
@@ -171,13 +169,13 @@ migration list for Wave 8.
 ### Application SQL call sites
 
 Excluding `src/persistence.rs` and any future `src/persistence/**`, the lexical
-query-construction scan finds 726 occurrences in 50 files. Concentrations are:
+query-construction scan finds 725 occurrences in 49 files. Concentrations are:
 
 ```text
 API/auth: api.rs 31, auth.rs 2, api/carrier_secrets.rs 9,
 api/domains.rs 16, api/email_domains.rs 7, api/governance.rs 26,
 api/internal.rs 18, api/platform.rs 30, api/recovery.rs 14,
-api/routes.rs 13, api/smtp.rs 1, api/webshop.rs 11, api/workshops.rs 35.
+api/routes.rs 13, api/webshop.rs 11, api/workshops.rs 35.
 
 Workers/schedulers: worker.rs 44, backup_scheduler.rs 21,
 workers/domains.rs 10, workers/email.rs 10, workers/email_domains.rs 10,

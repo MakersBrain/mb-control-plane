@@ -16,6 +16,10 @@ pub mod driver_response;
 pub mod email_delivery;
 /// Webshop email-domain reconciliation application workflow.
 pub mod email_domains;
+/// Durable extraction orchestration and effect-order policy.
+pub mod extraction;
+/// Versioned extraction broker client and wire validation.
+pub mod extraction_client;
 /// Durable lifecycle command and route-maintenance authority policy.
 pub mod lifecycle;
 /// Webshop-onboarding reconciliation application workflow.

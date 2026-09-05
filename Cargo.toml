@@ -32,6 +32,7 @@ publish = false
 [workspace.dependencies]
 anyhow = "1"
 async-trait = "0.1"
+base64 = "0.22"
 libc = "0.2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "webpki-roots", "json", "http2", "charset", "stream"] }
 serde = { version = "1", features = ["derive"] }
@@ -43,6 +44,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "tim
 tracing = "0.1"
 url = { version = "2", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+wiremock = "0.6"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
@@ -111,11 +113,12 @@ anyhow = "1"
 aws-lc-rs = "1"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["http2", "macros"] }
-base64 = "0.22"
+base64.workspace = true
 bytes = "1"
 control-domain = { path = "crates/control-domain" }
 control-contracts = { path = "crates/control-contracts" }
 control-api = { path = "crates/control-api" }
+control-driver = { path = "crates/control-driver" }
 control-driver-os = { path = "crates/control-driver-os" }
 control-persistence = { path = "crates/control-persistence" }
 control-runtime-secrets = { path = "crates/control-runtime-secrets" }
@@ -157,7 +160,7 @@ utoipa-axum = "0.2"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
-wiremock = "0.6"
+wiremock.workspace = true
 
 [profile.release]
 panic = "unwind"

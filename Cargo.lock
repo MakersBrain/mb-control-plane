@@ -587,6 +587,15 @@ dependencies = [
 [[package]]
 name = "control-driver"
 version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.19",
+ "tokio",
+ "uuid",
+]
 
 [[package]]
 name = "control-driver-os"
@@ -625,10 +634,13 @@ name = "control-worker"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
+ "control-contracts",
  "control-domain",
  "control-persistence",
  "control-runtime-secrets",
  "reqwest",
+ "serde",
  "serde_json",
  "thiserror 2.0.19",
  "time",
@@ -636,6 +648,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "wiremock",
 ]
 
 [[package]]
@@ -1803,6 +1816,7 @@ dependencies = [
  "control-api",
  "control-contracts",
  "control-domain",
+ "control-driver",
  "control-driver-os",
  "control-persistence",
  "control-runtime-secrets",

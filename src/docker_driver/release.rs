@@ -1,7 +1,10 @@
 use super::*;
 
+use async_trait::async_trait;
+
 use super::executor_quiescence::ReleaseExecutorIdentity;
 use crate::outbound_http::TraceRequestBuilderExt as _;
+use control_driver::executor_quiescence::ReleaseExecutorBinding;
 
 #[tracing::instrument(
     name = "deployment_driver.release.execute",
@@ -1459,6 +1462,101 @@ async fn isolate_release_database(
     Ok(())
 }
 
+#[derive(Debug)]
+struct ReleaseUpgradeJobRequest {
+    container: String,
+    body: Value,
+    odoo_configuration: String,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the pure builder records one explicit immutable dispatch boundary"
+)]
+fn release_upgrade_job_request(
+    tenant: &ReleaseTenant,
+    executor: &ReleaseExecutorBinding,
+    base_odoo_configuration: &str,
+    image: &str,
+    extension_volume: &str,
+    runtime_role: &str,
+    postgres_host: &str,
+    postgres_port: u16,
+    docker_network: &str,
+    odoo_volume: &str,
+    container: String,
+) -> ReleaseUpgradeJobRequest {
+    ReleaseUpgradeJobRequest {
+        container,
+        odoo_configuration: format!(
+            "{}{}",
+            base_odoo_configuration,
+            executor.odoo_configuration_line()
+        ),
+        body: json!({
+            "Image":image,
+            "Cmd":[
+                "/bin/sh","-ec",
+                "exec odoo --database=\"$MB_ODOO_DATABASE\" --stop-after-init --no-http --no-database-list --addons-path=/opt/mb-extension/addons,/usr/lib/python3/dist-packages/odoo/addons --update=all --without-demo=all"
+            ],
+            "Env":[
+                format!("MB_ODOO_DATABASE={}",tenant.database_ref),
+                format!("HOST={postgres_host}"),
+                format!("PORT={postgres_port}"),
+                format!("USER={runtime_role}"),
+                "ODOO_RC=/run/mb-job-secrets/odoo.conf".to_owned(),
+                "PYTHONPATH=/opt/mb-extension/python".to_owned(),
+                executor.postgres_environment(),
+                "MB_CONTROL_BRIDGE_TOKEN_FILE=/run/mb-job-secrets/bridge-token".to_owned()
+            ],
+            "Labels": executor.labels().as_object().cloned().unwrap_or_default().into_iter().chain(serde_json::Map::from_iter([
+                ("mb.kind".to_owned(), json!("odoo-release-upgrade")),
+                ("mb.workshop".to_owned(), json!(tenant.workshop_id.to_string())),
+                ("mb.database".to_owned(), json!(tenant.database_id.to_string())),
+            ])).collect::<serde_json::Map<String, Value>>(),
+            "HostConfig":{
+                "NetworkMode":docker_network,
+                "ReadonlyRootfs":true,
+                "Binds":[format!("{odoo_volume}:/var/lib/odoo"),format!("{extension_volume}:/opt/mb-extension:ro")],
+                "Tmpfs":{"/tmp":"rw,noexec,nosuid,size=64m","/var/run/odoo":"rw,noexec,nosuid,size=16m"},
+                "CapDrop":["ALL"]
+            }
+        }),
+    }
+}
+
+#[async_trait]
+trait ReleaseUpgradeDispatcher: Sync {
+    async fn dispatch(&self, request: ReleaseUpgradeJobRequest) -> Result<(), DriverError>;
+}
+
+async fn dispatch_release_upgrade<D: ReleaseUpgradeDispatcher>(
+    dispatcher: &D,
+    request: ReleaseUpgradeJobRequest,
+) -> Result<(), DriverError> {
+    dispatcher.dispatch(request).await
+}
+
+struct LiveReleaseUpgradeDispatcher<'a> {
+    state: &'a DriverState,
+}
+
+#[async_trait]
+impl ReleaseUpgradeDispatcher for LiveReleaseUpgradeDispatcher<'_> {
+    async fn dispatch(&self, request: ReleaseUpgradeJobRequest) -> Result<(), DriverError> {
+        run_docker_job_with_secrets(
+            self.state,
+            &request.container,
+            request.body,
+            &[
+                ("odoo.conf", request.odoo_configuration.as_str()),
+                ("bridge-token", self.state.config.odoo_bridge_token.as_str()),
+            ],
+        )
+        .await
+    }
+}
+
 async fn run_odoo_release_upgrade(
     state: &DriverState,
     tenant: &ReleaseTenant,
@@ -1475,54 +1573,27 @@ async fn run_odoo_release_upgrade(
         lease.driver_operation_id,
         lease.fence_token,
         tenant.id,
-    )?;
-    let executor_application_name = executor.postgres_application_name();
-    let job_configuration = format!(
-        "{}db_app_name = {executor_application_name}\n",
-        odoo_configuration(state, runtime_role, runtime_password)?
-    );
+    )
+    .map_err(DriverError::internal)?
+    .binding();
     let container = state.config.docker_resource(format!(
         "release-upgrade-{}",
         &tenant.id.simple().to_string()[..12]
     ));
-    run_docker_job_with_secrets(
-        state,
-        &container,
-        json!({
-            "Image":image,
-            "Cmd":[
-                "/bin/sh","-ec",
-                "exec odoo --database=\"$MB_ODOO_DATABASE\" --stop-after-init --no-http --no-database-list --addons-path=/opt/mb-extension/addons,/usr/lib/python3/dist-packages/odoo/addons --update=all --without-demo=all"
-            ],
-            "Env":[
-                format!("MB_ODOO_DATABASE={}",tenant.database_ref),
-                format!("HOST={}",state.config.postgres_host),
-                format!("PORT={}",state.config.postgres_port),
-                format!("USER={runtime_role}"),
-                "ODOO_RC=/run/mb-job-secrets/odoo.conf".to_owned(),
-                "PYTHONPATH=/opt/mb-extension/python".to_owned(),
-                format!("PGAPPNAME={executor_application_name}"),
-                "MB_CONTROL_BRIDGE_TOKEN_FILE=/run/mb-job-secrets/bridge-token".to_owned()
-            ],
-            "Labels": executor.labels().as_object().cloned().unwrap_or_default().into_iter().chain(serde_json::Map::from_iter([
-                ("mb.kind".to_owned(), json!("odoo-release-upgrade")),
-                ("mb.workshop".to_owned(), json!(tenant.workshop_id.to_string())),
-                ("mb.database".to_owned(), json!(tenant.database_id.to_string())),
-            ])).collect::<serde_json::Map<String, Value>>(),
-            "HostConfig":{
-                "NetworkMode":state.config.docker_network,
-                "ReadonlyRootfs":true,
-                "Binds":[format!("{}:/var/lib/odoo",state.config.odoo_volume),format!("{extension_volume}:/opt/mb-extension:ro")],
-                "Tmpfs":{"/tmp":"rw,noexec,nosuid,size=64m","/var/run/odoo":"rw,noexec,nosuid,size=16m"},
-                "CapDrop":["ALL"]
-            }
-        }),
-        &[
-            ("odoo.conf", &job_configuration),
-            ("bridge-token", state.config.odoo_bridge_token.as_str()),
-        ],
-    )
-    .await
+    let request = release_upgrade_job_request(
+        tenant,
+        &executor,
+        &odoo_configuration(state, runtime_role, runtime_password)?,
+        image,
+        extension_volume,
+        runtime_role,
+        &state.config.postgres_host,
+        state.config.postgres_port,
+        &state.config.docker_network,
+        &state.config.odoo_volume,
+        container,
+    );
+    dispatch_release_upgrade(&LiveReleaseUpgradeDispatcher { state }, request).await
 }
 
 async fn verify_release_database(
@@ -2106,8 +2177,80 @@ fn previous_route_maintenance(previous: &[u8]) -> Result<Vec<u8>, DriverError> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex as StdMutex;
+
     use super::*;
     use serde_json::json;
+
+    struct RecordingReleaseUpgradeDispatcher {
+        request: StdMutex<Option<ReleaseUpgradeJobRequest>>,
+    }
+
+    #[async_trait]
+    impl ReleaseUpgradeDispatcher for RecordingReleaseUpgradeDispatcher {
+        async fn dispatch(&self, request: ReleaseUpgradeJobRequest) -> Result<(), DriverError> {
+            *self.request.lock().unwrap() = Some(request);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn release_upgrade_dispatch_propagates_one_executor_binding() {
+        let tenant = ReleaseTenant {
+            id: Uuid::parse_str("33333333-3333-4333-8333-333333333333").unwrap(),
+            workshop_id: Uuid::parse_str("44444444-4444-4444-8444-444444444444").unwrap(),
+            database_id: Uuid::parse_str("55555555-5555-4555-8555-555555555555").unwrap(),
+            database_ref: "mb_55555555555545558555555555555555".into(),
+            public_hostname: "release.example.test".into(),
+            backup_recovery_id: Uuid::new_v4(),
+            component_scope: vec!["odoo".into()],
+        };
+        let identity = ReleaseExecutorIdentity::new(
+            Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap(),
+            Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap(),
+            41,
+            tenant.id,
+        )
+        .unwrap();
+        let binding = identity.binding();
+        let request = release_upgrade_job_request(
+            &tenant,
+            &binding,
+            "[options]\n",
+            "registry.example/odoo@sha256:aaaaaaaa",
+            "mb-extension",
+            "mb_runtime_test",
+            "postgres",
+            5432,
+            "mb-network",
+            "mb-odoo-data",
+            "mb-release-upgrade-test".into(),
+        );
+        let recorder = RecordingReleaseUpgradeDispatcher {
+            request: StdMutex::new(None),
+        };
+
+        dispatch_release_upgrade(&recorder, request).await.unwrap();
+
+        let recorded = recorder.request.into_inner().unwrap().unwrap();
+        let application_name = binding.application_name();
+        assert!(
+            recorded
+                .odoo_configuration
+                .contains(&format!("db_app_name = {application_name}\n"))
+        );
+        assert!(
+            recorded.body["Env"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(format!("PGAPPNAME={application_name}")))
+        );
+        let mut expected_labels = binding.labels().as_object().unwrap().clone();
+        expected_labels.insert("mb.kind".into(), json!("odoo-release-upgrade"));
+        expected_labels.insert("mb.workshop".into(), json!(tenant.workshop_id.to_string()));
+        expected_labels.insert("mb.database".into(), json!(tenant.database_id.to_string()));
+        assert_eq!(recorded.body["Labels"], Value::Object(expected_labels));
+    }
 
     #[test]
     fn initial_runtime_requires_the_running_declared_image() {

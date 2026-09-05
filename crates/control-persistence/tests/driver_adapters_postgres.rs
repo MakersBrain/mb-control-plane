@@ -30,6 +30,7 @@ use control_persistence::driver_startup_publication::{
     start as start_startup,
 };
 use sha2::{Digest, Sha256};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use uuid::Uuid;
 
 const DATABASE_URL: &str = "CONTROL_TEST_DATABASE_URL";
@@ -217,6 +218,54 @@ async fn read_adapters_bind_postgres_types_and_validate_returned_identities() {
         fleet_run(&store, Uuid::new_v4(), RELEASE_ID, 1).await,
         Err(FleetStateError::InvalidOutcome)
     ));
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable CONTROL_TEST_DATABASE_URL"]
+async fn executor_observers_match_exact_postgres_application_names() {
+    let store = store().await;
+    let url = std::env::var(DATABASE_URL).expect("disposable CONTROL_TEST_DATABASE_URL");
+    let release_name = "mb-release-v1-exact-observation";
+    let release_options = url
+        .parse::<PgConnectOptions>()
+        .expect("parse release observer database URL")
+        .application_name(release_name);
+    let release_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(release_options)
+        .await
+        .expect("connect exact release executor");
+    let _release_connection = release_pool.acquire().await.expect("hold release executor");
+    assert_eq!(
+        release_executor_count(store.pool(), release_name).await,
+        Ok(1)
+    );
+    assert_eq!(
+        release_executor_count(store.pool(), "mb-release-v1-other").await,
+        Ok(0)
+    );
+
+    let driver_name = "mb-driver-v1-exact-observation";
+    let driver_options = url
+        .parse::<PgConnectOptions>()
+        .expect("parse driver observer database URL")
+        .application_name(driver_name);
+    let driver_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(driver_options)
+        .await
+        .expect("connect exact driver executor");
+    let mut driver_connection = driver_pool.acquire().await.expect("hold driver executor");
+    assert_eq!(active_driver_count(store.pool(), driver_name).await, Ok(0));
+    sqlx::query("begin")
+        .execute(&mut *driver_connection)
+        .await
+        .expect("leave exact driver executor in transaction");
+    assert_eq!(active_driver_count(store.pool(), driver_name).await, Ok(1));
+    assert_eq!(
+        active_driver_count(store.pool(), "mb-driver-v1-other").await,
+        Ok(0)
+    );
 }
 
 #[tokio::test]

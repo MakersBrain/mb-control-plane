@@ -20,12 +20,12 @@ pub mod api_commands;
 pub mod api_domains;
 /// Tenant-scoped webshop email-domain API persistence workflows.
 pub mod api_email_domains;
+/// Tenant-scoped webshop SMTP persistence workflows.
+pub mod api_smtp;
 /// Durable webshop dashboard and onboarding workflows used by the HTTP API.
 pub mod api_webshop;
 /// Webshop custom-domain reconciliation persistence workflows.
 pub mod domains;
-/// Read-only database executor observation for deployment recovery.
-pub mod driver_executor;
 /// Read-only PostgreSQL executor-quiescence observations.
 pub mod driver_executor_quiescence;
 /// Durable forward-only fleet-release reconciliation workflows.
@@ -70,6 +70,8 @@ pub mod periodic_admission;
 pub mod route_projection;
 /// Service-instance lookup queries.
 pub mod service_instances;
+/// Durable extraction admission, usage, and evidence workflows.
+pub mod worker_extraction;
 
 /// Parsed embedded capability registry synchronized during migration.
 #[derive(Debug, Deserialize)]
