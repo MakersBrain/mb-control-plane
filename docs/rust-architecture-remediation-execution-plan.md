@@ -1,0 +1,1069 @@
+# Rust architecture remediation execution plan
+
+## Purpose
+
+This document turns the remaining work in
+`docs/rust-architecture-remediation-plan.md` into an ordered implementation
+sequence. It starts from commit `0804701`, where the workspace architecture
+checks pass and the Rust-source inspection registry contains 48 tests: 91
+literal Rust-source reads and one dynamic manifest scan.
+
+This plan is complete only when the final gate in this document passes at one
+revision. Passing an earlier tranche does not waive a later compatibility,
+database, Docker, Odoo, or release check.
+
+## Current baseline
+
+The workspace currently contains:
+
+- `control-domain`: dependency-light policy and domain types.
+- `control-contracts`: extraction wire contracts.
+- `control-persistence`: shared persistence types and the first named
+  capabilities.
+- `control-driver-os`: the sole unsafe authority, exposed through safe APIs.
+- `control-worker`: operation parsing, durable operation policy, queue policy,
+  and the deployment-driver client.
+- `control-api`: a documented compiling skeleton.
+- `control-driver`: a documented compiling skeleton.
+- `mb-control-plane`: the compatibility root, remaining implementation, and all
+  twelve binary targets.
+
+The following checks are already authoritative and must stay green:
+
+```sh
+python3 tools/check_control_domain_edges.py
+python3 tools/check_rust_architecture_ledgers.py
+python3 tools/check_rust_source_scans.py
+python3 tools/check_rust_unsafe_authority.py
+python3 tools/check_rust_cli_compatibility.py
+python3 tools/check_rust_compatibility_artifacts.py
+python3 tools/check_rust_durable_error_classifiers.py
+```
+
+## Non-negotiable constraints
+
+Every tranche preserves these invariants:
+
+1. Do not change migration bytes, versions, ordering, or `_sqlx_migrations`
+   history.
+2. Do not change HTTP fields, status codes, queue names, binary names, CLI
+   grammar, deployment variables, filesystem marker bytes, selector names,
+   permissions, or digest inputs.
+3. Tenant SQL remains behind `WorkshopTransaction`; application crates receive
+   named capabilities rather than raw pools or SQL executors.
+4. `control-worker`, `control-api`, and `control-driver` never depend on the
+   compatibility root or one another.
+5. Application libraries and `control-persistence` have no normal dependency
+   on `anyhow`; application libraries also have no `sqlx` dependency. Concrete
+   library errors use `thiserror`; `anyhow` remains only at binary composition
+   boundaries.
+6. Only `control-driver-os` may contain unsafe code. Raw descriptors and
+   pointers never cross its public boundary.
+7. An ambiguous durable write returns recovery ownership. It must not recreate
+   an older typestate or a cleanup-capable handle.
+8. Do not replace a source-inspection assertion with a differently spelled
+   source-inspection assertion.
+9. Root compatibility exports are removed only after their ledger records no
+   remaining consumer.
+10. Public APIs in extracted crates have crate/module documentation and explain
+    error behavior. Production paths do not gain `unwrap`, `expect`, or panic.
+
+## Working and merge model
+
+Use one branch or worktree per tranche. A tranche owns its production files,
+tests, and corresponding ledger rows. The integration owner alone edits shared
+workspace manifests, `Cargo.lock`, `src/lib.rs`, binary declarations, and final
+CI wiring.
+
+Recommended parallel lanes:
+
+| Lane | Exclusive scope | May run alongside |
+|---|---|---|
+| Worker extraction | `src/worker.rs`, `src/worker_config.rs`, `src/workers/**`, worker adapters | Driver-only source-test replacement |
+| API extraction | `src/api.rs`, `src/api/**`, API adapters | Driver extraction after shared ownership is settled |
+| Driver extraction | `src/docker_driver.rs`, `src/docker_driver/**` | PostgreSQL/API tests with disjoint files |
+| Persistence | Assigned vertical modules in `control-persistence` | Its single application caller only |
+| Compatibility/testing | Fixtures, source-test registry, test targets | Any lane with explicit non-overlapping ownership |
+| Integration | manifests, root exports, ledgers, CI, final checks | Serial handoffs only |
+
+Each tranche follows this template:
+
+1. Record its source files, destination modules, compatibility surface, SQL
+   workflow, tests, and rollback point.
+2. Add or strengthen semantic tests before deleting lexical tests or old code.
+   If a moved file is named by the source-scan registry, replace and retire that
+   row in this same commit; never leave a stale path for a later phase.
+3. Move a complete persistence workflow before moving its application caller.
+4. Move the application behavior and owned tests.
+5. Leave the smallest documented compatibility facade required by the shim
+   ledger.
+6. Update import, SQL, test-target, shim, source-test, queue, unsafe, and
+   compatibility-artifact ledgers affected by the move.
+7. Run focused package tests, workspace graph checks, Clippy, and diff hygiene.
+8. Commit the tranche separately. Do not combine it with protocol or schema
+   changes.
+
+## Phase 0: make the completion gates real
+
+### P0.1 Reconcile named CI statuses and local wrappers
+
+The architecture plan names `rust-architecture`, `postgres-architecture`,
+`odoo-bridge`, `docker-recovery`, and `release-dry-run`. The repository currently
+has a `control-plane` job and a `bridge` job, while
+`tools/verify-docker-recovery.sh` and `tools/verify-release-dry-run.sh` do not
+exist.
+
+Use the explicitly named jobs, but migrate required status checks without a
+coverage gap:
+
+1. Add `rust-architecture` alongside `control-plane`, initially making both run
+   the same `tools/verify-rust-architecture.sh` command. Do the equivalent for
+   `odoo-bridge` and `bridge`; do not rename or delete an existing required job
+   yet.
+2. Add a `postgres-architecture` job with PostgreSQL 17 and run
+   `tools/verify-postgres-suites.sh`.
+3. Keep the pinned Odoo image and real client test identical in the old and new
+   bridge job names.
+4. Add `tools/verify-docker-recovery.sh` as an aggregator for the Docker
+   capability, topology, and disposable workspace-recovery checks. The wrapper
+   must name every resource it mutates and install cleanup traps. Add a
+   `docker-recovery` job with a Docker daemon.
+5. Add `tools/verify-release-dry-run.sh` to validate release inputs and invoke a
+   non-publishing image build on non-main revisions. Its job has read-only
+   package access, no OIDC or package-write permission, and must never run
+   `docker push`, `oras push`, or `cosign sign`.
+6. Make each wrapper support `--self-test` or `--list`, so command ownership can
+   be validated without external services.
+7. Prove old and new status names green on the same commit. A repository
+   administrator then changes branch protection to require all five new names
+   and verifies the effective rule through the hosting API/UI.
+8. Delete the old alias jobs only in a later commit after a protected test PR
+   succeeds. If branch-protection authority is unavailable, keep the old exact
+   names and change this document's final status list instead; a YAML rename is
+   not completion.
+
+Acceptance:
+
+```sh
+sh -n tools/verify-rust-architecture.sh
+sh -n tools/verify-postgres-suites.sh
+sh -n tools/verify-docker-recovery.sh
+sh -n tools/verify-release-dry-run.sh
+git diff --check
+```
+
+### P0.2 Refresh baseline ledgers
+
+Before the next production move:
+
+```sh
+python3 tools/check_rust_architecture_ledgers.py
+python3 tools/check_control_domain_edges.py
+python3 tools/check_rust_source_scans.py
+```
+
+Do not regenerate expected values automatically when a check fails. Review the
+semantic change first, then deliberately update the affected ledger.
+
+### P0.3 Establish secret ownership before application extraction
+
+Move `SecretString` and secret-reference resolution out of the compatibility
+root into one narrowly named foundational capability crate,
+`control-runtime-secrets`. This is an explicit prerequisite for worker, API,
+driver, and dedicated-binary work.
+
+- `control-runtime-secrets` owns the redacted type, environment/file resolver,
+  validation, and consuming constructors needed to create authenticated client
+  or database startup inputs.
+- It has no dependency on the root, an application crate, persistence, or
+  `anyhow`, and exposes a concrete `SecretResolutionError` using `thiserror`.
+- It does not expose a general `as_str`/`Deref<str>` escape hatch. Secret bytes
+  are revealed only to reviewed consuming constructors.
+- Binary composition packages and application startup constructors may depend
+  on it. Handler state, route substates, domain values, errors, and logs may not
+  contain `SecretString`, raw database URLs, or bearer values.
+- Update the import and graph ledgers in the same commit; add redaction,
+  non-`Debug`, environment/file-resolution, and sentinel log-capture tests.
+
+### P0.4 Remove type-erased errors from `control-persistence`
+
+Before adding more persistence capabilities, introduce a public, documented
+`PersistenceError` hierarchy (and narrower module errors where callers need to
+classify failures) using `thiserror`. Map `sqlx::Error` at the persistence
+boundary into stable variants such as unavailable, constraint, authorization,
+serialization, not-found, and ambiguous-commit; preserve the existing durable
+operation error variants rather than flattening them. Error `Display` output
+must never include SQL text, bind values, or database URLs.
+
+Convert every `anyhow::Result`, `anyhow!`, and `bail!` use in
+`control-persistence`, remove its `anyhow` manifest edge, and atomically update
+the exact dependency expectation in `tools/check_control_domain_edges.py`. Add
+unit tests for every mapping/classifier and PostgreSQL tests for the variants
+whose meaning depends on server behavior.
+
+Acceptance:
+
+```sh
+cargo test -p control-persistence --all-features --locked
+cargo clippy -p control-persistence --all-targets --all-features --locked -- -D warnings
+! rg -n 'anyhow' crates/control-persistence/Cargo.toml crates/control-persistence/src
+python3 tools/check_control_domain_edges.py
+```
+
+## Phase 1: finish `control-worker`
+
+### Target boundary
+
+`control-worker` owns configuration policy, provider clients, registration,
+leasing, heartbeat, dispatch, handlers, operation outcome, and shutdown-aware
+worker execution. The root binary composition reads process inputs and resolves
+secret references, then the application startup constructor consumes them to
+construct capabilities before calling a concrete `control_worker::run` API.
+
+The final crate may depend on `control-domain`, `control-contracts`,
+`control-persistence`, approved capability crates, and external libraries. It
+must not depend on `mb-control-plane`, `control-api`, `control-driver`, `sqlx`,
+or `anyhow`.
+
+### W1. Persistence capability vocabulary
+
+Before moving more handlers, establish named persistence modules for worker
+verticals currently listed in `rust-sql-ownership-ledger.tsv`:
+
+- worker registration, lease, heartbeat, finish, and checkpoint operations;
+- domain reconciliation;
+- onboarding;
+- email and email-domain operations;
+- extraction admission and evidence;
+- lifecycle;
+- route projection/materialization;
+- privacy export/erasure;
+- release adoption and failure handling;
+- backup scheduler admission. Per the shim ledger,
+  `control-backup-scheduler` remains a `control-worker` binary composition
+  target rather than becoming a fourth application crate.
+
+For each module:
+
+1. Separate production SQL from inline test fixture SQL.
+2. Preserve multi-statement transactions as one capability method or one
+   transaction-owning workflow.
+3. Accept `&mut WorkshopTransaction` for tenant operations.
+4. Return named rows/domain values, never tuples that encode implicit meaning.
+5. Preserve exact `OperationStoreError`, `CheckpointSaveError`, and
+   `LeaseRenewal` variants.
+6. Add PostgreSQL tests for tenant mismatch, lease loss, rollback, and replay.
+
+Acceptance:
+
+```sh
+cargo test -p control-persistence --all-features --locked
+python3 tools/check_rust_architecture_ledgers.py
+python3 tools/check_control_domain_edges.py
+```
+
+### W2. Low-coupling handlers
+
+Move these handlers first, one vertical per commit:
+
+1. `src/workers/domains.rs`
+2. `src/workers/onboarding.rs`
+3. `src/workers/email.rs`
+4. `src/workers/email_domains.rs`
+
+For each handler:
+
+- move its persistence workflow first;
+- move owned request/response types to `control-domain` or `control-contracts`
+  only when they are genuinely shared;
+- keep provider-specific clients in `control-worker`;
+- pass borrowed capabilities where ownership transfer is unnecessary;
+- use a narrow generic recording port for effect-order tests rather than a
+  trait per concrete type;
+- retain a root re-export only for a recorded consumer.
+
+### W3. Routes and lifecycle
+
+Move `src/workers/routes.rs` and `src/workers/lifecycle.rs` together only where
+their authority tokens are shared.
+
+Required type boundaries:
+
+- a committed route projection or transaction commit witness must be required
+  before route I/O;
+- the confirmed route application token must remain opaque;
+- deletion effects require the confirmed tombstone gate;
+- a generic driver action cannot construct route-writer authority;
+- lease identity and idempotency keys remain attached to every driver request.
+
+This tranche should replace, when fully proven, the remaining worker-route
+source scans for materializer commit ordering and generic driver route-writer
+authority.
+
+### W4. Extraction handler
+
+Move `src/workers/extraction.rs` and its extraction client into
+`control-worker`. Reuse `control-contracts`; do not duplicate DTOs.
+
+Preserve:
+
+- v1 JSON field names and defaults;
+- unsupported-version fail-closed behavior;
+- exact checkpoint and retry policy;
+- broker timeouts and unknown-outcome handling;
+- startup-constructed capability injection, with no handler environment reads.
+
+### W5. Privacy handler
+
+Move `src/workers/privacy.rs` with its complete persistence workflow and crypto
+adapter boundary.
+
+Preserve the existing order:
+
+```text
+authorize/claim → commit → read snapshot → decrypt/process → external effect
+→ record bounded evidence → finalize
+```
+
+Recording tests must inject failure at every boundary and prove all later
+effects are absent. Logs may contain only closed failure classes and safe
+identifiers.
+
+### W6. Release handler
+
+Move `src/workers/release.rs` last among handlers because it shares the most
+durable and driver protocol knowledge.
+
+Preserve:
+
+- release/fleet/operation lock order;
+- exact worker lease tuple;
+- driver receipt validation;
+- terminal compare-and-swap behavior;
+- unknown-outcome reconciliation;
+- no finish after lease loss or database cancellation.
+
+### W7. Worker configuration
+
+Move validated worker configuration into `control-worker`. Raw secret lookup is
+owned by binary composition and `control-runtime-secrets`; resolved secrets may
+cross only the application startup constructor and are consumed there.
+
+1. Define a concrete `WorkerConfigError` with `thiserror`.
+2. Define `WorkerStartupInputs` with validated non-secret settings and the
+   minimum resolved `SecretString` values required to construct stores/clients.
+   Its fields are private, it has no `Debug`, and construction is provided by
+   `control-runtime-secrets`-aware APIs.
+3. In `WorkerApplication::from_startup_inputs`, consume those secret values to
+   construct `Store` and authenticated clients, then drop them before producing
+   runtime/handler state. No handler accepts or retains `WorkerStartupInputs`.
+4. Keep the nine queue capability decisions in `queue_policy`.
+5. Ensure unsupported queues fail before database connection or registration.
+6. Do not implement `Debug` for types holding authorization headers or tokens.
+
+Acceptance must include a sentinel-secret test that starts
+the application through this public constructor, captures all tracing events
+and formatted errors, and proves the sentinel is absent.
+
+### W8. Loop, shutdown, tests, and facade
+
+Move registration, lease polling, heartbeat, dispatch, outcome, cancellation,
+and unregistration into `control-worker`. Move the backup scheduler loop here
+as a separate runner using the same supervised cancellation contract; it must
+not be folded into a queue handler or given a raw pool.
+
+The root binary should become conceptually:
+
+```text
+parse CLI/environment → resolve SecretString inputs
+→ WorkerApplication::from_startup_inputs (construct Store/clients and consume secrets)
+→ control_worker::run
+```
+
+Move the worker-owned integration targets recorded in
+`rust-test-target-ledger.tsv`. Keep the binary name and CLI fixtures unchanged.
+
+Worker completion gate:
+
+```sh
+cargo check -p control-worker --all-features --locked
+cargo test -p control-worker --all-features --locked
+cargo clippy -p control-worker --all-targets --all-features --locked -- -D warnings
+python3 tools/check_control_domain_edges.py
+python3 tools/check_rust_architecture_ledgers.py
+python3 tools/check_rust_cli_compatibility.py
+```
+
+Rollback: restore the root facade implementation and dependency wiring. No
+schema or persisted-data rollback is permitted or required.
+
+## Phase 2: extract `control-api`
+
+### Target boundary
+
+`control-api` owns Axum state, routers, handlers, authorization, API error
+projection, OpenAPI conversion, and API-specific provider adapters. It consumes
+named persistence capabilities but contains no raw SQL and has no `sqlx` or
+`anyhow` dependency.
+
+### A1. Stabilize API substates
+
+Move `src/api/state.rs` first and define private least-capability substates for:
+
+- public/bootstrap routes;
+- workshop routes;
+- platform administration;
+- internal service routes;
+- governance/privacy;
+- carrier credentials;
+- domains and email domains;
+- SMTP;
+- webshop and workshop management;
+- recovery.
+
+Each route family receives only its stores, validated clients, authorizers, and
+non-secret settings. It must not receive `Config`, raw database URLs, raw
+bearers, or unrestricted pools.
+
+### A2. Low-coupling route families
+
+Move one family per commit in this order:
+
+1. `webshop`
+2. `domains`
+3. `email_domains`
+4. `smtp`
+5. `carrier_secrets`
+
+For every family, first move its SQL workflow into `control-persistence`, then
+move handler/auth tests, then remove its compatibility substate.
+
+### A3. Workshop and internal routes
+
+Move `workshops`, `internal`, and shared route registry policy. Preserve method-
+specific authorization and rejection before handler database or external
+effects.
+
+### A4. Platform, governance, and recovery
+
+Move `platform`, `governance`, and API `recovery` after their persistence and
+privacy boundaries are named. Preserve role epoch checks, platform scope,
+transaction ordering, redaction, and bounded internal errors.
+
+### A5. Authentication and API errors
+
+Move authentication, token verification, request IDs, tracing extraction,
+timestamp conversion, and API error projection. Every conversion remains
+fallible; extreme timestamps produce a bounded HTTP 500 rather than a panic.
+
+### A6. Router and OpenAPI ownership
+
+Move route composition and OpenAPI mirrors into `control-api`.
+
+After every schema-related change:
+
+```sh
+npm --prefix web run generate:api
+git diff --exit-code -- web/src/lib/generated/control-api.ts
+python3 tools/check_rust_compatibility_artifacts.py
+```
+
+### A7. API binary facade
+
+Expose `ApiApplication::from_startup_inputs` plus a concrete `run` or
+router-construction API. The startup constructor follows P0.3/W7: it consumes
+resolved database/provider secrets, constructs `Store` and validated clients,
+and returns least-capability route state containing no secret values. Keep
+`control-api` and `control-openapi` binary names stable. The root binaries remain
+thin compatibility shims until the CLI and deployment manifests pass.
+
+API completion gate:
+
+```sh
+cargo check -p control-api --all-features --locked
+cargo test -p control-api --all-features --locked
+cargo clippy -p control-api --all-targets --all-features --locked -- -D warnings
+python3 tools/check_control_domain_edges.py
+python3 tools/check_rust_architecture_ledgers.py
+python3 tools/check_rust_cli_compatibility.py
+python3 tools/check_rust_compatibility_artifacts.py
+npm --prefix web run check
+```
+
+## Phase 3: extract `control-driver`
+
+### Target boundary
+
+`control-driver` owns Docker/container orchestration, server-side deployment
+driver transport, task supervision, startup/recovery/release coordination, and
+generation typestate. `control-driver-os` remains its only unsafe capability.
+
+### D1. Driver persistence adapters
+
+Move the `*_db.rs`, `postgres.rs`, and other raw-SQL workflows named in the SQL
+ledger into vertical `control-persistence` modules. Preserve exact function
+signatures, bind order, roles, search paths, transaction scope, and fencing.
+
+Do not hide SQL behind one-method wrapper traits. Expose named workflows that
+own a meaningful atomic operation.
+
+### D2. Leaf runtime and filesystem modules
+
+Move low-coupling modules before coordinators:
+
+- runtime backend and Docker client;
+- executor quiescence;
+- fleet reconciliation;
+- route projection and gateway identity parsing;
+- generation retention policy;
+- startup, route-set, and release generation filesystem typestate.
+
+All raw descriptor operations remain calls into `control-driver-os`. Validate
+that no `unsafe` block appears in `control-driver`.
+
+### D3. Startup orchestration
+
+Move startup publication and startup orchestration. Preserve the distinct
+durable linearization points:
+
+1. local filesystem seal;
+2. database seal attempt;
+3. database publication-start attempt;
+4. local publication marker creation;
+5. selector exchange.
+
+Fault tests must prove that ambiguous steps return recovery-required ownership
+and never return an unpublished cleanup token.
+
+### D4. Route-set orchestration
+
+Move route-set prior state, staging, publication, recovery, retention, and
+startup publication. Decide each dormant module explicitly:
+
+- activate it behind supervised registration;
+- isolate it behind a named feature and test that the default graph excludes it;
+  or
+- delete it and its lexical tests.
+
+This tranche should retire the associated `D/R` source scans rather than
+preserving dormant-code assertions.
+
+### D5. Recovery orchestration
+
+Move recovery behind capabilities that cannot restore arbitrary route bytes or
+enter/exit maintenance without the required typestate token. Preserve composite
+workshop/database identity and tenant-scoped database lookup.
+
+### D6. Release orchestration
+
+Move release adoption, runtime observation, release generation, route
+publication/recovery, and retention. Preserve fleet snapshot verification,
+empty-fleet preconditions, quarantine on dispatch failure, and exact receipt
+evidence.
+
+### D7. Task supervision and binaries
+
+Move task supervision and both driver servers. Preserve:
+
+- socket activation and inherited descriptor ownership;
+- shutdown/drain order;
+- bounded tracing fields;
+- Docker API/runtime selection;
+- `control-docker-driver` and `control-container-driver` binary names.
+
+Expose `DriverApplication::from_startup_inputs` with the same consumption rule:
+the constructor creates persistence/runtime clients and drops resolved secrets
+before supervised tasks or server state are constructed.
+
+Replace the temporary root-to-`control-driver-os` edge with the final
+`control-driver`-to-`control-driver-os` edge in the same tranche.
+
+Driver completion gate:
+
+```sh
+cargo check -p control-driver --all-features --locked
+cargo test -p control-driver --all-features --locked
+cargo clippy -p control-driver --all-targets --all-features --locked -- -D warnings
+python3 tools/check_control_domain_edges.py
+python3 tools/check_rust_unsafe_authority.py
+python3 tools/check_rust_architecture_ledgers.py
+python3 tools/check_rust_cli_compatibility.py
+```
+
+## Phase 4 / continuous lane S: eliminate all 48 Rust-source inspection tests
+
+This lane starts in Phase 0 and gates every production move in Phases 1–3; it
+is not deferred until after driver extraction. The registry stores current file
+paths, so moving a registered source file without its semantic replacement
+would create a stale row and fail the scanner.
+
+Assign the registered rows before implementation begins:
+
+| Source-test group | Owning extraction tranche | Required same-commit action |
+|---|---|---|
+| `tests/worker_route_authority.rs` | W3 routes/lifecycle | Add opaque-authority/typestate proofs, then delete its four rows |
+| Worker `*_db.rs`, queue, handler, privacy, and release rows | Matching W1–W8 vertical | Add PostgreSQL/recording/tracing proof, then delete each moved-path row |
+| API tenant-isolation, authorization, startup, recovery, and route rows | Matching A1–A7 vertical plus its persistence prerequisite | Add public-API/PostgreSQL proof, then delete each moved-path row |
+| Driver filesystem, startup, route-set, recovery, release, and supervision rows | Matching D1–D7 vertical | Add filesystem/compile-time/recording proof, then delete each moved-path row |
+| Root facade or dormant-module rows | The tranche that removes or activates the facade/module | Prove deletion or behavior, then delete the row before the old path disappears |
+
+The compatibility/testing lane owns the registry edit, but the extraction
+tranche owns the replacement proof. Integration must reject a move if the row's
+old path vanished, its target set broadened, or its count failed to decrease.
+
+### Rules
+
+For each row in `tools/rust-source-scan-allowlist.tsv`:
+
+1. State the invariant without referring to source spelling.
+2. Select its semantic replacement class from
+   `docs/architecture/rust-source-test-batches.tsv`.
+3. Add the executable, database, tracing, filesystem, compile-time, graph, or
+   deletion proof.
+4. Run the new proof and its failure case.
+5. Delete the old source-reading test and its allowlist/inventory row in the
+   same commit.
+6. Run the ratchet; it must decrease and must never broaden a target set.
+
+After every W/A/D commit, run both the focused semantic replacement and:
+
+```sh
+python3 tools/check_rust_source_scans.py
+python3 tools/check_rust_architecture_ledgers.py
+```
+
+### S1. PostgreSQL assertions (`P`)
+
+Use a disposable PostgreSQL 17 instance to execute functions and inspect
+`pg_policy`, grants, function ownership, security mode, search paths, binds, and
+mutations. Include cross-tenant, stale-lease, replay, and rollback cases.
+
+Prioritize the `*_db.rs`, tenant-isolation, startup, recovery, and release rows.
+
+### S2. Effect ordering (`E`)
+
+Use narrow generic recording ports. Inject one failure at every boundary and
+assert that no later effect occurred. Pair fake tests with a real adapter or
+PostgreSQL test so the fake cannot drift from production behavior.
+
+### S3. Tracing/privacy (`T`)
+
+Capture real `tracing` events through a subscriber layer. Assert an allowlist of
+typed field names and values. Include sentinel secrets and payload fragments and
+prove they are absent from every captured event.
+
+### S4. Architecture and authority (`C`/`D`)
+
+Prefer private constructors, opaque tokens, sealed modules, compile-fail
+doctests, and Cargo metadata checks. A forbidden operation should be impossible
+to name or construct, not merely absent from current source.
+
+The four remaining `tests/worker_route_authority.rs` scans require:
+
+- sealed route-mutation authority for generic driver actions;
+- a committed transaction witness required by route application;
+- recovery/maintenance typestate that cannot restore route bytes;
+- a selected-route-root capability required by every route effect.
+
+### S5. Filesystem and behavior (`B`/`F`)
+
+Exercise public capabilities against temporary directories and, where needed,
+real Nginx/Docker. Assert exact bytes, modes, symlink rejection, selector
+targets, digest values, crash recovery, and bounded pagination.
+
+### S6. Dormant modules (`R`)
+
+For each dormant module choose activation, feature isolation, or deletion. Do
+not keep a source scan whose only purpose is proving that a module has no
+callsite.
+
+### S7. Zero ratchet
+
+After the last semantic replacement:
+
+1. Delete `tools/rust-source-scan-allowlist.tsv`.
+2. Remove remaining registered rows from the inventory and batch ledger.
+3. Change `tools/verify-rust-architecture.sh` to run:
+
+   ```sh
+   python3 tools/check_rust_source_scans.py --require-zero
+   ```
+
+4. Keep the checker and its tests permanently.
+
+Acceptance:
+
+```sh
+python3 tools/check_rust_source_scans.py --require-zero
+python3 -m unittest tools/test_check_rust_source_scans.py
+```
+
+## Phase 5: add four independent golden artifact families
+
+The current artifact ledger tracks the generated TypeScript API client and
+marks extraction JSON plus three generation digest families unsupported.
+
+### G1. Extraction v1 fixtures
+
+Create immutable non-Rust fixtures under:
+
+```text
+tests/fixtures/extraction/v1/create-request.json
+tests/fixtures/extraction/v1/succeeded.json
+tests/fixtures/extraction/v1/failed-admission.json
+tests/fixtures/extraction/v1/failed-validation.json
+tests/fixtures/extraction/v1/failed-provider.json
+tests/fixtures/extraction/v1/failed-result.json
+tests/fixtures/extraction/v1/failed-lifecycle.json
+tests/fixtures/extraction/v1/unsupported-version.json
+```
+
+Requirements:
+
+- derive and review values manually from the externally supported v1 wire
+  contract, never from runtime serialization or Rust defaults during the test;
+- test client deserialization and server serialization separately;
+- test old-reader/new-writer and new-reader/old-writer asymmetry;
+- retain unknown-field behavior appropriate to each request/response type;
+- pin every fixture SHA-256 in the artifact ledger. The reader test consumes
+  frozen bytes; the writer test compares production bytes to the frozen file,
+  so neither side generates the other's oracle.
+
+### G2. Independent digest specification and oracle
+
+Before adding digest fixtures, write
+`docs/architecture/generation-digest-preimages.md`. For each digest family it
+must define a version tag, field order, text/byte encoding, length-prefix or
+delimiter framing, integer width and endianness, normalization rules, route
+ordering, and whether counts/optional values participate.
+
+Implement a checked-in reference oracle at
+`tools/reference_generation_digests.py` using only that written specification
+and Python's standard `hashlib`. It must not invoke or import Rust production
+code, parse Rust source, or read expected digests. Each fixture contains the
+human-reviewable logical inputs, the exact preimage bytes (hex or base64), the
+specification version, and the expected digest. Tests must independently prove:
+
+1. reference oracle output equals the frozen expected digest;
+2. Rust production output equals the same frozen expected digest;
+3. a one-field, ordering, or framing mutation changes the digest.
+
+### G3. Startup generation fixture
+
+Add a fixture containing the exact canonical input fields/bytes and expected
+startup generation digest. Generate it only with the independent reference
+oracle, review its preimage, and test both implementations against the frozen
+value.
+
+### G4. Route-set generation fixture
+
+Add fixed ordered route entries, rendered bytes, counts, selector identity, and
+expected route-set digest. Include an ordering-perturbation negative test.
+
+### G5. Release generation fixture
+
+Add fixed release identity, projection digest, applied rendered digest, rendered
+route bytes, field framing, route count, and expected release route-set digest.
+Include a one-field mutation negative test.
+
+### G6. Artifact enforcement
+
+Update `docs/architecture/rust-compatibility-artifacts.tsv` so all five families
+are `tracked`. Extend `tools/check_rust_compatibility_artifacts.py` to reject an
+`unsupported` row at the final gate and verify every path and SHA-256. Track and
+pin the digest specification, oracle, preimage fixtures, and expected-output
+fixtures so changing the oracle cannot silently bless a production change.
+
+Acceptance:
+
+```sh
+python3 tools/check_rust_compatibility_artifacts.py
+python3 -m unittest tools/test_check_rust_compatibility_artifacts.py
+python3 tools/reference_generation_digests.py --verify tests/fixtures/generation
+cargo test -p control-contracts --all-features --locked
+cargo test -p control-driver --all-features --locked
+```
+
+## Phase 6: remove root compatibility implementation
+
+### R4.1 Migrate consumers
+
+For every row in `rust-compatibility-shim-ledger.tsv`:
+
+1. Search Rust, tests, scripts, deployment files, and generated artifacts for
+   the old path or binary owner.
+2. Move consumers to the owning workspace crate.
+3. Update the ledger's known-consumer set.
+4. Remove an internal facade only when the consumer set is empty.
+
+### R4.2 Dedicated binary composition packages
+
+Create binary-only packages for extracted applications when their root shims
+retire: `control-worker-bin`, `control-api-bin`, and `control-driver-bin` (package
+names; existing executable target names remain unchanged). Their contract is:
+
+1. A binary package owns only CLI parsing, process environment lookup, secret
+   reference resolution, tracing installation, signal handling, and top-level
+   exit/error presentation.
+2. It creates the owning application's private-field `*StartupInputs` through
+   `control-runtime-secrets`, then calls
+   `*Application::from_startup_inputs(...).run(...)`.
+3. The application constructor consumes secrets, creates its `Store` through
+   the application's allowed `control-persistence` edge, constructs validated
+   provider clients, and returns runtime state containing neither secrets nor
+   raw URLs. Its public startup/run APIs return concrete documented errors.
+4. Only the binary adds `anyhow` context. It may depend on its owning
+   application plus an exact recorded set of `clap`, `tokio`, `tracing`,
+   `anyhow`, and `control-runtime-secrets`; it must not depend on
+   `control-persistence`, `sqlx`, `control-driver-os`, the root, or another
+   application.
+5. Cargo-metadata tests enforce those package-specific closed allowlists, while
+   sentinel tests prove formatted startup errors and tracing do not expose
+   secrets.
+
+Keep all twelve executable names stable. Compare normalized help, invalid
+argument behavior, exit codes, Compose commands, image entrypoints, and operator
+invocations before deleting each root binary declaration.
+
+### R4.3 Tighten the graph
+
+Update `check_control_domain_edges.py` from transitional to final edges:
+
+- no root-to-`control-driver-os` edge;
+- no application-to-root/application edge;
+- no application `sqlx`/`anyhow` edge;
+- only `control-driver` may depend on `control-driver-os`;
+- binary composition packages have exact closed allowlists.
+
+### R4.4 Lint completion
+
+Resolve the wildcard enum inventory in
+`docs/architecture/rust-wildcard-enum-governance.md`, then enable
+`clippy::wildcard_enum_match_arm` workspace-wide. Add the remaining production
+panic/unwrap/expect denies only after the inventories reach zero. Use local
+`#[expect]` with a reason only for a reviewed, temporary exception.
+
+## Phase 7: external verification environments
+
+### E1. PostgreSQL 17
+
+Start the exact CI-pinned image, wait for readiness with a bound, and install a
+cleanup trap before running tests:
+
+```sh
+postgres_container=mb-control-postgres-test
+cleanup_postgres() {
+  docker stop "$postgres_container" >/dev/null 2>&1 || :
+}
+trap cleanup_postgres EXIT HUP INT TERM
+
+docker run --rm -d \
+  --name "$postgres_container" \
+  -e POSTGRES_DB=control_test \
+  -e POSTGRES_USER=control \
+  -e POSTGRES_PASSWORD=control \
+  -p 127.0.0.1:55432:5432 \
+  postgres:17-alpine@sha256:742f40ea20b9ff2ff31db5458d127452988a2164df9e17441e191f3b72252193
+
+for attempt in $(seq 1 60); do
+  if docker exec "$postgres_container" pg_isready -U control -d control_test; then
+    break
+  fi
+  test "$attempt" -lt 60 || { echo 'PostgreSQL readiness timed out' >&2; exit 1; }
+  sleep 1
+done
+
+export CONTROL_TEST_DATABASE_URL=postgres://control:control@127.0.0.1:55432/control_test
+export CONTROL_TEST_ADMIN_URL=postgres://control:control@127.0.0.1:55432/postgres
+tools/verify-postgres-suites.sh
+```
+
+The admin user must be able to create databases and roles. Never point these
+tests at shared or production PostgreSQL.
+
+### E2. Docker and workspace recovery
+
+The standalone-local and managed-workspace profiles are mutually exclusive.
+Never run them concurrently from one checkout because they have different
+secret authorities and Compose project ownership.
+
+#### Standalone local profile
+
+Use a clean disposable checkout/worktree. Preconditions are Docker, OpenSSL, a
+reviewed release-signing public key, no existing `deploy/.env` or
+`deploy/secrets/runtime`, and enough disk for pinned images. The public key is
+not generated locally: `TRUSTED_COSIGN_PUBLIC_KEY` must name the trusted file.
+
+```sh
+docker info
+test ! -e deploy/.env
+test ! -e deploy/secrets/runtime
+test -f "$TRUSTED_COSIGN_PUBLIC_KEY"
+./deploy/bootstrap-local-env.sh
+install -d -m 0700 deploy/secrets/release
+install -m 0444 "$TRUSTED_COSIGN_PUBLIC_KEY" deploy/secrets/release/cosign.pub
+
+cleanup_local() {
+  make down >/dev/null 2>&1 || :
+}
+trap cleanup_local EXIT HUP INT TERM
+
+make configure
+make topology-secret-check
+make up
+```
+
+Run local capability/topology assertions here, but not workspace recovery. The
+trap removes the exact Compose project; locally generated credentials remain in
+the disposable checkout for the checkout owner to dispose of after containers
+are down.
+
+#### Managed workspace profile
+
+Before automating this profile, change `deploy/configure-workspace.sh` to write
+`deploy/workspaces/$WORKSPACE/.env`, and change every workspace Make target to
+pass that exact file. It must never replace shared `deploy/.env`. Cover this
+with `tools/test_workspace_configuration.py` before running recovery.
+
+Preconditions are a sibling `../mb-infra` checkout, a registered disposable
+workspace, `XDG_RUNTIME_DIR`, and an exporter-owned symlink at
+`$XDG_RUNTIME_DIR/makersbrain/$WORKSPACE/current` whose inventory matches the
+registry. Then run only the workspace profile:
+
+```sh
+docker info
+workspace_name=architecture-test
+test -d ../mb-infra
+test -n "$XDG_RUNTIME_DIR"
+test -L "$XDG_RUNTIME_DIR/makersbrain/$workspace_name/current"
+
+cleanup_workspace() {
+  make down-workspace WORKSPACE="$workspace_name" >/dev/null 2>&1 || :
+}
+trap cleanup_workspace EXIT HUP INT TERM
+
+make up-workspace WORKSPACE="$workspace_name"
+make workspace-recovery-test WORKSPACE="$workspace_name"
+```
+
+`tools/verify-docker-recovery.sh` must select exactly one profile, validate its
+preconditions before mutation, use disposable named resources, and install the
+matching cleanup trap. Recovery intentionally mutates those disposable
+resources; it must not be described as non-destructive.
+
+### E3. Odoo bridge
+
+During status migration, the CI `bridge` and `odoo-bridge` aliases run this same
+authoritative lane. It checks out `MakersBrain/mb-odoo-addons`, starts
+PostgreSQL, installs the bridge into the digest-pinned Odoo runtime, generates a
+bootstrap token, and executes:
+
+```sh
+export MB_ODOO_BASE_URL=http://127.0.0.1:8069
+export MB_ODOO_BOOTSTRAP_TOKEN=<generated-per-run-token>
+cargo test --locked --test bridge_compatibility -- --ignored --test-threads=1
+```
+
+Do not substitute a mock server: this suite exists to prove the real Odoo
+controller, authentication, idempotency, and Rust client remain compatible.
+
+### E4. Release dry-run
+
+The dry-run must use the exact revision whose CI suite passed. It validates
+release inputs, builds all owned images without publishing/signing, and emits a
+component release record for inspection.
+
+The branch-capable job must not inherit the current main-only publish guard. It
+may use registry/repository values for deterministic tag construction and
+read-only private-package authentication, but it must load no signing key, mint
+no OIDC identity, and perform no registry, artifact, release, or provenance
+write. Its script fails if a publishing/signing command is selected.
+
+Once the workflow supports a non-publishing branch dry-run:
+
+```sh
+gh workflow run release.yml --ref <branch-containing-reviewed-sha> -f dry_run=true
+gh run watch
+```
+
+Verify that the resulting run's `GITHUB_SHA` is the reviewed SHA; workflow
+dispatch accepts a branch or tag ref, not an arbitrary unattached commit.
+
+Until then, the existing release workflow only builds on `main` and depends on a
+successful CI run for the same SHA. Do not claim a branch-level release dry-run
+status merely because the workflow was dispatched and skipped its build job.
+
+## Final verification sequence
+
+Run these commands at the same revision, with no generated or source diff:
+
+```sh
+tools/verify-rust-architecture.sh
+tools/verify-postgres-suites.sh
+tools/verify-docker-recovery.sh
+cargo test --locked --test bridge_compatibility -- --ignored --test-threads=1
+tools/verify-release-dry-run.sh
+python3 tools/check_rust_source_scans.py --require-zero
+git diff --check
+git diff --exit-code
+git diff --cached --exit-code
+test -z "$(git status --porcelain --untracked-files=all)"
+```
+
+The final revision must also have successful required CI statuses for Rust
+architecture, PostgreSQL architecture, Odoo bridge, Docker recovery, and release
+dry-run. All statuses must refer to that exact SHA.
+
+## Definition of complete
+
+- [ ] `control-worker` owns its complete application and builds/tests alone.
+- [ ] `control-api` owns its complete application and builds/tests alone.
+- [ ] `control-driver` owns its complete application and builds/tests alone.
+- [ ] No application depends on the root, another application, `sqlx`, or
+  `anyhow`.
+- [ ] `control-persistence` exposes concrete `thiserror` errors and has no
+  `anyhow` dependency or source use.
+- [ ] `control-runtime-secrets` owns secret resolution; application runtime and
+  handler state contain no `SecretString`, raw database URL, or bearer value.
+- [ ] Only `control-driver` depends on `control-driver-os`; only
+  `control-driver-os` contains registered unsafe code.
+- [ ] `control-persistence` owns every production SQL workflow and migration.
+- [ ] The compatibility root contains no domain, contract, persistence, worker,
+  API, or driver implementation.
+- [ ] All twelve binary names and their CLI/deployment behavior are unchanged.
+- [ ] All 48 remaining Rust-source inspection tests have semantic replacements.
+- [ ] The source checker passes permanently with `--require-zero`.
+- [ ] Extraction v1 and all three generation digest families have independent,
+  SHA-pinned file-backed fixtures, explicit preimage specifications, and a
+  checked-in non-Rust reference oracle.
+- [ ] Generated OpenAPI/TypeScript output is unchanged.
+- [ ] PostgreSQL, Docker recovery, Odoo bridge, and release dry-run suites pass.
+- [ ] Workspace formatting, Clippy, unit tests, doctests, rustdoc, release build,
+  graph checks, ledgers, and diff hygiene pass at the same revision.
+
+## Recommended commit sequence
+
+Use these commit-sized outcomes; split further whenever a transaction or file
+ownership boundary would otherwise become ambiguous:
+
+1. `ci: add parallel architecture status aliases and executable wrappers`
+2. `refactor(secrets): establish shared startup secret capability`
+3. `refactor(persistence): replace anyhow with typed errors`
+4. `refactor(persistence): add worker vertical capabilities`
+5. `refactor(worker): move low-coupling handlers and retire their source scans`
+6. `refactor(worker): move route authority and retire route source scans`
+7. `refactor(worker): move extraction privacy and their semantic proofs`
+8. `refactor(worker): move release loop and reduce the root shim`
+9. `refactor(persistence): add API vertical capabilities`
+10. `refactor(api): move state and routes while retiring their source scans`
+11. `refactor(api): move authorization OpenAPI and composition`
+12. `refactor(persistence): add driver vertical capabilities`
+13. `refactor(driver): move filesystem leaves and semantic proofs`
+14. `refactor(driver): move orchestration while retiring its source scans`
+15. `test: add independent extraction and generation oracles`
+16. `refactor: add dedicated binaries and remove compatibility facades`
+17. `test: enforce the zero source-scan ratchet`
+18. `ci: migrate required statuses and enforce the external completion matrix`
+
+Every commit must be independently buildable and revertible without a database
+or wire-format migration.
