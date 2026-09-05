@@ -1,5 +1,6 @@
 # Exact integration-test targets and their post-extraction package owner.
 target	destination	tranche	kind	source_inspection
+tests/api_carrier_secrets.rs	control-api	A2	postgres	no
 tests/api_email_domains.rs	control-api	A2	postgres	no
 tests/api_smtp.rs	control-api	A2	postgres	no
 tests/bridge_compatibility.rs	control-worker	R1	behavioral	no

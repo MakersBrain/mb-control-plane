@@ -15,6 +15,8 @@ use uuid::Uuid;
 use control_domain::{IntegrationError, OperationKind};
 use serde::Deserialize;
 
+/// Tenant-scoped carrier credential persistence workflows.
+pub mod api_carrier_secrets;
 pub mod api_commands;
 /// Read capabilities for webshop custom-domain API routes.
 pub mod api_domains;
@@ -72,6 +74,8 @@ pub mod route_projection;
 pub mod service_instances;
 /// Durable extraction admission, usage, and evidence workflows.
 pub mod worker_extraction;
+/// Durable privacy-worker persistence workflows.
+pub mod worker_privacy;
 
 /// Parsed embedded capability registry synchronized during migration.
 #[derive(Debug, Deserialize)]
@@ -618,6 +622,17 @@ impl DerefMut for WorkshopTransaction<'_> {
 }
 
 impl Store {
+    /// Wraps an already-configured unscoped pool at a binary-composition
+    /// boundary.
+    ///
+    /// Application crates should receive the resulting named capability, not
+    /// the underlying pool. This constructor exists for compatibility hosts
+    /// that must temporarily share one pool with code awaiting extraction.
+    #[must_use]
+    pub fn from_existing_pool(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
     /// Create the transaction-only capability used after a worker has leased a
     /// workshop operation. Both capabilities intentionally share the worker's
     /// queue-specific pool: PostgreSQL RLS still applies to the login, while

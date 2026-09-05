@@ -1,6 +1,5 @@
 # Temporary exact registry: source path<TAB>test name<TAB>sorted included Rust targets.
 # Delete a row when its semantic replacement lands. Never add or broaden a row.
-src/docker_driver/fleet_reconciliation.rs	reconciliation_has_no_runtime_mutation_or_job_dispatch_path	fleet_reconciliation.rs
 src/docker_driver/generation_retention_scheduler.rs	module_has_no_spawn_or_active_registration_surface	../docker_driver.rs,generation_retention_scheduler.rs
 src/docker_driver/recovery.rs	workshop_owned_recovery_sql_uses_the_tenant_capability	recovery.rs
 src/docker_driver/release.rs	release_adoption_reads_and_mutations_use_composite_tenant_identity	release.rs

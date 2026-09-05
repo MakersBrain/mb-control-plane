@@ -1,180 +1,70 @@
+//! Compatibility adapter for package-owned carrier-secret workflows.
+
 use super::*;
 
 use crate::auth::WorkshopScope;
 use crate::outbound_http::TraceRequestBuilderExt as _;
 use axum::extract::Extension;
-use serde::Serialize;
+use control_api::carrier_secrets::{
+    CarrierReply, CarrierScope, CarrierSecretsError, CarrierSecretsState, DeletePreparation,
+    UpsertPreparation,
+};
+use control_persistence::api_carrier_secrets::{CarrierSecretResolver, ResolveReference};
+use control_persistence::service_instances::ServiceEndpoint;
 
-#[derive(Deserialize, Serialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct CarrierCredentials {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(nullable = false)]
-    access_key: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(nullable = false)]
-    secret_key: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(nullable = false)]
-    webhook_secret: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(nullable = false)]
-    public_key: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(nullable = false)]
-    private_key: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(nullable = false)]
-    webhook_signature_key: Option<String>,
-}
-
-#[derive(Deserialize, ToSchema)]
-pub(crate) struct CarrierSecretBody {
-    provider: String,
-    environment: String,
-    company_id: i64,
-    carrier_id: i64,
-    credentials: CarrierCredentials,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct ResolveCarrierSecretBody {
-    workshop_id: Uuid,
-    company_id: i64,
-    carrier_id: i64,
-    secret_ref: String,
-    environment: String,
-    purpose: String,
-    provider: String,
-}
-
-#[derive(Serialize, ToSchema)]
-pub(crate) struct CarrierSecretResponse {
-    id: Uuid,
-    secret_ref: String,
-    provider: String,
-    environment: String,
-    company_id: i64,
-    carrier_id: i64,
-    version: i64,
-    state: String,
-}
-
-#[derive(Serialize, ToSchema)]
-pub(crate) struct CarrierSecretDeleteResponse {
-    id: Uuid,
-    deleted: bool,
-}
+pub(crate) use control_api::carrier_secrets::{
+    CarrierCredentials, CarrierSecretBody, CarrierSecretDeleteResponse, CarrierSecretResponse,
+    ResolveCarrierSecretBody,
+};
 
 pub(crate) type CarrierTargetResponse = crate::integrations::odoo::CarrierTarget;
 
-async fn odoo(
-    state: &AppState,
-    workshop: Uuid,
-) -> ApiResult<crate::integrations::odoo::OdooClient> {
-    let endpoint = crate::persistence::service_instances::find(&state.store, workshop, "odoo")
-        .await?
-        .ok_or(ApiError::Conflict(
-            "Odoo carrier configuration is unavailable",
-        ))?;
-    let token = crate::runtime_secret::SecretReferenceResolver
-        .resolve(&endpoint.secret_reference)
-        .map_err(|_| ApiError::Conflict("Odoo carrier configuration is unavailable"))?;
-    crate::integrations::odoo::OdooClient::new(
-        &endpoint.base_url,
-        &token,
-        endpoint.database_reference.as_deref(),
-        state.request_timeout,
-    )
-    .map_err(ApiError::Internal)
+fn application_state(state: &AppState) -> CarrierSecretsState {
+    CarrierSecretsState::new(state.tenant_store.clone())
 }
 
-fn valid_secret(value: &str, minimum: usize, maximum: usize) -> bool {
-    (minimum..=maximum).contains(&value.len())
-        && !value
-            .chars()
-            .any(|character| matches!(character, '\r' | '\n' | '\0'))
-}
-
-fn resolve_lifecycle_scope(purpose: &str) -> Option<(Vec<String>, Vec<String>)> {
-    match purpose {
-        "provider_operation" => Some((vec!["active".into()], vec!["enabled".into()])),
-        "cancellation"
-        | "document_recovery"
-        | "reconciliation"
-        | "tracking_lookup"
-        | "webhook_verification"
-        | "webhook_processing" => Some((
-            vec!["active".into()],
-            vec!["enabled".into(), "restricted".into()],
-        )),
-        "webhook_suspension" => Some((vec!["active".into()], vec!["restricting".into()])),
-        "webhook_reactivation" => Some((vec!["suspended".into()], vec!["installing".into()])),
-        _ => None,
+fn application_scope(scope: &WorkshopScope) -> CarrierScope {
+    CarrierScope {
+        workshop_id: scope.workshop_id,
+        principal_id: scope.principal_id,
+        role: scope.role,
+        authority_epoch: scope.authority_epoch,
+        permission: scope.permission,
     }
 }
 
-fn provider_module(provider: &str) -> Option<&'static str> {
-    match provider {
-        "boxtal" => Some("shipping-boxtal"),
-        "sendcloud" => Some("shipping-sendcloud"),
-        _ => None,
+fn application_error(error: CarrierSecretsError) -> ApiError {
+    match error {
+        CarrierSecretsError::Forbidden | CarrierSecretsError::StaleAuthority => ApiError::Forbidden,
+        CarrierSecretsError::NotFound => ApiError::NotFound,
+        CarrierSecretsError::Validation(message) => ApiError::Validation(message),
+        CarrierSecretsError::ProviderDisabled => {
+            ApiError::Conflict("The shipping provider is not enabled")
+        }
+        CarrierSecretsError::ServiceUnavailable => {
+            ApiError::Conflict("Odoo carrier configuration is unavailable")
+        }
+        CarrierSecretsError::Command(error) => command_error(error),
+        CarrierSecretsError::Persistence(error) => error.into(),
+        error @ (CarrierSecretsError::CarrierPersistence(_)
+        | CarrierSecretsError::ContractDrift
+        | CarrierSecretsError::UnknownOutcome) => ApiError::Internal(error.into()),
     }
 }
 
-fn credential_value(body: &CarrierCredentials) -> ApiResult<Value> {
-    serde_json::to_value(body).map_err(|error| ApiError::Internal(error.into()))
+fn provider_error(error: crate::domain::IntegrationError, message: &'static str) -> ApiError {
+    let _ = error;
+    ApiError::Conflict(message)
 }
 
-fn validate(body: &CarrierSecretBody) -> ApiResult<()> {
-    let boxtal = body.provider == "boxtal"
-        && body.credentials.public_key.is_none()
-        && body.credentials.private_key.is_none()
-        && body.credentials.webhook_signature_key.is_none()
-        && body
-            .credentials
-            .access_key
-            .as_deref()
-            .is_some_and(|v| valid_secret(v, 8, 256))
-        && body
-            .credentials
-            .secret_key
-            .as_deref()
-            .is_some_and(|v| valid_secret(v, 24, 512))
-        && body
-            .credentials
-            .webhook_secret
-            .as_deref()
-            .is_some_and(|v| valid_secret(v, 24, 512));
-    let sendcloud = body.provider == "sendcloud"
-        && body.credentials.access_key.is_none()
-        && body.credentials.secret_key.is_none()
-        && body.credentials.webhook_secret.is_none()
-        && body
-            .credentials
-            .public_key
-            .as_deref()
-            .is_some_and(|v| valid_secret(v, 8, 256))
-        && body
-            .credentials
-            .private_key
-            .as_deref()
-            .is_some_and(|v| valid_secret(v, 16, 512))
-        && body
-            .credentials
-            .webhook_signature_key
-            .as_deref()
-            .is_none_or(|v| valid_secret(v, 16, 512));
-    if !(boxtal || sendcloud)
-        || !matches!(body.environment.as_str(), "test" | "production")
-        || body.company_id <= 0
-        || body.carrier_id <= 0
-    {
-        return Err(ApiError::Validation(
-            "carrier credential payload is invalid",
-        ));
-    }
-    Ok(())
+fn response(reply: CarrierReply) -> (StatusCode, Json<Value>) {
+    (reply.status, Json(reply.body))
+}
+
+fn resolved(credentials: Value) -> (HeaderMap, Json<Value>) {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    (headers, Json(json!({"credentials":credentials})))
 }
 
 fn parse_storage_id(reference: &str, workshop: Uuid) -> Option<Uuid> {
@@ -184,54 +74,27 @@ fn parse_storage_id(reference: &str, workshop: Uuid) -> Option<Uuid> {
         .and_then(|value| Uuid::parse_str(value).ok())
 }
 
-async fn delete_storage(
-    state: &AppState,
-    workshop: Uuid,
-    key: Uuid,
-    reference: &str,
-) -> ApiResult<()> {
-    let secret_id = parse_storage_id(reference, workshop).ok_or_else(|| {
-        ApiError::Internal(anyhow::anyhow!("carrier cleanup reference contract drift"))
-    })?;
-    let response = driver(
-        state,
-        workshop,
-        "carrier-secret-delete",
-        key,
-        &json!({"secret_id":secret_id}),
+fn odoo(
+    endpoint: &ServiceEndpoint,
+    timeout: Duration,
+) -> ApiResult<crate::integrations::odoo::OdooClient> {
+    let token = crate::runtime_secret::SecretReferenceResolver
+        .resolve(&endpoint.secret_reference)
+        .map_err(|_| ApiError::Conflict("Odoo carrier configuration is unavailable"))?;
+    crate::integrations::odoo::OdooClient::new(
+        &endpoint.base_url,
+        &token,
+        endpoint.database_reference.as_deref(),
+        timeout,
     )
-    .await?;
-    if response.get("secret_ref").and_then(Value::as_str) != Some(reference) {
-        return Err(ApiError::Internal(anyhow::anyhow!(
-            "carrier cleanup response contract drift"
-        )));
-    }
-    Ok(())
-}
-
-async fn require_enabled(state: &AppState, workshop: Uuid, provider: &str) -> ApiResult<()> {
-    let module_key = provider_module(provider).ok_or(ApiError::Validation(
-        "carrier credential payload is invalid",
-    ))?;
-    let enabled = sqlx::query_scalar::<_, bool>(
-        "select exists(select 1 from control.workshop_modules
-          where workshop_id=$1 and module_key=$2 and state='enabled')",
-    )
-    .bind(workshop)
-    .bind(module_key)
-    .fetch_one(state.store.pool())
-    .await?;
-    if !enabled {
-        return Err(ApiError::Conflict("The shipping provider is not enabled"));
-    }
-    Ok(())
+    .map_err(ApiError::Internal)
 }
 
 async fn driver(
     state: &AppState,
     workshop: Uuid,
     action: &str,
-    key: Uuid,
+    idempotency_key: &str,
     payload: &Value,
 ) -> ApiResult<Value> {
     let response = state
@@ -244,12 +107,12 @@ async fn driver(
             header::AUTHORIZATION,
             state.deployment_driver_authorization.clone(),
         )
-        .header("idempotency-key", format!("carrier-secret:{key}"))
+        .header("idempotency-key", idempotency_key)
         .json(payload)
         .with_current_trace_context()
         .send()
         .await
-        .map_err(|error| ApiError::Internal(error.into()))?;
+        .map_err(|_| application_error(CarrierSecretsError::UnknownOutcome))?;
     if !response.status().is_success() {
         return Err(ApiError::Internal(anyhow::anyhow!(
             "deployment driver refused carrier secret operation"
@@ -258,50 +121,215 @@ async fn driver(
     response
         .json::<Value>()
         .await
-        .map_err(|error| ApiError::Internal(error.into()))
+        .map_err(|_| application_error(CarrierSecretsError::UnknownOutcome))
+}
+
+async fn delete_storage(
+    state: &AppState,
+    workshop: Uuid,
+    idempotency_key: &str,
+    reference: &str,
+) -> ApiResult<()> {
+    let secret_id = parse_storage_id(reference, workshop).ok_or_else(|| {
+        ApiError::Internal(anyhow::anyhow!("carrier cleanup reference contract drift"))
+    })?;
+    let result = driver(
+        state,
+        workshop,
+        "carrier-secret-delete",
+        idempotency_key,
+        &json!({"secret_id":secret_id}),
+    )
+    .await?;
+    if result.get("secret_ref").and_then(Value::as_str) != Some(reference) {
+        return Err(application_error(CarrierSecretsError::UnknownOutcome));
+    }
+    Ok(())
+}
+
+#[async_trait::async_trait]
+trait CarrierEffects: Sync {
+    async fn write_secret(
+        &self,
+        workshop: Uuid,
+        key: &str,
+        storage_id: Uuid,
+        provider: &str,
+        credentials: &Value,
+    ) -> ApiResult<String>;
+    async fn delete_secret(&self, workshop: Uuid, key: &str, reference: &str) -> ApiResult<()>;
+    async fn bind(
+        &self,
+        endpoint: &ServiceEndpoint,
+        binding: &crate::integrations::odoo::CarrierSecretBindingCommand,
+    ) -> Result<(), crate::domain::IntegrationError>;
+    async fn unbind(
+        &self,
+        endpoint: &ServiceEndpoint,
+        binding: &crate::integrations::odoo::CarrierSecretBindingCommand,
+    ) -> Result<(), crate::domain::IntegrationError>;
+}
+
+struct LiveCarrierEffects<'a>(&'a AppState);
+
+#[async_trait::async_trait]
+impl CarrierEffects for LiveCarrierEffects<'_> {
+    async fn write_secret(
+        &self,
+        workshop: Uuid,
+        key: &str,
+        storage_id: Uuid,
+        provider: &str,
+        credentials: &Value,
+    ) -> ApiResult<String> {
+        let result = driver(
+            self.0,
+            workshop,
+            "carrier-secret",
+            key,
+            &json!({"secret_id":storage_id,"provider":provider,"credentials":credentials}),
+        )
+        .await?;
+        result
+            .get("secret_ref")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| application_error(CarrierSecretsError::UnknownOutcome))
+    }
+    async fn delete_secret(&self, workshop: Uuid, key: &str, reference: &str) -> ApiResult<()> {
+        delete_storage(self.0, workshop, key, reference).await
+    }
+    async fn bind(
+        &self,
+        endpoint: &ServiceEndpoint,
+        binding: &crate::integrations::odoo::CarrierSecretBindingCommand,
+    ) -> Result<(), crate::domain::IntegrationError> {
+        odoo(endpoint, self.0.request_timeout)
+            .map_err(|_| crate::domain::IntegrationError::Unavailable)?
+            .bind_carrier_secret(binding)
+            .await
+            .map(|_| ())
+    }
+    async fn unbind(
+        &self,
+        endpoint: &ServiceEndpoint,
+        binding: &crate::integrations::odoo::CarrierSecretBindingCommand,
+    ) -> Result<(), crate::domain::IntegrationError> {
+        odoo(endpoint, self.0.request_timeout)
+            .map_err(|_| crate::domain::IntegrationError::Unavailable)?
+            .unbind_carrier_secret(binding)
+            .await
+            .map(|_| ())
+    }
+}
+
+struct UpsertEffectRequest<'a> {
+    endpoint: &'a ServiceEndpoint,
+    workshop: Uuid,
+    operation_key: &'a str,
+    storage_id: Uuid,
+    body: &'a CarrierSecretBody,
+    credentials: Value,
+    rotating: bool,
+}
+
+async fn execute_upsert_effects(
+    effects: &impl CarrierEffects,
+    request: UpsertEffectRequest<'_>,
+) -> ApiResult<String> {
+    let UpsertEffectRequest {
+        endpoint,
+        workshop,
+        operation_key,
+        storage_id,
+        body,
+        credentials,
+        rotating,
+    } = request;
+    let secret_ref = effects
+        .write_secret(
+            workshop,
+            operation_key,
+            storage_id,
+            &body.provider,
+            &credentials,
+        )
+        .await?;
+    let expected = format!("docker/{workshop}/carrier/{storage_id}");
+    if secret_ref != expected {
+        return Err(application_error(CarrierSecretsError::UnknownOutcome));
+    }
+    let binding = crate::integrations::odoo::CarrierSecretBindingCommand {
+        workshop_id: workshop,
+        company_id: body.company_id,
+        carrier_id: body.carrier_id,
+        provider: body.provider.clone(),
+        environment: body.environment.clone(),
+        secret_ref: secret_ref.clone(),
+        credentials: rotating.then_some(credentials),
+    };
+    if let Err(error) = effects.bind(endpoint, &binding).await {
+        let _ = effects
+            .delete_secret(
+                workshop,
+                &format!("{operation_key}:cleanup-rejected"),
+                &secret_ref,
+            )
+            .await;
+        return Err(provider_error(
+            error,
+            "Odoo rejected the carrier secret scope",
+        ));
+    }
+    Ok(secret_ref)
+}
+
+async fn execute_delete_effects(
+    effects: &impl CarrierEffects,
+    endpoint: &ServiceEndpoint,
+    workshop: Uuid,
+    operation_key: &str,
+    binding: &crate::integrations::odoo::CarrierSecretBindingCommand,
+) -> ApiResult<()> {
+    effects
+        .unbind(endpoint, binding)
+        .await
+        .map_err(|error| provider_error(error, "Odoo rejected the carrier secret scope"))?;
+    if effects
+        .delete_secret(workshop, operation_key, &binding.secret_ref)
+        .await
+        .is_err()
+    {
+        let _ = effects.bind(endpoint, binding).await;
+        return Err(application_error(CarrierSecretsError::UnknownOutcome));
+    }
+    Ok(())
 }
 
 pub(super) async fn list(
     State(state): State<Arc<AppState>>,
     Extension(scope): Extension<WorkshopScope>,
 ) -> ApiResult<Json<Vec<CarrierSecretResponse>>> {
-    let workshop = scope.workshop_id;
-    let mut tx = state.tenant_store.begin(workshop).await?;
-    let rows = sqlx::query_as::<_, (Uuid, String, String, String, i64, i64, i64, String)>(
-        "select id,secret_ref,provider,environment,company_id,carrier_id,version,state
-           from control.carrier_secrets where workshop_id=$1 and state<>'deleted'
-           order by provider,environment,carrier_id",
-    )
-    .bind(workshop)
-    .fetch_all(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(Json(
-        rows.into_iter()
-            .map(|row| CarrierSecretResponse {
-                id: row.0,
-                secret_ref: row.1,
-                provider: row.2,
-                environment: row.3,
-                company_id: row.4,
-                carrier_id: row.5,
-                version: row.6,
-                state: row.7,
-            })
-            .collect(),
-    ))
+    control_api::carrier_secrets::list(&application_state(&state), application_scope(&scope))
+        .await
+        .map(Json)
+        .map_err(application_error)
 }
 
 pub(super) async fn targets(
     State(state): State<Arc<AppState>>,
     Extension(scope): Extension<WorkshopScope>,
 ) -> ApiResult<Json<Vec<CarrierTargetResponse>>> {
-    let workshop = scope.workshop_id;
-    let targets = odoo(&state, workshop)
-        .await?
+    let endpoint = control_api::carrier_secrets::prepare_targets(
+        &application_state(&state),
+        application_scope(&scope),
+    )
+    .await
+    .map_err(application_error)?;
+    let targets = odoo(&endpoint, state.request_timeout)?
         .carrier_targets()
         .await
-        .map_err(|_| ApiError::Conflict("Odoo carrier configuration is unavailable"))?;
+        .map_err(|error| provider_error(error, "Odoo carrier configuration is unavailable"))?;
     Ok(Json(targets))
 }
 
@@ -311,203 +339,95 @@ pub(super) async fn upsert(
     headers: HeaderMap,
     Json(body): Json<CarrierSecretBody>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let workshop = scope.workshop_id;
-    validate(&body)?;
-    require_enabled(&state, workshop, &body.provider).await?;
     let client_key = idempotency(&headers)?;
-    let semantic = json!({
-        "provider":body.provider,"environment":body.environment,
-        "company_id":body.company_id,"carrier_id":body.carrier_id,
-        "credential_digest":format!("sha256:{:x}", sha2::Sha256::digest(
-            serde_json::to_vec(&body.credentials).map_err(|error| ApiError::Internal(error.into()))?
-        ))
-    });
-    let command_scope = format!("workshop:{workshop}:carrier-secrets");
-    let mut tx = state.tenant_store.begin(scope.workshop_id).await?;
-    revalidate_workshop_scope(&mut tx, &scope).await?;
-    let command_id = match tx
-        .admit_command(NewCommand {
-            actor_user_id: scope.principal_id,
-            scope: &command_scope,
-            command_kind: "carrier-secret.upsert",
-            idempotency_key: client_key,
-            semantic_request: &semantic,
-            expected_version: None,
-        })
-        .await
-        .map_err(command_error)?
-    {
-        CommandAdmission::New { command_id } => command_id,
-        CommandAdmission::Replay {
-            response_status,
-            response_body,
-            ..
-        } => {
-            tx.commit().await?;
-            return Ok((
-                StatusCode::from_u16(response_status).unwrap_or(StatusCode::OK),
-                Json(response_body.unwrap_or_else(|| json!({"replayed":true}))),
-            ));
-        }
-        CommandAdmission::InProgress { command_id, .. } => {
-            tx.commit().await?;
-            return Ok((
-                StatusCode::ACCEPTED,
-                Json(json!({"command_id":command_id,"in_progress":true})),
-            ));
-        }
-    };
-    let existing = sqlx::query_as::<_, (Uuid, i64, String, Option<String>)>(
-        "select id,version,secret_ref,cleanup_pending_ref from control.carrier_secrets
-          where workshop_id=$1 and provider=$2 and environment=$3 and company_id=$4 and carrier_id=$5
-          for update",
-    )
-    .bind(workshop).bind(&body.provider).bind(&body.environment)
-    .bind(body.company_id).bind(body.carrier_id)
-    .fetch_optional(&mut *tx).await?;
-    if let Some(pending_reference) = existing.as_ref().and_then(|row| row.3.as_deref()) {
-        delete_storage(&state, workshop, Uuid::new_v4(), pending_reference)
-            .await
-            .map_err(|_| {
-                ApiError::Conflict(
-                    "A previous carrier credential rotation is still awaiting secure cleanup",
-                )
-            })?;
-        sqlx::query(
-            "update control.carrier_secrets set cleanup_pending_ref=null
-              where id=$1 and workshop_id=$3 and cleanup_pending_ref=$2",
-        )
-        .bind(existing.as_ref().expect("existing row").0)
-        .bind(pending_reference)
-        .bind(workshop)
-        .execute(&mut *tx)
-        .await?;
-    }
-    let secret_id = existing.as_ref().map_or_else(Uuid::new_v4, |row| row.0);
-    // A rotation is written under a new physical reference. Overwriting the
-    // active file would destroy the last known-good credential if Odoo rejects
-    // the new binding or the control-plane transaction later fails.
-    let storage_id = if existing.is_some() {
-        Uuid::new_v4()
-    } else {
-        secret_id
-    };
-    let response = driver(
-        &state,
-        workshop,
-        "carrier-secret",
-        command_id,
-        &json!({
-            "secret_id":storage_id,
-            "provider":body.provider,
-            "credentials":credential_value(&body.credentials)?
-        }),
-    )
-    .await?;
-    let secret_ref = response
-        .get("secret_ref")
-        .and_then(Value::as_str)
-        .filter(|value| *value == format!("docker/{workshop}/carrier/{storage_id}"))
-        .ok_or_else(|| {
-            ApiError::Internal(anyhow::anyhow!("carrier secret driver contract drift"))
-        })?;
-    let binding = crate::integrations::odoo::CarrierSecretBindingCommand {
-        workshop_id: workshop,
-        company_id: body.company_id,
-        carrier_id: body.carrier_id,
-        provider: body.provider.clone(),
-        environment: body.environment.clone(),
-        secret_ref: secret_ref.to_owned(),
-        credentials: existing
-            .as_ref()
-            .map(|_| credential_value(&body.credentials))
-            .transpose()?,
-    };
-    if odoo(&state, workshop)
-        .await?
-        .bind_carrier_secret(&binding)
-        .await
-        .is_err()
-    {
-        let _ = driver(
-            &state,
-            workshop,
-            "carrier-secret-delete",
-            Uuid::new_v4(),
-            &json!({"secret_id":storage_id}),
-        )
-        .await;
-        return Err(ApiError::Conflict("Odoo rejected the carrier secret scope"));
-    }
-    let version = if existing.is_some() {
-        sqlx::query_scalar::<_, i64>(
-            "update control.carrier_secrets set version=version+1,secret_ref=$2,cleanup_pending_ref=$3,state='active',rotated_at=now(),deleted_at=null
-              where id=$1 and workshop_id=$4 returning version"
-        ).bind(secret_id).bind(secret_ref).bind(existing.as_ref().map(|row| row.2.as_str())).bind(workshop).fetch_one(&mut *tx).await?
-    } else {
-        sqlx::query_scalar::<_, i64>(
-            "insert into control.carrier_secrets(id,workshop_id,provider,environment,company_id,carrier_id,secret_ref,created_by)
-             values($1,$2,$3,$4,$5,$6,$7,$8) returning version"
-        ).bind(secret_id).bind(workshop).bind(&body.provider).bind(&body.environment)
-         .bind(body.company_id).bind(body.carrier_id).bind(secret_ref).bind(scope.principal_id)
-         .fetch_one(&mut *tx).await?
-    };
-    let public = json!({
-        "id":secret_id,"secret_ref":secret_ref,"provider":body.provider,
-        "environment":body.environment,"company_id":body.company_id,
-        "carrier_id":body.carrier_id,"version":version,"state":"active"
-    });
-    audit_command(
-        &mut tx,
-        (Some(scope.principal_id), Some(workshop)),
-        if existing.is_some() {
-            "carrier-secret.rotate"
-        } else {
-            "carrier-secret.create"
-        },
-        "carrier-secret",
-        secret_id.to_string(),
-        Uuid::new_v4(),
-        command_id,
-    )
-    .await?;
-    tx.complete_command(
-        command_id,
-        CommandResult {
-            operation_id: None,
-            response_status: StatusCode::OK.as_u16(),
-            response_body: Some(&public),
-            result_ref: None,
-        },
+    match control_api::carrier_secrets::prepare_upsert(
+        &application_state(&state),
+        application_scope(&scope),
+        client_key,
+        body,
     )
     .await
-    .map_err(command_error)?;
-    tx.commit().await?;
-    if let Some(old_reference) = existing.as_ref().map(|row| row.2.as_str()) {
-        if delete_storage(&state, workshop, Uuid::new_v4(), old_reference)
-            .await
-            .is_err()
-        {
-            tracing::error!(
-                %workshop,
-                credential_id = %secret_id,
-                "stale carrier credential cleanup failed"
-            );
-        } else {
-            let mut cleanup_tx = state.tenant_store.begin(workshop).await?;
-            sqlx::query(
-                "update control.carrier_secrets set cleanup_pending_ref=null
-                  where id=$1 and workshop_id=$3 and cleanup_pending_ref=$2",
+    .map_err(application_error)?
+    {
+        UpsertPreparation::Reply(reply) => Ok(response(reply)),
+        UpsertPreparation::Execute {
+            prepared,
+            existing,
+            secret_id,
+            storage_id,
+            endpoint,
+            body,
+        } => {
+            let prepared = *prepared;
+            let existing = *existing;
+            let body = *body;
+            let workshop = scope.workshop_id;
+            let operation_key = prepared.driver_idempotency_key();
+            if let Some(pending) = existing
+                .as_ref()
+                .and_then(|row| row.cleanup_pending_ref.as_deref())
+            {
+                let cleanup_key = format!("{operation_key}:cleanup-pending");
+                delete_storage(&state,workshop,&cleanup_key,pending).await.map_err(|_| {
+                    ApiError::Conflict("A previous carrier credential rotation is still awaiting secure cleanup")
+                })?;
+                control_api::carrier_secrets::clear_cleanup(
+                    &application_state(&state),
+                    workshop,
+                    secret_id,
+                    pending,
+                )
+                .await
+                .map_err(application_error)?;
+            }
+            let credentials = serde_json::to_value(&body.credentials)
+                .map_err(|error| ApiError::Internal(error.into()))?;
+            let secret_ref = execute_upsert_effects(
+                &LiveCarrierEffects(&state),
+                UpsertEffectRequest {
+                    endpoint: &endpoint,
+                    workshop,
+                    operation_key: &operation_key,
+                    storage_id,
+                    body: &body,
+                    credentials,
+                    rotating: existing.is_some(),
+                },
             )
-            .bind(secret_id)
-            .bind(old_reference)
-            .bind(workshop)
-            .execute(&mut *cleanup_tx)
             .await?;
-            cleanup_tx.commit().await?;
+            let old_reference = existing.as_ref().map(|row| row.secret_ref.clone());
+            let reply = control_api::carrier_secrets::complete_upsert(
+                &application_state(&state),
+                application_scope(&scope),
+                prepared,
+                existing.as_ref(),
+                secret_id,
+                &secret_ref,
+                &body,
+            )
+            .await
+            .map_err(application_error)?;
+            if let Some(old_reference) = old_reference {
+                let cleanup_key = format!("{operation_key}:cleanup-old");
+                if delete_storage(&state, workshop, &cleanup_key, &old_reference)
+                    .await
+                    .is_err()
+                {
+                    tracing::error!(%workshop,credential_id=%secret_id,"stale carrier credential cleanup failed");
+                } else {
+                    let _ = control_api::carrier_secrets::clear_cleanup(
+                        &application_state(&state),
+                        workshop,
+                        secret_id,
+                        &old_reference,
+                    )
+                    .await
+                    .map_err(application_error)?;
+                }
+            }
+            Ok(response(reply))
         }
     }
-    Ok((StatusCode::OK, Json(public)))
 }
 
 pub(super) async fn delete(
@@ -516,126 +436,60 @@ pub(super) async fn delete(
     headers: HeaderMap,
     Path((_workshop, secret_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let workshop = scope.workshop_id;
     let client_key = idempotency(&headers)?;
-    let mut tx = state.tenant_store.begin(scope.workshop_id).await?;
-    revalidate_workshop_scope(&mut tx, &scope).await?;
-    let row = sqlx::query_as::<_, (String, String, String, String, i64, i64, Option<String>)>(
-        "select secret_ref,state,provider,environment,company_id,carrier_id,cleanup_pending_ref from control.carrier_secrets where id=$1 and workshop_id=$2 for update"
-    ).bind(secret_id).bind(workshop).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
-    let semantic = json!({"secret_id":secret_id});
-    let command_scope = format!("workshop:{workshop}:carrier-secret:{secret_id}");
-    let command_id = match tx
-        .admit_command(NewCommand {
-            actor_user_id: scope.principal_id,
-            scope: &command_scope,
-            command_kind: "carrier-secret.delete",
-            idempotency_key: client_key,
-            semantic_request: &semantic,
-            expected_version: None,
-        })
-        .await
-        .map_err(command_error)?
-    {
-        CommandAdmission::New { command_id } => command_id,
-        CommandAdmission::Replay {
-            response_status,
-            response_body,
-            ..
-        } => {
-            tx.commit().await?;
-            return Ok((
-                StatusCode::from_u16(response_status).unwrap_or(StatusCode::OK),
-                Json(response_body.unwrap_or_else(|| json!({"replayed":true}))),
-            ));
-        }
-        CommandAdmission::InProgress { command_id, .. } => {
-            tx.commit().await?;
-            return Ok((
-                StatusCode::ACCEPTED,
-                Json(json!({"command_id":command_id,"in_progress":true})),
-            ));
-        }
-    };
-    if row.1 != "deleted" {
-        if let Some(pending_reference) = row.6.as_deref() {
-            delete_storage(&state, workshop, Uuid::new_v4(), pending_reference)
-                .await
-                .map_err(|_| {
-                    ApiError::Internal(anyhow::anyhow!("stale carrier credential cleanup failed"))
-                })?;
-            sqlx::query("update control.carrier_secrets set cleanup_pending_ref=null where id=$1 and workshop_id=$2")
-                .bind(secret_id)
-                .bind(workshop)
-                .execute(&mut *tx)
-                .await?;
-        }
-        let storage_id = parse_storage_id(&row.0, workshop).ok_or_else(|| {
-            ApiError::Internal(anyhow::anyhow!("carrier secret reference contract drift"))
-        })?;
-        let binding = crate::integrations::odoo::CarrierSecretBindingCommand {
-            workshop_id: workshop,
-            company_id: row.4,
-            carrier_id: row.5,
-            provider: row.2.clone(),
-            environment: row.3.clone(),
-            secret_ref: row.0.clone(),
-            credentials: None,
-        };
-        let odoo = odoo(&state, workshop).await?;
-        odoo.unbind_carrier_secret(&binding)
-            .await
-            .map_err(|_| ApiError::Conflict("Odoo rejected the carrier secret scope"))?;
-        let deletion = driver(
-            &state,
-            workshop,
-            "carrier-secret-delete",
-            command_id,
-            &json!({"secret_id":storage_id}),
-        )
-        .await;
-        let response = match deletion {
-            Ok(response) => response,
-            Err(_) => {
-                let _ = odoo.bind_carrier_secret(&binding).await;
-                return Err(ApiError::Internal(anyhow::anyhow!(
-                    "carrier secret deletion failed"
-                )));
-            }
-        };
-        if response.get("secret_ref").and_then(Value::as_str) != Some(row.0.as_str()) {
-            let _ = odoo.bind_carrier_secret(&binding).await;
-            return Err(ApiError::Internal(anyhow::anyhow!(
-                "carrier secret deletion contract drift"
-            )));
-        }
-        sqlx::query("update control.carrier_secrets set state='deleted',deleted_at=now(),version=version+1 where id=$1 and workshop_id=$2")
-            .bind(secret_id).bind(workshop).execute(&mut *tx).await?;
-    }
-    let public = json!({"id":secret_id,"deleted":true});
-    audit_command(
-        &mut tx,
-        (Some(scope.principal_id), Some(workshop)),
-        "carrier-secret.delete",
-        "carrier-secret",
-        secret_id.to_string(),
-        Uuid::new_v4(),
-        command_id,
-    )
-    .await?;
-    tx.complete_command(
-        command_id,
-        CommandResult {
-            operation_id: None,
-            response_status: StatusCode::OK.as_u16(),
-            response_body: Some(&public),
-            result_ref: None,
-        },
+    match control_api::carrier_secrets::prepare_delete(
+        &application_state(&state),
+        application_scope(&scope),
+        client_key,
+        secret_id,
     )
     .await
-    .map_err(command_error)?;
-    tx.commit().await?;
-    Ok((StatusCode::OK, Json(public)))
+    .map_err(application_error)?
+    {
+        DeletePreparation::Reply(reply) => Ok(response(reply)),
+        DeletePreparation::Execute {
+            prepared,
+            existing,
+            endpoint,
+        } => {
+            let prepared = *prepared;
+            let existing = *existing;
+            let workshop = scope.workshop_id;
+            let operation_key = prepared.driver_idempotency_key();
+            if existing.state != "deleted" {
+                if let Some(pending) = existing.cleanup_pending_ref.as_deref() {
+                    let cleanup_key = format!("{operation_key}:cleanup-pending");
+                    delete_storage(&state, workshop, &cleanup_key, pending).await?;
+                }
+                let binding = crate::integrations::odoo::CarrierSecretBindingCommand {
+                    workshop_id: workshop,
+                    company_id: existing.company_id,
+                    carrier_id: existing.carrier_id,
+                    provider: existing.provider.clone(),
+                    environment: existing.environment.clone(),
+                    secret_ref: existing.secret_ref.clone(),
+                    credentials: None,
+                };
+                execute_delete_effects(
+                    &LiveCarrierEffects(&state),
+                    &endpoint,
+                    workshop,
+                    &operation_key,
+                    &binding,
+                )
+                .await?;
+            }
+            let reply = control_api::carrier_secrets::complete_delete(
+                &application_state(&state),
+                application_scope(&scope),
+                prepared,
+                &existing,
+            )
+            .await
+            .map_err(application_error)?;
+            Ok(response(reply))
+        }
+    }
 }
 
 pub(super) async fn resolve(
@@ -644,36 +498,21 @@ pub(super) async fn resolve(
     Json(body): Json<ResolveCarrierSecretBody>,
 ) -> ApiResult<(HeaderMap, Json<Value>)> {
     tenant_bridge(&state, &headers, body.workshop_id).await?;
-    let lifecycle_scope = resolve_lifecycle_scope(&body.purpose);
-    if body.company_id <= 0
-        || body.carrier_id <= 0
-        || !matches!(body.environment.as_str(), "test" | "production")
-        || provider_module(&body.provider).is_none()
-        || lifecycle_scope.is_none()
-    {
-        return Err(ApiError::Validation("carrier secret scope is invalid"));
-    }
-    let (secret_states, module_states) = lifecycle_scope.expect("validated lifecycle scope");
-    let module_key = provider_module(&body.provider).expect("validated provider");
-    let reference = sqlx::query_scalar::<_, String>(
-        "select cs.secret_ref from control.carrier_secrets cs
-          join control.workshop_modules wm on wm.workshop_id=cs.workshop_id and wm.module_key=$6
-         where cs.workshop_id=$1 and cs.company_id=$2 and cs.carrier_id=$3
-           and cs.secret_ref=$4 and cs.environment=$5 and cs.provider=$7
-           and cs.state=any($8) and wm.state=any($9)",
+    let query = ResolveReference::new(
+        body.workshop_id,
+        body.company_id,
+        body.carrier_id,
+        body.secret_ref.clone(),
+        body.environment.clone(),
+        &body.purpose,
+        body.provider.clone(),
     )
-    .bind(body.workshop_id)
-    .bind(body.company_id)
-    .bind(body.carrier_id)
-    .bind(&body.secret_ref)
-    .bind(&body.environment)
-    .bind(module_key)
-    .bind(&body.provider)
-    .bind(secret_states)
-    .bind(module_states)
-    .fetch_optional(state.store.pool())
-    .await?
-    .ok_or(ApiError::NotFound)?;
+    .ok_or(ApiError::Validation("carrier secret scope is invalid"))?;
+    let resolver = CarrierSecretResolver::new((*state.store).clone());
+    let reference = resolver
+        .resolve_reference(&query)
+        .await?
+        .ok_or(ApiError::NotFound)?;
     let serialized = crate::runtime_secret::SecretReferenceResolver
         .resolve(&reference)
         .map_err(|_| ApiError::NotFound)?;
@@ -682,7 +521,7 @@ pub(super) async fn resolve(
     let valid = serde_json::from_value::<CarrierCredentials>(credentials.clone())
         .ok()
         .is_some_and(|stored| {
-            validate(&CarrierSecretBody {
+            control_api::carrier_secrets::validate(&CarrierSecretBody {
                 provider: body.provider.clone(),
                 environment: body.environment.clone(),
                 company_id: body.company_id,
@@ -696,16 +535,67 @@ pub(super) async fn resolve(
             "stored carrier secret contract drift"
         )));
     }
-    let mut response_headers = HeaderMap::new();
-    response_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok((response_headers, Json(json!({"credentials":credentials}))))
+    Ok(resolved(credentials))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
 
-    fn body() -> CarrierSecretBody {
+    struct RecordingEffects {
+        events: Mutex<Vec<String>>,
+        bind_error: Option<crate::domain::IntegrationError>,
+        delete_error: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl CarrierEffects for RecordingEffects {
+        async fn write_secret(
+            &self,
+            workshop: Uuid,
+            key: &str,
+            storage_id: Uuid,
+            _: &str,
+            _: &Value,
+        ) -> ApiResult<String> {
+            self.events
+                .lock()
+                .expect("events")
+                .push(format!("write:{key}"));
+            Ok(format!("docker/{workshop}/carrier/{storage_id}"))
+        }
+        async fn delete_secret(&self, _: Uuid, key: &str, _: &str) -> ApiResult<()> {
+            self.events
+                .lock()
+                .expect("events")
+                .push(format!("delete:{key}"));
+            if self.delete_error {
+                Err(ApiError::Internal(anyhow::anyhow!("delete")))
+            } else {
+                Ok(())
+            }
+        }
+        async fn bind(
+            &self,
+            _: &ServiceEndpoint,
+            _: &crate::integrations::odoo::CarrierSecretBindingCommand,
+        ) -> Result<(), crate::domain::IntegrationError> {
+            self.events.lock().expect("events").push("bind".into());
+            self.bind_error.map_or(Ok(()), Err)
+        }
+        async fn unbind(
+            &self,
+            _: &ServiceEndpoint,
+            _: &crate::integrations::odoo::CarrierSecretBindingCommand,
+        ) -> Result<(), crate::domain::IntegrationError> {
+            self.events.lock().expect("events").push("unbind".into());
+            Ok(())
+        }
+    }
+
+    fn carrier_body() -> CarrierSecretBody {
         CarrierSecretBody {
             provider: "boxtal".into(),
             environment: "test".into(),
@@ -722,49 +612,126 @@ mod tests {
         }
     }
 
-    #[test]
-    fn exact_boxtal_scope_and_bounded_credentials_are_accepted() {
-        assert!(validate(&body()).is_ok());
+    fn endpoint() -> ServiceEndpoint {
+        ServiceEndpoint {
+            base_url: "https://odoo.test".into(),
+            secret_reference: "fixture".into(),
+            database_reference: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn production_dispatch_seam_orders_write_then_bind_and_uses_stable_key() {
+        let effects = RecordingEffects {
+            events: Mutex::new(Vec::new()),
+            bind_error: None,
+            delete_error: false,
+        };
+        let workshop = Uuid::new_v4();
+        let storage = Uuid::new_v4();
+        let endpoint = endpoint();
+        let body = carrier_body();
+        execute_upsert_effects(
+            &effects,
+            UpsertEffectRequest {
+                endpoint: &endpoint,
+                workshop,
+                operation_key: "carrier-secret:command",
+                storage_id: storage,
+                body: &body,
+                credentials: json!({"opaque":"secret"}),
+                rotating: false,
+            },
+        )
+        .await
+        .expect("effects");
+        assert_eq!(
+            *effects.events.lock().expect("events"),
+            ["write:carrier-secret:command", "bind"]
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_odoo_outcome_keeps_head_conflict_and_stable_cleanup_key() {
+        let effects = RecordingEffects {
+            events: Mutex::new(Vec::new()),
+            bind_error: Some(crate::domain::IntegrationError::UnknownOutcome),
+            delete_error: false,
+        };
+        let endpoint = endpoint();
+        let body = carrier_body();
+        let result = execute_upsert_effects(
+            &effects,
+            UpsertEffectRequest {
+                endpoint: &endpoint,
+                workshop: Uuid::new_v4(),
+                operation_key: "carrier-secret:command",
+                storage_id: Uuid::new_v4(),
+                body: &body,
+                credentials: json!({}),
+                rotating: false,
+            },
+        )
+        .await;
+        let error = result.expect_err("unknown provider result");
+        assert!(matches!(
+            error,
+            ApiError::Conflict("Odoo rejected the carrier secret scope")
+        ));
+        assert_eq!(
+            *effects.events.lock().expect("events"),
+            [
+                "write:carrier-secret:command",
+                "bind",
+                "delete:carrier-secret:command:cleanup-rejected"
+            ]
+        );
     }
 
     #[test]
-    fn credential_values_cannot_inject_multiline_secret_files() {
-        let mut request = body();
-        request.credentials.webhook_secret = Some(format!("{}\nleak", "w".repeat(24)));
-        assert!(validate(&request).is_err());
+    fn resolver_response_is_exact_and_never_cacheable() {
+        let credentials = json!({"access_key":"opaque"});
+        let (headers, Json(body)) = resolved(credentials.clone());
+        assert_eq!(
+            headers.get(header::CACHE_CONTROL),
+            Some(&HeaderValue::from_static("no-store"))
+        );
+        assert_eq!(body, json!({"credentials":credentials}));
     }
 
-    #[test]
-    fn exact_sendcloud_scope_and_optional_webhook_key_are_accepted() {
-        let request = CarrierSecretBody {
-            provider: "sendcloud".into(),
-            environment: "test".into(),
+    #[tokio::test]
+    async fn delete_failure_compensates_in_exact_order() {
+        let effects = RecordingEffects {
+            events: Mutex::new(Vec::new()),
+            bind_error: None,
+            delete_error: true,
+        };
+        let binding = crate::integrations::odoo::CarrierSecretBindingCommand {
+            workshop_id: Uuid::new_v4(),
             company_id: 1,
             carrier_id: 2,
-            credentials: CarrierCredentials {
-                access_key: None,
-                secret_key: None,
-                webhook_secret: None,
-                public_key: Some("public-key".into()),
-                private_key: Some("p".repeat(24)),
-                webhook_signature_key: Some("w".repeat(24)),
-            },
+            provider: "boxtal".into(),
+            environment: "test".into(),
+            secret_ref: "docker/test/carrier/secret".into(),
+            credentials: None,
         };
-        assert!(validate(&request).is_ok());
+        let result = execute_delete_effects(
+            &effects,
+            &endpoint(),
+            binding.workshop_id,
+            "carrier-secret:delete",
+            &binding,
+        )
+        .await;
+        assert!(matches!(result, Err(ApiError::Internal(_))));
+        assert_eq!(
+            *effects.events.lock().expect("events"),
+            ["unbind", "delete:carrier-secret:delete", "bind"]
+        );
     }
 
     #[test]
-    fn unknown_provider_or_environment_fails_closed() {
-        let mut request = body();
-        request.provider = "other".into();
-        assert!(validate(&request).is_err());
-        request.provider = "boxtal".into();
-        request.environment = "production-copy".into();
-        assert!(validate(&request).is_err());
-    }
-
-    #[test]
-    fn storage_reference_must_belong_to_the_exact_workshop_scope() {
+    fn storage_reference_is_bound_to_exact_workshop() {
         let workshop = Uuid::new_v4();
         let secret = Uuid::new_v4();
         assert_eq!(
@@ -781,22 +748,8 @@ mod tests {
     }
 
     #[test]
-    fn credential_resolution_purposes_are_bound_to_exact_lifecycle_states() {
-        assert_eq!(
-            resolve_lifecycle_scope("provider_operation"),
-            Some((vec!["active".into()], vec!["enabled".into()]))
-        );
-        assert_eq!(
-            resolve_lifecycle_scope("tracking_lookup"),
-            Some((
-                vec!["active".into()],
-                vec!["enabled".into(), "restricted".into()]
-            ))
-        );
-        assert_eq!(
-            resolve_lifecycle_scope("webhook_reactivation"),
-            Some((vec!["suspended".into()], vec!["installing".into()]))
-        );
-        assert_eq!(resolve_lifecycle_scope("credential_export"), None);
+    fn secret_contracts_are_serializable_but_not_debug_derived() {
+        fn assert_serialize<T: serde::Serialize>() {}
+        assert_serialize::<CarrierCredentials>();
     }
 }

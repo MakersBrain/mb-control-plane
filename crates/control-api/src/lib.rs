@@ -7,6 +7,9 @@ pub mod command {
     pub use control_persistence::api_commands::*;
 }
 
+/// Carrier credential route contracts and durable orchestration.
+pub mod carrier_secrets;
+
 /// Stable HTTP request and response wire contracts.
 pub mod contracts;
 

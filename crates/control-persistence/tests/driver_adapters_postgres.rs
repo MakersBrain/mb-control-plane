@@ -30,6 +30,7 @@ use control_persistence::driver_startup_publication::{
     start as start_startup,
 };
 use sha2::{Digest, Sha256};
+use sqlx::AssertSqlSafe;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use uuid::Uuid;
 
@@ -1687,11 +1688,13 @@ async fn route_publication_mutation_replay_and_fences_are_enforced_end_to_end() 
     let connected = connected_identity(store.pool())
         .await
         .expect("observe PostgreSQL test identity");
-    assert_eq!(connected.current_database, "control_test");
-    sqlx::query("revoke connect on database control_test from public")
-        .execute(store.pool())
-        .await
-        .expect("isolate test database ACL");
+    let quoted_database = format!("\"{}\"", connected.current_database.replace('"', "\"\""));
+    sqlx::query(AssertSqlSafe(format!(
+        "revoke connect on database {quoted_database} from public"
+    )))
+    .execute(store.pool())
+    .await
+    .expect("isolate test database ACL");
     let acl_matches = database_acl_matches(
         store.pool(),
         &connected.current_user,
@@ -1699,10 +1702,12 @@ async fn route_publication_mutation_replay_and_fences_are_enforced_end_to_end() 
     )
     .await
     .expect("observe exact runtime database ACL");
-    sqlx::query("grant connect on database control_test to public")
-        .execute(store.pool())
-        .await
-        .expect("restore test database ACL");
+    sqlx::query(AssertSqlSafe(format!(
+        "grant connect on database {quoted_database} to public"
+    )))
+    .execute(store.pool())
+    .await
+    .expect("restore test database ACL");
     assert!(acl_matches);
     let gateway_identity = serde_json::json!({
         "protocol_version": 1,

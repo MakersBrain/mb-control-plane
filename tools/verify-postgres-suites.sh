@@ -69,8 +69,10 @@ interrupted_loaded_candidate_reconciles_forward_without_replay
 startup_publication_ledgers_are_function_only'
 startup_publication_test_count=0
 isolated_databases=
+shared_suite_database="mb_postgres_suite_$$"
+shared_suite_database_count=0
 
-cleanup_startup_databases() {
+cleanup_isolated_databases() {
     [ "$mode" = run ] || return 0
     for database in $isolated_databases; do
         dropdb --if-exists --force --maintenance-db="$CONTROL_TEST_ADMIN_URL" "$database" >/dev/null 2>&1 || true
@@ -78,13 +80,44 @@ cleanup_startup_databases() {
 }
 
 if [ "$mode" = run ]; then
-    trap cleanup_startup_databases EXIT
+    trap cleanup_isolated_databases EXIT
     trap 'exit 1' HUP INT TERM
 fi
 
-startup_database_url() {
+isolated_database_url() {
     database=$1
     printf '%s/%s\n' "${CONTROL_TEST_ADMIN_URL%/*}" "$database"
+}
+
+prepare_shared_suite_database() {
+    database=$shared_suite_database
+    case "$database" in
+        *[!a-z0-9_]*) echo "unsafe shared PostgreSQL suite database name: $database" >&2; exit 1 ;;
+    esac
+    grep -Fq 'std::env::var("CONTROL_TEST_DATABASE_URL")' tests/postgres.rs || {
+        echo "tests/postgres.rs must consume CONTROL_TEST_DATABASE_URL" >&2
+        exit 1
+    }
+    shared_suite_database_count=$((shared_suite_database_count + 1))
+    if [ "$mode" = list ]; then
+        echo "dropdb --if-exists --force --maintenance-db=\"\$CONTROL_TEST_ADMIN_URL\" $database"
+        echo "createdb --maintenance-db=\"\$CONTROL_TEST_ADMIN_URL\" $database"
+        echo "export CONTROL_TEST_DATABASE_URL=\"\${CONTROL_TEST_ADMIN_URL%/*}/$database\""
+    elif [ "$mode" = run ]; then
+        isolated_databases="${isolated_databases}${isolated_databases:+ }$database"
+        dropdb --if-exists --force --maintenance-db="$CONTROL_TEST_ADMIN_URL" "$database" >/dev/null
+        createdb --maintenance-db="$CONTROL_TEST_ADMIN_URL" "$database"
+        isolated_url=$(isolated_database_url "$database")
+        case "$isolated_url" in
+            postgres://*/*|postgresql://*/*) ;;
+            *) echo "failed to construct a safe shared PostgreSQL suite database URL" >&2; exit 2 ;;
+        esac
+        case "$isolated_url" in
+            *[[:space:]]*|*'#'*|*'?'*) echo "constructed shared PostgreSQL suite URL is unsafe" >&2; exit 2 ;;
+        esac
+        CONTROL_TEST_DATABASE_URL=$isolated_url
+        export CONTROL_TEST_DATABASE_URL
+    fi
 }
 
 run_startup_publication_target() {
@@ -120,7 +153,7 @@ run_startup_publication_target() {
             isolated_databases="${isolated_databases}${isolated_databases:+ }$database"
             dropdb --if-exists --force --maintenance-db="$CONTROL_TEST_ADMIN_URL" "$database" >/dev/null
             createdb --maintenance-db="$CONTROL_TEST_ADMIN_URL" "$database"
-            isolated_url=$(startup_database_url "$database")
+            isolated_url=$(isolated_database_url "$database")
             case "$isolated_url" in
                 postgres://*/*|postgresql://*/*) ;;
                 *) echo "failed to construct a safe startup publication database URL" >&2; exit 2 ;;
@@ -195,10 +228,13 @@ done < "$ledger"
 }
 
 # The ledger is deliberately path-sorted for mechanical ownership checks, not
-# execution ordered. Establish the shared schema and runtime roles first. Each
-# startup-publication case then gets a fresh database because its global route
-# publication state is intentionally one-shot. Remaining package-owned targets
-# share control_test only after the root suite reserves registry versions.
+# execution ordered. Schema-epoch tests create their own UUID-named databases
+# from CONTROL_TEST_ADMIN_URL and never consume CONTROL_TEST_DATABASE_URL. The
+# root PostgreSQL target is the first consumer of that variable, so give it and
+# all later shared targets one fresh run-scoped database. This keeps the caller's
+# control_test untouched while preserving the canonical registry initialized by
+# the root suite. Startup-publication remains isolated per one-shot test case.
+prepare_shared_suite_database
 run_postgres_target schema_epoch
 run_postgres_target postgres
 run_startup_publication_target
@@ -228,6 +264,10 @@ case "$scheduled_targets" in
 esac
 [ "$startup_publication_test_count" -eq 5 ] || {
     echo "expected exactly five isolated startup_publication tests" >&2
+    exit 1
+}
+[ "$shared_suite_database_count" -eq 1 ] || {
+    echo "expected exactly one run-scoped shared PostgreSQL suite database" >&2
     exit 1
 }
 [ "$scheduled" -eq "$selected" ] || {
@@ -272,7 +312,7 @@ run_isolated_lib_gate() {
         isolated_databases="${isolated_databases}${isolated_databases:+ }$database"
         dropdb --if-exists --force --maintenance-db="$CONTROL_TEST_ADMIN_URL" "$database" >/dev/null
         createdb --maintenance-db="$CONTROL_TEST_ADMIN_URL" "$database"
-        isolated_url=$(startup_database_url "$database")
+        isolated_url=$(isolated_database_url "$database")
         CONTROL_TEST_DATABASE_URL="$isolated_url" cargo test --locked --manifest-path Cargo.toml --lib "$filter" -- --ignored --test-threads=1
         dropdb --if-exists --force --maintenance-db="$CONTROL_TEST_ADMIN_URL" "$database" >/dev/null
     fi
@@ -292,6 +332,7 @@ run_lib_gate workers::privacy::
 
 if [ "$mode" = list ]; then
     echo "sh tools/test-role-matrix.sh"
+    echo "dropdb --if-exists --force --maintenance-db=\"\$CONTROL_TEST_ADMIN_URL\" $shared_suite_database"
 elif [ "$mode" = run ]; then
     sh tools/test-role-matrix.sh
 else

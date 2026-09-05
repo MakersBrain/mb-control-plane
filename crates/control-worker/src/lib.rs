@@ -26,6 +26,10 @@ pub mod lifecycle;
 pub mod onboarding;
 /// Durable-operation execution errors and dispatcher policy.
 pub mod operation_policy;
+/// Durable privacy-worker orchestration and effect ordering.
+pub mod privacy;
+/// Authenticated privacy-processor transport.
+pub mod privacy_client;
 /// Queue-owned worker capability policy.
 pub mod queue_policy;
 /// Committed route-projection application and evidence validation.

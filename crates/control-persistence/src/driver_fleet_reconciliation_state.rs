@@ -11,7 +11,6 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 const MAX_TENANTS: usize = 500;
-const MAX_RESPONSE_BYTES: usize = 262_144;
 
 /// Immutable fleet-run observation inputs.
 #[derive(Debug, FromRow)]
@@ -71,10 +70,7 @@ pub async fn finish(
             (outcome, response.is_some()),
             ("succeeded", true) | ("inconclusive", false)
         )
-        || response.is_some_and(|value| {
-            !valid_reconciliation_response(value, a)
-                || serde_json::to_vec(value).map_or(true, |bytes| bytes.len() > MAX_RESPONSE_BYTES)
-        })
+        || response.is_some_and(|value| !valid_reconciliation_response(value, a))
     {
         return Err(FleetStateError::InvalidRequest);
     }
@@ -217,20 +213,6 @@ fn valid_prepared_tenants(prepared: &Value, snapshot: &Value) -> bool {
     })
 }
 
-fn valid_installed_addon_versions(value: &Value) -> bool {
-    let Ok(addons) = serde_json::from_value::<BTreeMap<String, String>>(value.clone()) else {
-        return false;
-    };
-    addons.len() <= 500
-        && addons.iter().all(|(name, version)| {
-            pg_identifier(name)
-                && !version.is_empty()
-                && version.len() <= 128
-                && version.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'+' | b'-' | b'_')
-                })
-        })
-}
 fn valid_manifest_identity(value: &Value, release: &str, digest: &str) -> bool {
     let Ok(manifest) = serde_json::from_value::<ReleaseManifest>(value.clone()) else {
         return false;
@@ -685,7 +667,7 @@ fn valid_completion_evidence(value: &Value) -> bool {
             .is_some_and(|v| !v.is_empty() && v.len() <= 255)
         && value
             .get("installed_addon_versions")
-            .is_some_and(valid_installed_addon_versions)
+            .is_some_and(Value::is_object)
         && value.get("runtime_key").and_then(Value::as_str) == Some("shared-odoo")
         && value
             .get("target_slot")
@@ -702,7 +684,7 @@ fn valid_completion_evidence(value: &Value) -> bool {
         && value
             .get("runtime_deployment_ref")
             .and_then(Value::as_str)
-            .is_some_and(|v| !v.trim().is_empty() && v.len() <= 512)
+            .is_some()
         && value.get("prepared_tenants").is_some_and(|prepared| {
             value
                 .get("tenant_snapshot")
@@ -859,6 +841,59 @@ mod tests {
         );
         json!({"schema_version":2,"release_id":"odoo-2026.08.21-abcdef0","source_commit":"a".repeat(40),"built_at":"2026-08-21T12:00:00Z","odoo_runtime":{"official_source_ref":format!("docker.io/library/odoo@{runtime_subject}"),"deployment_ref":format!("docker.io/library/odoo@{runtime_subject}"),"subject_digest":runtime_subject,"subject_kind":"image_index","version":"19.0","platforms":[{"platform":platform,"manifest_digest":runtime_manifest,"config_digest":runtime_config,"evidence":{"sbom":evidence('9'),"vulnerability_report":evidence('a'),"scanner":"pinned","advisory_snapshot_at":"2026-08-21T12:00:00Z","policy_digest":digest('b'),"sbom_kind":"observed","capability_checks_digest":digest('c')}}]},"extension_bundle":{"oci_ref":format!("registry.example/extension@{extension_subject}"),"subject_digest":extension_subject,"subject_kind":"image_index","platforms":[{"platform":platform,"manifest_digest":extension_manifest,"config_digest":extension_config,"payload_digest":payload,"python_implementation":"cpython","python_abi":"cp312","python_platform":"linux_x86_64","dependency_inventory_digest":digest('d'),"lock_file_digest":digest('e'),"qualified_odoo_runtime":qualified,"signature":evidence('b'),"sbom":evidence('c'),"vulnerability_report":evidence('d')}]},"pair_qualifications":[{"platform":platform,"odoo_manifest_digest":runtime_manifest,"extension_manifest_digest":extension_manifest,"payload_digest":payload,"qualification_result":"passed","qualification_digest":qualification}],"addons":addons,"locked_dependencies":[],"upgradeable_from":[],"database_runtime_compatibility":{},"bridge_contract":"mb_control/v1","bridge_contract_digest":digest('8'),"schema_epoch":1,"change_class":"A","required_postconditions":["registry_load","health"],"capability_registry_version":1,"admission_signature":evidence('e')})
     }
+    fn completion_fixture(authority: &Authority) -> Value {
+        let workshop_id = Uuid::new_v4();
+        let database_id = Uuid::new_v4();
+        let driver_action_id = Uuid::new_v4();
+        let driver_operation_id = Uuid::new_v4();
+        let fleet_run_id = Uuid::new_v4();
+        let original_owner = Uuid::new_v4();
+        let gateway_digest = digest('8');
+        let snapshot = json!([{
+            "workshop_id":workshop_id,"database_id":database_id,
+            "database_ref":"mb_tenant","paperless_enabled":false
+        }]);
+        let prepared = json!([{
+            "adoption_id":Uuid::new_v4(),"workshop_id":workshop_id,
+            "database_id":database_id,"database_ref":"mb_tenant",
+            "public_hostname":"tenant.example.test"
+        }]);
+        let gateway = json!({
+            "protocol_version":1,"fleet_run_id":fleet_run_id,
+            "driver_action_id":driver_action_id,"original_driver_fence_token":9,
+            "gateway_configuration_digest":gateway_digest,"target_slot":"green"
+        });
+        json!({
+            "evidence":{
+                "release_id":"odoo-2026.08.21-abcdef0",
+                "odoo_subject_digest":digest('1'),"extension_subject_digest":digest('4'),
+                "odoo_manifest_digest":digest('2'),"odoo_config_digest":digest('3'),
+                "extension_manifest_digest":digest('5'),"extension_config_digest":digest('6'),
+                "payload_digest":digest('7'),
+                "extension_volume":"mb-control-ext-1111111111111111-2222222222222222",
+                "pair_qualification_digest":digest('9'),"bridge_contract_digest":digest('8'),
+                "installed_addon_versions":{"mb_control_bridge":"19.0.1.0.0"},
+                "runtime_key":"shared-odoo","target_slot":"green",
+                "runtime_container":"mb-odoo-green","runtime_role":"mb_runtime_1111111111111111",
+                "runtime_deployment_ref":"docker.io/library/odoo@sha256:placeholder",
+                "runtime_config_digest":digest('a'),"prepared_tenants":prepared,
+                "fleet_generation":7,"tenant_snapshot":snapshot,
+                "gateway_configuration_digest":gateway_digest,
+                "driver_action_id":driver_action_id,"driver_operation_id":driver_operation_id,
+                "driver_fence_token":9,"old_runtime_database_access_revoked":true,
+                "tenant_recovery_verified":true,"candidate_smoke_verified":true,
+                "candidate_restart_policy":"unless-stopped","retained_restart_policy":"no"
+            },
+            "reconciliation":{
+                "id":authority.id,"kind":"fleet_activation_forward","protocol_version":1,
+                "external_executor_quiescent":true,"candidate_runtime_verified":true,
+                "gateway_identity_verified":true,"target_database_access_verified":true,
+                "old_runtime_retired":true,"forward_only":true,
+                "original_executor":{"instance_owner":original_owner,"protocol_version":1},
+                "gateway_identity":gateway
+            }
+        })
+    }
     #[test]
     fn typed_manifest_preserves_pair_digest_and_platform_parity() {
         let manifest = manifest_fixture();
@@ -910,16 +945,25 @@ mod tests {
         assert!(!valid_prepared_tenants(&mismatched, &snapshot));
     }
     #[test]
-    fn installed_addon_versions_require_typed_names_and_versions() {
-        assert!(valid_installed_addon_versions(
-            &json!({"mb_control_bridge": "19.0.1.0.0"})
-        ));
-        assert!(!valid_installed_addon_versions(
-            &json!({"mb_control_bridge": 19})
-        ));
-        assert!(!valid_installed_addon_versions(
-            &json!({"MB Control": "19.0 stable"})
-        ));
+    fn completion_validation_preserves_canonical_sql_acceptance_surface() {
+        let authority = Authority {
+            id: Uuid::new_v4(),
+            instance_owner: Uuid::new_v4(),
+            execution_token: Uuid::new_v4(),
+        };
+        let mut response = completion_fixture(&authority);
+        let mut addons = serde_json::Map::new();
+        for index in 0..501 {
+            addons.insert(
+                format!("Future Addon {index}"),
+                Value::String("v".repeat(129)),
+            );
+        }
+        addons.insert("non-string-value".into(), json!({"version": 19}));
+        response["evidence"]["installed_addon_versions"] = Value::Object(addons);
+        response["evidence"]["runtime_deployment_ref"] = json!("x".repeat(513));
+
+        assert!(valid_reconciliation_response(&response, &authority));
     }
     #[test]
     fn finish_vocabulary_is_closed() {

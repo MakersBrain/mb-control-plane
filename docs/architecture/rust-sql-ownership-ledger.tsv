@@ -2,7 +2,6 @@
 # "mixed" means inline fixtures must be separated from production capability SQL during extraction.
 source	destination	vertical	tranche	scope
 src/api.rs	control-persistence	api-core	R2	mixed
-src/api/carrier_secrets.rs	control-persistence	carrier-secrets	R2	mixed
 src/api/governance.rs	control-persistence	governance	R2	mixed
 src/api/internal.rs	control-persistence	internal-api	R2	mixed
 src/api/platform.rs	control-persistence	platform	R2	mixed
@@ -12,7 +11,6 @@ src/api/workshops.rs	control-persistence	workshops	R2	mixed
 src/auth.rs	control-persistence	authentication	R2	mixed
 src/backup_scheduler.rs	control-persistence	backup-scheduler	R1	mixed
 src/docker_driver.rs	control-persistence	driver-core	R3	mixed
-src/docker_driver/fleet_reconciliation.rs	control-persistence	fleet-reconciliation	R3	mixed
 src/docker_driver/postgres.rs	control-persistence	tenant-postgres	R3	mixed
 src/docker_driver/privacy.rs	control-persistence	driver-privacy	R3	mixed
 src/docker_driver/recovery.rs	control-persistence	driver-recovery	R3	mixed
@@ -30,5 +28,4 @@ src/docker_driver/services.rs	control-persistence	driver-services	R3	mixed
 src/docker_driver/startup.rs	control-persistence	driver-startup	R3	mixed
 src/docker_driver/startup_publication.rs	control-persistence	startup-publication	R3	mixed
 src/worker.rs	control-persistence	worker-core	R1	mixed
-src/workers/privacy.rs	control-persistence	privacy	R1	mixed
 src/workers/release.rs	control-persistence	release	R1	mixed

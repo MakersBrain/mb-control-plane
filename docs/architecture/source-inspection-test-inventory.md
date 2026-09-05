@@ -49,7 +49,6 @@ wave 5 unless its class lists an earlier prerequisite above.
 |---|---|
 | `src/api/governance.rs` | `privacy_scope_and_export_effect_boundaries_are_explicit` → E — **complete:** executable recording-boundary tests cover per-workshop authorization, commit/read/decrypt order, and failure short-circuiting |
 | `src/backup_scheduler.rs` | `scheduler_binary_is_thin_and_fleet_access_is_explicit` → B/C — **complete:** fleet reads live behind a private typed capability with only the three bounded discovery operations; the public scheduler facade is compiler-checked as a supervisable capability, and the PostgreSQL concurrency test executes fleet discovery followed by transaction-scoped claiming and atomic audit |
-| `src/docker_driver/fleet_reconciliation.rs` | `reconciliation_has_no_runtime_mutation_or_job_dispatch_path` → C |
 | `src/docker_driver/generation_retention_scheduler.rs` | `module_has_no_spawn_or_active_registration_surface` → D/R |
 | `src/docker_driver/recovery.rs` | `workshop_owned_recovery_sql_uses_the_tenant_capability` → P/C |
 | `src/docker_driver/release.rs` | `release_adoption_reads_and_mutations_use_composite_tenant_identity` → P; `fleet_snapshot_is_canonical_and_verified_before_external_effects` → E/P; `initial_empty_fleet_precondition_precedes_materialization` → E; `release_effects_checkpoint_the_database_lease_and_publish_fenced_evidence` → E/P |
@@ -110,19 +109,22 @@ crate-graph property.
 ### `Store::pool()` consumers
 
 `Store::pool()` is public at `src/persistence.rs:465`. The targeted lexical
-scan finds 266 calls across 25 `src` files (including inline tests):
+scan finds 264 calls across 24 `src` files (including inline tests):
 
 ```text
-api.rs 18; api/carrier_secrets.rs 2; api/domains.rs 1;
+api.rs 18; api/domains.rs 1;
 api/email_domains.rs 1; api/governance.rs 14; api/internal.rs 11;
 api/platform.rs 29; api/recovery.rs 1; api/routes.rs 14;
 api/webshop.rs 3; api/workshops.rs 6; auth.rs 1; backup_scheduler.rs 8;
 docker_driver.rs 17; docker_driver/recovery.rs 5; worker.rs 24;
 workers/domains.rs 7; workers/email.rs 3; workers/email_domains.rs 1;
 workers/extraction.rs 4; workers/lifecycle.rs 17; workers/onboarding.rs 2;
-workers/privacy.rs 63; workers/release.rs 13;
+workers/release.rs 13;
 workers/release_route_recovery_review_db.rs 1
 ```
+
+The privacy worker now has zero `Store::pool()` calls; its SQL is owned by
+`crates/control-persistence/src/worker_privacy.rs`.
 
 Direct pool access is migrated by vertical use case in Waves 3 and 8. Fixture
 setup keeps a separate explicit test authority; it must not keep the production
@@ -169,10 +171,10 @@ migration list for Wave 8.
 ### Application SQL call sites
 
 Excluding `src/persistence.rs` and any future `src/persistence/**`, the lexical
-query-construction scan finds 725 occurrences in 49 files. Concentrations are:
+query-construction scan finds 716 occurrences in 48 files. Concentrations are:
 
 ```text
-API/auth: api.rs 31, auth.rs 2, api/carrier_secrets.rs 9,
+API/auth: api.rs 31, auth.rs 2,
 api/domains.rs 16, api/email_domains.rs 7, api/governance.rs 26,
 api/internal.rs 18, api/platform.rs 30, api/recovery.rs 14,
 api/routes.rs 13, api/webshop.rs 11, api/workshops.rs 35.
@@ -180,8 +182,11 @@ api/routes.rs 13, api/webshop.rs 11, api/workshops.rs 35.
 Workers/schedulers: worker.rs 44, backup_scheduler.rs 21,
 workers/domains.rs 10, workers/email.rs 10, workers/email_domains.rs 10,
 workers/extraction.rs 8, workers/lifecycle.rs 51, workers/onboarding.rs 3,
-workers/privacy.rs 78, workers/release.rs 39,
+workers/release.rs 39,
 workers/release_route_recovery_review_db.rs 1.
+
+`src/workers/privacy.rs` is now a SQL-free composition adapter. Its privacy
+workflows are executable capabilities in `control-persistence::worker_privacy`.
 
 Driver: docker_driver.rs 26, docker_driver/startup.rs 12,
 docker_driver/release.rs 40, docker_driver/recovery.rs 32,
