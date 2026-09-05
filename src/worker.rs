@@ -8,7 +8,7 @@ use uuid::Uuid;
 use control_worker::operation_policy::{OperationDisposition, operation_disposition};
 
 use crate::domain::{IntegrationError, OperationExecutionScope, OperationKind};
-use crate::integrations::deployment_driver::driver_request;
+use crate::integrations::deployment_driver::{TenantDriverAction, driver_request};
 use crate::integrations::extraction::ExtractionBrokerClient;
 use crate::integrations::odoo::{
     EntitlementCommand, MembershipCommand, ModuleEnableCommand, ModuleRestrictCommand, OdooClient,
@@ -229,8 +229,11 @@ pub async fn run(store: Store, queue: &str, config: WorkerConfig) -> anyhow::Res
                         if contract_valid && operation.kind == "tenant.lifecycle"
                                 && result.as_ref().is_err_and(|error| {
                                     error.integration().is_some_and(|error| {
-                                        !error.retryable()
-                                            || operation.attempt >= operation.max_attempts
+                                        lifecycle_failure_is_terminal(
+                                            error,
+                                            operation.attempt,
+                                            operation.max_attempts,
+                                        )
                                     })
                                 })
                                 && let Some(workshop) = operation.workshop_id
@@ -1159,7 +1162,7 @@ async fn enable_paperless(
     let value = driver_request(
         operation,
         workshop,
-        "reconcile",
+        TenantDriverAction::Reconcile,
         &payload,
         deployment_driver,
     )
@@ -1513,16 +1516,18 @@ pub(crate) async fn driver(
     tenant_domain: &str,
     deployment_driver: &DeploymentDriverConfig,
 ) -> Result<Value, IntegrationError> {
-    if !matches!(action, "provision" | "reconcile") {
-        return Err(IntegrationError::ContractDrift);
-    }
+    let driver_action = match action {
+        "provision" => TenantDriverAction::Provision,
+        "reconcile" => TenantDriverAction::Reconcile,
+        _ => return Err(IntegrationError::ContractDrift),
+    };
     let workshop = operation
         .workshop_id
         .ok_or(IntegrationError::ContractDrift)?;
     let value = driver_request(
         operation,
         workshop,
-        action,
+        driver_action,
         &operation.payload,
         deployment_driver,
     )
@@ -1749,6 +1754,11 @@ fn operation_kind_class(kind: &str) -> &'static str {
 }
 
 fn release_failure_is_terminal(error: IntegrationError, attempt: i32, max_attempts: i32) -> bool {
+    !matches!(error, IntegrationError::UnknownOutcome)
+        && (!error.retryable() || attempt >= max_attempts)
+}
+
+fn lifecycle_failure_is_terminal(error: IntegrationError, attempt: i32, max_attempts: i32) -> bool {
     !matches!(error, IntegrationError::UnknownOutcome)
         && (!error.retryable() || attempt >= max_attempts)
 }
@@ -2083,7 +2093,7 @@ mod tests {
         let response = driver_request_with_key(
             &operation,
             workshop,
-            "reconcile",
+            TenantDriverAction::Reconcile,
             &idempotency_key,
             &payload,
             &DeploymentDriverConfig::for_test(&server.uri()),
@@ -2177,6 +2187,20 @@ mod tests {
             3
         ));
         assert!(release_failure_is_terminal(
+            IntegrationError::Rejected,
+            1,
+            3
+        ));
+    }
+
+    #[test]
+    fn unknown_lifecycle_outcomes_never_trigger_destructive_cleanup() {
+        assert!(!lifecycle_failure_is_terminal(
+            IntegrationError::UnknownOutcome,
+            3,
+            3
+        ));
+        assert!(lifecycle_failure_is_terminal(
             IntegrationError::Rejected,
             1,
             3

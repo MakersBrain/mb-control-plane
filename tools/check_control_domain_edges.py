@@ -108,6 +108,7 @@ expected_persistence_dependencies = {
     "thiserror",
     "time",
     "tokio",
+    "url",
     "uuid",
 }
 if persistence_dependencies != expected_persistence_dependencies:

@@ -3,8 +3,6 @@
 source	destination	vertical	tranche	scope
 src/api.rs	control-persistence	api-core	R2	mixed
 src/api/carrier_secrets.rs	control-persistence	carrier-secrets	R2	mixed
-src/api/domains.rs	control-persistence	domains	R2	mixed
-src/api/email_domains.rs	control-persistence	email-domains	R2	mixed
 src/api/governance.rs	control-persistence	governance	R2	mixed
 src/api/internal.rs	control-persistence	internal-api	R2	mixed
 src/api/platform.rs	control-persistence	platform	R2	mixed
@@ -35,6 +33,5 @@ src/docker_driver/startup.rs	control-persistence	driver-startup	R3	mixed
 src/docker_driver/startup_publication.rs	control-persistence	startup-publication	R3	mixed
 src/worker.rs	control-persistence	worker-core	R1	mixed
 src/workers/extraction.rs	control-persistence	extraction	R1	mixed
-src/workers/lifecycle.rs	control-persistence	lifecycle	R1	mixed
 src/workers/privacy.rs	control-persistence	privacy	R1	mixed
 src/workers/release.rs	control-persistence	release	R1	mixed

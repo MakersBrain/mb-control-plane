@@ -7,6 +7,9 @@ use control_persistence::route_projection::{CommittedRouteProjection, RouteProje
 use serde_json::Value;
 use uuid::Uuid;
 
+const EMPTY_RENDERED_DIGEST: &str =
+    "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
 /// Opaque evidence that the driver accepted the exact selected projection.
 pub struct ConfirmedRouteApplication(Value);
 
@@ -15,6 +18,11 @@ impl ConfirmedRouteApplication {
     pub fn route_evidence(&self) -> &Value {
         &self.0["route_evidence"]
     }
+}
+
+#[cfg(test)]
+pub(crate) fn confirmed_for_test() -> ConfirmedRouteApplication {
+    ConfirmedRouteApplication(serde_json::json!({"route_evidence": {}}))
 }
 
 /// Narrow deployment-driver route capability.
@@ -45,15 +53,41 @@ pub fn confirm_application(
         Some("superseded") => return Err(IntegrationError::Unavailable),
         _ => return Err(IntegrationError::UnknownOutcome),
     }
-    if evidence.get("workshop_id").and_then(Value::as_str) != Some(workshop_id.to_string().as_str())
+    if evidence.len() != 7
+        || evidence.get("workshop_id").and_then(Value::as_str)
+            != Some(workshop_id.to_string().as_str())
         || evidence.get("route_generation").and_then(Value::as_i64) != Some(route.generation)
         || evidence.get("projection_digest").and_then(Value::as_str)
             != Some(route.projection_digest.as_str())
         || evidence.get("disposition").and_then(Value::as_str) != Some(route.disposition)
+        || !evidence
+            .get("rendered_digest")
+            .and_then(Value::as_str)
+            .is_some_and(is_sha256_digest)
+        || evidence
+            .get("driver_operation_id")
+            .and_then(Value::as_str)
+            .and_then(|value| Uuid::parse_str(value).ok())
+            .is_none_or(|value| value.is_nil())
+        || evidence
+            .get("route_fence_token")
+            .and_then(Value::as_i64)
+            .is_none_or(|value| value <= 0)
+        || (route.disposition == "absent"
+            && evidence.get("rendered_digest").and_then(Value::as_str)
+                != Some(EMPTY_RENDERED_DIGEST))
     {
         return Err(IntegrationError::UnknownOutcome);
     }
     Ok(())
+}
+
+fn is_sha256_digest(value: &str) -> bool {
+    value.len() == 71
+        && value.starts_with("sha256:")
+        && value[7..]
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 /// Validates a driver response and turns it into route-application authority.
@@ -138,7 +172,7 @@ mod tests {
             disposition: "present",
             odoo: None,
         };
-        let response = json!({"outcome":"applied","route_evidence":{"workshop_id":workshop_id,"route_generation":4,"projection_digest":route.projection_digest,"disposition":"present"}});
+        let response = json!({"outcome":"applied","route_evidence":{"workshop_id":workshop_id,"route_generation":4,"projection_digest":route.projection_digest,"disposition":"present","rendered_digest":format!("sha256:{}", "b".repeat(64)),"driver_operation_id":Uuid::new_v4(),"route_fence_token":7}});
         (route, response)
     }
 
@@ -195,5 +229,41 @@ mod tests {
         .await;
         assert!(matches!(result, Err(IntegrationError::UnknownOutcome)));
         assert_eq!(*recorded.lock().unwrap(), ["driver_response"]);
+    }
+
+    #[test]
+    fn route_confirmation_rejects_unknown_evidence_fields() {
+        let workshop_id = Uuid::new_v4();
+        let (route, mut response) = route(workshop_id);
+        response["route_evidence"]["unexpected"] = json!(true);
+        assert!(matches!(
+            confirm_application(&response, workshop_id, &route),
+            Err(IntegrationError::UnknownOutcome)
+        ));
+    }
+
+    #[test]
+    fn route_confirmation_rejects_nil_driver_operation_identity() {
+        let workshop_id = Uuid::new_v4();
+        let (route, mut response) = route(workshop_id);
+        response["route_evidence"]["driver_operation_id"] = json!(Uuid::nil());
+        assert!(matches!(
+            confirm_application(&response, workshop_id, &route),
+            Err(IntegrationError::UnknownOutcome)
+        ));
+    }
+
+    #[test]
+    fn absent_route_requires_canonical_empty_rendered_digest() {
+        let workshop_id = Uuid::new_v4();
+        let (mut route, mut response) = route(workshop_id);
+        route.disposition = "absent";
+        response["route_evidence"]["disposition"] = json!("absent");
+        assert!(matches!(
+            confirm_application(&response, workshop_id, &route),
+            Err(IntegrationError::UnknownOutcome)
+        ));
+        response["route_evidence"]["rendered_digest"] = json!(EMPTY_RENDERED_DIGEST);
+        assert!(confirm_application(&response, workshop_id, &route).is_ok());
     }
 }

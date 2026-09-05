@@ -367,16 +367,20 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let operation_id = Uuid::new_v4();
+        let leased_operation_id = Uuid::new_v4();
+        let foreign_operation_id = Uuid::new_v4();
         let foreign_domain_id = Uuid::new_v4();
         sqlx::query("insert into control.operations(id,kind,queue,workshop_id,payload,correlation_id,idempotency_key,state,attempt,leased_by,lease_expires_at) values($1,'webshop-domain.reconcile','tenant-reconciliation',$2,$3,$4,$5,'in_flight',1,'domain-owner',now()+interval '10 minutes')")
-            .bind(operation_id).bind(first).bind(json!({"domain_id":foreign_domain_id})).bind(Uuid::new_v4()).bind(format!("domain-capability:{operation_id}"))
+            .bind(leased_operation_id).bind(first).bind(json!({"domain_id":foreign_domain_id})).bind(Uuid::new_v4()).bind(format!("domain-capability:{leased_operation_id}"))
+            .execute(store.pool()).await.unwrap();
+        sqlx::query("insert into control.operations(id,kind,queue,workshop_id,payload,correlation_id,idempotency_key,state,attempt,leased_by,lease_expires_at) values($1,'webshop-domain.reconcile','tenant-reconciliation',$2,$3,$4,$5,'in_flight',1,'foreign-domain-owner',now()+interval '10 minutes')")
+            .bind(foreign_operation_id).bind(second).bind(json!({"domain_id":foreign_domain_id})).bind(Uuid::new_v4()).bind(format!("domain-capability:{foreign_operation_id}"))
             .execute(store.pool()).await.unwrap();
         sqlx::query("insert into control.webshop_domains(id,workshop_id,hostname,verification_name,verification_value,routing_target,state,desired_state,ownership_verified_at,operation_id,created_by) values($1,$2,$3,$4,$5,'shops.example.test','dns_pending','active',now(),$6,$7)")
-            .bind(foreign_domain_id).bind(second).bind(format!("{}.example.test", foreign_domain_id.simple())).bind(format!("_mb-challenge.{}.example.test", foreign_domain_id.simple())).bind(format!("mb-verification={}", &foreign_domain_id.simple().to_string()[..32])).bind(operation_id).bind(user_id)
+            .bind(foreign_domain_id).bind(second).bind(format!("{}.example.test", foreign_domain_id.simple())).bind(format!("_mb-challenge.{}.example.test", foreign_domain_id.simple())).bind(format!("mb-verification={}", &foreign_domain_id.simple().to_string()[..32])).bind(foreign_operation_id).bind(user_id)
             .execute(store.pool()).await.unwrap();
         let operation = LeasedOperation {
-            id: operation_id,
+            id: leased_operation_id,
             kind: "webshop-domain.reconcile".into(),
             workshop_id: Some(first),
             target_user_id: None,

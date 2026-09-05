@@ -86,6 +86,57 @@ pub struct WebshopState {
     tenant_public_port: Option<u16>,
 }
 
+/// Capabilities required by custom-domain routes.
+#[derive(Clone)]
+pub struct DomainsState {
+    tenant_store: TenantStore,
+    tenant_domain: String,
+    dns_client: reqwest::Client,
+}
+
+/// Root composition adapter for the package-owned email-domain state.
+#[derive(Clone)]
+pub struct EmailDomainsAdapterState(control_api::email_domains::EmailDomainsState);
+
+impl EmailDomainsAdapterState {
+    pub(crate) fn application(&self) -> &control_api::email_domains::EmailDomainsState {
+        &self.0
+    }
+}
+
+impl FromRef<Arc<AppState>> for EmailDomainsAdapterState {
+    fn from_ref(state: &Arc<AppState>) -> Self {
+        Self(control_api::email_domains::EmailDomainsState::new(
+            state.tenant_store.clone(),
+            state.tenant_domain.clone(),
+        ))
+    }
+}
+
+impl DomainsState {
+    pub(crate) fn tenant_store(&self) -> &TenantStore {
+        &self.tenant_store
+    }
+
+    pub(crate) fn tenant_domain(&self) -> &str {
+        &self.tenant_domain
+    }
+
+    pub(crate) fn dns_client(&self) -> &reqwest::Client {
+        &self.dns_client
+    }
+}
+
+impl FromRef<Arc<AppState>> for DomainsState {
+    fn from_ref(state: &Arc<AppState>) -> Self {
+        Self {
+            tenant_store: state.tenant_store.clone(),
+            tenant_domain: state.tenant_domain.clone(),
+            dns_client: state.dns_client.clone(),
+        }
+    }
+}
+
 impl WebshopState {
     pub(crate) fn tenant_store(&self) -> &TenantStore {
         &self.tenant_store

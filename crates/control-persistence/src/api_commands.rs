@@ -78,6 +78,64 @@ pub fn request_digest(request: &Value) -> Result<[u8; 32], CommandError> {
     Ok(Sha256::digest(&canonical).into())
 }
 
+/// Looks up a previously admitted command without inserting or locking it.
+///
+/// This supports application workflows that must replay a completed response
+/// before performing a safe but externally observable preflight read.
+pub async fn existing_command(
+    transaction: &mut WorkshopTransaction<'_>,
+    command: NewCommand<'_>,
+) -> Result<Option<CommandAdmission>, CommandError> {
+    if !valid_idempotency_key(command.idempotency_key) {
+        return Err(CommandError::InvalidIdempotencyKey);
+    }
+    let digest = request_digest(command.semantic_request)?;
+    let row = sqlx::query_as::<
+        _,
+        (
+            Uuid,
+            Vec<u8>,
+            Option<i64>,
+            String,
+            Option<Uuid>,
+            Option<i32>,
+            Option<Value>,
+            Option<String>,
+        ),
+    >(
+        "select id,request_digest,expected_version,state,operation_id,
+                response_status,response_body,result_ref
+           from control.commands
+          where actor_user_id=$1 and scope=$2 and command_kind=$3 and idempotency_key=$4",
+    )
+    .bind(command.actor_user_id)
+    .bind(command.scope)
+    .bind(command.command_kind)
+    .bind(command.idempotency_key)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(PersistenceError::from)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    if row.1.as_slice() != digest || row.2 != command.expected_version {
+        return Err(CommandError::PayloadMismatch);
+    }
+    if row.3 == "completed" {
+        return Ok(Some(CommandAdmission::Replay {
+            command_id: row.0,
+            operation_id: row.4,
+            response_status: u16::try_from(row.5.unwrap_or(500)).unwrap_or(500),
+            response_body: row.6,
+            result_ref: row.7,
+        }));
+    }
+    Ok(Some(CommandAdmission::InProgress {
+        command_id: row.0,
+        operation_id: row.4,
+    }))
+}
+
 async fn admit_command_on_connection(
     tx: &mut PgConnection,
     command: NewCommand<'_>,

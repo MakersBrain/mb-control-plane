@@ -2,32 +2,17 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::domain::IntegrationError;
-use crate::integrations::deployment_driver::driver_request_with_key;
+use crate::integrations::deployment_driver::project_route;
 use crate::persistence::{LeasedOperation, WorkshopTransaction};
 use crate::worker_config::DeploymentDriverConfig;
 
 pub(crate) use control_persistence::route_projection::{CommittedRouteProjection, RouteProjection};
 
-pub(crate) enum ConfirmedRouteApplication {
-    Production(control_worker::routes::ConfirmedRouteApplication),
-    #[cfg(test)]
-    Test(Value),
-}
+pub(crate) struct ConfirmedRouteApplication(control_worker::routes::ConfirmedRouteApplication);
 
 impl ConfirmedRouteApplication {
     pub(crate) fn route_evidence(&self) -> &Value {
-        match self {
-            Self::Production(confirmation) => confirmation.route_evidence(),
-            #[cfg(test)]
-            Self::Test(evidence) => evidence,
-        }
-    }
-}
-
-#[cfg(test)]
-impl ConfirmedRouteApplication {
-    pub(super) fn for_test() -> Self {
-        Self::Test(serde_json::json!("confirmed"))
+        self.0.route_evidence()
     }
 }
 
@@ -60,13 +45,6 @@ pub(crate) async fn materialize(
     .await
 }
 
-pub(crate) async fn materialize_tombstone(
-    transaction: &mut WorkshopTransaction<'_>,
-    operation: &LeasedOperation,
-) -> Result<RouteProjection, IntegrationError> {
-    control_persistence::route_projection::materialize_tombstone(transaction, operation).await
-}
-
 pub(crate) async fn commit_projection(
     transaction: WorkshopTransaction<'_>,
     projection: RouteProjection,
@@ -85,7 +63,10 @@ pub(crate) async fn commit_projection(
         })
 }
 
-struct DriverRoutes<'a>(&'a DeploymentDriverConfig);
+struct DriverRoutes<'a> {
+    config: &'a DeploymentDriverConfig,
+    projection: &'a CommittedRouteProjection,
+}
 
 #[async_trait::async_trait]
 impl control_worker::routes::RouteDriver for DriverRoutes<'_> {
@@ -94,15 +75,14 @@ impl control_worker::routes::RouteDriver for DriverRoutes<'_> {
         operation: &LeasedOperation,
         workshop_id: Uuid,
         idempotency_key: &str,
-        payload: &Value,
+        _payload: &Value,
     ) -> Result<Value, IntegrationError> {
-        driver_request_with_key(
+        project_route(
             operation,
             workshop_id,
-            "route-project",
             idempotency_key,
-            payload,
-            self.0,
+            self.projection,
+            self.config,
         )
         .await
     }
@@ -120,10 +100,13 @@ pub(crate) async fn apply(
         workshop,
         key_prefix,
         route,
-        &DriverRoutes(deployment_driver),
+        &DriverRoutes {
+            config: deployment_driver,
+            projection: route,
+        },
     )
     .await
-    .map(ConfirmedRouteApplication::Production)
+    .map(ConfirmedRouteApplication)
 }
 
 pub(crate) async fn apply_worker(
@@ -138,7 +121,10 @@ pub(crate) async fn apply_worker(
         workshop,
         key_prefix,
         route,
-        &DriverRoutes(deployment_driver),
+        &DriverRoutes {
+            config: deployment_driver,
+            projection: route,
+        },
     )
     .await
 }
@@ -156,7 +142,7 @@ mod tests {
             disposition: "present",
             odoo: None,
         };
-        let response = json!({"outcome":"applied","route_evidence":{"workshop_id":workshop,"route_generation":4,"projection_digest":route.projection_digest,"disposition":"present"}});
+        let response = json!({"outcome":"applied","route_evidence":{"workshop_id":workshop,"route_generation":4,"projection_digest":route.projection_digest,"disposition":"present","rendered_digest":format!("sha256:{}", "b".repeat(64)),"driver_operation_id":Uuid::new_v4(),"route_fence_token":7}});
         (route, response)
     }
 

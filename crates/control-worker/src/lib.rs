@@ -16,6 +16,8 @@ pub mod driver_response;
 pub mod email_delivery;
 /// Webshop email-domain reconciliation application workflow.
 pub mod email_domains;
+/// Durable lifecycle command and route-maintenance authority policy.
+pub mod lifecycle;
 /// Webshop-onboarding reconciliation application workflow.
 pub mod onboarding;
 /// Durable-operation execution errors and dispatcher policy.

@@ -17,6 +17,7 @@ sqlx.workspace = true
 thiserror.workspace = true
 time = { version = "0.3", features = ["serde-human-readable", "serde-well-known", "macros"] }
 uuid.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

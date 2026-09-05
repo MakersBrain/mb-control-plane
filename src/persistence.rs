@@ -20,6 +20,10 @@ pub(crate) mod api_webshop {
     pub(crate) use control_persistence::api_webshop::*;
 }
 
+pub(crate) mod api_domains {
+    pub(crate) use control_persistence::api_domains::*;
+}
+
 pub(crate) mod service_instances {
     pub(crate) use control_persistence::service_instances::*;
 }

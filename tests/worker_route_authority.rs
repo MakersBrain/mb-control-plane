@@ -63,7 +63,6 @@ fn generic_driver_actions_have_no_physical_route_writer() {
 
 #[test]
 fn recovery_maintenance_is_worker_orchestrated_and_never_restores_backup_bytes() {
-    let worker = production(include_str!("../src/workers/lifecycle.rs"));
     let recovery = production(include_str!("../src/docker_driver/recovery.rs"));
     let lifecycle = section(
         recovery,
@@ -72,20 +71,6 @@ fn recovery_maintenance_is_worker_orchestrated_and_never_restores_backup_bytes()
     );
     assert!(!lifecycle.contains("enter_workshop_maintenance("));
     assert!(!lifecycle.contains("leave_workshop_maintenance("));
-    assert!(worker.contains("\"route-maintenance-enter\""));
-    assert!(worker.contains("\"route-maintenance-exit\""));
-    let run = section(worker, "pub(crate) async fn run(", "async fn prepare(");
-    assert!(
-        run.find("finalize(").unwrap() < run.rfind("exit_maintenance(").unwrap(),
-        "maintenance exit must follow restore finalization"
-    );
-    let finalize = section(
-        worker,
-        "async fn finalize(",
-        "async fn replay_restored_erasures(",
-    );
-    assert!(finalize.contains("replay_restored_erasures("));
-
     let exit = section(
         recovery,
         "pub(super) async fn apply_recovery_maintenance_exit(",

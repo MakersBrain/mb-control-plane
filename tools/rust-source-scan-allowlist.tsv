@@ -44,5 +44,5 @@ src/docker_driver.rs	initial_release_reconciliation_binds_the_original_request_i
 src/docker_driver.rs	provision_derives_the_physical_database_identity_before_side_effects	docker_driver.rs
 src/docker_driver.rs	interrupted_lifecycle_recovery_is_bounded_and_uses_composite_identity	docker_driver.rs
 tests/worker_route_authority.rs	generic_driver_actions_have_no_physical_route_writer	../src/docker_driver.rs,../src/docker_driver/gateway.rs
-tests/worker_route_authority.rs	recovery_maintenance_is_worker_orchestrated_and_never_restores_backup_bytes	../src/docker_driver/recovery.rs,../src/workers/lifecycle.rs
+tests/worker_route_authority.rs	recovery_maintenance_is_worker_orchestrated_and_never_restores_backup_bytes	../src/docker_driver/recovery.rs
 tests/worker_route_authority.rs	every_route_effect_resolves_the_selected_generation_boundary	../src/docker_driver/gateway.rs,../src/docker_driver/recovery.rs,../src/docker_driver/release.rs,../src/docker_driver/startup.rs

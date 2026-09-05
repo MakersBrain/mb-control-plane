@@ -13,6 +13,9 @@ pub mod contracts;
 /// Custom-domain wire contracts, validation, and safe projection.
 pub mod domains;
 
+/// Webshop email-domain wire contracts, validation, and safe projection.
+pub mod email_domains;
+
 /// Fallible API timestamp conversion.
 pub mod timestamp;
 

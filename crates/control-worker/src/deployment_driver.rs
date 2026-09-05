@@ -4,12 +4,41 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use control_domain::IntegrationError;
+use control_persistence::route_projection::CommittedRouteProjection;
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use serde_json::Value;
 use url::Url;
 use uuid::Uuid;
 
 use crate::driver_response::classify_driver_response;
+
+/// Closed set of tenant effects that cannot mutate route-writer state.
+///
+/// Route projection and maintenance requests have dedicated functions, so a
+/// caller holding this capability cannot manufacture a route-writer action by
+/// supplying an arbitrary string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TenantDriverAction {
+    /// Creates the tenant's physical services.
+    Provision,
+    /// Reconciles the tenant's physical services.
+    Reconcile,
+    /// Executes a database lifecycle operation.
+    Lifecycle,
+    /// Replays one restored privacy erasure.
+    Erasure,
+}
+
+impl TenantDriverAction {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Provision => "provision",
+            Self::Reconcile => "reconcile",
+            Self::Lifecycle => "lifecycle",
+            Self::Erasure => "erasure",
+        }
+    }
+}
 
 /// Validated deployment-driver endpoint, credential, and reusable transport.
 ///
@@ -111,7 +140,7 @@ impl<'a> DriverOperationLease<'a> {
 pub async fn driver_request(
     operation: DriverOperationLease<'_>,
     workshop: Uuid,
-    action: &str,
+    action: TenantDriverAction,
     payload: &Value,
     deployment_driver: &DeploymentDriverConfig,
     decorate: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
@@ -138,7 +167,7 @@ pub async fn driver_request(
 pub async fn driver_request_with_key(
     operation: DriverOperationLease<'_>,
     workshop: Uuid,
-    action: &str,
+    action: TenantDriverAction,
     idempotency_key: &str,
     payload: &Value,
     deployment_driver: &DeploymentDriverConfig,
@@ -147,9 +176,72 @@ pub async fn driver_request_with_key(
     send_driver_request(
         operation,
         workshop,
-        action,
+        action.as_str(),
         idempotency_key,
         payload,
+        deployment_driver,
+        decorate,
+    )
+    .await
+}
+
+/// Sends the route-maintenance entry request through its dedicated action.
+pub async fn enter_route_maintenance(
+    operation: DriverOperationLease<'_>,
+    workshop: Uuid,
+    idempotency_key: &str,
+    payload: &Value,
+    deployment_driver: &DeploymentDriverConfig,
+    decorate: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+) -> Result<Value, IntegrationError> {
+    send_driver_request(
+        operation,
+        workshop,
+        "route-maintenance-enter",
+        idempotency_key,
+        payload,
+        deployment_driver,
+        decorate,
+    )
+    .await
+}
+
+/// Sends the route-maintenance exit request through its dedicated action.
+pub async fn exit_route_maintenance(
+    operation: DriverOperationLease<'_>,
+    workshop: Uuid,
+    idempotency_key: &str,
+    payload: &Value,
+    deployment_driver: &DeploymentDriverConfig,
+    decorate: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+) -> Result<Value, IntegrationError> {
+    send_driver_request(
+        operation,
+        workshop,
+        "route-maintenance-exit",
+        idempotency_key,
+        payload,
+        deployment_driver,
+        decorate,
+    )
+    .await
+}
+
+/// Sends a route projection request through its dedicated action.
+pub async fn project_route(
+    operation: DriverOperationLease<'_>,
+    workshop: Uuid,
+    idempotency_key: &str,
+    projection: &CommittedRouteProjection,
+    deployment_driver: &DeploymentDriverConfig,
+    decorate: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+) -> Result<Value, IntegrationError> {
+    send_driver_request(
+        operation,
+        workshop,
+        "route-project",
+        idempotency_key,
+        &projection.payload,
         deployment_driver,
         decorate,
     )
@@ -198,18 +290,18 @@ async fn send_driver_request(
         payload,
         deployment_driver,
     )?;
-    let response = decorate(request).send().await.map_err(|error| {
-        if error.is_timeout() {
-            IntegrationError::UnknownOutcome
-        } else {
-            IntegrationError::Unavailable
-        }
-    })?;
+    // Once dispatch starts, a transport failure cannot prove that the driver did
+    // not durably accept the idempotent request. Reconciliation must therefore
+    // resolve every send/read ambiguity.
+    let response = decorate(request)
+        .send()
+        .await
+        .map_err(|_| IntegrationError::UnknownOutcome)?;
     let status = response.status();
     let value: Value = response
         .json()
         .await
-        .map_err(|_| IntegrationError::ContractDrift)?;
+        .map_err(|_| IntegrationError::UnknownOutcome)?;
     if !status.is_success() {
         return Err(classify_driver_response(action, status, &value));
     }
@@ -245,6 +337,20 @@ fn build_driver_request(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn generic_tenant_actions_are_closed_and_exclude_route_writers() {
+        assert_eq!(
+            [
+                TenantDriverAction::Provision,
+                TenantDriverAction::Reconcile,
+                TenantDriverAction::Lifecycle,
+                TenantDriverAction::Erasure,
+            ]
+            .map(TenantDriverAction::as_str),
+            ["provision", "reconcile", "lifecycle", "erasure"]
+        );
+    }
 
     fn request(
         workshop: Uuid,

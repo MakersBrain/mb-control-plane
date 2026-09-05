@@ -15,6 +15,8 @@ use crate::outbound_http::TraceRequestBuilderExt as _;
 use crate::persistence::LeasedOperation;
 use crate::worker_config::DeploymentDriverConfig;
 
+pub(crate) use control_worker::deployment_driver::TenantDriverAction;
+
 #[cfg(test)]
 #[cfg_attr(
     not(test),
@@ -80,7 +82,7 @@ pub fn traced(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
 pub(crate) async fn driver_request(
     operation: &LeasedOperation,
     workshop: Uuid,
-    action: &str,
+    action: TenantDriverAction,
     payload: &Value,
     deployment_driver: &DeploymentDriverConfig,
 ) -> Result<Value, IntegrationError> {
@@ -98,7 +100,7 @@ pub(crate) async fn driver_request(
 pub(crate) async fn driver_request_with_key(
     operation: &LeasedOperation,
     workshop: Uuid,
-    action: &str,
+    action: TenantDriverAction,
     idempotency_key: &str,
     payload: &Value,
     deployment_driver: &DeploymentDriverConfig,
@@ -109,6 +111,60 @@ pub(crate) async fn driver_request_with_key(
         action,
         idempotency_key,
         payload,
+        deployment_driver,
+        traced,
+    )
+    .await
+}
+
+pub(crate) async fn enter_route_maintenance(
+    operation: &LeasedOperation,
+    workshop: Uuid,
+    idempotency_key: &str,
+    payload: &Value,
+    deployment_driver: &DeploymentDriverConfig,
+) -> Result<Value, IntegrationError> {
+    control_worker::deployment_driver::enter_route_maintenance(
+        lease(operation),
+        workshop,
+        idempotency_key,
+        payload,
+        deployment_driver,
+        traced,
+    )
+    .await
+}
+
+pub(crate) async fn exit_route_maintenance(
+    operation: &LeasedOperation,
+    workshop: Uuid,
+    idempotency_key: &str,
+    payload: &Value,
+    deployment_driver: &DeploymentDriverConfig,
+) -> Result<Value, IntegrationError> {
+    control_worker::deployment_driver::exit_route_maintenance(
+        lease(operation),
+        workshop,
+        idempotency_key,
+        payload,
+        deployment_driver,
+        traced,
+    )
+    .await
+}
+
+pub(crate) async fn project_route(
+    operation: &LeasedOperation,
+    workshop: Uuid,
+    idempotency_key: &str,
+    projection: &control_persistence::route_projection::CommittedRouteProjection,
+    deployment_driver: &DeploymentDriverConfig,
+) -> Result<Value, IntegrationError> {
+    control_worker::deployment_driver::project_route(
+        lease(operation),
+        workshop,
+        idempotency_key,
+        projection,
         deployment_driver,
         traced,
     )

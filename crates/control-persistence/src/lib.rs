@@ -18,14 +18,20 @@ use serde::Deserialize;
 pub mod api_commands;
 /// Read capabilities for webshop custom-domain API routes.
 pub mod api_domains;
+/// Tenant-scoped webshop email-domain API persistence workflows.
+pub mod api_email_domains;
 /// Durable webshop dashboard and onboarding workflows used by the HTTP API.
 pub mod api_webshop;
 /// Webshop custom-domain reconciliation persistence workflows.
 pub mod domains;
 /// Read-only database executor observation for deployment recovery.
 pub mod driver_executor;
+/// Read-only PostgreSQL executor-quiescence observations.
+pub mod driver_executor_quiescence;
 /// Durable forward-only fleet-release reconciliation workflows.
 pub mod driver_fleet_reconciliation;
+/// Read-only fleet reconciliation state and fenced completion.
+pub mod driver_fleet_reconciliation_state;
 /// Administrative PostgreSQL workflows owned by the deployment driver.
 pub mod driver_postgres;
 /// Immutable fleet-release overlay retention claims and completion.
@@ -34,6 +40,12 @@ pub mod driver_release_retention;
 pub mod driver_release_route_publication;
 /// Durable interrupted immutable release-route recovery.
 pub mod driver_release_route_recovery;
+/// Read-only fleet-release runtime observation queries.
+pub mod driver_release_runtime_observation;
+/// Durable normal route-set publication workflow.
+pub mod driver_route_set_publication;
+/// Durable recovery claims and decisions for interrupted route-set publication.
+pub mod driver_route_set_recovery;
 /// Durable recovery route-set publication admission and completion.
 pub mod driver_route_set_recovery_publication;
 /// Immutable route-set generation retention claims and completion.
@@ -42,10 +54,14 @@ pub mod driver_route_set_retention;
 pub mod driver_route_set_startup_publication;
 /// Durable service-runtime facts used by deployment orchestration.
 pub mod driver_services;
+/// Durable protocol-v1 staged startup route publication.
+pub mod driver_startup_publication;
 /// Durable email-delivery persistence workflows.
 pub mod email_delivery;
 /// Webshop email-domain reconciliation persistence workflows.
 pub mod email_domains;
+/// Durable lifecycle admission and route-projection capabilities.
+pub mod lifecycle;
 /// Webshop-onboarding reconciliation persistence workflows.
 pub mod onboarding;
 /// Bounded periodic fleet-admission queries.
