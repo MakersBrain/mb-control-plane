@@ -549,6 +549,21 @@ checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
 [[package]]
 name = "control-api"
 version = "0.1.0"
+dependencies = [
+ "axum",
+ "control-domain",
+ "control-persistence",
+ "opentelemetry",
+ "opentelemetry_sdk",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.19",
+ "time",
+ "tokio",
+ "tower",
+ "utoipa",
+ "uuid",
+]
 
 [[package]]
 name = "control-contracts"
@@ -582,15 +597,24 @@ dependencies = [
 name = "control-persistence"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "control-domain",
  "serde",
+ "serde_jcs",
  "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "thiserror 2.0.19",
+ "time",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "control-runtime-secrets"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.19",
 ]
 
 [[package]]
@@ -599,9 +623,11 @@ version = "0.1.0"
 dependencies = [
  "control-domain",
  "control-persistence",
+ "control-runtime-secrets",
  "reqwest",
  "serde_json",
  "thiserror 2.0.19",
+ "time",
  "url",
  "uuid",
 ]
@@ -1768,10 +1794,12 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "clap",
+ "control-api",
  "control-contracts",
  "control-domain",
  "control-driver-os",
  "control-persistence",
+ "control-runtime-secrets",
  "control-worker",
  "futures-util",
  "image",

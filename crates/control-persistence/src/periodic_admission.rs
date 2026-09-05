@@ -3,7 +3,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::Store;
-use crate::W3cTraceContext;
+use crate::{PersistenceError, W3cTraceContext};
 
 const PAGE_SIZE: i32 = 500;
 const MAX_PAGES_PER_TICK: usize = 8;
@@ -27,7 +27,7 @@ enum AdmissionPage {
 
 #[async_trait]
 trait AdmissionPageSource {
-    async fn admit_page(&self, page: AdmissionPage) -> Result<usize, sqlx::Error>;
+    async fn admit_page(&self, page: AdmissionPage) -> Result<usize, PersistenceError>;
 }
 
 struct PostgresAdmissionPageSource<'a> {
@@ -36,7 +36,7 @@ struct PostgresAdmissionPageSource<'a> {
 
 #[async_trait]
 impl AdmissionPageSource for PostgresAdmissionPageSource<'_> {
-    async fn admit_page(&self, page: AdmissionPage) -> Result<usize, sqlx::Error> {
+    async fn admit_page(&self, page: AdmissionPage) -> Result<usize, PersistenceError> {
         let admitted = match page {
             AdmissionPage::WebshopDomain {
                 trace_parent,
@@ -49,7 +49,8 @@ impl AdmissionPageSource for PostgresAdmissionPageSource<'_> {
             .bind(trace_parent)
             .bind(trace_state)
             .fetch_all(self.pool)
-            .await?
+            .await
+            .map_err(PersistenceError::from)?
             .len(),
             AdmissionPage::WebshopEmailDomain {
                 trace_parent,
@@ -62,7 +63,8 @@ impl AdmissionPageSource for PostgresAdmissionPageSource<'_> {
             .bind(trace_parent)
             .bind(trace_state)
             .fetch_all(self.pool)
-            .await?
+            .await
+            .map_err(PersistenceError::from)?
             .len(),
             AdmissionPage::Tenant {
                 domain,
@@ -77,7 +79,8 @@ impl AdmissionPageSource for PostgresAdmissionPageSource<'_> {
             .bind(trace_parent)
             .bind(trace_state)
             .fetch_all(self.pool)
-            .await?
+            .await
+            .map_err(PersistenceError::from)?
             .len(),
         };
         Ok(admitted)
@@ -103,7 +106,7 @@ impl Store {
 
 impl PeriodicAdmission<'_> {
     /// Admits a bounded set of due webshop-domain reconciliations.
-    pub async fn webshop_domains(&self, trace: W3cTraceContext) -> Result<usize, sqlx::Error> {
+    pub async fn webshop_domains(&self, trace: W3cTraceContext) -> Result<usize, PersistenceError> {
         admit_webshop_domains(&self.source, trace).await
     }
 
@@ -111,7 +114,7 @@ impl PeriodicAdmission<'_> {
     pub async fn webshop_email_domains(
         &self,
         trace: W3cTraceContext,
-    ) -> Result<usize, sqlx::Error> {
+    ) -> Result<usize, PersistenceError> {
         admit_webshop_email_domains(&self.source, trace).await
     }
 
@@ -120,7 +123,7 @@ impl PeriodicAdmission<'_> {
         &self,
         domain: &str,
         trace: W3cTraceContext,
-    ) -> Result<usize, sqlx::Error> {
+    ) -> Result<usize, PersistenceError> {
         admit_tenants(&self.source, domain, trace).await
     }
 }
@@ -128,7 +131,7 @@ impl PeriodicAdmission<'_> {
 async fn admit_webshop_domains(
     source: &impl AdmissionPageSource,
     trace: W3cTraceContext,
-) -> Result<usize, sqlx::Error> {
+) -> Result<usize, PersistenceError> {
     admit_pages(
         source,
         AdmissionPage::WebshopDomain {
@@ -142,7 +145,7 @@ async fn admit_webshop_domains(
 async fn admit_webshop_email_domains(
     source: &impl AdmissionPageSource,
     trace: W3cTraceContext,
-) -> Result<usize, sqlx::Error> {
+) -> Result<usize, PersistenceError> {
     admit_pages(
         source,
         AdmissionPage::WebshopEmailDomain {
@@ -157,7 +160,7 @@ async fn admit_tenants(
     source: &impl AdmissionPageSource,
     domain: &str,
     trace: W3cTraceContext,
-) -> Result<usize, sqlx::Error> {
+) -> Result<usize, PersistenceError> {
     admit_pages(
         source,
         AdmissionPage::Tenant {
@@ -172,7 +175,7 @@ async fn admit_tenants(
 async fn admit_pages(
     source: &impl AdmissionPageSource,
     page: AdmissionPage,
-) -> Result<usize, sqlx::Error> {
+) -> Result<usize, PersistenceError> {
     let mut admitted = 0;
     // A zero-row page can consist entirely of same-window idempotency
     // conflicts, so every tick advances a fixed number of durable-cursor pages.
@@ -195,7 +198,7 @@ mod tests {
 
     #[async_trait]
     impl AdmissionPageSource for RecordingPageSource {
-        async fn admit_page(&self, page: AdmissionPage) -> Result<usize, sqlx::Error> {
+        async fn admit_page(&self, page: AdmissionPage) -> Result<usize, PersistenceError> {
             self.pages.lock().unwrap().push(page);
             Ok(1)
         }

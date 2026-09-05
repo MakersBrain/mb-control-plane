@@ -115,6 +115,7 @@ def check_imports() -> None:
     allowed_destinations = {
         "control-domain", "control-contracts", "control-persistence",
         "control-worker", "control-api", "control-driver", "control-driver-os",
+        "control-runtime-secrets",
         "worker-binary-composition", "api-binary-composition",
         "driver-binary-composition",
     }

@@ -92,6 +92,15 @@ impl From<sqlx::Error> for ApiError {
     }
 }
 
+impl From<crate::persistence::PersistenceError> for ApiError {
+    fn from(error: crate::persistence::PersistenceError) -> Self {
+        match error {
+            crate::persistence::PersistenceError::NotFound => Self::NotFound,
+            error => Self::Internal(error.into()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};

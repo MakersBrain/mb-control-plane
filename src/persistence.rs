@@ -7,8 +7,8 @@ use uuid::Uuid;
 
 pub use control_persistence::{
     CheckpointSaveError, InitialReleaseActivation, InitialReleaseActivationError, LeaseRenewal,
-    LeasedOperation, NewOperation, OperationOutcome, OperationStoreError, TenantStore,
-    WorkshopTransaction, activate_initial_release, lock_current_operation_lease,
+    LeasedOperation, NewOperation, OperationOutcome, OperationStoreError, PersistenceError,
+    TenantStore, WorkshopTransaction, activate_initial_release, lock_current_operation_lease,
 };
 pub const EMBEDDED_SCHEMA_RELEASE: &str = control_persistence::EMBEDDED_SCHEMA_RELEASE;
 
@@ -27,9 +27,9 @@ pub struct Store(control_persistence::Store);
 
 impl Store {
     pub async fn connect(database_url: &str) -> anyhow::Result<Self> {
-        control_persistence::Store::connect(database_url)
+        Ok(control_persistence::Store::connect(database_url)
             .await
-            .map(Self)
+            .map(Self)?)
     }
 
     pub async fn migrate(&self) -> anyhow::Result<()> {
@@ -48,15 +48,16 @@ impl Store {
                 })
                 .collect(),
         };
-        self.0
+        Ok(self
+            .0
             .migrate(&registry, &crate::modules::embedded_registry_digest())
-            .await
+            .await?)
     }
 
     pub async fn enqueue(
         transaction: &mut PgConnection,
         operation: NewOperation<'_>,
-    ) -> Result<Uuid, sqlx::Error> {
+    ) -> Result<Uuid, PersistenceError> {
         control_persistence::Store::enqueue(
             transaction,
             operation,
@@ -83,19 +84,19 @@ pub(crate) struct PeriodicAdmission<'a>(
 );
 
 impl PeriodicAdmission<'_> {
-    pub(crate) async fn webshop_domains(&self) -> Result<usize, sqlx::Error> {
+    pub(crate) async fn webshop_domains(&self) -> Result<usize, PersistenceError> {
         self.0
             .webshop_domains(crate::telemetry::current_trace_context())
             .await
     }
 
-    pub(crate) async fn webshop_email_domains(&self) -> Result<usize, sqlx::Error> {
+    pub(crate) async fn webshop_email_domains(&self) -> Result<usize, PersistenceError> {
         self.0
             .webshop_email_domains(crate::telemetry::current_trace_context())
             .await
     }
 
-    pub(crate) async fn tenants(&self, domain: &str) -> Result<usize, sqlx::Error> {
+    pub(crate) async fn tenants(&self, domain: &str) -> Result<usize, PersistenceError> {
         self.0
             .tenants(domain, crate::telemetry::current_trace_context())
             .await

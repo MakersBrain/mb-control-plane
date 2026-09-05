@@ -15,7 +15,7 @@ control-worker	outbound_http	control-worker	R1	production	application-integratio
 control-worker	persistence	control-persistence	R1	production	persistence-capability
 control-worker	privacy_crypto	control-worker	R1	production	application-integration-adapter
 control-worker	release	control-domain	R1	production	foundational-policy
-control-worker	runtime_secret	control-worker	R1	production	application-integration-adapter
+control-worker	runtime_secret	control-runtime-secrets	R1	production	foundational-capability
 control-worker	shutdown_signal	worker-binary-composition	R1	temporary	process-composition
 control-worker	telemetry	control-worker	R1	production	application-integration-adapter
 control-worker	worker_config	control-worker	R1	production	startup-validation
@@ -36,7 +36,7 @@ control-api	outbound_http	control-api	R2	production	application-integration-adap
 control-api	persistence	control-persistence	R2	production	persistence-capability
 control-api	privacy_crypto	control-api	R2	production	application-integration-adapter
 control-api	release	control-domain	R2	production	foundational-policy
-control-api	runtime_secret	control-api	R2	production	application-integration-adapter
+control-api	runtime_secret	control-runtime-secrets	R2	production	foundational-capability
 control-api	telemetry	control-api	R2	production	application-integration-adapter
 control-driver	docker_driver	control-driver	R3	production	process-composition
 control-driver	domain	control-domain	R3	production	foundational-policy
@@ -46,4 +46,4 @@ control-driver	outbound_http	control-driver	R3	production	application-integratio
 control-driver	persistence	control-persistence	R3	production	persistence-capability
 control-driver	privacy_crypto	control-driver	R3	production	application-integration-adapter
 control-driver	release	control-domain	R3	production	foundational-policy
-control-driver	runtime_secret	control-driver	R3	production	application-integration-adapter
+control-driver	runtime_secret	control-runtime-secrets	R3	production	foundational-capability

@@ -10,10 +10,18 @@ use uuid::Uuid;
 pub mod deployment_driver;
 /// Pure classification of deployment-driver protocol responses.
 pub mod driver_response;
+/// Durable email-delivery application workflow.
+pub mod email_delivery;
+/// Webshop email-domain reconciliation application workflow.
+pub mod email_domains;
+/// Webshop-onboarding reconciliation application workflow.
+pub mod onboarding;
 /// Durable-operation execution errors and dispatcher policy.
 pub mod operation_policy;
 /// Queue-owned worker capability policy.
 pub mod queue_policy;
+/// Worker-owned service-secret resolution and bounded error classification.
+pub mod service_secret;
 
 /// Parses one UUID field from a durable-operation payload.
 ///

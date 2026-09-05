@@ -15,6 +15,13 @@ use uuid::Uuid;
 use control_domain::{IntegrationError, OperationKind};
 use serde::Deserialize;
 
+pub mod api_commands;
+/// Durable email-delivery persistence workflows.
+pub mod email_delivery;
+/// Webshop email-domain reconciliation persistence workflows.
+pub mod email_domains;
+/// Webshop-onboarding reconciliation persistence workflows.
+pub mod onboarding;
 /// Bounded periodic fleet-admission queries.
 pub mod periodic_admission;
 /// Tenant-scoped route projection queries.
@@ -156,7 +163,7 @@ pub enum OperationOutcome {
 pub enum OperationStoreError {
     /// PostgreSQL rejected or failed the request.
     #[error("operation database request failed")]
-    Database(#[source] sqlx::Error),
+    Database(#[source] PersistenceError),
     /// The exact worker attempt no longer owns an unexpired lease.
     #[error("operation lease was lost")]
     LeaseLost,
@@ -167,7 +174,7 @@ pub enum OperationStoreError {
 pub enum CheckpointSaveError {
     /// PostgreSQL rejected or failed the request.
     #[error("operation database request failed")]
-    Database(#[source] sqlx::Error),
+    Database(#[source] PersistenceError),
     /// The exact worker attempt no longer owns an unexpired lease.
     #[error("operation lease was lost")]
     LeaseLost,
@@ -183,6 +190,98 @@ pub enum LeaseRenewal {
     Renewed,
     /// The exact lease was no longer current.
     Lost,
+}
+
+/// Stable, privacy-safe persistence failure classes.
+///
+/// Raw SQLx errors are deliberately discarded at this boundary so formatted
+/// errors cannot expose SQL text, bind values, or database connection details.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum PersistenceError {
+    /// PostgreSQL or its transport is temporarily unavailable.
+    #[error("persistence service is unavailable")]
+    Unavailable,
+    /// A database constraint rejected the requested state transition.
+    #[error("persistence constraint rejected the request")]
+    Constraint,
+    /// The database role is not authorized for the requested operation.
+    #[error("persistence authorization failed")]
+    Authorization,
+    /// A serialization or deadlock conflict requires a fresh transaction.
+    #[error("persistence transaction must be retried")]
+    Serialization,
+    /// The requested row was not found.
+    #[error("persistence record was not found")]
+    NotFound,
+    /// Transaction commit failed after its outcome became ambiguous.
+    #[error("persistence commit outcome is unknown")]
+    AmbiguousCommit,
+}
+
+impl From<sqlx::Error> for PersistenceError {
+    fn from(error: sqlx::Error) -> Self {
+        match error {
+            sqlx::Error::RowNotFound => Self::NotFound,
+            sqlx::Error::Database(error) => classify_database_code(error.code().as_deref()),
+            sqlx::Error::Io(_)
+            | sqlx::Error::Tls(_)
+            | sqlx::Error::Protocol(_)
+            | sqlx::Error::Configuration(_)
+            | sqlx::Error::PoolTimedOut
+            | sqlx::Error::PoolClosed
+            | sqlx::Error::WorkerCrashed
+            | sqlx::Error::Migrate(_)
+            | sqlx::Error::TypeNotFound { .. }
+            | sqlx::Error::ColumnIndexOutOfBounds { .. }
+            | sqlx::Error::ColumnNotFound(_)
+            | sqlx::Error::ColumnDecode { .. }
+            | sqlx::Error::Decode(_)
+            | sqlx::Error::Encode(_)
+            | sqlx::Error::AnyDriverError(_)
+            | sqlx::Error::BeginFailed
+            | sqlx::Error::InvalidArgument(_) => Self::Unavailable,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+impl PersistenceError {
+    fn ambiguous_commit(_: sqlx::Error) -> Self {
+        Self::AmbiguousCommit
+    }
+}
+
+fn classify_database_code(code: Option<&str>) -> PersistenceError {
+    match code {
+        Some("40001" | "40P01") => PersistenceError::Serialization,
+        Some("42501") => PersistenceError::Authorization,
+        Some(code) if code.starts_with("28") => PersistenceError::Authorization,
+        Some(code) if code.starts_with("23") => PersistenceError::Constraint,
+        Some(_) | None => PersistenceError::Unavailable,
+    }
+}
+
+/// Failure while applying migrations or synchronizing the capability registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum MigrationError {
+    /// A bounded persistence request failed.
+    #[error(transparent)]
+    Persistence(#[from] PersistenceError),
+    /// SQLx could not apply the embedded migration set.
+    #[error("embedded database migration failed")]
+    EmbeddedMigration,
+    /// The registry version cannot be represented by the database schema.
+    #[error("capability registry version is outside the supported range")]
+    RegistryVersionOutOfRange,
+    /// A registry version was reused with different content.
+    #[error("capability registry version conflicts with stored content")]
+    RegistryVersionConflict,
+    /// A registry entry was reused with different content.
+    #[error("capability registry entry conflicts with stored content")]
+    RegistryEntryConflict,
+    /// Stored entries do not exactly match the supplied registry.
+    #[error("capability registry entries do not match the supplied registry")]
+    RegistryContentMismatch,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -202,9 +301,9 @@ pub enum InitialReleaseActivationError {
     /// Preconditions or compare-and-set state did not match.
     #[error("{0}")]
     Conflict(&'static str),
-    /// PostgreSQL rejected or failed the request.
+    /// The bounded persistence request failed.
     #[error(transparent)]
-    Database(#[from] sqlx::Error),
+    Database(#[from] PersistenceError),
 }
 
 /// Atomically activates a prepared initial release after validating evidence.
@@ -219,7 +318,8 @@ pub async fn activate_initial_release(
     )
     .bind(release_id)
     .fetch_optional(&mut **tx)
-    .await?
+    .await
+    .map_err(PersistenceError::from)?
     .ok_or(InitialReleaseActivationError::Conflict(
         "initial application release was not found",
     ))?;
@@ -231,7 +331,8 @@ pub async fn activate_initial_release(
         )
         .bind(release_id)
         .fetch_optional(&mut **tx)
-        .await?
+        .await
+        .map_err(PersistenceError::from)?
         .ok_or(InitialReleaseActivationError::Conflict(
             "active initial release has no active runtime slot",
         ))?;
@@ -261,7 +362,8 @@ pub async fn activate_initial_release(
             not exists(select 1 from control.application_releases where status='active')",
     )
     .fetch_one(&mut **tx)
-    .await?;
+    .await
+    .map_err(PersistenceError::from)?;
     if !empty_fleet.0 || !empty_fleet.1 || !empty_fleet.2 || !empty_fleet.3 {
         return Err(InitialReleaseActivationError::Conflict(
             "initial release activation requires a completely empty fleet",
@@ -271,7 +373,8 @@ pub async fn activate_initial_release(
         "select version from control.capability_registry_versions where active for share",
     )
     .fetch_optional(&mut **tx)
-    .await?
+    .await
+    .map_err(PersistenceError::from)?
     .ok_or(InitialReleaseActivationError::Conflict(
         "there is no active capability registry",
     ))?;
@@ -287,7 +390,8 @@ pub async fn activate_initial_release(
     )
     .bind(release_id)
     .fetch_optional(&mut **tx)
-    .await?
+    .await
+    .map_err(PersistenceError::from)?
     .ok_or(InitialReleaseActivationError::Conflict(
         "initial release has no verified prepared runtime slot",
     ))?;
@@ -306,7 +410,8 @@ pub async fn activate_initial_release(
     .bind(&prepared_slot.0)
     .bind(release_id)
     .execute(&mut **tx)
-    .await?
+    .await
+    .map_err(PersistenceError::from)?
     .rows_affected();
     let release_changed = sqlx::query(
         "update control.application_releases set status='active',version=version+1
@@ -314,7 +419,8 @@ pub async fn activate_initial_release(
     )
     .bind(release_id)
     .execute(&mut **tx)
-    .await?
+    .await
+    .map_err(PersistenceError::from)?
     .rows_affected();
     if slot_changed != 1 || release_changed != 1 {
         return Err(InitialReleaseActivationError::Conflict(
@@ -366,17 +472,21 @@ fn validate_initial_slot_evidence(
 
 impl TenantStore {
     /// Connects a tenant-capability pool to PostgreSQL.
-    pub async fn connect(database_url: &str) -> anyhow::Result<Self> {
+    pub async fn connect(database_url: &str) -> Result<Self, PersistenceError> {
         let pool = PgPoolOptions::new()
             .max_connections(12)
             .acquire_timeout(std::time::Duration::from_secs(5))
             .connect(database_url)
-            .await?;
+            .await
+            .map_err(PersistenceError::from)?;
         Ok(Self { pool })
     }
 
     /// Opens a transaction scoped to `workshop_id`.
-    pub async fn begin(&self, workshop_id: Uuid) -> Result<WorkshopTransaction<'_>, sqlx::Error> {
+    pub async fn begin(
+        &self,
+        workshop_id: Uuid,
+    ) -> Result<WorkshopTransaction<'_>, PersistenceError> {
         self.begin_with_isolation(workshop_id, false).await
     }
 
@@ -385,7 +495,7 @@ impl TenantStore {
     pub async fn begin_repeatable_read(
         &self,
         workshop_id: Uuid,
-    ) -> Result<WorkshopTransaction<'_>, sqlx::Error> {
+    ) -> Result<WorkshopTransaction<'_>, PersistenceError> {
         self.begin_with_isolation(workshop_id, true).await
     }
 
@@ -393,17 +503,19 @@ impl TenantStore {
         &self,
         workshop_id: Uuid,
         repeatable_read: bool,
-    ) -> Result<WorkshopTransaction<'_>, sqlx::Error> {
-        let mut transaction = self.pool.begin().await?;
+    ) -> Result<WorkshopTransaction<'_>, PersistenceError> {
+        let mut transaction = self.pool.begin().await.map_err(PersistenceError::from)?;
         if repeatable_read {
             sqlx::query("set transaction isolation level repeatable read")
                 .execute(&mut *transaction)
-                .await?;
+                .await
+                .map_err(PersistenceError::from)?;
         }
         let installed_context = sqlx::query_scalar::<_, String>(SET_WORKSHOP_CONTEXT_SQL)
             .bind(workshop_id.to_string())
             .fetch_one(&mut *transaction)
-            .await?;
+            .await
+            .map_err(PersistenceError::from)?;
         debug_assert_eq!(installed_context, workshop_id.to_string());
         Ok(WorkshopTransaction {
             transaction,
@@ -425,13 +537,19 @@ impl<'a> WorkshopTransaction<'a> {
     }
 
     /// Commits the tenant-scoped transaction.
-    pub async fn commit(self) -> Result<(), sqlx::Error> {
-        self.transaction.commit().await
+    pub async fn commit(self) -> Result<(), PersistenceError> {
+        self.transaction
+            .commit()
+            .await
+            .map_err(PersistenceError::ambiguous_commit)
     }
 
     /// Rolls back the tenant-scoped transaction.
-    pub async fn rollback(self) -> Result<(), sqlx::Error> {
-        self.transaction.rollback().await
+    pub async fn rollback(self) -> Result<(), PersistenceError> {
+        self.transaction
+            .rollback()
+            .await
+            .map_err(PersistenceError::from)
     }
 }
 
@@ -472,9 +590,9 @@ impl Store {
         worker_id: &str,
         queue: &str,
         release_id: &str,
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<(), PersistenceError> {
         sqlx::query("insert into control.worker_heartbeats(worker_id,queue,release_id) values($1,$2,$3) on conflict(worker_id) do update set queue=excluded.queue,release_id=excluded.release_id,started_at=now(),last_heartbeat_at=now(),active_operation_id=null,shutdown_at=null")
-            .bind(worker_id).bind(queue).bind(release_id).execute(&self.pool).await?;
+            .bind(worker_id).bind(queue).bind(release_id).execute(&self.pool).await.map_err(PersistenceError::from)?;
         Ok(())
     }
 
@@ -483,25 +601,26 @@ impl Store {
         &self,
         worker_id: &str,
         active_operation_id: Option<Uuid>,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<bool, PersistenceError> {
         Ok(sqlx::query("update control.worker_heartbeats set last_heartbeat_at=now(),active_operation_id=$2 where worker_id=$1 and shutdown_at is null")
-            .bind(worker_id).bind(active_operation_id).execute(&self.pool).await?.rows_affected()==1)
+            .bind(worker_id).bind(active_operation_id).execute(&self.pool).await.map_err(PersistenceError::from)?.rows_affected()==1)
     }
 
     /// Marks a worker heartbeat as shut down.
-    pub async fn shutdown_worker(&self, worker_id: &str) -> Result<(), sqlx::Error> {
+    pub async fn shutdown_worker(&self, worker_id: &str) -> Result<(), PersistenceError> {
         sqlx::query("update control.worker_heartbeats set last_heartbeat_at=now(),active_operation_id=null,shutdown_at=now() where worker_id=$1 and shutdown_at is null")
-            .bind(worker_id).execute(&self.pool).await?;
+            .bind(worker_id).execute(&self.pool).await.map_err(PersistenceError::from)?;
         Ok(())
     }
 
     /// Connects an unscoped control-plane pool to PostgreSQL.
-    pub async fn connect(database_url: &str) -> anyhow::Result<Self> {
+    pub async fn connect(database_url: &str) -> Result<Self, PersistenceError> {
         let pool = PgPoolOptions::new()
             .max_connections(12)
             .acquire_timeout(std::time::Duration::from_secs(5))
             .connect(database_url)
-            .await?;
+            .await
+            .map_err(PersistenceError::from)?;
         Ok(Self { pool })
     }
 
@@ -510,7 +629,7 @@ impl Store {
         &self,
         registry: &CapabilityRegistry,
         registry_digest: &str,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), MigrationError> {
         // SQLx owns the PostgreSQL advisory lock and migration ledger. Only the
         // one-shot control-migrate binary calls this method in deployed stacks.
         // Qualifying the ledger is essential: the database role and application
@@ -519,7 +638,10 @@ impl Store {
         // first migration creates `control`.
         let mut migrator = sqlx::migrate!("../../migrations");
         migrator.dangerous_set_table_name("public._sqlx_migrations");
-        migrator.run(&self.pool).await?;
+        migrator
+            .run(&self.pool)
+            .await
+            .map_err(|_| MigrationError::EmbeddedMigration)?;
         self.sync_capability_registry(registry, registry_digest)
             .await?;
         Ok(())
@@ -529,19 +651,23 @@ impl Store {
         &self,
         registry: &CapabilityRegistry,
         digest: &str,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), MigrationError> {
         let mut tx = self.begin().await?;
         let stored = sqlx::query_scalar::<_, String>(
             "insert into control.capability_registry_versions(version,source_digest,active)
              values($1,$2,false) on conflict(version) do update set version=excluded.version
              returning source_digest",
         )
-        .bind(i32::try_from(registry.version)?)
+        .bind(
+            i32::try_from(registry.version)
+                .map_err(|_| MigrationError::RegistryVersionOutOfRange)?,
+        )
         .bind(digest)
         .fetch_one(&mut *tx)
-        .await?;
+        .await
+        .map_err(PersistenceError::from)?;
         if stored != digest {
-            anyhow::bail!("capability registry version was reused with different content");
+            return Err(MigrationError::RegistryVersionConflict);
         }
         for entry in &registry.capabilities {
             let adapter = if !entry.odoo_modules.is_empty() {
@@ -564,7 +690,10 @@ impl Store {
                    and control.capability_registry_entries.minimum_release=excluded.minimum_release
                    and control.capability_registry_entries.enforcement_adapter=excluded.enforcement_adapter",
             )
-            .bind(i32::try_from(registry.version)?)
+            .bind(
+                i32::try_from(registry.version)
+                    .map_err(|_| MigrationError::RegistryVersionOutOfRange)?,
+            )
             .bind(&entry.key)
             .bind(&entry.dependencies)
             .bind(&entry.odoo_modules)
@@ -572,32 +701,45 @@ impl Store {
             .bind(&registry.minimum_application_release)
             .bind(adapter)
             .execute(&mut *tx)
-            .await?
+            .await
+            .map_err(PersistenceError::from)?
             .rows_affected();
             if changed != 1 {
-                anyhow::bail!("capability registry entry was reused with different content");
+                return Err(MigrationError::RegistryEntryConflict);
             }
         }
         let count = sqlx::query_scalar::<_, i64>(
             "select count(*) from control.capability_registry_entries where registry_version=$1",
         )
-        .bind(i32::try_from(registry.version)?)
+        .bind(
+            i32::try_from(registry.version)
+                .map_err(|_| MigrationError::RegistryVersionOutOfRange)?,
+        )
         .fetch_one(&mut *tx)
-        .await?;
+        .await
+        .map_err(PersistenceError::from)?;
         if usize::try_from(count).ok() != Some(registry.capabilities.len()) {
-            anyhow::bail!(
-                "capability registry database entries do not exactly match the release registry"
-            );
+            return Err(MigrationError::RegistryContentMismatch);
         }
         sqlx::query("update control.capability_registry_versions set active=false where active and version<>$1")
-            .bind(i32::try_from(registry.version)?)
+            .bind(
+                i32::try_from(registry.version)
+                    .map_err(|_| MigrationError::RegistryVersionOutOfRange)?,
+            )
             .execute(&mut *tx)
-            .await?;
+            .await
+            .map_err(PersistenceError::from)?;
         sqlx::query("update control.capability_registry_versions set active=true where version=$1")
-            .bind(i32::try_from(registry.version)?)
+            .bind(
+                i32::try_from(registry.version)
+                    .map_err(|_| MigrationError::RegistryVersionOutOfRange)?,
+            )
             .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
+            .await
+            .map_err(PersistenceError::from)?;
+        tx.commit()
+            .await
+            .map_err(PersistenceError::ambiguous_commit)?;
         Ok(())
     }
 
@@ -615,8 +757,8 @@ impl Store {
     }
 
     /// Begins an unscoped control-plane transaction.
-    pub async fn begin(&self) -> Result<Transaction<'_, Postgres>, sqlx::Error> {
-        self.pool.begin().await
+    pub async fn begin(&self) -> Result<Transaction<'_, Postgres>, PersistenceError> {
+        self.pool.begin().await.map_err(PersistenceError::from)
     }
 
     /// Enqueues an idempotent durable operation with explicit trace context.
@@ -624,7 +766,7 @@ impl Store {
         transaction: &mut PgConnection,
         operation: NewOperation<'_>,
         trace_context: W3cTraceContext,
-    ) -> Result<Uuid, sqlx::Error> {
+    ) -> Result<Uuid, PersistenceError> {
         sqlx::query_scalar(
             "insert into control.operations (
                 id, kind, queue, workshop_id, target_user_id, desired_epoch,
@@ -653,6 +795,7 @@ impl Store {
         .bind(trace_context.trace_state)
         .fetch_one(&mut *transaction)
         .await
+        .map_err(PersistenceError::from)
     }
 
     /// Loads the immutable checkpoint for an operation, when present.
@@ -665,7 +808,7 @@ impl Store {
                 .bind(operation_id)
                 .fetch_optional(&self.pool)
                 .await
-                .map_err(OperationStoreError::Database)?
+                .map_err(|error| OperationStoreError::Database(error.into()))?
                 .flatten(),
         )
     }
@@ -680,7 +823,7 @@ impl Store {
             .pool
             .begin()
             .await
-            .map_err(CheckpointSaveError::Database)?;
+            .map_err(|error| CheckpointSaveError::Database(error.into()))?;
         let existing = sqlx::query_scalar::<_, Option<Value>>(
             "select checkpoint from control.operations
              where id=$1 and state='in_flight' and leased_by=$2 and attempt=$3
@@ -692,7 +835,7 @@ impl Store {
         .bind(operation.attempt)
         .fetch_optional(&mut *transaction)
         .await
-        .map_err(CheckpointSaveError::Database)?
+        .map_err(|error| CheckpointSaveError::Database(error.into()))?
         .ok_or(CheckpointSaveError::LeaseLost)?;
         match existing {
             Some(existing) if existing == *checkpoint => {}
@@ -709,17 +852,16 @@ impl Store {
                 .bind(checkpoint)
                 .execute(&mut *transaction)
                 .await
-                .map_err(CheckpointSaveError::Database)?
+                .map_err(|error| CheckpointSaveError::Database(error.into()))?
                 .rows_affected();
                 if changed != 1 {
                     return Err(CheckpointSaveError::LeaseLost);
                 }
             }
         }
-        transaction
-            .commit()
-            .await
-            .map_err(CheckpointSaveError::Database)?;
+        transaction.commit().await.map_err(|error| {
+            CheckpointSaveError::Database(PersistenceError::ambiguous_commit(error))
+        })?;
         Ok(())
     }
 
@@ -728,7 +870,7 @@ impl Store {
         &self,
         queue: &str,
         worker: &str,
-    ) -> anyhow::Result<Option<LeasedOperation>> {
+    ) -> Result<Option<LeasedOperation>, PersistenceError> {
         let row = sqlx::query_as::<
             _,
             (
@@ -764,7 +906,8 @@ impl Store {
         .bind(queue)
         .bind(worker)
         .fetch_optional(&self.pool)
-        .await?;
+        .await
+        .map_err(PersistenceError::from)?;
         Ok(row.map(|row| LeasedOperation {
             id: row.0,
             kind: row.1,
@@ -829,7 +972,7 @@ impl Store {
         .bind(finished)
         .execute(&self.pool)
         .await
-        .map_err(OperationStoreError::Database)?;
+        .map_err(|error| OperationStoreError::Database(error.into()))?;
         if changed.rows_affected() != 1 {
             return Err(OperationStoreError::LeaseLost);
         }
@@ -853,7 +996,7 @@ impl Store {
         .bind(attempt)
         .execute(&self.pool)
         .await
-        .map_err(OperationStoreError::Database)?;
+        .map_err(|error| OperationStoreError::Database(error.into()))?;
         Ok(if changed.rows_affected() == 1 {
             LeaseRenewal::Renewed
         } else {
@@ -868,7 +1011,7 @@ impl Store {
 pub async fn lock_current_operation_lease(
     transaction: &mut PgConnection,
     operation: &LeasedOperation,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, PersistenceError> {
     Ok(sqlx::query_scalar::<_, Uuid>(
         "select id from control.operations
           where id=$1 and state='in_flight' and leased_by=$2 and attempt=$3
@@ -879,7 +1022,8 @@ pub async fn lock_current_operation_lease(
     .bind(&operation.leased_by)
     .bind(operation.attempt)
     .fetch_optional(transaction)
-    .await?
+    .await
+    .map_err(PersistenceError::from)?
     .is_some())
 }
 
@@ -935,5 +1079,63 @@ mod tests {
         assert_eq!(effective_retry_delay(1, rate_limited(17)), 17);
         assert_eq!(effective_retry_delay(4, rate_limited(3)), 40);
         assert_eq!(effective_retry_delay(1, rate_limited(99_999)), 3600);
+    }
+
+    #[test]
+    fn sqlstate_classifier_covers_every_stable_persistence_class() {
+        for (code, expected) in [
+            (Some("23505"), PersistenceError::Constraint),
+            (Some("23503"), PersistenceError::Constraint),
+            (Some("42501"), PersistenceError::Authorization),
+            (Some("28000"), PersistenceError::Authorization),
+            (Some("40001"), PersistenceError::Serialization),
+            (Some("40P01"), PersistenceError::Serialization),
+            (Some("08006"), PersistenceError::Unavailable),
+            (None, PersistenceError::Unavailable),
+        ] {
+            assert_eq!(classify_database_code(code), expected, "SQLSTATE {code:?}");
+        }
+        assert_eq!(
+            PersistenceError::from(sqlx::Error::RowNotFound),
+            PersistenceError::NotFound
+        );
+        assert_eq!(
+            PersistenceError::ambiguous_commit(sqlx::Error::PoolClosed),
+            PersistenceError::AmbiguousCommit
+        );
+        assert!(matches!(
+            CheckpointSaveError::Database(PersistenceError::ambiguous_commit(
+                sqlx::Error::PoolClosed
+            )),
+            CheckpointSaveError::Database(PersistenceError::AmbiguousCommit)
+        ));
+    }
+
+    #[test]
+    fn persistence_errors_discard_sensitive_sqlx_details() {
+        const SENTINEL: &str = "postgres://secret@example.test/private select bearer bind-value";
+        let error = PersistenceError::from(sqlx::Error::Protocol(SENTINEL.into()));
+        assert_eq!(error, PersistenceError::Unavailable);
+        assert!(!error.to_string().contains(SENTINEL));
+        assert!(!format!("{error:?}").contains(SENTINEL));
+
+        let activation = InitialReleaseActivationError::Database(error);
+        assert!(!activation.to_string().contains(SENTINEL));
+        assert!(!format!("{activation:?}").contains(SENTINEL));
+        let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&activation);
+        while let Some(error) = source {
+            assert!(!error.to_string().contains(SENTINEL));
+            source = error.source();
+        }
+        for error in [
+            MigrationError::Persistence(PersistenceError::Unavailable),
+            MigrationError::EmbeddedMigration,
+            MigrationError::RegistryVersionOutOfRange,
+            MigrationError::RegistryVersionConflict,
+            MigrationError::RegistryEntryConflict,
+            MigrationError::RegistryContentMismatch,
+        ] {
+            assert!(!error.to_string().contains(SENTINEL));
+        }
     }
 }

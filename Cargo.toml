@@ -18,6 +18,7 @@ members = [
     "crates/control-driver-os",
     "crates/control-domain",
     "crates/control-persistence",
+    "crates/control-runtime-secrets",
     "crates/control-worker",
 ]
 
@@ -37,6 +38,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "postgres", "migrate", "macros", "uuid", "time", "json"] }
 thiserror = "2"
+time = { version = "0.3", features = ["serde-human-readable", "serde-well-known", "macros"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "sync", "net", "io-util", "process"] }
 url = { version = "2", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
@@ -112,8 +114,10 @@ base64 = "0.22"
 bytes = "1"
 control-domain = { path = "crates/control-domain" }
 control-contracts = { path = "crates/control-contracts" }
+control-api = { path = "crates/control-api" }
 control-driver-os = { path = "crates/control-driver-os" }
 control-persistence = { path = "crates/control-persistence" }
+control-runtime-secrets = { path = "crates/control-runtime-secrets" }
 control-worker = { path = "crates/control-worker" }
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"

@@ -11,7 +11,6 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
-use opentelemetry::propagation::Extractor;
 use opentelemetry::trace::TraceContextExt as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -38,38 +37,8 @@ use crate::integrations::extraction::ExtractionBrokerClient;
 use crate::invitation::InvitationVerifier;
 use crate::persistence::{NewOperation, Store, TenantStore};
 
-const REQUEST_ID_HEADER: header::HeaderName = header::HeaderName::from_static("x-request-id");
-
-#[derive(Clone, Copy, Debug)]
-struct HttpRequestId(Uuid);
-
-struct HttpHeaderExtractor<'a>(&'a HeaderMap);
-
-impl Extractor for HttpHeaderExtractor<'_> {
-    fn get(&self, key: &str) -> Option<&str> {
-        self.0.get(key).and_then(|value| value.to_str().ok())
-    }
-
-    fn keys(&self) -> Vec<&str> {
-        self.0.keys().map(header::HeaderName::as_str).collect()
-    }
-}
-
-fn remote_trace_context(headers: &HeaderMap) -> Result<Option<opentelemetry::Context>, ()> {
-    if !headers.contains_key("traceparent") {
-        return Ok(None);
-    }
-    let context = opentelemetry::global::get_text_map_propagator(|propagator| {
-        propagator.extract(&HttpHeaderExtractor(headers))
-    });
-    context
-        .span()
-        .span_context()
-        .is_valid()
-        .then_some(context)
-        .ok_or(())
-        .map(Some)
-}
+use control_api::request_id::{REQUEST_ID_HEADER, RequestId as HttpRequestId, ensure_request_id};
+use control_api::trace_context::remote_trace_context;
 
 pub(crate) mod governance;
 use governance::*;
@@ -129,9 +98,8 @@ async fn record_http_metric(request: Request<Body>, next: Next) -> Response {
 }
 
 fn api_timestamp(value: OffsetDateTime) -> ApiResult<String> {
-    value
-        .format(&Rfc3339)
-        .map_err(|_| ApiError::Internal(anyhow::anyhow!("timestamp is outside RFC 3339 range")))
+    control_api::timestamp::format_api_timestamp(value)
+        .map_err(|error| ApiError::Internal(error.into()))
 }
 
 #[derive(Clone)]
@@ -308,7 +276,7 @@ fn app_with_route_lookup(
                         "http_request",
                         http_request_method = %request.method(),
                         http_route = request.extensions().get::<MatchedPath>().map_or("unmatched", MatchedPath::as_str),
-                        request_id = %request.extensions().get::<HttpRequestId>().expect("request ID middleware runs before tracing").0,
+                        request_id = %request.extensions().get::<HttpRequestId>().expect("request ID middleware runs before tracing").get(),
                         trace_id = tracing::field::Empty,
                         http_response_status = tracing::field::Empty,
                         latency_ms = tracing::field::Empty,
@@ -318,7 +286,7 @@ fn app_with_route_lookup(
                             let _ = span.set_parent(parent);
                         }
                         Ok(None) => {}
-                        Err(()) => tracing::warn!(
+                        Err(_) => tracing::warn!(
                             parent: &span,
                             error_class = "trace_parent_rejected",
                             "inbound HTTP trace context was rejected"
@@ -345,26 +313,6 @@ fn app_with_route_lookup(
         ]))
         .layer(axum::middleware::from_fn(ensure_request_id))
         .with_state(state)
-}
-
-async fn ensure_request_id(mut request: Request<Body>, next: Next) -> Response {
-    let request_id = request
-        .headers()
-        .get(&REQUEST_ID_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| Uuid::parse_str(value).ok())
-        .unwrap_or_else(Uuid::new_v4);
-    let header_value = HeaderValue::from_str(&request_id.to_string())
-        .expect("a UUID is always a valid HTTP header value");
-    request
-        .headers_mut()
-        .insert(REQUEST_ID_HEADER, header_value.clone());
-    request.extensions_mut().insert(HttpRequestId(request_id));
-    let mut response = next.run(request).await;
-    response
-        .headers_mut()
-        .insert(REQUEST_ID_HEADER, header_value);
-    response
 }
 
 async fn enforce_privacy_production_gate(
@@ -510,7 +458,8 @@ fn command_error(error: CommandError) -> ApiError {
         CommandError::PayloadMismatch => {
             ApiError::Conflict("Idempotency-Key was already used for another request")
         }
-        CommandError::Database(error) => ApiError::from(error),
+        CommandError::Canonicalization => ApiError::Internal(error.into()),
+        CommandError::Persistence(error) => ApiError::from(error),
     }
 }
 
@@ -1583,47 +1532,15 @@ async fn audit_command(
 
 #[cfg(test)]
 mod tests {
-    use axum::Router;
-    use axum::body::Body;
-    use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
+    use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
     use axum::response::IntoResponse as _;
-    use axum::routing::get;
-    use opentelemetry::trace::TraceContextExt as _;
-    use tower::ServiceExt as _;
     use uuid::Uuid;
 
     use super::{
-        ApiError, REQUEST_ID_HEADER, WorkshopRole, api_timestamp, ensure_request_id, etag,
-        exact_bearer, expected_version, non_operator_can_retry_operation,
-        platform_scope_is_current, remote_trace_context, valid_gtin14, workshop_scope_is_current,
+        ApiError, WorkshopRole, api_timestamp, etag, exact_bearer, expected_version,
+        non_operator_can_retry_operation, platform_scope_is_current, valid_gtin14,
+        workshop_scope_is_current,
     };
-
-    #[test]
-    fn inbound_w3c_trace_context_is_validated_before_attachment() {
-        opentelemetry::global::set_text_map_propagator(
-            opentelemetry_sdk::propagation::TraceContextPropagator::new(),
-        );
-        let mut headers = HeaderMap::new();
-        assert!(remote_trace_context(&headers).unwrap().is_none());
-
-        headers.insert(
-            "traceparent",
-            HeaderValue::from_static("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
-        );
-        headers.insert("tracestate", HeaderValue::from_static("vendor=value"));
-        let context = remote_trace_context(&headers).unwrap().unwrap();
-        assert!(context.span().span_context().is_remote());
-        assert_eq!(
-            context.span().span_context().trace_id().to_string(),
-            "4bf92f3577b34da6a3ce929d0e0e4736"
-        );
-
-        headers.insert(
-            "traceparent",
-            HeaderValue::from_static("subject@example.test"),
-        );
-        assert!(remote_trace_context(&headers).is_err());
-    }
     use crate::auth::{PlatformPermission, PlatformScope, Principal, WorkshopScope};
     use crate::domain::WorkshopPermission;
 
@@ -1673,55 +1590,6 @@ mod tests {
             &scope,
             &["privacy_reviewer".into()]
         ));
-    }
-
-    #[tokio::test]
-    async fn request_ids_are_validated_and_returned() {
-        let app = Router::new()
-            .route("/", get(|| async { StatusCode::NO_CONTENT }))
-            .layer(axum::middleware::from_fn(ensure_request_id));
-        let supplied = Uuid::new_v4();
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/")
-                    .header(REQUEST_ID_HEADER, supplied.to_string())
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-        assert_eq!(
-            response.headers().get(REQUEST_ID_HEADER),
-            Some(&HeaderValue::from_str(&supplied.to_string()).unwrap())
-        );
-
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/")
-                    .header(REQUEST_ID_HEADER, "unbounded-client-value")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-        let generated = response
-            .headers()
-            .get(REQUEST_ID_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| Uuid::parse_str(value).ok());
-        assert!(generated.is_some());
-        assert_ne!(generated, Some(supplied));
-    }
-
-    #[test]
-    fn api_timestamps_are_rfc3339_for_browser_parsers() {
-        assert_eq!(
-            api_timestamp(time::OffsetDateTime::UNIX_EPOCH).unwrap(),
-            "1970-01-01T00:00:00Z"
-        );
     }
 
     #[test]

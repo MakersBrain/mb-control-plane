@@ -1,6 +1,6 @@
 use uuid::Uuid;
 
-use super::{Store, WorkshopTransaction};
+use super::{PersistenceError, Store, WorkshopTransaction};
 
 /// Network and credential references for one workshop service.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,7 +18,7 @@ pub async fn find(
     store: &Store,
     workshop_id: Uuid,
     service: &str,
-) -> Result<Option<ServiceEndpoint>, sqlx::Error> {
+) -> Result<Option<ServiceEndpoint>, PersistenceError> {
     sqlx::query_as::<_, (String, String, Option<String>)>(
         "select instance.base_url,instance.secret_ref,database.database_ref
          from control.service_instances instance
@@ -41,13 +41,14 @@ pub async fn find(
             },
         )
     })
+    .map_err(PersistenceError::from)
 }
 
 /// Finds a service through an already scoped workshop transaction.
 pub async fn find_scoped(
     transaction: &mut WorkshopTransaction<'_>,
     service: &str,
-) -> Result<Option<ServiceEndpoint>, sqlx::Error> {
+) -> Result<Option<ServiceEndpoint>, PersistenceError> {
     let workshop_id = transaction.workshop_id();
     sqlx::query_as::<_, (String, String, Option<String>)>(
         "select instance.base_url,instance.secret_ref,database.database_ref
@@ -71,6 +72,7 @@ pub async fn find_scoped(
             },
         )
     })
+    .map_err(PersistenceError::from)
 }
 
 #[cfg(test)]
@@ -84,7 +86,8 @@ mod tests {
         fn invoke<'borrow, 'connection>(
             transaction: &'borrow mut WorkshopTransaction<'connection>,
             service: &'borrow str,
-        ) -> impl Future<Output = Result<Option<ServiceEndpoint>, sqlx::Error>> + 'borrow {
+        ) -> impl Future<Output = Result<Option<ServiceEndpoint>, PersistenceError>> + 'borrow
+        {
             find_scoped(transaction, service)
         }
 

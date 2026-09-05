@@ -15,7 +15,6 @@ src/api/webshop.rs	control-persistence	webshop	R2	mixed
 src/api/workshops.rs	control-persistence	workshops	R2	mixed
 src/auth.rs	control-persistence	authentication	R2	mixed
 src/backup_scheduler.rs	control-persistence	backup-scheduler	R1	mixed
-src/command.rs	control-persistence	command-composition	R4	mixed
 src/docker_driver.rs	control-persistence	driver-core	R3	mixed
 src/docker_driver/executor_quiescence.rs	control-persistence	executor-quiescence	R3	mixed
 src/docker_driver/fleet_reconciliation.rs	control-persistence	fleet-reconciliation	R3	mixed
@@ -37,11 +36,8 @@ src/docker_driver/startup.rs	control-persistence	driver-startup	R3	mixed
 src/docker_driver/startup_publication.rs	control-persistence	startup-publication	R3	mixed
 src/worker.rs	control-persistence	worker-core	R1	mixed
 src/workers/domains.rs	control-persistence	domains	R1	mixed
-src/workers/email.rs	control-persistence	email-delivery	R1	mixed
-src/workers/email_domains.rs	control-persistence	email-domains	R1	mixed
 src/workers/extraction.rs	control-persistence	extraction	R1	mixed
 src/workers/lifecycle.rs	control-persistence	lifecycle	R1	mixed
-src/workers/onboarding.rs	control-persistence	onboarding	R1	mixed
 src/workers/privacy.rs	control-persistence	privacy	R1	mixed
 src/workers/release.rs	control-persistence	release	R1	mixed
 src/workers/routes.rs	control-persistence	routes	R1	mixed

@@ -7,13 +7,15 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-anyhow.workspace = true
 async-trait.workspace = true
 control-domain = { path = "../control-domain" }
 serde.workspace = true
 serde_json.workspace = true
+serde_jcs = "0.2"
+sha2 = "0.10"
 sqlx.workspace = true
 thiserror.workspace = true
+time = { version = "0.3", features = ["serde-human-readable", "serde-well-known", "macros"] }
 uuid.workspace = true
 
 [dev-dependencies]

@@ -2017,7 +2017,7 @@ mod tests {
     #[test]
     fn every_persistence_error_preserves_its_dispatcher_class() {
         for error in [
-            OperationStoreError::Database(sqlx::Error::RowNotFound),
+            OperationStoreError::Database(crate::persistence::PersistenceError::NotFound),
             OperationStoreError::LeaseLost,
         ] {
             let expected_database = matches!(&error, OperationStoreError::Database(_));
@@ -2031,7 +2031,7 @@ mod tests {
 
         assert!(matches!(
             operation_disposition(Err(OperationExecutionError::from(
-                CheckpointSaveError::Database(sqlx::Error::RowNotFound)
+                CheckpointSaveError::Database(crate::persistence::PersistenceError::NotFound)
             ))),
             OperationDisposition::Database
         ));

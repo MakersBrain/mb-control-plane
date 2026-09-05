@@ -28,8 +28,19 @@ worker = packages.get("control-worker")
 api = packages.get("control-api")
 driver = packages.get("control-driver")
 driver_os = packages.get("control-driver-os")
+runtime_secrets = packages.get("control-runtime-secrets")
 root = packages.get("mb-control-plane")
-required = (domain, contracts, persistence, worker, api, driver, driver_os, root)
+required = (
+    domain,
+    contracts,
+    persistence,
+    worker,
+    api,
+    driver,
+    driver_os,
+    runtime_secrets,
+    root,
+)
 if any(package is None for package in required):
     sys.exit(
         "workspace must contain all foundational, application, driver-os, and root packages"
@@ -87,13 +98,15 @@ if "control-contracts" not in dependency_names(root):
 
 persistence_dependencies = dependency_names(persistence)
 expected_persistence_dependencies = {
-    "anyhow",
     "async-trait",
     "control-domain",
     "serde",
     "serde_json",
+    "serde_jcs",
+    "sha2",
     "sqlx",
     "thiserror",
+    "time",
     "tokio",
     "uuid",
 }
@@ -105,8 +118,20 @@ if persistence_dependencies != expected_persistence_dependencies:
 if "control-persistence" not in dependency_names(root):
     sys.exit("mb-control-plane must depend on control-persistence")
 
+runtime_secret_dependencies = dependency_names(runtime_secrets)
+if runtime_secret_dependencies != {"thiserror"}:
+    sys.exit(
+        "control-runtime-secrets dependencies must remain dependency-light: "
+        + ", ".join(sorted(runtime_secret_dependencies))
+    )
+
 application_names = {"control-worker", "control-api", "control-driver"}
-foundational_names = {"control-domain", "control-contracts", "control-persistence"}
+foundational_names = {
+    "control-domain",
+    "control-contracts",
+    "control-persistence",
+    "control-runtime-secrets",
+}
 workspace_names = application_names | foundational_names | {
     "control-driver-os",
     "mb-control-plane",
@@ -132,7 +157,7 @@ for application in (worker, api, driver):
             + ", ".join(sorted(unexpected))
         )
 
-for foundational in (domain, contracts, persistence, driver_os):
+for foundational in (domain, contracts, persistence, driver_os, runtime_secrets):
     forbidden = dependency_names(foundational) & (
         application_names | {"mb-control-plane"}
     )

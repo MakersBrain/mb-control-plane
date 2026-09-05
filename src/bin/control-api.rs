@@ -48,6 +48,7 @@ async fn main() -> ExitCode {
     let tenant_store = match TenantStore::connect(&tenant_database_url).await {
         Ok(store) => store,
         Err(error) => {
+            let error = anyhow::Error::new(error);
             let (error_classes, error_chain_truncated) =
                 mb_control_plane::error_reporting::safe_anyhow_chain(&error);
             tracing::error!(

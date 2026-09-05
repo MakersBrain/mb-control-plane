@@ -701,7 +701,7 @@ pub(super) async fn publish_release(
     let manifest_digest = format!("sha256:{:x}", sha2::Sha256::digest(&canonical));
     let semantic =
         serde_json::to_value(&manifest).map_err(|error| ApiError::Internal(error.into()))?;
-    let request_digest = crate::command::request_digest(&semantic);
+    let request_digest = crate::command::request_digest(&semantic).map_err(command_error)?;
     let published_at = OffsetDateTime::parse(&manifest.built_at, &Rfc3339)
         .map_err(|_| ApiError::Validation("built_at must be an RFC 3339 timestamp"))?;
     let change_class = match manifest.change_class {

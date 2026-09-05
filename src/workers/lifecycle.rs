@@ -1004,12 +1004,10 @@ pub(crate) async fn failed(
 ) -> Result<(), IntegrationError> {
     let result = async {
         let command = LifecycleCommand::decode(operation)
-            .map_err(|_| sqlx::Error::Protocol("invalid lifecycle command".into()))?;
+            .map_err(|_| crate::persistence::PersistenceError::Unavailable)?;
         let mut tx = tenant_store.begin(workshop).await?;
         if !lock_current_operation_lease(&mut tx, operation).await? {
-            return Err(sqlx::Error::Protocol(
-                "lifecycle failure cleanup lease was lost".into(),
-            ));
+            return Err(crate::persistence::PersistenceError::Unavailable);
         }
         match command {
             LifecycleCommand::Snapshot { database, .. }

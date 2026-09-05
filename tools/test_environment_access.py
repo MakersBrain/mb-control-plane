@@ -13,8 +13,8 @@ STATIC_NAME = re.compile(r'^"([A-Z][A-Z0-9_]*)"$')
 
 # These modules are themselves configuration/runtime convention boundaries.
 BOUNDARY_FILES = {
+    "crates/control-runtime-secrets/src/lib.rs",
     "src/config.rs",
-    "src/runtime_secret.rs",
     "src/telemetry.rs",
 }
 
@@ -27,13 +27,22 @@ ALLOWED_STATIC_READS = {
     ("src/bin/control-container-driver.rs", "LISTEN_FDS"),
 }
 
+ALLOWED_DYNAMIC_READS = {
+    # Audited restoring test fixture; this is the snapshot read paired with
+    # serialized set/remove operations inside the sole unsafe authority.
+    ("crates/control-driver-os/src/lib.rs", "name"),
+}
+
 
 def line_number(source: str, offset: int) -> int:
     return source.count("\n", 0, offset) + 1
 
 
 def test_module_offset(source: str) -> int | None:
-    marker = re.search(r"#\s*\[cfg\(test\)\]\s*\n\s*mod\s+tests\s*\{", source)
+    marker = re.search(
+        r"#\s*\[cfg\(test\)\]\s*\n\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{",
+        source,
+    )
     return marker.start() if marker else None
 
 
@@ -48,6 +57,8 @@ def violations(relative: str, source: str) -> list[str]:
         argument = match.group(1).strip()
         static = STATIC_NAME.fullmatch(argument)
         if static and (relative, static.group(1)) in ALLOWED_STATIC_READS:
+            continue
+        if not static and (relative, argument) in ALLOWED_DYNAMIC_READS:
             continue
         rendered = static.group(1) if static else argument
         failures.append(
@@ -65,9 +76,10 @@ def main() -> int:
         raise AssertionError("environment-access detector rejected a configuration boundary")
 
     failures: list[str] = []
-    for path in sorted((ROOT / "src").rglob("*.rs")):
-        relative = path.relative_to(ROOT).as_posix()
-        failures.extend(violations(relative, path.read_text(encoding="utf-8")))
+    for source_root in (ROOT / "src", ROOT / "crates"):
+        for path in sorted(source_root.rglob("*.rs")):
+            relative = path.relative_to(ROOT).as_posix()
+            failures.extend(violations(relative, path.read_text(encoding="utf-8")))
     if failures:
         print("unapproved direct environment reads:")
         print("\n".join(f"- {failure}" for failure in failures))
