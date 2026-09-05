@@ -2750,7 +2750,76 @@ mod tests {
     use std::marker::PhantomData;
     use std::os::unix::fs::{DirBuilderExt as _, symlink};
 
+    use base64::Engine as _;
+    use serde::Deserialize;
+
     use super::*;
+
+    #[derive(Deserialize)]
+    struct GoldenFixture {
+        route_count: usize,
+        present_route_count: usize,
+        routes: Vec<GoldenRoute>,
+        expected_digest: String,
+    }
+
+    #[derive(Deserialize)]
+    struct GoldenRoute {
+        workshop_id: Uuid,
+        projection_generation: i64,
+        projection_digest: String,
+        disposition: RouteDisposition,
+        applied_rendered_digest: Option<String>,
+        rendered_bytes_base64: String,
+        rendered_digest: String,
+    }
+
+    #[test]
+    fn production_route_set_digest_matches_independent_frozen_fixture() {
+        let fixture: GoldenFixture = serde_json::from_str(include_str!(
+            "../../tests/fixtures/generation/route-set-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(fixture.routes.len(), fixture.route_count);
+        let root = TestRoot::new();
+        let intent =
+            RouteSetGenerationIntent::new_startup(Uuid::new_v4(), Uuid::new_v4(), 1).unwrap();
+        let mut generation = RouteSetGenerationDirectory::create_or_open(&root.0, intent).unwrap();
+        let mut sealer = generation.begin_seal().unwrap();
+        for route in fixture.routes {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(route.rendered_bytes_base64)
+                .unwrap();
+            let row = match route.disposition {
+                RouteDisposition::Present => sealer
+                    .stage_startup_present(
+                        route.workshop_id,
+                        route.projection_generation,
+                        &route.projection_digest,
+                        route.applied_rendered_digest.as_deref(),
+                        &bytes,
+                    )
+                    .unwrap(),
+                RouteDisposition::Absent => sealer
+                    .stage_startup_absent(
+                        route.workshop_id,
+                        route.projection_generation,
+                        &route.projection_digest,
+                        route.applied_rendered_digest.as_deref(),
+                    )
+                    .unwrap(),
+            };
+            assert_eq!(row.rendered_digest, route.rendered_digest);
+        }
+        let plan = sealer.finish().unwrap();
+        assert_eq!(plan.route_count, fixture.route_count);
+        assert_eq!(plan.present_route_count, fixture.present_route_count);
+        let sealed = generation.seal(plan).unwrap();
+        assert_eq!(
+            sealed.evidence().identity.route_set_digest,
+            fixture.expected_digest
+        );
+    }
 
     trait HasStagingAuthority {}
     impl HasStagingAuthority for RouteSetGenerationDirectory<Staging> {}

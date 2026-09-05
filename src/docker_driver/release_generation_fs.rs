@@ -2127,7 +2127,57 @@ mod tests {
     use std::fs::{DirBuilder, hard_link};
     use std::os::unix::fs::{DirBuilderExt as _, symlink};
 
+    use base64::Engine as _;
+    use serde::Deserialize;
+
     use super::*;
+
+    #[derive(Deserialize)]
+    struct GoldenFixture {
+        route_count: usize,
+        routes: Vec<GoldenRoute>,
+        expected_digest: String,
+    }
+
+    #[derive(Deserialize)]
+    struct GoldenRoute {
+        workshop_id: Uuid,
+        projection_generation: i64,
+        projection_digest: String,
+        applied_rendered_digest: String,
+        rendered_bytes_base64: String,
+        rendered_digest: String,
+    }
+
+    #[test]
+    fn production_release_digest_matches_independent_frozen_fixture() {
+        let fixture: GoldenFixture = serde_json::from_str(include_str!(
+            "../../tests/fixtures/generation/release-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(fixture.routes.len(), fixture.route_count);
+        let evidence = fixture
+            .routes
+            .into_iter()
+            .map(|route| {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(route.rendered_bytes_base64)
+                    .unwrap();
+                assert_eq!(digest_bytes(&bytes), route.rendered_digest);
+                ReleaseRouteSealEvidence {
+                    workshop_id: route.workshop_id,
+                    projection_generation: route.projection_generation,
+                    projection_digest: route.projection_digest,
+                    applied_rendered_digest: route.applied_rendered_digest,
+                    rendered_digest: route.rendered_digest,
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            release_route_set_digest(&evidence).unwrap(),
+            fixture.expected_digest
+        );
+    }
 
     struct TestRoot(PathBuf);
 

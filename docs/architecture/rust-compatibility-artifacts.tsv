@@ -1,7 +1,17 @@
-# Existing independent compatibility artifacts. Unsupported rows are deliberate R0 residuals.
+# Independent compatibility artifacts. Every final row is pinned and tracked.
 family	status	path	sha256	producer	reason
 openapi-typescript	tracked	web/src/lib/generated/control-api.ts	6c2f0af931275e454e6852b68655428a5928a7e91e5dd247789f58b3a7c28d5e	control-openapi-typescript	-
-extraction-v1-json	unsupported	-	-	-	only inline Rust literals exist; no independent file-backed golden fixture is checked in
-startup-generation-digest	unsupported	-	-	-	startup tests compare computed values but contain no independent fixed digest artifact
-route-set-generation-digest	unsupported	-	-	-	the fixed digest exists only inside the implementation's Rust unit tests
-release-generation-digest	unsupported	-	-	-	the fixed digest exists only inside the implementation's Rust unit tests
+extraction-v1-json	tracked	tests/fixtures/extraction/v1/create-request.json	0510911065d86b2b823c34dc071b98a91bcdede8f184c5dc943f0a93c927fc71	reviewed-frozen-json	-
+extraction-v1-json	tracked	tests/fixtures/extraction/v1/succeeded.json	d41abdc79c03101bd5f72cc3265847c07ce0d2f717d9b40d532e27ffda0cf51d	reviewed-frozen-json	-
+extraction-v1-json	tracked	tests/fixtures/extraction/v1/succeeded-newer-optional.json	899b2df2b1301bb5c0e0578ba9cc0589a533393dd4155e3742cf1e4174bce1c4	reviewed-frozen-json	-
+extraction-v1-json	tracked	tests/fixtures/extraction/v1/failed-admission.json	1c2124d1883fb42ae54133775229e91a586c359f1a98d333b1c896483be07227	reviewed-frozen-json	-
+extraction-v1-json	tracked	tests/fixtures/extraction/v1/failed-validation.json	820a859322a3ccdc727179bcdbdd60ad8ce5a6da6b1f430ad7cd85441b11c687	reviewed-frozen-json	-
+extraction-v1-json	tracked	tests/fixtures/extraction/v1/failed-provider.json	7560e674fd60c4924cd86df6751cc986d95d1b5812a2efbf76bc0f4b4fbf8e5e	reviewed-frozen-json	-
+extraction-v1-json	tracked	tests/fixtures/extraction/v1/failed-result.json	26fbc71ce69e47ac6933e37a0733045c510818898cd7c208fd0f4e0ce56195e0	reviewed-frozen-json	-
+extraction-v1-json	tracked	tests/fixtures/extraction/v1/failed-lifecycle.json	2446b60da9cb6801db1db2aba1e767696b6d5a5ca40b47eae1decb87fb39085a	reviewed-frozen-json	-
+extraction-v1-json	tracked	tests/fixtures/extraction/v1/unsupported-version.json	7f69003c18114114bed2dbbe631677d92f0fbdd7cccadddafd83201828469df5	reviewed-frozen-json	-
+generation-digest-preimage-spec	tracked	docs/architecture/generation-digest-preimages.md	afe2f32dea395527d1a99e5cf72779ab9cc12e0440e7cb3be413e64ccad373a9	reviewed-byte-specification	-
+generation-digest-oracle	tracked	tools/reference_generation_digests.py	536e9e02d3995f402ebd132f8cc9f2a8f35d26a12028705bb5219e66f06ca8d6	independent-hashlib-oracle	-
+startup-generation-digest	tracked	tests/fixtures/generation/startup-v1.json	a61a8b88c04d15b1dfae1a09f7789c3f23c2a770c4161144e82f6399ad880a34	independent-hashlib-oracle	-
+route-set-generation-digest	tracked	tests/fixtures/generation/route-set-v1.json	604e8c7bdb6adcf80820bf3123a04851245268cba0ed0c8f1b0b30bc5d938ab7	independent-hashlib-oracle	-
+release-generation-digest	tracked	tests/fixtures/generation/release-v1.json	8d495d70b32ca2873aebe27cc2d061022df69ce560604b5230fcfb21571ed2b4	independent-hashlib-oracle	-

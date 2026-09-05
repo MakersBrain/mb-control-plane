@@ -26,24 +26,30 @@ class CompatibilityArtifactTests(unittest.TestCase):
     def test_current_manifest_and_checked_in_digest_match(self) -> None:
         root = CHECKER.parents[1]
         manifest = root / "docs" / "architecture" / "rust-compatibility-artifacts.tsv"
-        self.assertEqual(artifacts.check(root, manifest, reproduce=False), (1, 4))
+        self.assertEqual(artifacts.check(root, manifest, reproduce=False), (15, 0))
 
-    def test_unsupported_artifact_requires_a_reason(self) -> None:
+    def test_final_manifest_rejects_unsupported_rows(self) -> None:
         entries = self.entries()
-        entries[1]["reason"] = "-"
-        with self.assertRaisesRegex(artifacts.ArtifactError, "lacks a reason"):
+        entries[1]["status"] = "unsupported"
+        with self.assertRaisesRegex(artifacts.ArtifactError, "contains unsupported rows"):
             artifacts.validate_manifest(entries)
 
-    def test_unsupported_artifact_cannot_claim_canonical_bytes(self) -> None:
+    def test_required_fixture_path_cannot_be_omitted(self) -> None:
         entries = self.entries()
-        entries[1]["path"] = "fixtures/invented.json"
-        with self.assertRaisesRegex(artifacts.ArtifactError, "claims canonical bytes"):
+        entries.pop(1)
+        with self.assertRaisesRegex(artifacts.ArtifactError, "paths differ"):
             artifacts.validate_manifest(entries)
 
     def test_unreviewed_producer_is_rejected(self) -> None:
         entries = self.entries()
         entries[0]["producer"] = "arbitrary-command"
         with self.assertRaisesRegex(artifacts.ArtifactError, "unreviewed"):
+            artifacts.validate_manifest(entries)
+
+    def test_duplicate_artifact_is_rejected(self) -> None:
+        entries = self.entries()
+        entries.append(entries[1].copy())
+        with self.assertRaisesRegex(artifacts.ArtifactError, "duplicate artifacts"):
             artifacts.validate_manifest(entries)
 
 

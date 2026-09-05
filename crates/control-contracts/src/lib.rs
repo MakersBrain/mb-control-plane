@@ -77,7 +77,6 @@ pub struct InvoiceJobCreateRequest {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 /// A stable, machine-readable extraction failure.
 pub struct InvoiceJobError {
     /// Processing boundary at which the failure occurred.
@@ -105,7 +104,6 @@ pub enum InvoiceJobFailureStage {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 /// Versioned status response with a caller-selected successful result type.
 pub struct InvoiceJobStatusEnvelope<R = serde_json::Value> {
     /// Wire schema version.
@@ -130,7 +128,6 @@ pub struct InvoiceJobStatusEnvelope<R = serde_json::Value> {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 /// A provider advertised by the extraction broker.
 pub struct InvoiceProviderCapability {
     /// Stable provider identifier.
@@ -156,7 +153,6 @@ pub struct InvoiceProviderCapability {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 /// Broker-wide extraction request limits.
 pub struct InvoiceJobLimits {
     /// Largest accepted source payload in bytes.
@@ -168,7 +164,6 @@ pub struct InvoiceJobLimits {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 /// Versioned provider and limit advertisement from the broker.
 pub struct InvoiceCapabilities {
     /// Wire schema version.
@@ -236,11 +231,54 @@ mod tests {
     }
 
     #[test]
-    fn unknown_fields_and_closed_enum_variants_are_rejected() {
+    fn request_unknown_fields_and_closed_enum_variants_are_rejected() {
+        let unknown_request = json!({
+            "schema_version": 1,
+            "job_key": "job-a",
+            "source_sha256": "abc",
+            "task": "invoice",
+            "mimetype": "application/pdf",
+            "source_base64": "AA==",
+            "future": true
+        });
+        assert!(serde_json::from_value::<InvoiceJobCreateRequest>(unknown_request).is_err());
+
         let unknown_field = SUCCESS.replace("\"result\":", "\"future\":true,\"result\":");
-        assert!(serde_json::from_str::<InvoiceJobStatusEnvelope>(&unknown_field).is_err());
+        assert!(serde_json::from_str::<InvoiceJobStatusEnvelope>(&unknown_field).is_ok());
         let unknown_state = SUCCESS.replace("succeeded", "future_state");
         assert!(serde_json::from_str::<InvoiceJobStatusEnvelope>(&unknown_state).is_err());
+    }
+
+    #[test]
+    fn response_objects_ignore_additive_v1_fields() {
+        let status = FAILURES[0].replace(
+            "\"retryable\":true}}",
+            "\"retryable\":true,\"provider_code\":\"busy\"},\"trace_id\":\"t-1\"}",
+        );
+        assert!(serde_json::from_str::<InvoiceJobStatusEnvelope>(&status).is_ok());
+
+        let capabilities = json!({
+            "schema_version": 1,
+            "broker_instance_id": "broker-a",
+            "providers": [{
+                "id": "provider-a",
+                "model": "model-a",
+                "maximum_source_bytes": 1024,
+                "maximum_pages": 2,
+                "page_selection": true,
+                "page_probe": false,
+                "multi_page": true,
+                "future_provider_field": true
+            }],
+            "limits": {
+                "maximum_source_bytes": 1024,
+                "maximum_selected_pages": 2,
+                "maximum_provider_policy": 1,
+                "future_limit_field": true
+            },
+            "future_capability_field": true
+        });
+        assert!(serde_json::from_value::<InvoiceCapabilities>(capabilities).is_ok());
     }
 
     #[test]
