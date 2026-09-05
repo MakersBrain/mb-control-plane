@@ -161,6 +161,7 @@ utoipa-axum = "0.2"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
+control-driver = { path = "crates/control-driver", features = ["test-seams"] }
 wiremock.workspace = true
 
 [profile.release]

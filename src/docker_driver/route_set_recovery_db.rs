@@ -1496,7 +1496,7 @@ fn parse_state(
 }
 
 fn expected_identity(raw: &RawRecoveryState) -> Result<RouteSetGenerationIdentity, DriverError> {
-    RouteSetGenerationIdentity::new(
+    Ok(RouteSetGenerationIdentity::new(
         raw.publication_id,
         raw.publication_kind,
         raw.original_global_fence_token,
@@ -1505,7 +1505,7 @@ fn expected_identity(raw: &RawRecoveryState) -> Result<RouteSetGenerationIdentit
         raw.route_set_digest
             .clone()
             .ok_or_else(|| invalid("route-set recovery digest is absent"))?,
-    )
+    )?)
 }
 fn selector_from_nullable_parts(
     target: Option<String>,

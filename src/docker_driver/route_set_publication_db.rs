@@ -1936,11 +1936,15 @@ mod tests {
         let observed = PriorSelector::from_recorded(lease.selector.clone(), 5, 6).unwrap();
         assert!(validate_observation(&lease, &observed, &identity).is_ok());
 
-        let mut drifted = identity;
-        drifted.set_workshop_scope_for_test(
-            drifted.target_workshop_id().unwrap(),
-            drifted.target_route_fence_token().unwrap() + 1,
-        );
+        let drifted = RouteSetGenerationIdentity::new(
+            identity.publication_id,
+            identity.publication_kind,
+            identity.global_fence_token,
+            identity.target_workshop_id().unwrap(),
+            identity.target_route_fence_token().unwrap() + 1,
+            identity.route_set_digest,
+        )
+        .unwrap();
         assert!(validate_observation(&lease, &observed, &drifted).is_err());
 
         let absent = RouteSetSealEvidence {

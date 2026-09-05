@@ -52,14 +52,12 @@ wave 5 unless its class lists an earlier prerequisite above.
 | `src/docker_driver/generation_retention_scheduler.rs` | `module_has_no_spawn_or_active_registration_surface` → D/R |
 | `src/docker_driver/recovery.rs` | `workshop_owned_recovery_sql_uses_the_tenant_capability` → P/C |
 | `src/docker_driver/release.rs` | `release_adoption_reads_and_mutations_use_composite_tenant_identity` → P; `fleet_snapshot_is_canonical_and_verified_before_external_effects` → E/P; `initial_empty_fleet_precondition_precedes_materialization` → E; `release_effects_checkpoint_the_database_lease_and_publish_fenced_evidence` → E/P |
-| `src/docker_driver/release_generation_fs.rs` | `active_cutover_remains_forbidden_until_normal_route_writes_are_copy_on_write` → F/C |
 | `src/docker_driver/release_route_publication_db.rs` | `registered_without_activation` → D/R |
 | `src/docker_driver/release_route_recovery.rs` | `module_is_registered_without_callsite` → D/R |
 | `src/docker_driver/release_route_recovery_db.rs` | `tracing_records_only_parsed_outcomes_and_safe_identity` → T; `module_is_private_and_has_no_active_callsite` → D/R; `adapter_binds_every_0037_through_0041_runtime_function` → P |
 | `src/docker_driver/release_route_recovery_observation.rs` | `module_is_dormant_opaque_and_observation_only` → C/R |
 | `src/docker_driver/release_route_retention.rs` | `dormant_coordinator_orders_authority_and_has_privacy_safe_tracing` → E/T/R |
 | `src/docker_driver/release_runtime_observation.rs` | `verified_recovery_payload_is_exact_and_names_are_closed` → B/C |
-| `src/docker_driver/route_set_generation_fs.rs` | `dormant_substrate_has_no_active_route_writer_callsite` → F/C/R |
 | `src/docker_driver/route_set_prior.rs` | `boot_live_is_classifiable_but_cannot_satisfy_worker_binding` → F/C; `module_is_registered_but_has_no_active_callsite` → D/R |
 | `src/docker_driver/route_set_publication.rs` | `recovery_kind_entrypoint_is_supervised_dormant_and_privacy_safe` → E/T/R; `startup_entrypoint_is_supervised_full_fleet_and_dormant` → E/R; `coordinator_is_registered_once_dormant_and_privacy_safe` → D/T/R |
 | `src/docker_driver/route_set_publication_db.rs` | `sql_signatures_and_binding_order_match_migration_0027` → P; `finalization_and_result_reader_signatures_are_exact_and_dormant` → P/R; `transition_sql_signatures_and_bind_counts_match_migration_0028` → P; `adapter_is_registered_but_has_no_active_writer_callsite` → D/R; `tracing_contract_excludes_private_tokens_and_projection_payloads` → T |

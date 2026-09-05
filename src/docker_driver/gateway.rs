@@ -1,6 +1,19 @@
 use super::*;
 use std::path::{Component, PathBuf};
 
+pub(super) use control_driver::route_generation_fs::{
+    GatewayGenerationIdentity, GenerationIdentityError, RELEASE_OVERLAY_GENERATION_FILE,
+    ROUTE_SET_GENERATION_FILE, ReleaseOverlayGenerationIdentity, ReleaseOverlayKind,
+    ReleaseTargetSlot, RouteSetGenerationIdentity, RouteSetPublicationKind,
+    RunningRouteWorkerIdentity,
+};
+
+impl From<GenerationIdentityError> for DriverError {
+    fn from(error: GenerationIdentityError) -> Self {
+        Self::internal(error)
+    }
+}
+
 const GATEWAY_GENERATION_ENDPOINT: &str = "http://127.0.0.1:8081/_mb/generation";
 const RELEASE_GATEWAY_GENERATION_ENDPOINT: &str = "http://127.0.0.1:8082/_mb/release-generation";
 #[allow(dead_code)] // consumed when dormant release-overlay protocol v2 is wired
@@ -11,9 +24,6 @@ const ROUTE_SET_GENERATION_ENDPOINT: &str = "http://127.0.0.1:8084/_mb/route-gen
 const ROUTE_WORKER_IDENTITY_ENDPOINT: &str = "http://127.0.0.1:8085/_mb/route-worker-identity";
 const IDENTITY_SERVER_END: &[u8] = b"';\n  }\n  location / { return 404; }\n}\n";
 pub(super) const RELEASE_GATEWAY_GENERATION_FILE: &str = "mb-release-generation.conf";
-pub(super) const RELEASE_OVERLAY_GENERATION_FILE: &str = "mb-release-overlay-generation.conf";
-#[allow(dead_code)] // consumed when immutable normal route publication is wired
-pub(super) const ROUTE_SET_GENERATION_FILE: &str = "mb-route-generation.conf";
 const RELEASE_GATEWAY_IDENTITY_PROTOCOL_VERSION: u8 = 1;
 const SELECTED_ROUTE_LINK: &str = "current";
 const ROUTE_GENERATIONS_DIRECTORY: &str = "generations";
@@ -73,38 +83,6 @@ pub(super) fn selected_route_root(route_root: &Path) -> Result<PathBuf, DriverEr
         ));
     }
     Ok(selected)
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub(super) struct GatewayGenerationIdentity {
-    pub effect_run_id: Uuid,
-    pub sealed_digest: String,
-}
-
-impl GatewayGenerationIdentity {
-    fn validate(&self) -> Result<(), DriverError> {
-        if self.effect_run_id.is_nil() {
-            return Err(DriverError::internal(
-                "gateway generation identity is invalid",
-            ));
-        }
-        let Some(hex) = self.sealed_digest.strip_prefix("sha256:") else {
-            return Err(DriverError::internal(
-                "gateway generation digest is invalid",
-            ));
-        };
-        if hex.len() != 64
-            || !hex
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
-            return Err(DriverError::internal(
-                "gateway generation digest is invalid",
-            ));
-        }
-        Ok(())
-    }
 }
 
 /// Render the driver-only endpoint embedded in a selected Nginx generation.
@@ -221,30 +199,6 @@ pub(super) async fn observe_running_gateway_generation_identity(
     parse_gateway_generation(&bytes)
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum ReleaseTargetSlot {
-    Blue,
-    Green,
-}
-
-impl ReleaseTargetSlot {
-    pub(super) fn parse(value: &str) -> Result<Self, DriverError> {
-        match value {
-            "blue" => Ok(Self::Blue),
-            "green" => Ok(Self::Green),
-            _ => Err(DriverError::internal("release target slot is invalid")),
-        }
-    }
-
-    pub(super) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Blue => "blue",
-            Self::Green => "green",
-        }
-    }
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ReleaseGatewayGenerationIdentity {
@@ -254,74 +208,6 @@ pub(super) struct ReleaseGatewayGenerationIdentity {
     pub original_driver_fence_token: i64,
     pub gateway_configuration_digest: String,
     pub target_slot: ReleaseTargetSlot,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum ReleaseOverlayKind {
-    Maintenance,
-    Candidate,
-}
-
-impl ReleaseOverlayKind {
-    pub(super) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Maintenance => "maintenance",
-            Self::Candidate => "candidate",
-        }
-    }
-}
-
-/// Identity served by an immutable release-overlay generation. It is distinct
-/// from `ReleaseGatewayGenerationIdentity`: the latter is the rolling v1
-/// activation contract, while this identity binds a complete staged route set
-/// to its durable v2 operation before the selector publication boundary.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ReleaseOverlayGenerationIdentity {
-    pub protocol_version: u8,
-    pub fleet_run_id: Uuid,
-    pub driver_operation_id: Uuid,
-    pub original_global_fence_token: i64,
-    pub overlay_kind: ReleaseOverlayKind,
-    pub route_set_digest: String,
-    pub target_slot: ReleaseTargetSlot,
-}
-
-impl ReleaseOverlayGenerationIdentity {
-    pub(super) fn new(
-        fleet_run_id: Uuid,
-        driver_operation_id: Uuid,
-        original_global_fence_token: i64,
-        overlay_kind: ReleaseOverlayKind,
-        route_set_digest: String,
-        target_slot: &str,
-    ) -> Result<Self, DriverError> {
-        let identity = Self {
-            protocol_version: 1,
-            fleet_run_id,
-            driver_operation_id,
-            original_global_fence_token,
-            overlay_kind,
-            route_set_digest,
-            target_slot: ReleaseTargetSlot::parse(target_slot)?,
-        };
-        identity.validate()?;
-        Ok(identity)
-    }
-
-    pub(super) fn validate(&self) -> Result<(), DriverError> {
-        if self.protocol_version != 1
-            || self.fleet_run_id.is_nil()
-            || self.driver_operation_id.is_nil()
-            || self.original_global_fence_token <= 0
-        {
-            return Err(DriverError::internal(
-                "release overlay generation identity is invalid",
-            ));
-        }
-        validate_sha256_digest(&self.route_set_digest)
-    }
 }
 
 pub(super) fn release_overlay_generation_config(
@@ -433,269 +319,6 @@ pub(super) async fn observe_running_release_overlay_generation(
     ))
 }
 
-/// Durable source that authorized a complete immutable route-set generation.
-///
-/// This identity is shared by future normal projection publication and the
-/// two recovery publications. Keeping the kind closed prevents a generation
-/// from being reinterpreted by a different writer protocol.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum RouteSetPublicationKind {
-    Projection,
-    RecoveryMaintenance,
-    RecoveryRestore,
-    Startup,
-}
-
-impl RouteSetPublicationKind {
-    pub(super) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Projection => "projection",
-            Self::RecoveryMaintenance => "recovery_maintenance",
-            Self::RecoveryRestore => "recovery_restore",
-            Self::Startup => "startup",
-        }
-    }
-}
-
-/// Universal loaded-worker identity for an immutable full route set.
-///
-/// The identity is intentionally independent of the writer's database row
-/// shape. It binds the selected bytes to the publication authority and the
-/// one route fence whose operation caused the complete fleet rebuild.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct RouteSetGenerationIdentity {
-    pub protocol_version: u8,
-    pub publication_id: Uuid,
-    pub publication_kind: RouteSetPublicationKind,
-    pub global_fence_token: i64,
-    pub route_set_digest: String,
-    scope: RouteSetPublicationScope,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum RouteSetPublicationScope {
-    Fleet {
-        startup_effect_run_id: Uuid,
-    },
-    Workshop {
-        target_workshop_id: Uuid,
-        target_route_fence_token: i64,
-    },
-}
-
-impl RouteSetGenerationIdentity {
-    pub(super) fn new(
-        publication_id: Uuid,
-        publication_kind: RouteSetPublicationKind,
-        global_fence_token: i64,
-        target_workshop_id: Uuid,
-        target_route_fence_token: i64,
-        route_set_digest: String,
-    ) -> Result<Self, DriverError> {
-        let identity = Self {
-            protocol_version: 1,
-            publication_id,
-            publication_kind,
-            global_fence_token,
-            route_set_digest,
-            scope: RouteSetPublicationScope::Workshop {
-                target_workshop_id,
-                target_route_fence_token,
-            },
-        };
-        identity.validate()?;
-        Ok(identity)
-    }
-
-    pub(super) fn new_startup(
-        publication_id: Uuid,
-        startup_effect_run_id: Uuid,
-        global_fence_token: i64,
-        route_set_digest: String,
-    ) -> Result<Self, DriverError> {
-        let identity = Self {
-            protocol_version: 1,
-            publication_id,
-            publication_kind: RouteSetPublicationKind::Startup,
-            global_fence_token,
-            route_set_digest,
-            scope: RouteSetPublicationScope::Fleet {
-                startup_effect_run_id,
-            },
-        };
-        identity.validate()?;
-        Ok(identity)
-    }
-
-    pub(super) fn validate(&self) -> Result<(), DriverError> {
-        let scope_valid = match (self.publication_kind, &self.scope) {
-            (
-                RouteSetPublicationKind::Startup,
-                RouteSetPublicationScope::Fleet {
-                    startup_effect_run_id,
-                },
-            ) => !startup_effect_run_id.is_nil(),
-            (
-                RouteSetPublicationKind::Projection
-                | RouteSetPublicationKind::RecoveryMaintenance
-                | RouteSetPublicationKind::RecoveryRestore,
-                RouteSetPublicationScope::Workshop {
-                    target_workshop_id,
-                    target_route_fence_token,
-                },
-            ) => !target_workshop_id.is_nil() && *target_route_fence_token > 0,
-            _ => false,
-        };
-        if self.protocol_version != 1
-            || self.publication_id.is_nil()
-            || self.global_fence_token <= 0
-            || !scope_valid
-        {
-            return Err(DriverError::internal(
-                "route-set generation identity is invalid",
-            ));
-        }
-        validate_sha256_digest(&self.route_set_digest)
-    }
-
-    pub(super) const fn startup_effect_run_id(&self) -> Option<Uuid> {
-        match &self.scope {
-            RouteSetPublicationScope::Fleet {
-                startup_effect_run_id,
-            } => Some(*startup_effect_run_id),
-            RouteSetPublicationScope::Workshop { .. } => None,
-        }
-    }
-
-    pub(super) const fn target_workshop_id(&self) -> Option<Uuid> {
-        match &self.scope {
-            RouteSetPublicationScope::Fleet { .. } => None,
-            RouteSetPublicationScope::Workshop {
-                target_workshop_id, ..
-            } => Some(*target_workshop_id),
-        }
-    }
-
-    pub(super) const fn target_route_fence_token(&self) -> Option<i64> {
-        match &self.scope {
-            RouteSetPublicationScope::Fleet { .. } => None,
-            RouteSetPublicationScope::Workshop {
-                target_route_fence_token,
-                ..
-            } => Some(*target_route_fence_token),
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_workshop_scope_for_test(&mut self, workshop_id: Uuid, route_fence: i64) {
-        assert!(!workshop_id.is_nil() && route_fence > 0);
-        self.scope = RouteSetPublicationScope::Workshop {
-            target_workshop_id: workshop_id,
-            target_route_fence_token: route_fence,
-        };
-    }
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct StartupRouteSetGenerationIdentityWire {
-    protocol_version: u8,
-    publication_id: Uuid,
-    publication_kind: RouteSetPublicationKind,
-    startup_effect_run_id: Uuid,
-    global_fence_token: i64,
-    route_set_digest: String,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct WorkshopRouteSetGenerationIdentityWire {
-    protocol_version: u8,
-    publication_id: Uuid,
-    publication_kind: RouteSetPublicationKind,
-    global_fence_token: i64,
-    target_workshop_id: Uuid,
-    target_route_fence_token: i64,
-    route_set_digest: String,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(untagged)]
-enum RouteSetGenerationIdentityWire {
-    Startup(StartupRouteSetGenerationIdentityWire),
-    Workshop(WorkshopRouteSetGenerationIdentityWire),
-}
-
-impl Serialize for RouteSetGenerationIdentity {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        match &self.scope {
-            RouteSetPublicationScope::Fleet {
-                startup_effect_run_id,
-            } => StartupRouteSetGenerationIdentityWire {
-                protocol_version: self.protocol_version,
-                publication_id: self.publication_id,
-                publication_kind: self.publication_kind,
-                startup_effect_run_id: *startup_effect_run_id,
-                global_fence_token: self.global_fence_token,
-                route_set_digest: self.route_set_digest.clone(),
-            }
-            .serialize(serializer),
-            RouteSetPublicationScope::Workshop {
-                target_workshop_id,
-                target_route_fence_token,
-            } => WorkshopRouteSetGenerationIdentityWire {
-                protocol_version: self.protocol_version,
-                publication_id: self.publication_id,
-                publication_kind: self.publication_kind,
-                global_fence_token: self.global_fence_token,
-                target_workshop_id: *target_workshop_id,
-                target_route_fence_token: *target_route_fence_token,
-                route_set_digest: self.route_set_digest.clone(),
-            }
-            .serialize(serializer),
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for RouteSetGenerationIdentity {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let identity = match RouteSetGenerationIdentityWire::deserialize(deserializer)? {
-            RouteSetGenerationIdentityWire::Startup(wire) => Self {
-                protocol_version: wire.protocol_version,
-                publication_id: wire.publication_id,
-                publication_kind: wire.publication_kind,
-                global_fence_token: wire.global_fence_token,
-                route_set_digest: wire.route_set_digest,
-                scope: RouteSetPublicationScope::Fleet {
-                    startup_effect_run_id: wire.startup_effect_run_id,
-                },
-            },
-            RouteSetGenerationIdentityWire::Workshop(wire) => Self {
-                protocol_version: wire.protocol_version,
-                publication_id: wire.publication_id,
-                publication_kind: wire.publication_kind,
-                global_fence_token: wire.global_fence_token,
-                route_set_digest: wire.route_set_digest,
-                scope: RouteSetPublicationScope::Workshop {
-                    target_workshop_id: wire.target_workshop_id,
-                    target_route_fence_token: wire.target_route_fence_token,
-                },
-            },
-        };
-        identity
-            .validate()
-            .map_err(|error| serde::de::Error::custom(error.1))?;
-        Ok(identity)
-    }
-}
-
 /// Render the loopback-only literal identity embedded in a route generation.
 #[allow(dead_code)] // consumed when immutable normal route publication is wired
 pub(super) fn route_set_generation_config(
@@ -805,14 +428,6 @@ pub(super) async fn observe_running_route_set_generation(
     ))
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(tag = "kind", content = "identity", rename_all = "snake_case")]
-pub(super) enum RunningRouteWorkerIdentity {
-    Startup(GatewayGenerationIdentity),
-    ReleaseOverlay(ReleaseOverlayGenerationIdentity),
-    RouteSet(RouteSetGenerationIdentity),
-}
-
 fn running_route_worker_identity_config(
     identity: &RunningRouteWorkerIdentity,
 ) -> Result<String, DriverError> {
@@ -835,7 +450,8 @@ fn validate_running_route_worker_identity(
         RunningRouteWorkerIdentity::Startup(identity) => identity.validate(),
         RunningRouteWorkerIdentity::ReleaseOverlay(identity) => identity.validate(),
         RunningRouteWorkerIdentity::RouteSet(identity) => identity.validate(),
-    }
+    }?;
+    Ok(())
 }
 
 fn parse_running_route_worker_identity(
@@ -1346,6 +962,19 @@ mod tests {
         let startup = generation('e');
         let overlay = release_overlay_generation('f');
         let route_set = route_set_generation('a');
+        assert_eq!(
+            gateway_generation_config(&startup).unwrap(),
+            control_driver::route_generation_fs::gateway_generation_config(&startup).unwrap()
+        );
+        assert_eq!(
+            release_overlay_generation_config(&overlay).unwrap(),
+            control_driver::route_generation_fs::release_overlay_generation_config(&overlay)
+                .unwrap()
+        );
+        assert_eq!(
+            route_set_generation_config(&route_set).unwrap(),
+            control_driver::route_generation_fs::route_set_generation_config(&route_set).unwrap()
+        );
         for config in [
             gateway_generation_config(&startup).unwrap(),
             release_overlay_generation_config(&overlay).unwrap(),
@@ -1595,17 +1224,25 @@ mod tests {
         let mut changed = identity.clone();
         changed.global_fence_token += 1;
         mismatches.push(changed);
-        let mut changed = identity.clone();
-        changed.set_workshop_scope_for_test(
+        let changed = RouteSetGenerationIdentity::new(
+            identity.publication_id,
+            identity.publication_kind,
+            identity.global_fence_token,
             Uuid::new_v4(),
-            changed.target_route_fence_token().unwrap(),
-        );
+            identity.target_route_fence_token().unwrap(),
+            identity.route_set_digest.clone(),
+        )
+        .unwrap();
         mismatches.push(changed);
-        let mut changed = identity.clone();
-        changed.set_workshop_scope_for_test(
-            changed.target_workshop_id().unwrap(),
-            changed.target_route_fence_token().unwrap() + 1,
-        );
+        let changed = RouteSetGenerationIdentity::new(
+            identity.publication_id,
+            identity.publication_kind,
+            identity.global_fence_token,
+            identity.target_workshop_id().unwrap(),
+            identity.target_route_fence_token().unwrap() + 1,
+            identity.route_set_digest.clone(),
+        )
+        .unwrap();
         mismatches.push(changed);
         let mut changed = identity;
         changed.route_set_digest = format!("sha256:{}", "c".repeat(64));
