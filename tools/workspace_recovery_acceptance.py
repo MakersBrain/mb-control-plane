@@ -46,9 +46,14 @@ def command(arguments: list[str], *, input_text: str | None = None) -> str:
 
 
 def compose_arguments(workspace: str) -> list[str]:
+    workspace_environment = DEPLOY / "workspaces" / workspace / ".env"
+    if not workspace_environment.is_file():
+        raise SystemExit(
+            f"workspace environment is missing; run workspace-config: {workspace_environment}"
+        )
     return [
         "docker", "compose", "--project-name", f"mb-{workspace}",
-        "--env-file", str(DEPLOY / ".env"),
+        "--env-file", str(workspace_environment),
         "-f", str(DEPLOY / "compose.yml"),
         "-f", str(DEPLOY / "compose.cloudflare.yml"),
         "-f", str(DEPLOY / "compose.workspace.yml"),

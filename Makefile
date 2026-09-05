@@ -1,4 +1,4 @@
-.PHONY: check test workspace-governance build topology-secret-check topology-odoo-isolation-check configure configure-tunnel compose-config compose-tunnel-config up up-tunnel down down-tunnel workspace-config up-workspace down-workspace workspace-status purge-workspace workspace-recovery-prepare workspace-recovery-test
+.PHONY: check test workspace-governance build topology-secret-check topology-odoo-isolation-check configure configure-tunnel compose-config compose-tunnel-config up up-tunnel down down-tunnel workspace-config up-workspace down-workspace workspace-status purge-workspace workspace-recovery-prepare workspace-recovery-test docker-recovery release-dry-run
 export CARGO_TARGET_DIR ?= /tmp/mb-control-target
 
 check:
@@ -66,17 +66,17 @@ workspace-config:
 	./deploy/configure-workspace.sh --workspace "$(WORKSPACE)" --secret-root "$$XDG_RUNTIME_DIR/makersbrain/$(WORKSPACE)/current"
 
 up-workspace: workspace-config
-	docker compose --project-name "mb-$(WORKSPACE)" --env-file deploy/.env -f deploy/compose.yml -f deploy/compose.cloudflare.yml -f deploy/compose.workspace.yml up -d --build
+	docker compose --project-name "mb-$(WORKSPACE)" --env-file "deploy/workspaces/$(WORKSPACE)/.env" -f deploy/compose.yml -f deploy/compose.cloudflare.yml -f deploy/compose.workspace.yml up -d --build
 
 down-workspace:
 	@test -n "$(WORKSPACE)" || { echo 'WORKSPACE is required' >&2; exit 2; }
-	@test -f deploy/.env || { echo 'deploy/.env is missing; run workspace-config' >&2; exit 1; }
-	docker compose --project-name "mb-$(WORKSPACE)" --env-file deploy/.env -f deploy/compose.yml -f deploy/compose.cloudflare.yml -f deploy/compose.workspace.yml down
+	@test -f "deploy/workspaces/$(WORKSPACE)/.env" || { echo 'workspace .env is missing; run workspace-config' >&2; exit 1; }
+	docker compose --project-name "mb-$(WORKSPACE)" --env-file "deploy/workspaces/$(WORKSPACE)/.env" -f deploy/compose.yml -f deploy/compose.cloudflare.yml -f deploy/compose.workspace.yml down
 
 workspace-status:
 	@test -n "$(WORKSPACE)" || { echo 'WORKSPACE is required' >&2; exit 2; }
-	@test -f deploy/.env || { echo 'deploy/.env is missing; run workspace-config' >&2; exit 1; }
-	docker compose --project-name "mb-$(WORKSPACE)" --env-file deploy/.env -f deploy/compose.yml -f deploy/compose.cloudflare.yml -f deploy/compose.workspace.yml ps
+	@test -f "deploy/workspaces/$(WORKSPACE)/.env" || { echo 'workspace .env is missing; run workspace-config' >&2; exit 1; }
+	docker compose --project-name "mb-$(WORKSPACE)" --env-file "deploy/workspaces/$(WORKSPACE)/.env" -f deploy/compose.yml -f deploy/compose.cloudflare.yml -f deploy/compose.workspace.yml ps
 
 purge-workspace:
 	@test -n "$(WORKSPACE)" || { echo 'WORKSPACE is required' >&2; exit 2; }
@@ -95,3 +95,9 @@ workspace-recovery-test:
 	./tools/workspace_recovery_acceptance.py mutate --workspace "$(WORKSPACE)"
 	./tools/workspace_recovery_acceptance.py restore --workspace "$(WORKSPACE)"
 	./tools/workspace_recovery_acceptance.py verify --workspace "$(WORKSPACE)"
+
+docker-recovery:
+	./tools/verify-docker-recovery.sh --profile "$(PROFILE)" $(if $(WORKSPACE),--workspace "$(WORKSPACE)",)
+
+release-dry-run:
+	./tools/verify-release-dry-run.sh

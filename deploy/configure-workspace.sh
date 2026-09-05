@@ -89,7 +89,8 @@ jq --arg members "$members_origin" '
 mv "$workspace_config/rauthy/clients.json.tmp" "$workspace_config/rauthy/clients.json"
 chmod 0600 "$workspace_config/rauthy/clients.json"
 
-temporary="$SCRIPT_DIR/.env.workspace.tmp"
+workspace_env="$workspace_config/.env"
+temporary="$workspace_config/.env.tmp"
 cp "$SCRIPT_DIR/.env.example" "$temporary"
 cat >>"$temporary" <<EOF
 WORKSPACE=$WORKSPACE
@@ -125,5 +126,5 @@ CONTROL_OPERATOR_EMAILS=$(cat "$resolved_root/database/RAUTHY_BOOTSTRAP_ADMIN_EM
 CONTROL_RELEASE_ID=workspace-$WORKSPACE-$(git -C "$CONTROL_ROOT" rev-parse --short=16 HEAD)
 EOF
 chmod 0600 "$temporary"
-mv "$temporary" "$SCRIPT_DIR/.env"
+mv "$temporary" "$workspace_env"
 printf 'configured %s from export generation %s\n' "$WORKSPACE" "$(jq -r '.generation' "$inventory")" >&2
