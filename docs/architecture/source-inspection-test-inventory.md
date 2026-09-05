@@ -73,7 +73,7 @@ wave 5 unless its class lists an earlier prerequisite above.
 | `src/telemetry.rs` | `exporter_is_opt_in_and_never_defaults_to_localhost` → B — **complete:** a typed activation decision has no default-endpoint state, deterministic tests prove missing or blank endpoint configuration disables export, and either explicit OTLP endpoint enables it |
 | `src/worker.rs` | `worker_driver_call_sites_cannot_bypass_the_leased_operation_transport` → C/B — **complete:** worker modules depend on the integration-owned transport rather than the dispatcher, with typed dispatcher policy tests and a captured-request test proving the exact worker lease tuple; `periodic_fleet_admission_stays_behind_bounded_database_capabilities` → C/P — **complete:** the worker receives only a typed periodic-admission capability, recording tests prove each workflow selects its bounded page operation, and PostgreSQL behavior tests cover durable domain admission and tenant cursor semantics |
 | `src/workers/domains.rs` | `domain_execution_uses_only_the_transaction_scoped_capability` → C/P — **complete:** compiler-checked route and service loaders require `WorkshopTransaction`, while the PostgreSQL domain test rejects cross-workshop snapshots and fences stale operation attempts |
-| `src/workers/release.rs` | `activation_and_failure_paths_share_lock_order_and_terminal_cas` → E/P — **complete:** both paths use one typed lock sequencer, recording tests prove operation/release/fleet-run order and failure short-circuiting, a typed check enforces both terminal compare-and-swaps, and the PostgreSQL race test covers activation versus terminal failure; `initial_and_fleet_release_evidence_require_the_exact_driver_receipt` → B/P — **complete:** typed receipt parsing binds driver identity, fence token, exact worker lease, target key, and evidence, with executable valid/invalid receipt tests and database equality checks |
+| `crates/control-worker/src/release.rs`, `crates/control-persistence/src/worker_release.rs` | `activation_and_failure_paths_share_lock_order_and_terminal_cas` → E/P — **complete:** the production persistence capability acquires operation, release, then fleet-run locks and requires both terminal compare-and-swaps; typed tests cover error disposition and exact manifest/evidence binding, while PostgreSQL coverage exercises the durable transitions. `initial_and_fleet_release_evidence_require_the_exact_driver_receipt` → B/P — **complete:** the opaque persistence request binds driver identity, positive fence token, exact worker lease tuple, target key, and evidence before terminal mutation. |
 | `tests/tenant_isolation.rs` | `first_wave_manifest_tracks_touch_paths_grants_and_staged_rls_readiness` → P/C — **complete:** the manifest is validated as normalized structured data, while executable PostgreSQL role/policy tests prove cross-tenant rejection and capability grants without reading Rust source text |
 | `tests/worker_route_authority.rs` | `generic_driver_actions_have_no_physical_route_writer` → C/F; `recovery_maintenance_is_worker_orchestrated_and_never_restores_backup_bytes` → E/F; `every_route_effect_resolves_the_selected_generation_boundary` → F |
 
@@ -86,17 +86,16 @@ move them. Regenerate counts with `rg` before each owning wave.
 
 ### `crate::worker` consumers
 
-There are 16 exact consumers. The binary entry point
+There are 15 exact consumers. The binary entry point
 `src/bin/control-worker.rs` calls `mb_control_plane::worker::run`. Production
 cross-module consumers are:
 
 - `src/api.rs`: `secret` (1).
 - `src/api/carrier_secrets.rs`: `service` and `secret` (3 calls).
-- `src/api/platform.rs` and `src/api/internal.rs`:
-  `routable_custom_hostnames` (1 each).
+- `src/api/platform.rs`: `routable_custom_hostnames` (1).
 - `src/workers/domains.rs`: `secret` and `driver_request_with_key` (3).
 - `src/workers/onboarding.rs`: `service` and `secret` (2).
-- `src/workers/release.rs`: `release_driver_request_with_key` (1 import).
+- `control-worker::release` owns the typed `release_driver_request_with_key` call; the root release module is only process provenance/configuration composition.
 - `src/workers/routes.rs`: `driver_request_with_key` (1).
 - `src/workers/extraction.rs`: `extraction_broker`, `secret`, and `service`
   (one grouped import).
@@ -109,11 +108,11 @@ crate-graph property.
 ### `Store::pool()` consumers
 
 `Store::pool()` is public at `src/persistence.rs:465`. The targeted lexical
-scan finds 264 calls across 24 `src` files (including inline tests):
+scan finds 254 calls across 24 `src` files (including inline tests):
 
 ```text
 api.rs 18; api/domains.rs 1;
-api/email_domains.rs 1; api/governance.rs 14; api/internal.rs 11;
+api/email_domains.rs 1; api/governance.rs 14; api/internal.rs 1;
 api/platform.rs 29; api/recovery.rs 1; api/routes.rs 14;
 api/webshop.rs 3; api/workshops.rs 6; auth.rs 1; backup_scheduler.rs 8;
 docker_driver.rs 17; docker_driver/recovery.rs 5; worker.rs 24;
@@ -171,12 +170,12 @@ migration list for Wave 8.
 ### Application SQL call sites
 
 Excluding `src/persistence.rs` and any future `src/persistence/**`, the lexical
-query-construction scan finds 716 occurrences in 48 files. Concentrations are:
+query-construction scan finds 698 occurrences in 47 files. Concentrations are:
 
 ```text
 API/auth: api.rs 31, auth.rs 2,
 api/domains.rs 16, api/email_domains.rs 7, api/governance.rs 26,
-api/internal.rs 18, api/platform.rs 30, api/recovery.rs 14,
+api/platform.rs 30, api/recovery.rs 14,
 api/routes.rs 13, api/webshop.rs 11, api/workshops.rs 35.
 
 Workers/schedulers: worker.rs 44, backup_scheduler.rs 21,

@@ -32,6 +32,8 @@ pub mod privacy;
 pub mod privacy_client;
 /// Queue-owned worker capability policy.
 pub mod queue_policy;
+/// Durable release-adoption orchestration.
+pub mod release;
 /// Committed route-projection application and evidence validation.
 pub mod routes;
 /// Worker-owned service-secret resolution and bounded error classification.

@@ -860,6 +860,7 @@ fn parse_recovery_exit_projection(
     disposition: route_projection::RouteDisposition,
 ) -> Result<route_projection::RouteProjection, DriverError> {
     route_projection::RouteProjection::parse_optional(projection, projection_digest, disposition)
+        .map_err(Into::into)
 }
 
 pub(super) async fn leave_workshop_maintenance(

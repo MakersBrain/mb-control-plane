@@ -47,6 +47,32 @@ pub(crate) enum InternalRouteAccess {
     MetricsReader,
 }
 
+/// Opaque proof that the route guard authorized this exact internal request.
+///
+/// Construction stays private to this module so handlers cannot bypass the
+/// method-specific guard or repeat a credential lookup after admission.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InternalRouteAuthority {
+    access: InternalRouteAccess,
+    workshop_id: Option<Uuid>,
+}
+
+impl InternalRouteAuthority {
+    pub(crate) fn require(
+        &self,
+        access: InternalRouteAccess,
+        workshop_id: Option<Uuid>,
+    ) -> ApiResult<()> {
+        if self.access == access && self.workshop_id == workshop_id {
+            Ok(())
+        } else {
+            Err(ApiError::Internal(anyhow::anyhow!(
+                "internal route authority does not match handler"
+            )))
+        }
+    }
+}
+
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct InternalRouteSpec {
@@ -279,7 +305,7 @@ async fn enforce_internal_route_access(
     State(authorization): State<InternalRouteAuthorization>,
     raw_path: Result<RawPathParams, RawPathParamsRejection>,
     headers: HeaderMap,
-    request: AxumRequest,
+    mut request: AxumRequest,
     next: axum::middleware::Next,
 ) -> Response {
     let workshop_id = match authorization.access {
@@ -298,6 +324,10 @@ async fn enforce_internal_route_access(
     {
         return error.into_response();
     }
+    request.extensions_mut().insert(InternalRouteAuthority {
+        access: authorization.access,
+        workshop_id,
+    });
     next.run(request).await
 }
 
@@ -619,9 +649,29 @@ mod tests {
         }
     }
 
-    async fn internal_probe(State(hits): State<Arc<AtomicUsize>>) -> StatusCode {
+    async fn internal_probe(
+        State(hits): State<Arc<AtomicUsize>>,
+        Extension(_authority): Extension<InternalRouteAuthority>,
+    ) -> StatusCode {
         hits.fetch_add(1, Ordering::SeqCst);
         StatusCode::NO_CONTENT
+    }
+
+    #[derive(serde::Deserialize)]
+    struct InternalProbeBody {
+        value: String,
+    }
+
+    async fn internal_json_probe(
+        State(hits): State<Arc<AtomicUsize>>,
+        Extension(authority): Extension<InternalRouteAuthority>,
+        Path(workshop_id): Path<Uuid>,
+        Json(body): Json<InternalProbeBody>,
+    ) -> ApiResult<StatusCode> {
+        authority.require(InternalRouteAccess::TenantBridgePath, Some(workshop_id))?;
+        assert_eq!(body.value, "accepted");
+        hits.fetch_add(1, Ordering::SeqCst);
+        Ok(StatusCode::NO_CONTENT)
     }
 
     async fn internal_probe_request(
@@ -958,6 +1008,87 @@ mod tests {
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(hits.load(Ordering::SeqCst), 0);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn internal_route_rejects_malformed_json_only_after_authorization() {
+        let workshop = Uuid::new_v4();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let lookup: Arc<dyn InternalRouteAuthorizationLookup> = Arc::new(FakeInternalLookup {
+            expected_access: InternalRouteAccess::TenantBridgePath,
+            expected_workshop: Some(workshop),
+            calls: calls.clone(),
+        });
+        let hits = Arc::new(AtomicUsize::new(0));
+        let method = guarded_internal_method(
+            MethodRouter::<Arc<AtomicUsize>>::new().post(internal_json_probe),
+            lookup,
+            InternalRouteAccess::TenantBridgePath,
+        );
+        let app = Router::new()
+            .route("/{workshop_id}", method)
+            .with_state(hits.clone());
+
+        let unauthenticated = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/{workshop}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{"))
+                    .expect("unauthenticated malformed request"),
+            )
+            .await
+            .expect("unauthenticated malformed response");
+        assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            unauthenticated.headers().get(header::WWW_AUTHENTICATE),
+            Some(&HeaderValue::from_static("Bearer"))
+        );
+        assert_eq!(
+            unauthenticated.headers().get(header::CACHE_CONTROL),
+            Some(&HeaderValue::from_static("no-store"))
+        );
+        let body = axum::body::to_bytes(unauthenticated.into_body(), 1024)
+            .await
+            .expect("unauthenticated body");
+        assert_eq!(body.as_ref(), br#"{"error":"unauthenticated"}"#);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let malformed = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/{workshop}"))
+                    .header(header::AUTHORIZATION, "Bearer internal-test")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{"))
+                    .expect("authorized malformed request"),
+            )
+            .await
+            .expect("authorized malformed response");
+        assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let accepted = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/{workshop}"))
+                    .header(header::AUTHORIZATION, "Bearer internal-test")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"value":"accepted"}"#))
+                    .expect("authorized request"),
+            )
+            .await
+            .expect("authorized response");
+        assert_eq!(accepted.status(), StatusCode::NO_CONTENT);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]

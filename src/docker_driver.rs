@@ -46,6 +46,7 @@ mod release_route_retention;
 mod release_route_retention_db;
 mod release_runtime_observation;
 mod route_generation_fs;
+// Compatibility facade for immutable route projection policy.
 mod route_projection;
 mod route_set_generation_fs;
 mod route_set_prior;
@@ -877,6 +878,12 @@ impl IntoResponse for DriverError {
             body["error_code"] = json!(FLEET_RECONCILIATION_INCONCLUSIVE_CODE);
         }
         (self.0, Json(body)).into_response()
+    }
+}
+
+impl From<control_driver::route_projection::RouteProjectionError> for DriverError {
+    fn from(error: control_driver::route_projection::RouteProjectionError) -> Self {
+        Self::internal(error)
     }
 }
 

@@ -171,22 +171,6 @@ pub(crate) async fn project_route(
     .await
 }
 
-pub(crate) async fn release_driver_request_with_key(
-    operation: &LeasedOperation,
-    idempotency_key: &str,
-    payload: &Value,
-    deployment_driver: &DeploymentDriverConfig,
-) -> Result<Value, IntegrationError> {
-    control_worker::deployment_driver::release_driver_request_with_key(
-        lease(operation),
-        idempotency_key,
-        payload,
-        deployment_driver,
-        traced,
-    )
-    .await
-}
-
 fn lease(
     operation: &LeasedOperation,
 ) -> control_worker::deployment_driver::DriverOperationLease<'_> {

@@ -187,15 +187,26 @@ def check_test_targets() -> None:
     if len(targets) != len(set(targets)):
         raise LedgerError("test-target ledger contains duplicate targets")
     actual = sorted(
-        path.relative_to(ROOT).as_posix()
-        for path in (ROOT / "tests").glob("*.rs")
+        [
+            path.relative_to(ROOT).as_posix()
+            for path in (ROOT / "tests").glob("*.rs")
+        ]
+        + [
+            path.relative_to(ROOT).as_posix()
+            for path in (ROOT / "crates").glob("*/tests/*.rs")
+        ]
     )
     if targets != actual:
         raise LedgerError(f"integration test-target ledger differs: {targets!r} != {actual!r}")
-    allowed = {"mb-control-plane", "control-worker", "control-api", "control-driver", "control-persistence"}
+    allowed = {"mb-control-plane", "control-worker", "control-api", "control-contracts", "control-driver", "control-persistence"}
     for entry in entries:
         if entry["destination"] not in allowed:
             raise LedgerError(f"invalid test destination: {entry!r}")
+        target = entry["target"]
+        if target.startswith("crates/"):
+            package = target.split("/", 2)[1]
+            if package != entry["destination"]:
+                raise LedgerError(f"package test destination differs: {entry!r}")
         if entry["source_inspection"] not in {"yes", "no"}:
             raise LedgerError(f"invalid source-inspection marker: {entry!r}")
 

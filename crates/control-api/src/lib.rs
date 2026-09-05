@@ -18,6 +18,8 @@ pub mod domains;
 
 /// Webshop email-domain wire contracts, validation, and safe projection.
 pub mod email_domains;
+/// Internal service contracts and durable workflows.
+pub mod internal;
 
 /// Fallible API timestamp conversion.
 pub mod timestamp;

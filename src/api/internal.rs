@@ -1,782 +1,220 @@
+//! Compatibility facade for package-owned internal API workflows.
+
 use super::*;
-use base64::Engine as _;
+use control_api::internal::{
+    EffectFuture, EntitlementAck, InternalEffectError, InternalEffects, InternalError,
+    InternalState, MailDeliveryEventBody, TransactionalMailBody, VerifyIdTokenCommand,
+};
+use control_persistence::api_internal::InternalPersistence;
 
-const ID_TOKEN_REQUEST_MAX_BYTES: usize = 128 * 1024;
+use super::routes::{InternalRouteAccess, InternalRouteAuthority};
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct VerifyIdTokenBody {
-    id_token: String,
-    access_token: String,
-    nonce: String,
+fn application_state(state: &AppState) -> InternalState {
+    InternalState::new(
+        InternalPersistence::new(
+            control_persistence::Store::from_existing_pool(state.store.pool().clone()),
+            state.tenant_store.clone(),
+        ),
+        state.tenant_domain.clone(),
+    )
 }
 
-#[derive(serde::Serialize)]
-pub(super) struct VerifiedIdTokenResponse {
-    subject: String,
+fn application_error(error: InternalError) -> ApiError {
+    match error {
+        InternalError::Validation(message) => ApiError::Validation(message),
+        InternalError::Precondition(message) => ApiError::Precondition(message),
+        InternalError::Forbidden => ApiError::Forbidden,
+        InternalError::NotFound => ApiError::NotFound,
+        InternalError::Conflict(message) => ApiError::Conflict(message),
+        InternalError::Effect(InternalEffectError::Unauthorized) => ApiError::Unauthenticated,
+        InternalError::Persistence(control_persistence::PersistenceError::NotFound) => {
+            ApiError::NotFound
+        }
+        error @ (InternalError::Effect(InternalEffectError::Unavailable)
+        | InternalError::ContractDrift
+        | InternalError::UnknownOutcome
+        | InternalError::Persistence(_)) => ApiError::Internal(error.into()),
+    }
+}
+
+struct RootInternalEffects<'a>(&'a AppState);
+
+impl InternalEffects for RootInternalEffects<'_> {
+    fn verify_id_token<'a>(
+        &'a self,
+        command: &'a VerifyIdTokenCommand,
+    ) -> EffectFuture<'a, String> {
+        Box::pin(async move {
+            self.0
+                .auth
+                .verify_id_token(
+                    command.id_token(),
+                    command.access_token(),
+                    command.nonce(),
+                    command.audience(),
+                )
+                .await
+                .map(|identity| identity.subject)
+                .map_err(|error| match error {
+                    ApiError::Unauthenticated => InternalEffectError::Unauthorized,
+                    _ => InternalEffectError::Unavailable,
+                })
+        })
+    }
+
+    fn product_lookup<'a>(&'a self, provider: &'a str, gtin14: &'a str) -> EffectFuture<'a, Value> {
+        Box::pin(async move {
+            self.0
+                .extraction_broker
+                .product_lookup(provider, gtin14)
+                .await
+                .map_err(|_| InternalEffectError::Unavailable)
+        })
+    }
 }
 
 pub(super) async fn verify_odoo_id_token(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
+    Extension(authority): Extension<InternalRouteAuthority>,
     Path(workshop_id): Path<Uuid>,
     body: bytes::Bytes,
-) -> ApiResult<Json<VerifiedIdTokenResponse>> {
-    // Authenticate the workshop selected by the path before parsing any token
-    // or accepting any identity assertion from the request payload.
-    tenant_bridge(&state, &headers, workshop_id).await?;
-    if body.is_empty() || body.len() > ID_TOKEN_REQUEST_MAX_BYTES {
-        return Err(ApiError::Validation(
-            "ID-token verification body is invalid",
-        ));
-    }
-    let body: VerifyIdTokenBody = serde_json::from_slice(&body)
-        .map_err(|_| ApiError::Validation("ID-token verification body is invalid"))?;
-    if body.id_token.is_empty()
-        || body.id_token.len() > 64 * 1024
-        || body.access_token.is_empty()
-        || body.access_token.len() > 64 * 1024
-        || body.nonce.is_empty()
-        || body.nonce.len() > 1024
-        || body.nonce.chars().any(char::is_control)
-    {
-        return Err(ApiError::Validation(
-            "ID-token verification body is invalid",
-        ));
-    }
-    let audience = format!("mb-odoo-{}", workshop_id.simple());
-    let identity = state
-        .auth
-        .verify_id_token(&body.id_token, &body.access_token, &body.nonce, &audience)
-        .await?;
-    Ok(Json(VerifiedIdTokenResponse {
-        subject: identity.subject,
-    }))
-}
-
-#[derive(Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
-struct TransactionalMailAttachment {
-    name: String,
-    content_type: String,
-    content_base64: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct MailDeliveryEventBody {
-    schema_version: u8,
-    event_id: Uuid,
-    sns_message_id: Uuid,
-    email_id: Uuid,
-    delivery_id: Uuid,
-    domain_id: Uuid,
-    event_type: String,
-    created_at: String,
+) -> ApiResult<Json<control_api::internal::VerifiedIdTokenResponse>> {
+    authority.require(InternalRouteAccess::TenantBridgePath, Some(workshop_id))?;
+    let command =
+        control_api::internal::prepare_id_token(workshop_id, &body).map_err(application_error)?;
+    control_api::internal::dispatch_id_token(&RootInternalEffects(&state), &command)
+        .await
+        .map(Json)
+        .map_err(application_error)
 }
 
 pub(super) async fn mail_delivery_event(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
+    Extension(authority): Extension<InternalRouteAuthority>,
     Json(body): Json<MailDeliveryEventBody>,
 ) -> ApiResult<StatusCode> {
-    mail_event_gateway(&state, &headers)?;
-    if body.schema_version != 1
-        || !matches!(
-            body.event_type.as_str(),
-            "email_queued"
-                | "email_deferred"
-                | "email_delivered"
-                | "email_dropped"
-                | "email_spam"
-                | "email_mailbox_not_found"
-                | "email_blocklisted"
-        )
-    {
-        return Err(ApiError::Validation("mail delivery event is invalid"));
-    }
-    let occurred_at = OffsetDateTime::parse(&body.created_at, &Rfc3339)
-        .map_err(|_| ApiError::Validation("mail delivery event timestamp is invalid"))?;
-    if occurred_at > OffsetDateTime::now_utc() + time::Duration::minutes(5) {
-        return Err(ApiError::Validation(
-            "mail delivery event timestamp is invalid",
-        ));
-    }
-    let outcome = sqlx::query_scalar::<_, String>(
-        "select control.record_transactional_outbox_delivery_event(
-             $1,$2,$3,$4,$5,$6,$7
-         )",
+    authority.require(InternalRouteAccess::MailEventGateway, None)?;
+    control_api::internal::record_mail_event(
+        &application_state(&state),
+        body,
+        OffsetDateTime::now_utc(),
     )
-    .bind(body.event_id)
-    .bind(body.delivery_id)
-    .bind(body.email_id)
-    .bind(body.sns_message_id)
-    .bind(body.domain_id)
-    .bind(&body.event_type)
-    .bind(occurred_at)
-    .fetch_one(state.store.pool())
-    .await?;
-    match outcome.as_str() {
-        "created" => Ok(StatusCode::CREATED),
-        "replayed" | "ignored" => Ok(StatusCode::NO_CONTENT),
-        "conflict" => Err(ApiError::Conflict(
-            "delivery event identity was already used for different content",
-        )),
-        _ => Err(ApiError::Internal(anyhow::anyhow!(
-            "mail delivery capability returned an invalid outcome"
-        ))),
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct TransactionalMailBody {
-    source_key: String,
-    recipient: String,
-    subject: String,
-    text: String,
-    html: String,
-    sender_name: String,
-    reply_to: String,
-    model: String,
-    #[serde(default)]
-    attachments: Vec<TransactionalMailAttachment>,
+    .await
+    .map_err(application_error)
 }
 
 pub(super) async fn webshop_transactional_mail(
     State(state): State<Arc<AppState>>,
+    Extension(authority): Extension<InternalRouteAuthority>,
     headers: HeaderMap,
     Path(workshop_id): Path<Uuid>,
     Json(body): Json<TransactionalMailBody>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    tenant_bridge(&state, &headers, workshop_id).await?;
+    authority.require(InternalRouteAccess::TenantBridgePath, Some(workshop_id))?;
     let key = idempotency(&headers)?;
-    if key != body.source_key
-        || !(1..=255).contains(&body.source_key.len())
-        || !body.source_key.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'/' | b'-')
-        })
-    {
-        return Err(ApiError::Validation("source_key is invalid"));
-    }
-    if !matches!(
-        body.model.as_str(),
-        "sale.order" | "account.move" | "stock.picking" | "mb.webshop.return"
-    ) {
-        return Err(ApiError::Validation(
-            "model is not an approved webshop transactional source",
-        ));
-    }
-    let recipient = normalize_email(&body.recipient).map_err(ApiError::Validation)?;
-    let reply_to = normalize_email(&body.reply_to).map_err(ApiError::Validation)?;
-    if body.sender_name.trim().is_empty()
-        || body.sender_name.len() > 100
-        || body.sender_name.chars().any(char::is_control)
-        || body.subject.trim().is_empty()
-        || body.subject.len() > 255
-        || body.subject.chars().any(char::is_control)
-        || body.text.len() > 256 * 1024
-        || body.html.len() > 512 * 1024
-        || (body.text.trim().is_empty() && body.html.trim().is_empty())
-        || body.text.contains('\0')
-        || body.html.contains('\0')
-    {
-        return Err(ApiError::Validation(
-            "transactional mail content is invalid or exceeds its bound",
-        ));
-    }
-    if body.attachments.len() > 5 {
-        return Err(ApiError::Validation(
-            "too many transactional mail attachments",
-        ));
-    }
-    let mut attachment_bytes = 0usize;
-    for attachment in &body.attachments {
-        if attachment.name.is_empty()
-            || attachment.name.len() > 255
-            || attachment.name.contains('/')
-            || attachment.name.contains('\\')
-            || attachment.name.chars().any(char::is_control)
-            || attachment.content_type.is_empty()
-            || attachment.content_type.len() > 127
-            || attachment
-                .content_type
-                .chars()
-                .any(|character| character.is_control() || character.is_ascii_whitespace())
-        {
-            return Err(ApiError::Validation(
-                "transactional mail attachment is invalid",
-            ));
-        }
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(&attachment.content_base64)
-            .map_err(|_| ApiError::Validation("transactional mail attachment is invalid"))?;
-        attachment_bytes = attachment_bytes.saturating_add(decoded.len());
-    }
-    if attachment_bytes > 8 * 1024 * 1024 {
-        return Err(ApiError::Validation(
-            "transactional mail attachments exceed 8 MiB",
-        ));
-    }
-    let enabled = sqlx::query_scalar::<_, bool>(
-        "select exists(select 1 from control.workshop_modules
-          where workshop_id=$1 and module_key='webshop' and state='enabled')",
+    let (status, body) = control_api::internal::enqueue_transactional_mail(
+        &application_state(&state),
+        workshop_id,
+        key,
+        body,
+        crate::telemetry::current_trace_context(),
     )
-    .bind(workshop_id)
-    .fetch_one(state.store.pool())
-    .await?;
-    if !enabled {
-        return Err(ApiError::Forbidden);
-    }
-    let mut tx = state.tenant_store.begin(workshop_id).await?;
-    let suppressed = sqlx::query_scalar::<_, bool>(
-        "select exists(select 1 from control.email_suppressions
-          where workshop_id=$1 and recipient=$2)",
-    )
-    .bind(workshop_id)
-    .bind(&recipient)
-    .fetch_one(&mut *tx)
-    .await?;
-    if suppressed {
-        return Err(ApiError::Conflict(
-            "recipient is suppressed by a delivery failure",
-        ));
-    }
-    let payload = json!({
-        "content":{"subject":body.subject,"text":body.text,"html":body.html},
-        "sender_name":body.sender_name,"reply_to":reply_to,"model":body.model,
-        "attachments":body.attachments
-    });
-    let proposed = Uuid::new_v4();
-    let inserted = sqlx::query_scalar::<_, Uuid>(
-        "insert into control.outbox(
-             id,kind,recipient,template,payload,workshop_id,source_key
-         ) values($1,'odoo_transactional',$2,'odoo-rendered-v1',$3,$4,$5)
-         on conflict(workshop_id,source_key) where source_key is not null do nothing
-         returning id",
-    )
-    .bind(proposed)
-    .bind(&recipient)
-    .bind(&payload)
-    .bind(workshop_id)
-    .bind(&body.source_key)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let outbox_id = if let Some(id) = inserted {
-        id
-    } else {
-        let existing = sqlx::query_as::<_, (Uuid, String, Value)>(
-            "select id,recipient,payload from control.outbox
-              where workshop_id=$1 and source_key=$2 for update",
-        )
-        .bind(workshop_id)
-        .bind(&body.source_key)
-        .fetch_one(&mut *tx)
-        .await?;
-        if existing.1 != recipient || existing.2 != payload {
-            return Err(ApiError::Conflict(
-                "source_key was already used for different mail content",
-            ));
-        }
-        existing.0
-    };
-    let operation_id = Store::enqueue(
-        &mut tx,
-        NewOperation {
-            kind: OperationKind::EmailDelivery,
-            workshop_id: Some(workshop_id),
-            target_user_id: None,
-            desired_epoch: None,
-            payload: &json!({"outbox_id":outbox_id}),
-            requested_by: None,
-            correlation_id: Uuid::new_v4(),
-            idempotency_key: &format!("odoo-mail:{workshop_id}:{}", body.source_key),
-        },
-    )
-    .await?;
-    tx.commit().await?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(json!({"outbox_id":outbox_id,"operation_id":operation_id})),
-    ))
+    .await
+    .map_err(application_error)?;
+    Ok((status, Json(body)))
 }
 
 pub(super) async fn paperless_event(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
+    Extension(authority): Extension<InternalRouteAuthority>,
     Path(workshop_id): Path<Uuid>,
     Json(payload): Json<Value>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    tenant_bridge(&state, &headers, workshop_id).await?;
-    let document_id = payload
-        .get("document_id")
-        .and_then(Value::as_i64)
-        .filter(|id| *id > 0)
-        .ok_or(ApiError::Validation("document_id is required"))?;
-    let capture_enabled = sqlx::query_scalar::<_, bool>(
-        "select exists(select 1 from control.workshop_modules
-         where workshop_id=$1 and module_key='invoice-capture' and state='enabled')",
+    authority.require(InternalRouteAccess::TenantBridgePath, Some(workshop_id))?;
+    let (status, body) = control_api::internal::enqueue_paperless(
+        &application_state(&state),
+        workshop_id,
+        &payload,
+        crate::telemetry::current_trace_context(),
     )
-    .bind(workshop_id)
-    .fetch_one(state.store.pool())
-    .await?;
-    if !capture_enabled {
-        return Ok((StatusCode::OK, Json(json!({"ignored":true}))));
-    }
-    let mut tx = state.store.begin().await?;
-    let correlation = Uuid::new_v4();
-    let key = format!(
-        "paperless:{workshop_id}:{document_id}:{}",
-        payload
-            .get("revision")
-            .and_then(Value::as_str)
-            .unwrap_or("current")
-    );
-    let operation = Store::enqueue(
-        &mut tx,
-        NewOperation {
-            kind: OperationKind::InvoiceCapture,
-            workshop_id: Some(workshop_id),
-            target_user_id: None,
-            desired_epoch: None,
-            payload: &json!({"document_id":document_id}),
-            requested_by: None,
-            correlation_id: correlation,
-            idempotency_key: &key,
-        },
-    )
-    .await?;
-    tx.commit().await?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(json!({"operation_id":operation})),
-    ))
+    .await
+    .map_err(application_error)?;
+    Ok((status, Json(body)))
 }
 
 pub(super) async fn inventory_capture(
     State(state): State<Arc<AppState>>,
+    Extension(authority): Extension<InternalRouteAuthority>,
     headers: HeaderMap,
     Path(workshop_id): Path<Uuid>,
     Json(payload): Json<Value>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    tenant_bridge(&state, &headers, workshop_id).await?;
-    let object = payload
-        .as_object()
-        .filter(|value| {
-            value.len() == 4
-                && value
-                    .keys()
-                    .all(|key| matches!(key.as_str(), "capture_id" | "assets" | "task" | "hints"))
-        })
-        .ok_or(ApiError::Validation("inventory capture payload is invalid"))?;
-    let _hints = object
-        .get("hints")
-        .and_then(Value::as_object)
-        .filter(|value| {
-            value.len() <= 4
-                && value.keys().all(|key| {
-                    matches!(
-                        key.as_str(),
-                        "brand" | "languages" | "allow_ai" | "provider_order"
-                    )
-                })
-                && value.get("brand").is_none_or(|brand| {
-                    brand
-                        .as_str()
-                        .is_some_and(|text| !text.is_empty() && text.len() <= 100)
-                })
-                && value.get("languages").is_none_or(|languages| {
-                    languages.as_array().is_some_and(|items| {
-                        items.len() <= 5
-                            && items.iter().all(|item| {
-                                item.as_str()
-                                    .is_some_and(|text| !text.is_empty() && text.len() <= 16)
-                            })
-                    })
-                })
-                && value.get("allow_ai").is_none_or(Value::is_boolean)
-                && value.get("provider_order").is_none_or(|providers| {
-                    providers.as_array().is_some_and(|items| {
-                        items.len() <= 2
-                            && items.iter().all(|item| {
-                                item.as_str().is_some_and(|name| {
-                                    matches!(name, "azure" | "gemini" | "openai" | "claude")
-                                })
-                            })
-                            && (items.len() < 2 || items[0] != items[1])
-                    })
-                })
-        })
-        .ok_or(ApiError::Validation("inventory capture hints are invalid"))?;
-    let capture_id = payload
-        .get("capture_id")
-        .and_then(Value::as_str)
-        .and_then(|value| Uuid::parse_str(value).ok())
-        .ok_or(ApiError::Validation("capture_id must be a UUID"))?;
-    if payload.get("task").and_then(Value::as_str) != Some("inventory_label") {
-        return Err(ApiError::Validation("task must be inventory_label"));
-    }
-    let assets = payload
-        .get("assets")
-        .and_then(Value::as_array)
-        .filter(|assets| !assets.is_empty() && assets.len() <= 2)
-        .ok_or(ApiError::Validation("one or two assets are required"))?;
-    for asset in assets {
-        let valid_id = asset
-            .get("asset_id")
-            .and_then(Value::as_str)
-            .is_some_and(|value| Uuid::parse_str(value).is_ok());
-        let valid_role = matches!(
-            asset.get("role").and_then(Value::as_str),
-            Some("front" | "lot_detail" | "crop" | "ocr_variant")
-        );
-        let valid_digest = asset
-            .get("content_sha256")
-            .and_then(Value::as_str)
-            .is_some_and(|value| {
-                value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-            });
-        if !valid_id
-            || !valid_role
-            || !valid_digest
-            || asset.as_object().is_none_or(|v| v.len() != 3)
-        {
-            return Err(ApiError::Validation("asset descriptor is invalid"));
-        }
-    }
-    let enabled = sqlx::query_scalar::<_, bool>(
-        "select exists(select 1 from control.workshop_modules
-         where workshop_id=$1 and module_key='inventory-capture' and state='enabled')",
+    authority.require(InternalRouteAccess::TenantBridgePath, Some(workshop_id))?;
+    let raw_key = headers
+        .get("idempotency-key")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let (status, body) = control_api::internal::enqueue_inventory_capture(
+        &application_state(&state),
+        workshop_id,
+        payload,
+        raw_key,
+        crate::telemetry::current_trace_context(),
     )
-    .bind(workshop_id)
-    .fetch_one(state.store.pool())
-    .await?;
-    if !enabled {
-        return Err(ApiError::Forbidden);
-    }
-    let key = idempotency(&headers)?;
-    let mut tx = state.store.begin().await?;
-    let operation = Store::enqueue(
-        &mut tx,
-        NewOperation {
-            kind: OperationKind::InventoryCaptureExtract,
-            workshop_id: Some(workshop_id),
-            target_user_id: None,
-            desired_epoch: None,
-            payload: &payload,
-            requested_by: None,
-            correlation_id: Uuid::new_v4(),
-            idempotency_key: key,
-        },
-    )
-    .await?;
-    tx.commit().await?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(json!({"operation_id": operation, "capture_id": capture_id})),
-    ))
+    .await
+    .map_err(application_error)?;
+    Ok((status, Json(body)))
 }
-
-const PRODUCT_LOOKUP_SCHEMA_VERSION: i32 = 1;
 
 pub(super) async fn inventory_product_lookup(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
+    Extension(authority): Extension<InternalRouteAuthority>,
     Path(workshop_id): Path<Uuid>,
     Json(payload): Json<Value>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    tenant_bridge(&state, &headers, workshop_id).await?;
-    let object = payload
-        .as_object()
-        .filter(|value| value.len() == 1 && value.contains_key("gtin14"))
-        .ok_or(ApiError::Validation("product lookup payload is invalid"))?;
-    let gtin14 = object
-        .get("gtin14")
-        .and_then(Value::as_str)
-        .filter(|value| valid_gtin14(value))
-        .ok_or(ApiError::Validation("gtin14 must be checksum-valid"))?;
-    let enabled = sqlx::query_scalar::<_, bool>(
-        "select exists(select 1 from control.workshop_modules
-         where workshop_id=$1 and module_key='inventory-capture' and state='enabled')",
+    authority.require(InternalRouteAccess::TenantBridgePath, Some(workshop_id))?;
+    let (status, body) = control_api::internal::dispatch_product_lookup(
+        &application_state(&state),
+        &RootInternalEffects(&state),
+        workshop_id,
+        &payload,
     )
-    .bind(workshop_id)
-    .fetch_one(state.store.pool())
-    .await?;
-    if !enabled {
-        return Err(ApiError::Forbidden);
-    }
-    sqlx::query(
-        "delete from control.product_lookup_cache where ctid in (
-            select ctid from control.product_lookup_cache
-            where expires_at < now() - interval '7 days' limit 100
-        )",
-    )
-    .execute(state.store.pool())
-    .await?;
-    let provider = "upcitemdb";
-    if let Some(candidates) = cached_product_lookup(
-        state.store.pool(),
-        provider,
-        PRODUCT_LOOKUP_SCHEMA_VERSION,
-        gtin14,
-    )
-    .await?
-    {
-        return Ok((
-            StatusCode::OK,
-            Json(json!({
-                "provider":provider,"schema_version":PRODUCT_LOOKUP_SCHEMA_VERSION,
-                "gtin14":gtin14,"cache":"hit","candidates":candidates
-            })),
-        ));
-    }
-
-    let lease_owner = Uuid::new_v4();
-    let mut tx = state.store.begin().await?;
-    let acquired = sqlx::query_scalar::<_, Uuid>(
-        "insert into control.product_lookup_fills(provider,schema_version,gtin14,state,leased_by,lease_expires_at)
-         values($1,$2,$3,'filling',$4,now()+interval '20 seconds')
-         on conflict(provider,schema_version,gtin14) do update set
-           state='filling',leased_by=excluded.leased_by,lease_expires_at=excluded.lease_expires_at,
-           last_error_class=null,updated_at=now()
-         where control.product_lookup_fills.state<>'filling'
-            or control.product_lookup_fills.lease_expires_at<=now()
-         returning leased_by",
-    )
-    .bind(provider)
-    .bind(PRODUCT_LOOKUP_SCHEMA_VERSION)
-    .bind(gtin14)
-    .bind(lease_owner)
-    .fetch_optional(&mut *tx)
-    .await?
-    .is_some_and(|owner| owner == lease_owner);
-    tx.commit().await?;
-    if !acquired {
-        if let Some(candidates) = cached_product_lookup(
-            state.store.pool(),
-            provider,
-            PRODUCT_LOOKUP_SCHEMA_VERSION,
-            gtin14,
-        )
-        .await?
-        {
-            return Ok((
-                StatusCode::OK,
-                Json(json!({
-                    "provider":provider,"schema_version":PRODUCT_LOOKUP_SCHEMA_VERSION,
-                    "gtin14":gtin14,"cache":"coalesced_hit","candidates":candidates
-                })),
-            ));
-        }
-        return Ok((
-            StatusCode::ACCEPTED,
-            Json(json!({
-                "provider":provider,"schema_version":PRODUCT_LOOKUP_SCHEMA_VERSION,
-                "gtin14":gtin14,"cache":"filling","retry_after_seconds":2
-            })),
-        ));
-    }
-
-    let response = match state
-        .extraction_broker
-        .product_lookup(provider, gtin14)
-        .await
-    {
-        Ok(response) => response,
-        Err(error) => {
-            sqlx::query("update control.product_lookup_fills set state='failed',leased_by=null,lease_expires_at=null,last_error_class='provider_unavailable',updated_at=now() where provider=$1 and schema_version=$2 and gtin14=$3 and leased_by=$4")
-                .bind(provider).bind(PRODUCT_LOOKUP_SCHEMA_VERSION).bind(gtin14).bind(lease_owner).execute(state.store.pool()).await?;
-            return Err(ApiError::Internal(anyhow::anyhow!(error)));
-        }
-    };
-    let candidates_result = response
-        .get("candidates")
-        .and_then(Value::as_array)
-        .filter(|items| items.len() <= 5 && items.iter().all(Value::is_object))
-        .cloned();
-    let contract_valid = response.get("provider").and_then(Value::as_str) == Some(provider)
-        && response.get("schema_version").and_then(Value::as_i64)
-            == Some(i64::from(PRODUCT_LOOKUP_SCHEMA_VERSION))
-        && response.get("gtin14").and_then(Value::as_str) == Some(gtin14);
-    let Some(candidates) = candidates_result.filter(|_| contract_valid) else {
-        sqlx::query("update control.product_lookup_fills set state='failed',leased_by=null,lease_expires_at=null,last_error_class='contract_drift',updated_at=now() where provider=$1 and schema_version=$2 and gtin14=$3 and leased_by=$4")
-            .bind(provider).bind(PRODUCT_LOOKUP_SCHEMA_VERSION).bind(gtin14).bind(lease_owner).execute(state.store.pool()).await?;
-        return Err(ApiError::Internal(anyhow::anyhow!(
-            "product lookup contract drift"
-        )));
-    };
-    if response.get("provider").and_then(Value::as_str) != Some(provider)
-        || response.get("schema_version").and_then(Value::as_i64)
-            != Some(i64::from(PRODUCT_LOOKUP_SCHEMA_VERSION))
-        || response.get("gtin14").and_then(Value::as_str) != Some(gtin14)
-    {
-        return Err(ApiError::Internal(anyhow::anyhow!(
-            "product lookup contract drift"
-        )));
-    }
-    let outcome = if candidates.is_empty() {
-        "negative"
-    } else {
-        "positive"
-    };
-    let ttl_seconds = if candidates.is_empty() {
-        24 * 60 * 60
-    } else {
-        30 * 24 * 60 * 60
-    };
-    let candidates = Value::Array(candidates);
-    let mut tx = state.store.begin().await?;
-    sqlx::query(
-        "insert into control.product_lookup_cache
-            (provider,schema_version,gtin14,outcome,candidates,retrieved_at,expires_at)
-         values ($1,$2,$3,$4,$5,now(),now()+($6::bigint * interval '1 second'))
-         on conflict (provider,schema_version,gtin14) do update set
-            outcome=excluded.outcome,candidates=excluded.candidates,
-            retrieved_at=excluded.retrieved_at,expires_at=excluded.expires_at",
-    )
-    .bind(provider)
-    .bind(PRODUCT_LOOKUP_SCHEMA_VERSION)
-    .bind(gtin14)
-    .bind(outcome)
-    .bind(&candidates)
-    .bind(ttl_seconds)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query("update control.product_lookup_fills set state='idle',leased_by=null,lease_expires_at=null,last_error_class=null,updated_at=now() where provider=$1 and schema_version=$2 and gtin14=$3 and leased_by=$4")
-        .bind(provider).bind(PRODUCT_LOOKUP_SCHEMA_VERSION).bind(gtin14).bind(lease_owner).execute(&mut *tx).await?;
-    tx.commit().await?;
-    Ok((
-        StatusCode::OK,
-        Json(json!({
-            "provider":provider,"schema_version":PRODUCT_LOOKUP_SCHEMA_VERSION,
-            "gtin14":gtin14,"cache":"miss","candidates":candidates
-        })),
-    ))
+    .await
+    .map_err(application_error)?;
+    Ok((status, Json(body)))
 }
 
-async fn cached_product_lookup(
-    pool: &sqlx::PgPool,
-    provider: &str,
-    schema_version: i32,
-    gtin14: &str,
-) -> ApiResult<Option<Value>> {
-    Ok(sqlx::query_scalar(
-        "select candidates from control.product_lookup_cache
-         where provider=$1 and schema_version=$2 and gtin14=$3 and expires_at>now()",
-    )
-    .bind(provider)
-    .bind(schema_version)
-    .bind(gtin14)
-    .fetch_optional(pool)
-    .await?)
-}
-
+#[cfg(test)]
 pub(crate) fn valid_gtin14(value: &str) -> bool {
-    if value.len() != 14 || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return false;
-    }
-    let digits = value.bytes().map(|byte| byte - b'0').collect::<Vec<_>>();
-    let sum = digits[..13]
-        .iter()
-        .rev()
-        .enumerate()
-        .map(|(index, digit)| u32::from(*digit) * if index % 2 == 0 { 3 } else { 1 })
-        .sum::<u32>();
-    ((10 - sum % 10) % 10) as u8 == digits[13]
+    control_api::internal::valid_gtin14(value)
 }
 
 pub(super) async fn reconcile_tenant(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
+    Extension(authority): Extension<InternalRouteAuthority>,
     Path(workshop_id): Path<Uuid>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    internal(&state, &headers)?;
+    authority.require(InternalRouteAccess::InternalService, None)?;
     let correlation = Uuid::new_v4();
-    queue_tenant_reconciliation(&state, workshop_id, None, &format!("manual:{correlation}")).await
+    let (status, body) = control_api::internal::reconcile_tenant(
+        &application_state(&state),
+        workshop_id,
+        &format!("manual:{correlation}"),
+        crate::telemetry::current_trace_context(),
+    )
+    .await
+    .map_err(application_error)?;
+    Ok((status, Json(body)))
 }
 
-async fn queue_tenant_reconciliation(
-    state: &AppState,
-    workshop_id: Uuid,
-    requested_by: Option<Uuid>,
-    key: &str,
-) -> ApiResult<(StatusCode, Json<Value>)> {
-    let mut snapshot_tx = state.tenant_store.begin(workshop_id).await?;
-    let tenant = sqlx::query_as::<_, (Uuid, String, String, String)>(
-        "select d.id,w.slug,d.database_ref,d.public_hostname
-         from control.workshops w
-         join control.odoo_databases d on d.workshop_id=w.id
-         where w.id=$1 and w.status<>'deleted' and d.kind='primary'
-           and d.deleted_at is null and d.public_hostname is not null",
-    )
-    .bind(workshop_id)
-    .fetch_optional(&mut *snapshot_tx)
-    .await?
-    .ok_or(ApiError::NotFound)?;
-    let paperless_hostname = format!("docs-{}.{}", tenant.1, state.tenant_domain);
-    let paperless_enabled = sqlx::query_scalar::<_, bool>(
-        "select exists(select 1 from control.workshop_modules
-         where workshop_id=$1 and module_key='documents' and state='enabled')",
-    )
-    .bind(workshop_id)
-    .fetch_one(&mut *snapshot_tx)
-    .await?;
-    let custom_hostnames =
-        crate::persistence::route_projection::routable_custom_hostnames(&mut snapshot_tx).await?;
-    snapshot_tx.commit().await?;
-    let payload = json!({
-        "database_id": tenant.0,
-        "database_ref": tenant.2,
-        "public_hostname": tenant.3,
-        "paperless_hostname": paperless_hostname,
-        "paperless_enabled": paperless_enabled,
-        "custom_hostnames": custom_hostnames,
-    });
-    let mut tx = state.store.begin().await?;
-    let correlation = Uuid::new_v4();
-    let op = Store::enqueue(
-        &mut tx,
-        NewOperation {
-            kind: OperationKind::TenantReconcile,
-            workshop_id: Some(workshop_id),
-            target_user_id: None,
-            desired_epoch: None,
-            payload: &payload,
-            requested_by,
-            correlation_id: correlation,
-            idempotency_key: key,
-        },
-    )
-    .await?;
-    audit(
-        &mut tx,
-        requested_by,
-        Some(workshop_id),
-        "tenant.reconcile",
-        "workshop",
-        workshop_id.to_string(),
-        correlation,
-    )
-    .await?;
-    tx.commit().await?;
-    Ok((StatusCode::ACCEPTED, Json(json!({"operation_id":op}))))
-}
-
-#[derive(Deserialize)]
-pub(super) struct EntitlementAck {
-    version: i64,
-    service: String,
-}
 pub(super) async fn ack_entitlement(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
+    Extension(authority): Extension<InternalRouteAuthority>,
     Path(workshop_id): Path<Uuid>,
     Json(body): Json<EntitlementAck>,
 ) -> ApiResult<StatusCode> {
-    internal(&state, &headers)?;
-    if body.service != "odoo" && body.service != "paperless" {
-        return Err(ApiError::Validation("unknown service"));
-    }
-    sqlx::query("update control.service_instances set applied_epoch=greatest(applied_epoch,$3::integer),last_observed_at=now() where workshop_id=$1 and service=$2").bind(workshop_id).bind(body.service).bind(i32::try_from(body.version).map_err(|_|ApiError::Validation("version out of range"))?).execute(state.store.pool()).await?;
-    Ok(StatusCode::NO_CONTENT)
+    authority.require(InternalRouteAccess::InternalService, None)?;
+    control_api::internal::acknowledge_entitlement(&application_state(&state), workshop_id, body)
+        .await
+        .map_err(application_error)
 }

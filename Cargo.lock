@@ -551,6 +551,7 @@ name = "control-api"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "control-domain",
  "control-persistence",
  "opentelemetry",
@@ -558,6 +559,7 @@ dependencies = [
  "psl",
  "serde",
  "serde_json",
+ "sqlx",
  "thiserror 2.0.19",
  "time",
  "tokio",
@@ -590,6 +592,8 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
+ "control-domain",
+ "serde_jcs",
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.19",
@@ -641,6 +645,7 @@ dependencies = [
  "control-runtime-secrets",
  "reqwest",
  "serde",
+ "serde_jcs",
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.19",

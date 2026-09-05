@@ -1314,7 +1314,8 @@ pub(super) fn render_staged_startup_route(
             route_projection::RouteDisposition::Absent,
         )?
         .render(None)
-        .map(route_projection::RenderedRoute::into_contents),
+        .map(route_projection::RenderedRoute::into_contents)
+        .map_err(Into::into),
         (
             startup_publication::RouteDisposition::Present,
             startup_publication::RouteAction::Render,
@@ -1344,6 +1345,7 @@ pub(super) fn render_staged_startup_route(
                     paperless_upstream: paperless_container.as_deref(),
                 }))
                 .map(route_projection::RenderedRoute::into_contents)
+                .map_err(Into::into)
         }
         _ => Err(DriverError::internal(
             "frozen startup route disposition is invalid",

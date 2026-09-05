@@ -22,6 +22,8 @@ pub mod api_commands;
 pub mod api_domains;
 /// Tenant-scoped webshop email-domain API persistence workflows.
 pub mod api_email_domains;
+/// Durable internal-API workflows.
+pub mod api_internal;
 /// Tenant-scoped webshop SMTP persistence workflows.
 pub mod api_smtp;
 /// Durable webshop dashboard and onboarding workflows used by the HTTP API.
@@ -76,6 +78,8 @@ pub mod service_instances;
 pub mod worker_extraction;
 /// Durable privacy-worker persistence workflows.
 pub mod worker_privacy;
+/// Durable release-worker persistence workflows.
+pub mod worker_release;
 
 /// Parsed embedded capability registry synchronized during migration.
 #[derive(Debug, Deserialize)]

@@ -1,0 +1,741 @@
+//! Internal service contracts and durable application workflows.
+
+use std::future::Future;
+use std::pin::Pin;
+
+use axum::http::StatusCode;
+use base64::Engine as _;
+use control_domain::normalize_email;
+use control_persistence::api_internal::{
+    InternalPersistence, MailEvent, ProductLookupFinalizeError, ProductLookupPreparation,
+    ReconciliationError, TransactionalMailAdmission,
+};
+use control_persistence::{PersistenceError, W3cTraceContext};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use thiserror::Error;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use uuid::Uuid;
+
+const ID_TOKEN_REQUEST_MAX_BYTES: usize = 128 * 1024;
+const PRODUCT_LOOKUP_SCHEMA_VERSION: i32 = 1;
+const PRODUCT_LOOKUP_PROVIDER: &str = "upcitemdb";
+
+/// Least-capability durable state for internal routes.
+#[derive(Clone)]
+pub struct InternalState {
+    persistence: InternalPersistence,
+    tenant_domain: String,
+}
+
+impl InternalState {
+    /// Constructs internal application state.
+    #[must_use]
+    pub fn new(persistence: InternalPersistence, tenant_domain: String) -> Self {
+        Self {
+            persistence,
+            tenant_domain,
+        }
+    }
+}
+
+/// External operations intentionally kept behind the binary adapter.
+pub trait InternalEffects: Sync {
+    /// Verifies a closed OIDC token request.
+    fn verify_id_token<'a>(&'a self, command: &'a VerifyIdTokenCommand)
+    -> EffectFuture<'a, String>;
+    /// Executes one product lookup against the named provider.
+    fn product_lookup<'a>(&'a self, provider: &'a str, gtin14: &'a str) -> EffectFuture<'a, Value>;
+}
+
+/// Boxed future returned by [`InternalEffects`].
+pub type EffectFuture<'a, T> =
+    Pin<Box<dyn Future<Output = Result<T, InternalEffectError>> + Send + 'a>>;
+
+/// Bounded external-effect failure.
+#[derive(Debug, Error)]
+pub enum InternalEffectError {
+    /// The OIDC assertion is invalid.
+    #[error("identity assertion is unauthorized")]
+    Unauthorized,
+    /// The internal provider is unavailable or rejected its contract.
+    #[error("internal provider is unavailable")]
+    Unavailable,
+}
+
+/// Bounded internal-application failure.
+#[derive(Debug, Error)]
+pub enum InternalError {
+    /// Request validation failed.
+    #[error("internal request validation failed")]
+    Validation(&'static str),
+    /// A required request precondition is absent.
+    #[error("internal request precondition failed")]
+    Precondition(&'static str),
+    /// The requested module is disabled.
+    #[error("internal capability is disabled")]
+    Forbidden,
+    /// The durable resource does not exist.
+    #[error("internal resource was not found")]
+    NotFound,
+    /// Existing idempotency identity has different content.
+    #[error("internal idempotency identity conflicts")]
+    Conflict(&'static str),
+    /// A closed persistence/provider contract returned impossible data.
+    #[error("internal contract drift")]
+    ContractDrift,
+    /// A durable commit or post-effect finalization may already have succeeded.
+    #[error("internal operation outcome is unknown")]
+    UnknownOutcome,
+    /// PostgreSQL rejected the bounded workflow.
+    #[error(transparent)]
+    Persistence(#[from] PersistenceError),
+    /// External effect failed.
+    #[error(transparent)]
+    Effect(#[from] InternalEffectError),
+}
+
+fn persistence_error(error: PersistenceError) -> InternalError {
+    if error == PersistenceError::AmbiguousCommit {
+        InternalError::UnknownOutcome
+    } else {
+        InternalError::Persistence(error)
+    }
+}
+
+fn product_finalize_error(error: ProductLookupFinalizeError) -> InternalError {
+    match error {
+        ProductLookupFinalizeError::LeaseLost | ProductLookupFinalizeError::UnknownOutcome => {
+            InternalError::UnknownOutcome
+        }
+        ProductLookupFinalizeError::Persistence(error) => persistence_error(error),
+    }
+}
+
+/// OIDC token verification request.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyIdTokenBody {
+    id_token: String,
+    access_token: String,
+    nonce: String,
+}
+
+/// Verified OIDC subject.
+#[derive(Serialize)]
+pub struct VerifiedIdTokenResponse {
+    /// Exact verified subject.
+    pub subject: String,
+}
+
+/// Validated OIDC effect input.
+pub struct VerifyIdTokenCommand {
+    /// Raw ID token.
+    id_token: String,
+    /// Bound access token.
+    access_token: String,
+    /// Expected nonce.
+    nonce: String,
+    /// Trusted path-derived audience.
+    audience: String,
+}
+
+impl VerifyIdTokenCommand {
+    /// Returns the bounded ID token.
+    #[must_use]
+    pub fn id_token(&self) -> &str {
+        &self.id_token
+    }
+    /// Returns the bound access token.
+    #[must_use]
+    pub fn access_token(&self) -> &str {
+        &self.access_token
+    }
+    /// Returns the validated nonce.
+    #[must_use]
+    pub fn nonce(&self) -> &str {
+        &self.nonce
+    }
+    /// Returns the trusted path-derived audience.
+    #[must_use]
+    pub fn audience(&self) -> &str {
+        &self.audience
+    }
+}
+
+/// Validates a raw body after route authorization and prepares the OIDC effect.
+pub fn prepare_id_token(
+    workshop_id: Uuid,
+    bytes: &[u8],
+) -> Result<VerifyIdTokenCommand, InternalError> {
+    if bytes.is_empty() || bytes.len() > ID_TOKEN_REQUEST_MAX_BYTES {
+        return Err(InternalError::Validation(
+            "ID-token verification body is invalid",
+        ));
+    }
+    let body: VerifyIdTokenBody = serde_json::from_slice(bytes)
+        .map_err(|_| InternalError::Validation("ID-token verification body is invalid"))?;
+    if body.id_token.is_empty()
+        || body.id_token.len() > 64 * 1024
+        || body.access_token.is_empty()
+        || body.access_token.len() > 64 * 1024
+        || body.nonce.is_empty()
+        || body.nonce.len() > 1024
+        || body.nonce.chars().any(char::is_control)
+    {
+        return Err(InternalError::Validation(
+            "ID-token verification body is invalid",
+        ));
+    }
+    Ok(VerifyIdTokenCommand {
+        id_token: body.id_token,
+        access_token: body.access_token,
+        nonce: body.nonce,
+        audience: format!("mb-odoo-{}", workshop_id.simple()),
+    })
+}
+
+/// Dispatches OIDC verification through the production-used effect seam.
+pub async fn dispatch_id_token(
+    effects: &dyn InternalEffects,
+    command: &VerifyIdTokenCommand,
+) -> Result<VerifiedIdTokenResponse, InternalError> {
+    Ok(VerifiedIdTokenResponse {
+        subject: effects.verify_id_token(command).await?,
+    })
+}
+
+/// Mail-delivery event request.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MailDeliveryEventBody {
+    schema_version: u8,
+    event_id: Uuid,
+    sns_message_id: Uuid,
+    email_id: Uuid,
+    delivery_id: Uuid,
+    domain_id: Uuid,
+    event_type: String,
+    created_at: String,
+}
+
+/// Validates and records an authenticated delivery event.
+pub async fn record_mail_event(
+    state: &InternalState,
+    body: MailDeliveryEventBody,
+    now: OffsetDateTime,
+) -> Result<StatusCode, InternalError> {
+    if body.schema_version != 1
+        || !matches!(
+            body.event_type.as_str(),
+            "email_queued"
+                | "email_deferred"
+                | "email_delivered"
+                | "email_dropped"
+                | "email_spam"
+                | "email_mailbox_not_found"
+                | "email_blocklisted"
+        )
+    {
+        return Err(InternalError::Validation("mail delivery event is invalid"));
+    }
+    let occurred_at = OffsetDateTime::parse(&body.created_at, &Rfc3339)
+        .map_err(|_| InternalError::Validation("mail delivery event timestamp is invalid"))?;
+    if occurred_at > now + time::Duration::minutes(5) {
+        return Err(InternalError::Validation(
+            "mail delivery event timestamp is invalid",
+        ));
+    }
+    match state
+        .persistence
+        .record_mail_event(&MailEvent {
+            event_id: body.event_id,
+            delivery_id: body.delivery_id,
+            email_id: body.email_id,
+            sns_message_id: body.sns_message_id,
+            domain_id: body.domain_id,
+            event_type: &body.event_type,
+            occurred_at,
+        })
+        .await?
+        .as_str()
+    {
+        "created" => Ok(StatusCode::CREATED),
+        "replayed" | "ignored" => Ok(StatusCode::NO_CONTENT),
+        "conflict" => Err(InternalError::Conflict(
+            "delivery event identity was already used for different content",
+        )),
+        _ => Err(InternalError::ContractDrift),
+    }
+}
+
+/// Transactional mail attachment.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransactionalMailAttachment {
+    name: String,
+    content_type: String,
+    content_base64: String,
+}
+
+/// Transactional mail request.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransactionalMailBody {
+    source_key: String,
+    recipient: String,
+    subject: String,
+    text: String,
+    html: String,
+    sender_name: String,
+    reply_to: String,
+    model: String,
+    #[serde(default)]
+    attachments: Vec<TransactionalMailAttachment>,
+}
+
+/// Validates and durably admits a transactional mail.
+pub async fn enqueue_transactional_mail(
+    state: &InternalState,
+    workshop_id: Uuid,
+    idempotency_key: &str,
+    body: TransactionalMailBody,
+    trace: W3cTraceContext,
+) -> Result<(StatusCode, Value), InternalError> {
+    if idempotency_key != body.source_key
+        || !(1..=255).contains(&body.source_key.len())
+        || !body
+            .source_key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
+    {
+        return Err(InternalError::Validation("source_key is invalid"));
+    }
+    if !matches!(
+        body.model.as_str(),
+        "sale.order" | "account.move" | "stock.picking" | "mb.webshop.return"
+    ) {
+        return Err(InternalError::Validation(
+            "model is not an approved webshop transactional source",
+        ));
+    }
+    let recipient = normalize_email(&body.recipient).map_err(InternalError::Validation)?;
+    let reply_to = normalize_email(&body.reply_to).map_err(InternalError::Validation)?;
+    if body.sender_name.trim().is_empty()
+        || body.sender_name.len() > 100
+        || body.sender_name.chars().any(char::is_control)
+        || body.subject.trim().is_empty()
+        || body.subject.len() > 255
+        || body.subject.chars().any(char::is_control)
+        || body.text.len() > 256 * 1024
+        || body.html.len() > 512 * 1024
+        || (body.text.trim().is_empty() && body.html.trim().is_empty())
+        || body.text.contains('\0')
+        || body.html.contains('\0')
+    {
+        return Err(InternalError::Validation(
+            "transactional mail content is invalid or exceeds its bound",
+        ));
+    }
+    if body.attachments.len() > 5 {
+        return Err(InternalError::Validation(
+            "too many transactional mail attachments",
+        ));
+    }
+    let mut total = 0usize;
+    for item in &body.attachments {
+        if item.name.is_empty()
+            || item.name.len() > 255
+            || item.name.contains('/')
+            || item.name.contains('\\')
+            || item.name.chars().any(char::is_control)
+            || item.content_type.is_empty()
+            || item.content_type.len() > 127
+            || item
+                .content_type
+                .chars()
+                .any(|c| c.is_control() || c.is_ascii_whitespace())
+            || base64::engine::general_purpose::STANDARD
+                .decode(&item.content_base64)
+                .map(|v| {
+                    total = total.saturating_add(v.len());
+                })
+                .is_err()
+        {
+            return Err(InternalError::Validation(
+                "transactional mail attachment is invalid",
+            ));
+        }
+    }
+    if total > 8 * 1024 * 1024 {
+        return Err(InternalError::Validation(
+            "transactional mail attachments exceed 8 MiB",
+        ));
+    }
+    let payload = json!({"content":{"subject":body.subject,"text":body.text,"html":body.html},"sender_name":body.sender_name,"reply_to":reply_to,"model":body.model,"attachments":body.attachments});
+    match state
+        .persistence
+        .enqueue_transactional_mail(workshop_id, &body.source_key, &recipient, &payload, trace)
+        .await
+        .map_err(persistence_error)?
+    {
+        TransactionalMailAdmission::ModuleDisabled => Err(InternalError::Forbidden),
+        TransactionalMailAdmission::Suppressed => Err(InternalError::Conflict(
+            "recipient is suppressed by a delivery failure",
+        )),
+        TransactionalMailAdmission::Conflict => Err(InternalError::Conflict(
+            "source_key was already used for different mail content",
+        )),
+        TransactionalMailAdmission::Accepted {
+            outbox_id,
+            operation_id,
+        } => Ok((
+            StatusCode::ACCEPTED,
+            json!({"outbox_id":outbox_id,"operation_id":operation_id}),
+        )),
+    }
+}
+
+/// Validates and admits a Paperless event.
+pub async fn enqueue_paperless(
+    state: &InternalState,
+    workshop_id: Uuid,
+    payload: &Value,
+    trace: W3cTraceContext,
+) -> Result<(StatusCode, Value), InternalError> {
+    let document_id = payload
+        .get("document_id")
+        .and_then(Value::as_i64)
+        .filter(|v| *v > 0)
+        .ok_or(InternalError::Validation("document_id is required"))?;
+    let key = format!(
+        "paperless:{workshop_id}:{document_id}:{}",
+        payload
+            .get("revision")
+            .and_then(Value::as_str)
+            .unwrap_or("current")
+    );
+    match state
+        .persistence
+        .enqueue_paperless(workshop_id, document_id, &key, trace)
+        .await
+        .map_err(persistence_error)?
+    {
+        Some(operation) => Ok((StatusCode::ACCEPTED, json!({"operation_id":operation}))),
+        None => Ok((StatusCode::OK, json!({"ignored":true}))),
+    }
+}
+
+/// Validates and admits an inventory capture.
+pub async fn enqueue_inventory_capture(
+    state: &InternalState,
+    workshop_id: Uuid,
+    payload: Value,
+    raw_idempotency_key: Option<String>,
+    trace: W3cTraceContext,
+) -> Result<(StatusCode, Value), InternalError> {
+    validate_inventory_capture(&payload)?;
+    let capture_id = payload
+        .get("capture_id")
+        .and_then(Value::as_str)
+        .and_then(|v| Uuid::parse_str(v).ok())
+        .ok_or(InternalError::Validation("capture_id must be a UUID"))?;
+    if !state
+        .persistence
+        .inventory_capture_enabled(workshop_id)
+        .await?
+    {
+        return Err(InternalError::Forbidden);
+    }
+    let key = raw_idempotency_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| {
+            (1..=255).contains(&value.len())
+                && value.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'/' | b'-')
+                })
+        })
+        .ok_or(InternalError::Precondition("Idempotency-Key is required"))?;
+    let operation = state
+        .persistence
+        .enqueue_inventory_capture(workshop_id, &payload, key, trace)
+        .await
+        .map_err(persistence_error)?;
+    Ok((
+        StatusCode::ACCEPTED,
+        json!({"operation_id":operation,"capture_id":capture_id}),
+    ))
+}
+
+fn validate_inventory_capture(payload: &Value) -> Result<(), InternalError> {
+    let object = payload
+        .as_object()
+        .filter(|v| {
+            v.len() == 4
+                && v.keys()
+                    .all(|k| matches!(k.as_str(), "capture_id" | "assets" | "task" | "hints"))
+        })
+        .ok_or(InternalError::Validation(
+            "inventory capture payload is invalid",
+        ))?;
+    object
+        .get("hints")
+        .and_then(Value::as_object)
+        .filter(|v| {
+            v.len() <= 4
+                && v.keys().all(|k| {
+                    matches!(
+                        k.as_str(),
+                        "brand" | "languages" | "allow_ai" | "provider_order"
+                    )
+                })
+                && v.get("brand")
+                    .is_none_or(|x| x.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 100))
+                && v.get("languages").is_none_or(|x| {
+                    x.as_array().is_some_and(|a| {
+                        a.len() <= 5
+                            && a.iter()
+                                .all(|x| x.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 16))
+                    })
+                })
+                && v.get("allow_ai").is_none_or(Value::is_boolean)
+                && v.get("provider_order").is_none_or(|x| {
+                    x.as_array().is_some_and(|a| {
+                        a.len() <= 2
+                            && a.iter().all(|x| {
+                                x.as_str().is_some_and(|s| {
+                                    matches!(s, "azure" | "gemini" | "openai" | "claude")
+                                })
+                            })
+                            && (a.len() < 2 || a[0] != a[1])
+                    })
+                })
+        })
+        .ok_or(InternalError::Validation(
+            "inventory capture hints are invalid",
+        ))?;
+    if payload.get("task").and_then(Value::as_str) != Some("inventory_label") {
+        return Err(InternalError::Validation("task must be inventory_label"));
+    }
+    let assets = payload
+        .get("assets")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty() && a.len() <= 2)
+        .ok_or(InternalError::Validation("one or two assets are required"))?;
+    for asset in assets {
+        let valid = asset
+            .get("asset_id")
+            .and_then(Value::as_str)
+            .is_some_and(|v| Uuid::parse_str(v).is_ok())
+            && matches!(
+                asset.get("role").and_then(Value::as_str),
+                Some("front" | "lot_detail" | "crop" | "ocr_variant")
+            )
+            && asset
+                .get("content_sha256")
+                .and_then(Value::as_str)
+                .is_some_and(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+            && asset.as_object().is_some_and(|v| v.len() == 3);
+        if !valid {
+            return Err(InternalError::Validation("asset descriptor is invalid"));
+        }
+    }
+    Ok(())
+}
+
+/// Performs a cache-coalesced product lookup through the effect seam.
+pub async fn dispatch_product_lookup(
+    state: &InternalState,
+    effects: &dyn InternalEffects,
+    workshop_id: Uuid,
+    payload: &Value,
+) -> Result<(StatusCode, Value), InternalError> {
+    let object = payload
+        .as_object()
+        .filter(|v| v.len() == 1 && v.contains_key("gtin14"))
+        .ok_or(InternalError::Validation(
+            "product lookup payload is invalid",
+        ))?;
+    let gtin14 = object
+        .get("gtin14")
+        .and_then(Value::as_str)
+        .filter(|v| valid_gtin14(v))
+        .ok_or(InternalError::Validation("gtin14 must be checksum-valid"))?;
+    let reply = |cache: &str, candidates: Value| json!({"provider":PRODUCT_LOOKUP_PROVIDER,"schema_version":PRODUCT_LOOKUP_SCHEMA_VERSION,"gtin14":gtin14,"cache":cache,"candidates":candidates});
+    let lease = match state
+        .persistence
+        .prepare_product_lookup(
+            workshop_id,
+            PRODUCT_LOOKUP_PROVIDER,
+            PRODUCT_LOOKUP_SCHEMA_VERSION,
+            gtin14,
+        )
+        .await
+        .map_err(persistence_error)?
+    {
+        ProductLookupPreparation::ModuleDisabled => return Err(InternalError::Forbidden),
+        ProductLookupPreparation::Hit(v) => return Ok((StatusCode::OK, reply("hit", v))),
+        ProductLookupPreparation::CoalescedHit(v) => {
+            return Ok((StatusCode::OK, reply("coalesced_hit", v)));
+        }
+        ProductLookupPreparation::Filling => {
+            return Ok((
+                StatusCode::ACCEPTED,
+                json!({"provider":PRODUCT_LOOKUP_PROVIDER,"schema_version":PRODUCT_LOOKUP_SCHEMA_VERSION,"gtin14":gtin14,"cache":"filling","retry_after_seconds":2}),
+            ));
+        }
+        ProductLookupPreparation::Execute(v) => v,
+    };
+    let response = match effects
+        .product_lookup(PRODUCT_LOOKUP_PROVIDER, gtin14)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            state
+                .persistence
+                .fail_product_lookup(lease, "provider_unavailable")
+                .await
+                .map_err(product_finalize_error)?;
+            return Err(e.into());
+        }
+    };
+    let candidates = response
+        .get("candidates")
+        .and_then(Value::as_array)
+        .filter(|v| v.len() <= 5 && v.iter().all(Value::is_object))
+        .cloned();
+    let valid = response.get("provider").and_then(Value::as_str) == Some(PRODUCT_LOOKUP_PROVIDER)
+        && response.get("schema_version").and_then(Value::as_i64)
+            == Some(i64::from(PRODUCT_LOOKUP_SCHEMA_VERSION))
+        && response.get("gtin14").and_then(Value::as_str) == Some(gtin14);
+    let Some(candidates) = candidates.filter(|_| valid) else {
+        state
+            .persistence
+            .fail_product_lookup(lease, "contract_drift")
+            .await
+            .map_err(product_finalize_error)?;
+        return Err(InternalError::ContractDrift);
+    };
+    let candidates = Value::Array(candidates);
+    state
+        .persistence
+        .complete_product_lookup(
+            lease,
+            &candidates,
+            !candidates.as_array().is_none_or(Vec::is_empty),
+        )
+        .await
+        .map_err(product_finalize_error)?;
+    Ok((StatusCode::OK, reply("miss", candidates)))
+}
+
+/// Enqueues an internal tenant reconciliation.
+pub async fn reconcile_tenant(
+    state: &InternalState,
+    workshop_id: Uuid,
+    key: &str,
+    trace: W3cTraceContext,
+) -> Result<(StatusCode, Value), InternalError> {
+    match state
+        .persistence
+        .enqueue_reconciliation(workshop_id, &state.tenant_domain, None, key, trace)
+        .await
+    {
+        Ok(id) => Ok((StatusCode::ACCEPTED, json!({"operation_id":id}))),
+        Err(ReconciliationError::NotFound) => Err(InternalError::NotFound),
+        Err(ReconciliationError::Persistence(e)) => Err(persistence_error(e)),
+    }
+}
+
+/// Entitlement acknowledgement body.
+#[derive(Deserialize)]
+pub struct EntitlementAck {
+    /// Monotonic observed epoch.
+    pub version: i64,
+    /// Closed service name.
+    pub service: String,
+}
+
+/// Applies an internal entitlement acknowledgement.
+pub async fn acknowledge_entitlement(
+    state: &InternalState,
+    workshop_id: Uuid,
+    body: EntitlementAck,
+) -> Result<StatusCode, InternalError> {
+    if !matches!(body.service.as_str(), "odoo" | "paperless") {
+        return Err(InternalError::Validation("unknown service"));
+    }
+    let version = i32::try_from(body.version)
+        .map_err(|_| InternalError::Validation("version out of range"))?;
+    state
+        .persistence
+        .acknowledge_entitlement(workshop_id, &body.service, version)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Returns whether a GTIN-14 has valid digits and check digit.
+#[must_use]
+pub fn valid_gtin14(value: &str) -> bool {
+    if value.len() != 14 || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let digits = value.bytes().map(|b| b - b'0').collect::<Vec<_>>();
+    let sum = digits[..13]
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(i, d)| u32::from(*d) * if i % 2 == 0 { 3 } else { 1 })
+        .sum::<u32>();
+    ((10 - sum % 10) % 10) as u8 == digits[13]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Recording;
+    impl InternalEffects for Recording {
+        fn verify_id_token<'a>(&'a self, c: &'a VerifyIdTokenCommand) -> EffectFuture<'a, String> {
+            Box::pin(async move { Ok(format!("{}:{}", c.audience(), c.nonce())) })
+        }
+        fn product_lookup<'a>(&'a self, _: &'a str, _: &'a str) -> EffectFuture<'a, Value> {
+            Box::pin(async { Ok(json!({})) })
+        }
+    }
+    #[tokio::test]
+    async fn production_dispatch_passes_trusted_audience_and_nonce() {
+        let id = Uuid::new_v4();
+        let body = json!({"id_token":"i","access_token":"a","nonce":"n"}).to_string();
+        let command = prepare_id_token(id, body.as_bytes()).unwrap();
+        let response = dispatch_id_token(&Recording, &command).await.unwrap();
+        assert_eq!(response.subject, format!("mb-odoo-{}:n", id.simple()));
+    }
+    #[test]
+    fn gtin_and_capture_validation_are_semantic() {
+        assert!(valid_gtin14("00012345600012"));
+        assert!(!valid_gtin14("00012345600013"));
+        assert!(validate_inventory_capture(&json!({"capture_id":Uuid::new_v4(),"assets":[{"asset_id":Uuid::new_v4(),"role":"front","content_sha256":"a".repeat(64)}],"task":"inventory_label","hints":{}})).is_ok());
+    }
+
+    #[test]
+    fn ambiguous_commits_and_lost_post_effect_leases_are_not_retryable_failures() {
+        assert!(matches!(
+            persistence_error(PersistenceError::AmbiguousCommit),
+            InternalError::UnknownOutcome
+        ));
+        assert!(matches!(
+            product_finalize_error(ProductLookupFinalizeError::LeaseLost),
+            InternalError::UnknownOutcome
+        ));
+        assert!(matches!(
+            product_finalize_error(ProductLookupFinalizeError::UnknownOutcome),
+            InternalError::UnknownOutcome
+        ));
+        assert!(matches!(
+            persistence_error(PersistenceError::Serialization),
+            InternalError::Persistence(PersistenceError::Serialization)
+        ));
+    }
+}

@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 axum = { version = "0.8", features = ["http2", "macros"] }
+base64.workspace = true
 control-domain = { path = "../control-domain" }
 control-persistence = { path = "../control-persistence" }
 opentelemetry = "0.32"
@@ -22,6 +23,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 opentelemetry_sdk = "0.32"
+sqlx.workspace = true
 tokio.workspace = true
 tower = { version = "0.5", features = ["util"] }
 

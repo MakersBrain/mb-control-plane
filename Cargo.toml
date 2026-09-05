@@ -37,6 +37,7 @@ libc = "0.2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "webpki-roots", "json", "http2", "charset", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_jcs = "0.2"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "postgres", "migrate", "macros", "uuid", "time", "json"] }
 thiserror = "2"
 time = { version = "0.3", features = ["serde-human-readable", "serde-well-known", "macros"] }

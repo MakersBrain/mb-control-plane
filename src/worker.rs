@@ -256,13 +256,10 @@ pub async fn run(store: Store, queue: &str, config: WorkerConfig) -> anyhow::Res
                                         )
                                     })
                                 })
+                                && let Err(error) =
+                                    crate::workers::release::failed(&store, &operation).await
                         {
-                            terminal_cleanup_error = crate::workers::release::failed(
-                                &store,
-                                &operation,
-                            )
-                            .await
-                            .err();
+                            result = Err(error);
                         }
                         if contract_valid && operation.kind == "webshop-onboarding.reconcile"
                                 && result.as_ref().is_err_and(|error| {
