@@ -325,19 +325,17 @@ pub(super) async fn upsert(
     let command_scope = format!("workshop:{workshop}:carrier-secrets");
     let mut tx = state.tenant_store.begin(scope.workshop_id).await?;
     revalidate_workshop_scope(&mut tx, &scope).await?;
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: scope.principal_id,
             scope: &command_scope,
             command_kind: "carrier-secret.upsert",
             idempotency_key: client_key,
             semantic_request: &semantic,
             expected_version: None,
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay {
@@ -473,8 +471,7 @@ pub(super) async fn upsert(
         command_id,
     )
     .await?;
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: None,
@@ -528,19 +525,17 @@ pub(super) async fn delete(
     ).bind(secret_id).bind(workshop).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
     let semantic = json!({"secret_id":secret_id});
     let command_scope = format!("workshop:{workshop}:carrier-secret:{secret_id}");
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: scope.principal_id,
             scope: &command_scope,
             command_kind: "carrier-secret.delete",
             idempotency_key: client_key,
             semantic_request: &semantic,
             expected_version: None,
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay {
@@ -628,8 +623,7 @@ pub(super) async fn delete(
         command_id,
     )
     .await?;
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: None,

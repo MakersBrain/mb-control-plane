@@ -25,5 +25,4 @@ src/docker_driver/route_set_retention.rs	E,R,T	control-driver	R3
 src/docker_driver/route_set_staging.rs	D,R	control-driver	R3
 src/docker_driver/route_set_startup_publication_db.rs	C,P,R	control-persistence	R3
 src/docker_driver/startup.rs	B,E,F,P	control-driver	R3
-tests/tenant_isolation.rs	B,C,P	control-persistence	R1-R3
 tests/worker_route_authority.rs	C,E,F,P	control-worker	R1

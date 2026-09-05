@@ -434,10 +434,7 @@ pub(crate) async fn run(
             return Err(IntegrationError::ContractDrift);
         }
         let tombstone = super::routes::materialize_tombstone(&mut route_tx, operation).await?;
-        route_tx
-            .commit()
-            .await
-            .map_err(|_| IntegrationError::Unavailable)?;
+        let tombstone = super::routes::commit_projection(route_tx, tombstone).await?;
         tracing::Span::current().record("phase", "route_tombstone.apply");
         let confirmation = super::routes::apply(
             operation,

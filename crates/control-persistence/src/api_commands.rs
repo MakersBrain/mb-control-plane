@@ -1,12 +1,13 @@
 //! Idempotent API command admission and completion capabilities.
 
+use async_trait::async_trait;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, Postgres, Transaction};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::PersistenceError;
+use crate::{PersistenceError, WorkshopTransaction};
 
 /// A command admission request bound to its actor and semantic payload.
 pub struct NewCommand<'a> {
@@ -77,8 +78,7 @@ pub fn request_digest(request: &Value) -> Result<[u8; 32], CommandError> {
     Ok(Sha256::digest(&canonical).into())
 }
 
-/// Atomically admits or replays one idempotent command.
-pub async fn admit_command(
+async fn admit_command_on_connection(
     tx: &mut PgConnection,
     command: NewCommand<'_>,
 ) -> Result<CommandAdmission, CommandError> {
@@ -166,8 +166,7 @@ pub struct CommandResult<'a> {
     pub result_ref: Option<&'a str>,
 }
 
-/// Completes an admitted command with its replayable result.
-pub async fn complete_command(
+async fn complete_command_on_connection(
     tx: &mut PgConnection,
     command_id: Uuid,
     result: CommandResult<'_>,
@@ -190,6 +189,70 @@ pub async fn complete_command(
         return Err(CommandError::Persistence(PersistenceError::NotFound));
     }
     Ok(())
+}
+
+mod sealed {
+    pub trait Sealed {}
+
+    impl Sealed for sqlx::Transaction<'_, sqlx::Postgres> {}
+    impl Sealed for crate::WorkshopTransaction<'_> {}
+}
+
+/// A transaction authorized to admit and complete replayable API commands.
+///
+/// The sealed capability keeps SQLx executor types out of application method
+/// signatures while allowing both platform and workshop transactions to retain
+/// their existing atomic workflow boundaries.
+#[async_trait]
+pub trait CommandTransaction: sealed::Sealed + Send {
+    /// Atomically admits or replays one idempotent command.
+    async fn admit_command(
+        &mut self,
+        command: NewCommand<'_>,
+    ) -> Result<CommandAdmission, CommandError>;
+
+    /// Completes an admitted command with its replayable result.
+    async fn complete_command(
+        &mut self,
+        command_id: Uuid,
+        result: CommandResult<'_>,
+    ) -> Result<(), CommandError>;
+}
+
+#[async_trait]
+impl CommandTransaction for Transaction<'_, Postgres> {
+    async fn admit_command(
+        &mut self,
+        command: NewCommand<'_>,
+    ) -> Result<CommandAdmission, CommandError> {
+        admit_command_on_connection(self, command).await
+    }
+
+    async fn complete_command(
+        &mut self,
+        command_id: Uuid,
+        result: CommandResult<'_>,
+    ) -> Result<(), CommandError> {
+        complete_command_on_connection(self, command_id, result).await
+    }
+}
+
+#[async_trait]
+impl CommandTransaction for WorkshopTransaction<'_> {
+    async fn admit_command(
+        &mut self,
+        command: NewCommand<'_>,
+    ) -> Result<CommandAdmission, CommandError> {
+        admit_command_on_connection(self, command).await
+    }
+
+    async fn complete_command(
+        &mut self,
+        command_id: Uuid,
+        result: CommandResult<'_>,
+    ) -> Result<(), CommandError> {
+        complete_command_on_connection(self, command_id, result).await
+    }
 }
 
 fn valid_idempotency_key(value: &str) -> bool {

@@ -62,44 +62,6 @@ fn generic_driver_actions_have_no_physical_route_writer() {
 }
 
 #[test]
-fn shared_worker_materializer_owns_modes_and_commits_before_route_io() {
-    let worker = production(include_str!("../src/worker.rs"));
-    let routes = production(include_str!("../src/workers/routes.rs"));
-    assert_eq!(
-        routes
-            .matches("materialize_workshop_route_projection")
-            .count(),
-        1,
-        "provisioning and module changes must share one projection materializer"
-    );
-    assert!(routes.contains("when module.state in ('installing','enabled') then 'read_write'"));
-    assert!(routes.contains("when module.state in ('restricting','restricted') then 'read_only'"));
-    assert!(routes.contains("\"route-project\""));
-
-    let mut remaining = worker;
-    let mut producers = 0;
-    while let Some(materialized) = remaining.find("crate::workers::routes::materialize(") {
-        let after_materialize = &remaining[materialized..];
-        let commit = after_materialize
-            .find(".commit()")
-            .expect("the source transaction must commit explicitly");
-        let route_io = after_materialize
-            .find("crate::workers::routes::apply(")
-            .expect("materialized projections must use the dedicated driver action");
-        assert!(
-            commit < route_io,
-            "no worker transaction may span deployment-driver route I/O"
-        );
-        producers += 1;
-        remaining = &after_materialize["crate::workers::routes::materialize(".len()..];
-    }
-    assert!(
-        producers >= 3,
-        "provision, enable, and restrict must project routes"
-    );
-}
-
-#[test]
 fn recovery_maintenance_is_worker_orchestrated_and_never_restores_backup_bytes() {
     let worker = production(include_str!("../src/workers/lifecycle.rs"));
     let recovery = production(include_str!("../src/docker_driver/recovery.rs"));

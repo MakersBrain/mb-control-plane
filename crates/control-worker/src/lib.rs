@@ -8,6 +8,8 @@ use uuid::Uuid;
 
 /// Authenticated deployment-driver request capability.
 pub mod deployment_driver;
+/// Webshop custom-domain reconciliation application workflow.
+pub mod domains;
 /// Pure classification of deployment-driver protocol responses.
 pub mod driver_response;
 /// Durable email-delivery application workflow.
@@ -20,6 +22,8 @@ pub mod onboarding;
 pub mod operation_policy;
 /// Queue-owned worker capability policy.
 pub mod queue_policy;
+/// Committed route-projection application and evidence validation.
+pub mod routes;
 /// Worker-owned service-secret resolution and bounded error classification.
 pub mod service_secret;
 

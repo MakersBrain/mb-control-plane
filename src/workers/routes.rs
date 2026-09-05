@@ -1,6 +1,4 @@
 use serde_json::Value;
-use std::future::Future;
-use std::ops::Deref;
 use uuid::Uuid;
 
 use crate::domain::IntegrationError;
@@ -8,23 +6,28 @@ use crate::integrations::deployment_driver::driver_request_with_key;
 use crate::persistence::{LeasedOperation, WorkshopTransaction};
 use crate::worker_config::DeploymentDriverConfig;
 
-pub(crate) type ServiceConnection = control_persistence::service_instances::ServiceEndpoint;
-pub(crate) type RouteProjection = control_persistence::route_projection::RouteProjection;
+pub(crate) use control_persistence::route_projection::{CommittedRouteProjection, RouteProjection};
 
-pub(crate) struct ConfirmedRouteApplication(Value);
+pub(crate) enum ConfirmedRouteApplication {
+    Production(control_worker::routes::ConfirmedRouteApplication),
+    #[cfg(test)]
+    Test(Value),
+}
 
-impl Deref for ConfirmedRouteApplication {
-    type Target = Value;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
+impl ConfirmedRouteApplication {
+    pub(crate) fn route_evidence(&self) -> &Value {
+        match self {
+            Self::Production(confirmation) => confirmation.route_evidence(),
+            #[cfg(test)]
+            Self::Test(evidence) => evidence,
+        }
     }
 }
 
 #[cfg(test)]
 impl ConfirmedRouteApplication {
     pub(super) fn for_test() -> Self {
-        Self(serde_json::json!({"outcome": "applied"}))
+        Self::Test(serde_json::json!("confirmed"))
     }
 }
 
@@ -64,65 +67,78 @@ pub(crate) async fn materialize_tombstone(
     control_persistence::route_projection::materialize_tombstone(transaction, operation).await
 }
 
-pub(crate) fn confirm_application(
-    response: &Value,
-    workshop: Uuid,
-    route: &RouteProjection,
-) -> Result<(), IntegrationError> {
-    let evidence = response
-        .get("route_evidence")
-        .and_then(Value::as_object)
-        .ok_or(IntegrationError::UnknownOutcome)?;
-    match response.get("outcome").and_then(Value::as_str) {
-        Some("applied") | Some("replayed") => {}
-        Some("superseded") => return Err(IntegrationError::Unavailable),
-        _ => return Err(IntegrationError::UnknownOutcome),
-    }
-    if evidence.get("workshop_id").and_then(Value::as_str) != Some(workshop.to_string().as_str())
-        || evidence.get("route_generation").and_then(Value::as_i64) != Some(route.generation)
-        || evidence.get("projection_digest").and_then(Value::as_str)
-            != Some(route.projection_digest.as_str())
-        || evidence.get("disposition").and_then(Value::as_str) != Some(route.disposition)
-    {
-        return Err(IntegrationError::UnknownOutcome);
-    }
-    Ok(())
+pub(crate) async fn commit_projection(
+    transaction: WorkshopTransaction<'_>,
+    projection: RouteProjection,
+) -> Result<CommittedRouteProjection, IntegrationError> {
+    control_persistence::route_projection::commit_projection(transaction, projection)
+        .await
+        .map_err(|error| match error {
+            crate::persistence::PersistenceError::AmbiguousCommit => {
+                IntegrationError::UnknownOutcome
+            }
+            crate::persistence::PersistenceError::Unavailable
+            | crate::persistence::PersistenceError::Constraint
+            | crate::persistence::PersistenceError::Authorization
+            | crate::persistence::PersistenceError::Serialization
+            | crate::persistence::PersistenceError::NotFound => IntegrationError::Unavailable,
+        })
 }
 
-async fn confirm_after_request<Request>(
-    workshop: Uuid,
-    route: &RouteProjection,
-    request: Request,
-) -> Result<ConfirmedRouteApplication, IntegrationError>
-where
-    Request: Future<Output = Result<Value, IntegrationError>>,
-{
-    let response = request.await?;
-    confirm_application(&response, workshop, route)?;
-    Ok(ConfirmedRouteApplication(response))
+struct DriverRoutes<'a>(&'a DeploymentDriverConfig);
+
+#[async_trait::async_trait]
+impl control_worker::routes::RouteDriver for DriverRoutes<'_> {
+    async fn apply_route(
+        &self,
+        operation: &LeasedOperation,
+        workshop_id: Uuid,
+        idempotency_key: &str,
+        payload: &Value,
+    ) -> Result<Value, IntegrationError> {
+        driver_request_with_key(
+            operation,
+            workshop_id,
+            "route-project",
+            idempotency_key,
+            payload,
+            self.0,
+        )
+        .await
+    }
 }
 
 pub(crate) async fn apply(
     operation: &LeasedOperation,
     workshop: Uuid,
     key_prefix: &str,
-    route: &RouteProjection,
+    route: &CommittedRouteProjection,
     deployment_driver: &DeploymentDriverConfig,
 ) -> Result<ConfirmedRouteApplication, IntegrationError> {
-    confirm_after_request(
+    control_worker::routes::apply(
+        operation,
         workshop,
+        key_prefix,
         route,
-        driver_request_with_key(
-            operation,
-            workshop,
-            "route-project",
-            &format!(
-                "{key_prefix}:{}:{}",
-                route.generation, route.projection_digest
-            ),
-            &route.payload,
-            deployment_driver,
-        ),
+        &DriverRoutes(deployment_driver),
+    )
+    .await
+    .map(ConfirmedRouteApplication::Production)
+}
+
+pub(crate) async fn apply_worker(
+    operation: &LeasedOperation,
+    workshop: Uuid,
+    key_prefix: &str,
+    route: &CommittedRouteProjection,
+    deployment_driver: &DeploymentDriverConfig,
+) -> Result<control_worker::routes::ConfirmedRouteApplication, IntegrationError> {
+    control_worker::routes::apply(
+        operation,
+        workshop,
+        key_prefix,
+        route,
+        &DriverRoutes(deployment_driver),
     )
     .await
 }
@@ -131,7 +147,6 @@ pub(crate) async fn apply(
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::sync::{Arc, Mutex};
 
     fn route(workshop: Uuid) -> (RouteProjection, Value) {
         let route = RouteProjection {
@@ -149,31 +164,12 @@ mod tests {
     fn route_confirmation_is_bound_to_workshop_generation_and_digest() {
         let workshop = Uuid::new_v4();
         let (route, response) = route(workshop);
-        assert!(confirm_application(&response, workshop, &route).is_ok());
+        assert!(control_worker::routes::confirm_application(&response, workshop, &route).is_ok());
         let mut stale = response;
         stale["route_evidence"]["route_generation"] = json!(3);
         assert_eq!(
-            confirm_application(&stale, workshop, &route),
+            control_worker::routes::confirm_application(&stale, workshop, &route),
             Err(IntegrationError::UnknownOutcome)
-        );
-    }
-
-    #[tokio::test]
-    async fn confirmation_precedes_producer_finalization() {
-        let workshop = Uuid::new_v4();
-        let (route, response) = route(workshop);
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let driver_events = events.clone();
-        confirm_after_request(workshop, &route, async move {
-            driver_events.lock().unwrap().push("driver_response");
-            Ok(response)
-        })
-        .await
-        .unwrap();
-        events.lock().unwrap().push("producer_finalization");
-        assert_eq!(
-            *events.lock().unwrap(),
-            ["driver_response", "producer_finalization"]
         );
     }
 }

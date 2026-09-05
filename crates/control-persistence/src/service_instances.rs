@@ -3,7 +3,7 @@ use uuid::Uuid;
 use super::{PersistenceError, Store, WorkshopTransaction};
 
 /// Network and credential references for one workshop service.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ServiceEndpoint {
     /// Base URL for the service instance.
     pub base_url: String,

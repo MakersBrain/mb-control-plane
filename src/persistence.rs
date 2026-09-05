@@ -16,6 +16,10 @@ pub(crate) mod route_projection {
     pub(crate) use control_persistence::route_projection::*;
 }
 
+pub(crate) mod api_webshop {
+    pub(crate) use control_persistence::api_webshop::*;
+}
+
 pub(crate) mod service_instances {
     pub(crate) use control_persistence::service_instances::*;
 }

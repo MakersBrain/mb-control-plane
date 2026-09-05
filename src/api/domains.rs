@@ -312,19 +312,17 @@ pub(super) async fn create(
     let command_scope = format!("workshop:{workshop}:webshop-domains");
     let mut tx = state.tenant_store.begin(scope.workshop_id).await?;
     revalidate_workshop_scope(&mut tx, &scope).await?;
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: scope.principal_id,
             scope: &command_scope,
             command_kind: "webshop-domain.create",
             idempotency_key: client_key,
             semantic_request: &semantic,
             expected_version: None,
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay {
@@ -397,8 +395,7 @@ pub(super) async fn create(
         command_id,
     )
     .await?;
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: None,
@@ -426,19 +423,17 @@ pub(super) async fn verify(
     let command_scope = format!("workshop:{workshop}:webshop-domain:{domain_id}");
     let mut tx = state.tenant_store.begin(scope.workshop_id).await?;
     revalidate_workshop_scope(&mut tx, &scope).await?;
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: scope.principal_id,
             scope: &command_scope,
             command_kind: "webshop-domain.verify-ownership",
             idempotency_key: client_key,
             semantic_request: &semantic,
             expected_version: None,
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay {
@@ -549,8 +544,7 @@ pub(super) async fn verify(
         command_id,
     )
     .await?;
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id,
@@ -579,19 +573,17 @@ pub(super) async fn make_canonical(
     let command_scope = format!("workshop:{workshop}:webshop-domain:{domain_id}");
     let mut tx = state.tenant_store.begin(scope.workshop_id).await?;
     revalidate_workshop_scope(&mut tx, &scope).await?;
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: scope.principal_id,
             scope: &command_scope,
             command_kind: "webshop-domain.make-canonical",
             idempotency_key: client_key,
             semantic_request: &semantic,
             expected_version: Some(version),
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay {
@@ -688,8 +680,7 @@ pub(super) async fn make_canonical(
         command_id,
     )
     .await?;
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: Some(operation_id),
@@ -718,19 +709,17 @@ pub(super) async fn disconnect(
     let command_scope = format!("workshop:{workshop}:webshop-domain:{domain_id}");
     let mut tx = state.tenant_store.begin(scope.workshop_id).await?;
     revalidate_workshop_scope(&mut tx, &scope).await?;
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: scope.principal_id,
             scope: &command_scope,
             command_kind: "webshop-domain.disconnect",
             idempotency_key: client_key,
             semantic_request: &semantic,
             expected_version: Some(version),
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay {
@@ -844,8 +833,7 @@ pub(super) async fn disconnect(
         command_id,
     )
     .await?;
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: Some(operation_id),

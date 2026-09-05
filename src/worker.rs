@@ -1032,9 +1032,7 @@ async fn restrict_module(
         }
         let route =
             crate::workers::routes::materialize(&mut tx, operation, tenant_domain, false).await?;
-        tx.commit()
-            .await
-            .map_err(|_| IntegrationError::Unavailable)?;
+        let route = crate::workers::routes::commit_projection(tx, route).await?;
         tracing::info!(
             %workshop,
             operation=%operation.id,
@@ -1054,8 +1052,7 @@ async fn restrict_module(
             "adapter":"route_projection",
             "write_blocked":true,
             "historical_read_retained":true,
-            "route_evidence":response.get("route_evidence")
-                .ok_or(IntegrationError::ContractDrift)?
+            "route_evidence":response.route_evidence()
         })
     } else if !bundle.odoo_modules.is_empty() {
         let endpoint = service_instances::find(store, workshop, "odoo")
@@ -1191,10 +1188,7 @@ async fn enable_paperless(
     upsert_service_in_tx(&mut route_tx, workshop, "paperless", paperless, &value).await?;
     let route =
         crate::workers::routes::materialize(&mut route_tx, operation, tenant_domain, false).await?;
-    route_tx
-        .commit()
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?;
+    let route = crate::workers::routes::commit_projection(route_tx, route).await?;
     tracing::info!(
         %workshop,
         operation=%operation.id,
@@ -1597,9 +1591,7 @@ pub(crate) async fn driver(
     }
     let route =
         crate::workers::routes::materialize(&mut tx, operation, tenant_domain, false).await?;
-    tx.commit()
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?;
+    let route = crate::workers::routes::commit_projection(tx, route).await?;
     tracing::info!(
         %workshop,
         operation=%operation.id,

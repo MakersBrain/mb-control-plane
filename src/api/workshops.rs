@@ -73,19 +73,17 @@ pub(super) async fn create_workshop(
         "country_code": body.country_code,
         "time_zone": body.time_zone,
     });
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: who.user_id,
             scope: "platform:workshops",
             command_kind: "workshop.create",
             idempotency_key: &key,
             semantic_request: &semantic_request,
             expected_version: None,
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay {
@@ -154,8 +152,7 @@ pub(super) async fn create_workshop(
     )
     .await?;
     let response = json!({"id":workshop_id,"operation_id":operation_id});
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: Some(operation_id),
@@ -311,19 +308,17 @@ pub(super) async fn invite(
         "locale": body.locale,
     });
     let command_scope = format!("workshop:{id}");
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: actor,
             scope: &command_scope,
             command_kind: "invitation.create",
             idempotency_key: &key,
             semantic_request: &semantic_request,
             expected_version: None,
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay {
@@ -387,8 +382,7 @@ pub(super) async fn invite(
     .await?;
     let response =
         json!({"id":invitation_id,"email":email,"role":body.role,"expires_at":expires_at});
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: Some(operation_id),
@@ -436,19 +430,17 @@ pub(super) async fn resend_invitation(
     revalidate_workshop_scope(&mut tx, &authority_scope).await?;
     let semantic_request = json!({"invitation_id": id});
     let command_scope = format!("workshop:{}", row.0);
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: who.user_id,
             scope: &command_scope,
             command_kind: "invitation.resend",
             idempotency_key: &key,
             semantic_request: &semantic_request,
             expected_version: None,
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay {
@@ -504,8 +496,7 @@ pub(super) async fn resend_invitation(
     )
     .await?;
     let response = json!({"id":id,"resent":true,"generation":generation});
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: Some(operation_id),
@@ -553,19 +544,17 @@ pub(super) async fn revoke_invitation(
     revalidate_workshop_scope(&mut tx, &authority_scope).await?;
     let semantic_request = json!({"invitation_id": id});
     let command_scope = format!("workshop:{workshop}");
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: who.user_id,
             scope: &command_scope,
             command_kind: "invitation.revoke",
             idempotency_key: &key,
             semantic_request: &semantic_request,
             expected_version: None,
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay {
@@ -602,8 +591,7 @@ pub(super) async fn revoke_invitation(
         command_id,
     )
     .await?;
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: None,
@@ -684,19 +672,17 @@ pub(super) async fn accept_invitation(
         "subject": verified.subject,
     });
     let scope = format!("workshop:{}", invitation.1);
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: user_id,
             scope: &scope,
             command_kind: "invitation.accept",
             idempotency_key: &key,
             semantic_request: &semantic_request,
             expected_version: None,
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay {
@@ -768,8 +754,7 @@ pub(super) async fn accept_invitation(
     .await?;
     let response =
         json!({"workshop_id":invitation.1,"user_id":user_id,"operation_id":operation_id});
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: Some(operation_id),
@@ -863,19 +848,17 @@ pub(super) async fn update_member(
     revalidate_workshop_scope(&mut tx, &scope).await?;
     let semantic_request = json!({"workshop_id":id,"user_id":user_id,"role":body.role});
     let command_scope = format!("workshop:{id}:member:{user_id}");
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: actor,
             scope: &command_scope,
             command_kind: "member.role.update",
             idempotency_key: &key,
             semantic_request: &semantic_request,
             expected_version: Some(expected),
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay { response_body, .. } => {
@@ -942,8 +925,7 @@ pub(super) async fn update_member(
     )
     .await?;
     let response = json!({"user_id":user_id,"role":body.role,"authority_epoch":epoch,"version":version,"operation_id":op});
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: Some(op),
@@ -974,19 +956,17 @@ pub(super) async fn remove_member(
     revalidate_workshop_scope(&mut tx, &scope).await?;
     let semantic_request = json!({"workshop_id":id,"user_id":user_id,"active":false});
     let command_scope = format!("workshop:{id}:member:{user_id}");
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: actor,
             scope: &command_scope,
             command_kind: "member.remove",
             idempotency_key: &key,
             semantic_request: &semantic_request,
             expected_version: Some(expected),
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay {
@@ -1060,8 +1040,7 @@ pub(super) async fn remove_member(
     )
     .await?;
     let response = json!({"operation_id":op,"version":version});
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: Some(op),
@@ -1130,19 +1109,17 @@ pub(super) async fn create_ownership_transfer(
     .ok_or(ApiError::NotFound)?;
     let semantic_request = json!({"workshop_id":id,"to_user_id":body.to_user_id});
     let command_scope = format!("workshop:{id}:ownership");
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: actor,
             scope: &command_scope,
             command_kind: "ownership.transfer.create",
             idempotency_key: &key,
             semantic_request: &semantic_request,
             expected_version: Some(expected),
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay {
@@ -1192,8 +1169,7 @@ pub(super) async fn create_ownership_transfer(
     )
     .await?;
     let response = json!({"id":transfer,"expires_in_seconds":172800,"version":expected+1});
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: None,
@@ -1264,19 +1240,17 @@ pub(super) async fn accept_ownership_transfer(
     let expected = expected_version(&headers, &resource)?;
     let semantic_request = json!({"ownership_transfer_id":id,"workshop_id":row.0});
     let scope = format!("workshop:{}:ownership", row.0);
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: who.user_id,
             scope: &scope,
             command_kind: "ownership.transfer.accept",
             idempotency_key: &key,
             semantic_request: &semantic_request,
             expected_version: Some(expected),
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay { response_body, .. } => {
@@ -1360,8 +1334,7 @@ pub(super) async fn accept_ownership_transfer(
     .await?;
     let response =
         json!({"id":id,"accepted":true,"version":expected+1,"operation_ids":operation_ids});
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: operation_ids.first().copied(),

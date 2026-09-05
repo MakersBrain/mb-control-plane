@@ -1,5 +1,5 @@
 use mb_control_plane::command::{
-    CommandAdmission, CommandError, CommandResult, NewCommand, admit_command, complete_command,
+    CommandAdmission, CommandError, CommandResult, CommandTransaction, NewCommand,
 };
 use mb_control_plane::domain::OperationKind;
 use mb_control_plane::modules::{CATALOG, REGISTRY_VERSION};
@@ -1876,25 +1876,22 @@ async fn commands_replay_stored_results_and_audit_is_append_only() {
     let response = json!({"id":workshop,"accepted":true});
     let scope = format!("workshop:{workshop}");
     let mut tx = store.begin().await.unwrap();
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: user,
             scope: &scope,
             command_kind: "fixture.update",
             idempotency_key: &key,
             semantic_request: &request,
             expected_version: Some(1),
-        },
-    )
-    .await
-    .unwrap()
+        })
+        .await
+        .unwrap()
     {
         CommandAdmission::New { command_id } => command_id,
         other => panic!("expected a new command, got {other:?}"),
     };
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: None,
@@ -1908,19 +1905,17 @@ async fn commands_replay_stored_results_and_audit_is_append_only() {
     tx.commit().await.unwrap();
 
     let mut replay_tx = store.begin().await.unwrap();
-    let replay = admit_command(
-        &mut replay_tx,
-        NewCommand {
+    let replay = replay_tx
+        .admit_command(NewCommand {
             actor_user_id: user,
             scope: &scope,
             command_kind: "fixture.update",
             idempotency_key: &key,
             semantic_request: &request,
             expected_version: Some(1),
-        },
-    )
-    .await
-    .unwrap();
+        })
+        .await
+        .unwrap();
     assert!(matches!(
         replay,
         CommandAdmission::Replay {
@@ -1932,18 +1927,16 @@ async fn commands_replay_stored_results_and_audit_is_append_only() {
     replay_tx.commit().await.unwrap();
 
     let mut mismatch_tx = store.begin().await.unwrap();
-    let mismatch = admit_command(
-        &mut mismatch_tx,
-        NewCommand {
+    let mismatch = mismatch_tx
+        .admit_command(NewCommand {
             actor_user_id: user,
             scope: &scope,
             command_kind: "fixture.update",
             idempotency_key: &key,
             semantic_request: &json!({"workshop_id":workshop,"role":"owner"}),
             expected_version: Some(1),
-        },
-    )
-    .await;
+        })
+        .await;
     assert!(matches!(mismatch, Err(CommandError::PayloadMismatch)));
 
     let audit = Uuid::new_v4();

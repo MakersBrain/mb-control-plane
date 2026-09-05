@@ -222,19 +222,17 @@ async fn create_recovery_point(
     let semantic = json!({"kind":kind,"label":label});
     let mut tx = state.tenant_store.begin(scope.workshop_id).await?;
     revalidate_workshop_scope(&mut tx, scope).await?;
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: principal_id,
             scope: &format!("workshop:{workshop}:recovery"),
             command_kind: &format!("database.{kind}"),
             idempotency_key: &client_key,
             semantic_request: &semantic,
             expected_version: None,
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay {
@@ -304,8 +302,7 @@ async fn create_recovery_point(
     .await?;
     let response = json!({"id":recovery_id,"operation_id":operation_id});
     let result_ref = recovery_id.to_string();
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: Some(operation_id),
@@ -338,19 +335,17 @@ pub(super) async fn restore_database(
         json!({"recovery_point_id":body.recovery_point_id,"confirmation":body.confirmation});
     let mut tx = state.tenant_store.begin(scope.workshop_id).await?;
     revalidate_workshop_scope(&mut tx, &scope).await?;
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: principal_id,
             scope: &format!("workshop:{id}:database"),
             command_kind: "database.restore",
             idempotency_key: &client_key,
             semantic_request: &semantic,
             expected_version: None,
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay {
@@ -484,8 +479,7 @@ pub(super) async fn restore_database(
     .await?;
     let response = json!({"operation_id":operation_id,"safety_recovery_point_id":safety_id});
     let result_ref = body.recovery_point_id.to_string();
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: Some(operation_id),
@@ -531,19 +525,17 @@ pub(super) async fn duplicate_database(
     let semantic = json!({"label":label,"confirmation":body.confirmation});
     let mut tx = state.tenant_store.begin(scope.workshop_id).await?;
     revalidate_workshop_scope(&mut tx, &scope).await?;
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: principal_id,
             scope: &format!("workshop:{id}:database"),
             command_kind: "database.duplicate",
             idempotency_key: &client_key,
             semantic_request: &semantic,
             expected_version: None,
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay {
@@ -602,8 +594,7 @@ pub(super) async fn duplicate_database(
     .await?;
     let response = json!({"id":duplicate_id,"operation_id":operation_id,"routable":false});
     let result_ref = duplicate_id.to_string();
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: Some(operation_id),

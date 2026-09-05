@@ -1,9 +1,21 @@
 //! Durable workflows for forward-only fleet-release reconciliation.
 
 use serde_json::Value;
+use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{PersistenceError, Store};
+
+/// A bounded failure while durably finishing fleet reconciliation.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+pub enum FleetReconciliationError {
+    /// PostgreSQL deterministically rejected the operation.
+    #[error(transparent)]
+    Persistence(#[from] PersistenceError),
+    /// The database function may have committed before its response was lost.
+    #[error("fleet reconciliation outcome is unknown")]
+    OutcomeUnknown,
+}
 
 /// Authority required to finish one exact reconciliation attempt.
 pub struct FleetReconciliationLease {
@@ -44,7 +56,7 @@ pub async fn finish(
     lease: &FleetReconciliationLease,
     outcome: &str,
     response: Option<&Value>,
-) -> Result<bool, PersistenceError> {
+) -> Result<bool, FleetReconciliationError> {
     sqlx::query_scalar("select control.finish_fleet_release_reconciliation($1,$2,$3,$4,$5)")
         .bind(lease.reconciliation_id)
         .bind(lease.instance_owner)
@@ -53,7 +65,16 @@ pub async fn finish(
         .bind(response)
         .fetch_one(store.pool())
         .await
-        .map_err(PersistenceError::from)
+        .map_err(mutation_error)
+}
+
+fn mutation_error(error: sqlx::Error) -> FleetReconciliationError {
+    match error {
+        sqlx::Error::Database(_) | sqlx::Error::RowNotFound => {
+            FleetReconciliationError::Persistence(PersistenceError::from(error))
+        }
+        _ => FleetReconciliationError::OutcomeUnknown,
+    }
 }
 
 /// Loads the exact active fleet run bound to a release and original driver
@@ -104,4 +125,17 @@ pub async fn load_release(
             odoo_subject_digest,
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FleetReconciliationError, mutation_error};
+
+    #[test]
+    fn lost_finish_response_is_an_unknown_outcome() {
+        assert_eq!(
+            mutation_error(sqlx::Error::PoolClosed),
+            FleetReconciliationError::OutcomeUnknown
+        );
+    }
 }

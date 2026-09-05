@@ -10,11 +10,17 @@ pub mod command {
 /// Stable HTTP request and response wire contracts.
 pub mod contracts;
 
+/// Custom-domain wire contracts, validation, and safe projection.
+pub mod domains;
+
 /// Fallible API timestamp conversion.
 pub mod timestamp;
 
 /// Inbound W3C trace-context validation.
 pub mod trace_context;
+
+/// Webshop dashboard contracts and deterministic application projection.
+pub mod webshop;
 
 /// Request ID validation and propagation middleware.
 pub mod request_id;

@@ -51,8 +51,10 @@ mod tests {
 
     #[test]
     fn unavailable_reference_is_unauthorized_without_secret_detail() {
-        let error = resolve_service_secret("docker/missing/odoo").unwrap_err();
+        const SENTINEL: &str = "docker/missing/sentinel-private-secret-path";
+        let error = resolve_service_secret(SENTINEL).unwrap_err();
         assert_eq!(error, IntegrationError::Unauthorized);
         assert_eq!(error.to_string(), "provider authentication failed");
+        assert!(!format!("{error:?}").contains(SENTINEL));
     }
 }

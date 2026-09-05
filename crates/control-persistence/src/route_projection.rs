@@ -19,6 +19,36 @@ pub struct RouteProjection {
     pub odoo: Option<super::service_instances::ServiceEndpoint>,
 }
 
+/// Opaque evidence that the transaction producing a route projection committed.
+///
+/// This witness can only be created by [`commit_projection`]. Route transports
+/// accept it instead of an uncommitted [`RouteProjection`].
+pub struct CommittedRouteProjection(RouteProjection);
+
+impl CommittedRouteProjection {
+    /// Borrows the exact projection covered by this commit evidence.
+    pub fn projection(&self) -> &RouteProjection {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for CommittedRouteProjection {
+    type Target = RouteProjection;
+
+    fn deref(&self) -> &Self::Target {
+        self.projection()
+    }
+}
+
+/// Commits the transaction that materialized `projection` and mints route-I/O authority.
+pub async fn commit_projection(
+    transaction: WorkshopTransaction<'_>,
+    projection: RouteProjection,
+) -> Result<CommittedRouteProjection, PersistenceError> {
+    transaction.commit().await?;
+    Ok(CommittedRouteProjection(projection))
+}
+
 /// Locks the exact current operation lease.
 pub async fn lock_current_operation(
     transaction: &mut WorkshopTransaction<'_>,

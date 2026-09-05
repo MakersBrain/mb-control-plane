@@ -16,6 +16,12 @@ use control_domain::{IntegrationError, OperationKind};
 use serde::Deserialize;
 
 pub mod api_commands;
+/// Read capabilities for webshop custom-domain API routes.
+pub mod api_domains;
+/// Durable webshop dashboard and onboarding workflows used by the HTTP API.
+pub mod api_webshop;
+/// Webshop custom-domain reconciliation persistence workflows.
+pub mod domains;
 /// Read-only database executor observation for deployment recovery.
 pub mod driver_executor;
 /// Durable forward-only fleet-release reconciliation workflows.
@@ -24,8 +30,16 @@ pub mod driver_fleet_reconciliation;
 pub mod driver_postgres;
 /// Immutable fleet-release overlay retention claims and completion.
 pub mod driver_release_retention;
+/// Immutable fleet-release route publication SQL workflow.
+pub mod driver_release_route_publication;
+/// Durable interrupted immutable release-route recovery.
+pub mod driver_release_route_recovery;
+/// Durable recovery route-set publication admission and completion.
+pub mod driver_route_set_recovery_publication;
 /// Immutable route-set generation retention claims and completion.
 pub mod driver_route_set_retention;
+/// Durable startup route-set publication and interrupted recovery.
+pub mod driver_route_set_startup_publication;
 /// Durable service-runtime facts used by deployment orchestration.
 pub mod driver_services;
 /// Durable email-delivery persistence workflows.

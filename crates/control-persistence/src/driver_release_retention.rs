@@ -32,6 +32,9 @@ pub enum ReleaseRetentionError {
     /// PostgreSQL returned an outcome outside the closed protocol vocabulary.
     #[error("release retention outcome is invalid")]
     InvalidOutcome,
+    /// A mutating database function may have committed before its response was lost.
+    #[error("release retention outcome is unknown")]
+    OutcomeUnknown,
     /// PostgreSQL rejected or could not complete the workflow.
     #[error(transparent)]
     Persistence(#[from] PersistenceError),
@@ -165,7 +168,7 @@ pub async fn claim(
     .bind(request.ttl_seconds)
     .fetch_one(store.pool())
     .await
-    .map_err(PersistenceError::from)?;
+    .map_err(mutation_error)?;
     if !matches!(
         row.0.as_str(),
         "acquired" | "replay" | "busy" | "ineligible" | "not_found" | "invalid"
@@ -202,8 +205,7 @@ pub async fn renew(
     .bind(claim.ttl_seconds)
     .fetch_one(store.pool())
     .await
-    .map_err(PersistenceError::from)
-    .map_err(Into::into)
+    .map_err(mutation_error)
 }
 
 /// Finishes one exact release-overlay retention claim.
@@ -226,7 +228,7 @@ pub async fn finish(
     .bind(evidence)
     .fetch_one(store.pool())
     .await
-    .map_err(PersistenceError::from)?;
+    .map_err(mutation_error)?;
     if !matches!(
         outcome.as_str(),
         "deleted"
@@ -270,9 +272,18 @@ fn validate_lease(claim: &RetentionClaimLease<'_>) -> Result<(), ReleaseRetentio
     })
 }
 
+fn mutation_error(error: sqlx::Error) -> ReleaseRetentionError {
+    match error {
+        sqlx::Error::Database(_) | sqlx::Error::RowNotFound => {
+            ReleaseRetentionError::Persistence(PersistenceError::from(error))
+        }
+        _ => ReleaseRetentionError::OutcomeUnknown,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ReleaseRetentionError, RetentionClaimRequest, validate_request};
+    use super::{ReleaseRetentionError, RetentionClaimRequest, mutation_error, validate_request};
     use uuid::Uuid;
 
     #[test]
@@ -289,6 +300,14 @@ mod tests {
         assert_eq!(
             validate_request(&request),
             Err(ReleaseRetentionError::InvalidRequest)
+        );
+    }
+
+    #[test]
+    fn lost_claim_or_finish_response_is_an_unknown_outcome() {
+        assert_eq!(
+            mutation_error(sqlx::Error::PoolClosed),
+            ReleaseRetentionError::OutcomeUnknown
         );
     }
 }

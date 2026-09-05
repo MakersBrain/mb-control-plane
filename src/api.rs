@@ -29,7 +29,7 @@ use uuid::Uuid;
 use crate::api_error::ApiError;
 use crate::auth::{Authenticator, PlatformScope, Principal, VerifiedToken, WorkshopScope};
 use crate::command::{
-    CommandAdmission, CommandError, CommandResult, NewCommand, admit_command, complete_command,
+    CommandAdmission, CommandError, CommandResult, CommandTransaction, NewCommand,
 };
 use crate::config::ApiStateConfig;
 use crate::domain::{OperationKind, WorkshopRole, normalize_email, opaque_database_ref};
@@ -832,19 +832,17 @@ async fn link_identity(
         "email": verified.email,
     });
     let scope = format!("user:{user_id}");
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: user_id,
             scope: &scope,
             command_kind: "identity.link",
             idempotency_key: &client_key,
             semantic_request: &semantic,
             expected_version: None,
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay {
@@ -895,8 +893,7 @@ async fn link_identity(
     } else {
         StatusCode::OK
     };
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: None,
@@ -1171,19 +1168,17 @@ async fn enable_module(
     let mut tx = state.tenant_store.begin(scope.workshop_id).await?;
     revalidate_workshop_scope(&mut tx, &scope).await?;
     let command_scope = format!("workshop:{id}:capability:{module_key}");
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: actor,
             scope: &command_scope,
             command_kind: "capability.enable",
             idempotency_key: &client_key,
             semantic_request: &payload,
             expected_version: Some(expected),
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay {
@@ -1229,8 +1224,7 @@ async fn enable_module(
     }
     if current.as_ref().is_some_and(|row| row.0 == "enabled") {
         let response = json!({"state":"enabled","version":expected});
-        complete_command(
-            &mut tx,
+        tx.complete_command(
             command_id,
             CommandResult {
                 operation_id: None,
@@ -1295,8 +1289,7 @@ async fn enable_module(
     )
     .await?;
     let response = json!({"operation_id":operation_id,"version":version,"state":"requested"});
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: Some(operation_id),
@@ -1384,19 +1377,17 @@ async fn retry_operation(
         |workshop| format!("workshop:{workshop}:operations"),
     );
     let mut tx = state.store.begin().await?;
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: who.user_id,
             scope: &command_scope,
             command_kind: "operation.retry",
             idempotency_key: &key,
             semantic_request: &semantic,
             expected_version: None,
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay {
@@ -1436,8 +1427,7 @@ async fn retry_operation(
     .await?;
     let response = json!({"id":id,"state":"pending"});
     let result_ref = id.to_string();
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: Some(id),

@@ -11,11 +11,13 @@ axum = { version = "0.8", features = ["http2", "macros"] }
 control-domain = { path = "../control-domain" }
 control-persistence = { path = "../control-persistence" }
 opentelemetry = "0.32"
+psl = "2.1"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 time = { version = "0.3", features = ["serde-human-readable", "serde-well-known", "macros"] }
 utoipa = { version = "5", features = ["axum_extras", "uuid", "time", "preserve_order"] }
+url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

@@ -223,19 +223,17 @@ pub(super) async fn platform_delete_workshop(
     let semantic = json!({"confirmation":body.confirmation});
     let mut tx = state.store.begin().await?;
     revalidate_platform_scope(&mut tx, &scope).await?;
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: who.user_id,
             scope: &format!("platform:workshop:{id}"),
             command_kind: "workshop.delete.schedule",
             idempotency_key: &client_key,
             semantic_request: &semantic,
             expected_version: Some(expected),
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay {
@@ -342,8 +340,7 @@ pub(super) async fn platform_delete_workshop(
     .await?;
     let response = json!({"operation_id":operation_id,"recovery_point_id":recovery_id,"retention_days":30,"version":expected+1});
     let result_ref = id.to_string();
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: Some(operation_id),
@@ -370,19 +367,17 @@ pub(super) async fn platform_reconcile_workshop(
     let correlation = Uuid::new_v4();
     let mut tx = state.store.begin().await?;
     revalidate_platform_scope(&mut tx, &scope).await?;
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: who.user_id,
             scope: &format!("platform:workshop:{id}"),
             command_kind: "tenant.reconcile",
             idempotency_key: &key,
             semantic_request: &semantic,
             expected_version: None,
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay {
@@ -443,8 +438,7 @@ pub(super) async fn platform_reconcile_workshop(
     .await?;
     let response = json!({"operation_id":operation_id});
     let result_ref = id.to_string();
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: Some(operation_id),
@@ -936,19 +930,17 @@ pub(super) async fn platform_release_preflight(
     let correlation = Uuid::new_v4();
     let mut tx = state.store.begin().await?;
     revalidate_platform_scope(&mut tx, &scope).await?;
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: who.user_id,
             scope: &format!("platform:release:{id}"),
             command_kind: "release.preflight",
             idempotency_key: &key,
             semantic_request: &semantic,
             expected_version: Some(expected),
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay {
@@ -1025,8 +1017,7 @@ pub(super) async fn platform_release_preflight(
     )
     .await?;
     let response = json!({"operation_id":operation_id,"status":"preflighting","version":version});
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: Some(operation_id),
@@ -1073,19 +1064,17 @@ pub(super) async fn platform_release_adopt(
     let fleet_run_id = Uuid::new_v4();
     let mut tx = state.store.begin().await?;
     revalidate_platform_scope(&mut tx, &scope).await?;
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: who.user_id,
             scope: &format!("platform:release:{id}"),
             command_kind: "release.adopt",
             idempotency_key: &key,
             semantic_request: &semantic,
             expected_version: Some(expected),
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay {
@@ -1162,8 +1151,7 @@ pub(super) async fn platform_release_adopt(
             "status":"active",
             "version":activation.version,
         });
-        complete_command(
-            &mut tx,
+        tx.complete_command(
             command_id,
             CommandResult {
                 operation_id: None,
@@ -1243,8 +1231,7 @@ pub(super) async fn platform_release_adopt(
     )
     .await?;
     let response = json!({"operation_id":operation_id,"fleet_run_id":fleet_run_id,"tenant_count":tenants.len(),"status":"prepared","version":expected});
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: Some(operation_id),

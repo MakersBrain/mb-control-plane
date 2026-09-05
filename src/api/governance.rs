@@ -64,19 +64,17 @@ pub(super) async fn platform_role_grant(
     let assignment_id = Uuid::new_v4();
     let mut tx = state.store().begin().await?;
     revalidate_platform_scope(&mut tx, &scope).await?;
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: who.user_id,
             scope: "platform:roles",
             command_kind: "platform.role.grant",
             idempotency_key: &key,
             semantic_request: &semantic,
             expected_version: None,
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay {
@@ -128,8 +126,7 @@ pub(super) async fn platform_role_grant(
     .await?;
     let response = json!({"id":assignment_id,"user_id":body.user_id,"role":body.role,"version":1});
     let result_ref = assignment_id.to_string();
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: None,
@@ -168,19 +165,17 @@ pub(super) async fn platform_role_revoke(
     let correlation = Uuid::new_v4();
     let mut tx = state.store().begin().await?;
     revalidate_platform_scope(&mut tx, &scope).await?;
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: who.user_id,
             scope: &format!("platform:role:{id}"),
             command_kind: "platform.role.revoke",
             idempotency_key: &key,
             semantic_request: &semantic,
             expected_version: Some(expected),
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay { response_body, .. } => {
@@ -216,8 +211,7 @@ pub(super) async fn platform_role_revoke(
     .await?;
     let response = json!({"id":id,"revoked":true,"version":expected+1});
     let result_ref = id.to_string();
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: None,
@@ -429,19 +423,17 @@ pub(super) async fn create_privacy_request(
     let semantic = json!({"request_type":body.request_type,"workshop_ids":workshops});
     let correlation = Uuid::new_v4();
     let mut tx = state.store().begin().await?;
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: who.user_id,
             scope: &format!("privacy:subject:{}", who.user_id),
             command_kind: "privacy.request.create",
             idempotency_key: &client_key,
             semantic_request: &semantic,
             expected_version: None,
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay {
@@ -496,8 +488,7 @@ pub(super) async fn create_privacy_request(
     .await?;
     let response =
         json!({"id":request_id,"request_type":body.request_type,"status":"received","version":1});
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: None,
@@ -720,19 +711,17 @@ pub(super) async fn platform_privacy_retention_run(
     let run_id = Uuid::new_v4();
     let mut tx = state.store().begin().await?;
     revalidate_platform_scope(&mut tx, &scope).await?;
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: who.user_id,
             scope: "platform:privacy:retention",
             command_kind: "privacy.retention.start",
             idempotency_key: &key,
             semantic_request: &semantic,
             expected_version: None,
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay {
@@ -822,8 +811,7 @@ pub(super) async fn platform_privacy_retention_run(
     let response_value =
         serde_json::to_value(&response).map_err(|error| ApiError::Internal(error.into()))?;
     let result_ref = run_id.to_string();
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: Some(operation_id),
@@ -1036,19 +1024,17 @@ pub(super) async fn platform_privacy_request_decision(
     let correlation = Uuid::new_v4();
     let mut tx = state.store().begin().await?;
     revalidate_platform_scope(&mut tx, &scope).await?;
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: who.user_id,
             scope: &format!("platform:privacy-request:{id}"),
             command_kind: "privacy.request.decision",
             idempotency_key: &key,
             semantic_request: &semantic,
             expected_version: Some(expected),
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay {
@@ -1157,8 +1143,7 @@ pub(super) async fn platform_privacy_request_decision(
     .await?;
     let response = json!({"id":id,"status":to,"version":version,"operation_id":operation_id});
     let result_ref = id.to_string();
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id,
@@ -1215,19 +1200,17 @@ pub(super) async fn platform_privacy_processor_task_acknowledge(
     let correlation = Uuid::new_v4();
     let mut tx = state.store().begin().await?;
     revalidate_platform_scope(&mut tx, &scope).await?;
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: who.user_id,
             scope: &format!("platform:privacy:processor-task:{id}"),
             command_kind: "privacy.processor_task.acknowledge",
             idempotency_key: &key,
             semantic_request: &semantic,
             expected_version: Some(expected),
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay { response_body, .. } => {
@@ -1263,8 +1246,7 @@ pub(super) async fn platform_privacy_processor_task_acknowledge(
     .await?;
     let response = json!({"id":id,"state":body.state,"version":expected+1});
     let result_ref = id.to_string();
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: None,
@@ -1353,19 +1335,17 @@ pub(super) async fn platform_privacy_incident_create(
     let correlation = Uuid::new_v4();
     let mut tx = state.store().begin().await?;
     revalidate_platform_scope(&mut tx, &scope).await?;
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: who.user_id,
             scope: "platform:privacy:incidents",
             command_kind: "privacy.incident.create",
             idempotency_key: &key,
             semantic_request: &semantic,
             expected_version: None,
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay {
@@ -1411,8 +1391,7 @@ pub(super) async fn platform_privacy_incident_create(
     .await?;
     let response = json!({"id":id,"version":1,"containment_state":body.containment_state});
     let result_ref = id.to_string();
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: None,
@@ -1487,19 +1466,17 @@ pub(super) async fn platform_privacy_incident_assess(
     let correlation = Uuid::new_v4();
     let mut tx = state.store().begin().await?;
     revalidate_platform_scope(&mut tx, &scope).await?;
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: who.user_id,
             scope: &format!("platform:privacy:incident:{id}"),
             command_kind: "privacy.incident.assess",
             idempotency_key: &key,
             semantic_request: &semantic,
             expected_version: Some(expected),
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay { response_body, .. } => {
@@ -1533,8 +1510,7 @@ pub(super) async fn platform_privacy_incident_assess(
     .await?;
     let response = json!({"id":id,"containment_state":body.containment_state,"notification_required":body.notification_required,"version":expected+1});
     let result_ref = id.to_string();
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: None,
@@ -1621,19 +1597,17 @@ pub(super) async fn platform_privacy_legal_hold_create(
     let semantic = json!({"scope":hold_scope,"reason_code":body.reason_code,"approval_ref":body.approval_ref,"expires_at":body.expires_at});
     let mut tx = state.store().begin().await?;
     revalidate_platform_scope(&mut tx, &scope).await?;
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: who.user_id,
             scope: "platform:privacy:legal-holds",
             command_kind: "privacy.legal_hold.create",
             idempotency_key: &key,
             semantic_request: &semantic,
             expected_version: None,
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay {
@@ -1688,8 +1662,7 @@ pub(super) async fn platform_privacy_legal_hold_create(
     .await?;
     let response = json!({"id":id,"version":1,"expires_at":body.expires_at});
     let result_ref = id.to_string();
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: None,
@@ -1728,19 +1701,17 @@ pub(super) async fn platform_privacy_legal_hold_release(
     let correlation = Uuid::new_v4();
     let mut tx = state.store().begin().await?;
     revalidate_platform_scope(&mut tx, &scope).await?;
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: who.user_id,
             scope: &format!("platform:privacy:legal-hold:{id}"),
             command_kind: "privacy.legal_hold.release",
             idempotency_key: &key,
             semantic_request: &semantic,
             expected_version: Some(expected),
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay { response_body, .. } => {
@@ -1775,8 +1746,7 @@ pub(super) async fn platform_privacy_legal_hold_release(
     .await?;
     let response = json!({"id":id,"released":true,"version":expected+1});
     let result_ref = id.to_string();
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: None,

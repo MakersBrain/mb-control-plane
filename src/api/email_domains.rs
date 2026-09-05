@@ -180,19 +180,17 @@ pub(super) async fn create(
     let command_scope = format!("workshop:{workshop}:webshop-email-domains");
     let mut tx = state.tenant_store.begin(scope.workshop_id).await?;
     revalidate_workshop_scope(&mut tx, &scope).await?;
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: scope.principal_id,
             scope: &command_scope,
             command_kind: "webshop-email-domain.create",
             idempotency_key: client_key,
             semantic_request: &semantic,
             expected_version: None,
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay {
@@ -260,8 +258,7 @@ pub(super) async fn create(
         command_id,
     )
     .await?;
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: Some(operation),
@@ -318,19 +315,17 @@ async fn queue(
     } else {
         "webshop-email-domain.check"
     };
-    let command_id = match admit_command(
-        &mut tx,
-        NewCommand {
+    let command_id = match tx
+        .admit_command(NewCommand {
             actor_user_id: user,
             scope: &command_scope,
             command_kind,
             idempotency_key: client_key,
             semantic_request: &semantic,
             expected_version: None,
-        },
-    )
-    .await
-    .map_err(command_error)?
+        })
+        .await
+        .map_err(command_error)?
     {
         CommandAdmission::New { command_id } => command_id,
         CommandAdmission::Replay {
@@ -384,8 +379,7 @@ async fn queue(
         command_id,
     )
     .await?;
-    complete_command(
-        &mut tx,
+    tx.complete_command(
         command_id,
         CommandResult {
             operation_id: Some(operation),
