@@ -2,7 +2,9 @@ use std::time::Duration;
 
 use crate::domain::IntegrationError;
 use crate::integrations::odoo::{OdooClient, WebshopStatusCommand};
-use crate::persistence::{LeasedOperation, Store, lock_current_operation_lease};
+use crate::persistence::{LeasedOperation, Store, lock_current_operation_lease, service_instances};
+
+use super::resolve_service_secret;
 
 pub(crate) async fn run(
     store: &Store,
@@ -23,11 +25,14 @@ pub(crate) async fn run(
     if !current {
         return Err(IntegrationError::ContractDrift);
     }
-    let (url, secret_ref, database_ref) = crate::worker::service(store, workshop, "odoo").await?;
+    let endpoint = service_instances::find(store, workshop, "odoo")
+        .await
+        .map_err(|_| IntegrationError::Unavailable)?
+        .ok_or(IntegrationError::NotFound)?;
     let observed = OdooClient::new(
-        &url,
-        &crate::worker::secret(&secret_ref)?,
-        database_ref.as_deref(),
+        &endpoint.base_url,
+        &resolve_service_secret(&endpoint.secret_reference)?,
+        endpoint.database_reference.as_deref(),
         Duration::from_secs(20),
     )
     .map_err(|_| IntegrationError::ContractDrift)?

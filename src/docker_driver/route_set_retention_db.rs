@@ -319,7 +319,7 @@ fn parse_claim(
     match outcome {
         ClaimRouteSetRetentionOutcome::Busy => validate_refusal_summary(request, &row)?,
         ClaimRouteSetRetentionOutcome::Ineligible => {
-            let mut authenticated = row.clone();
+            let mut authenticated = row;
             authenticated.0 = "acquired".into();
             authenticated.1 = Some(1);
             parse_acquired_claim(request, authenticated)?;
@@ -559,25 +559,7 @@ mod tests {
     }
 
     #[test]
-    fn database_surface_and_evidence_are_exact_and_privacy_safe() {
-        let source = include_str!("route_set_retention_db.rs");
-        for signature in [
-            "discover_route_set_generation_retention_candidates($1,$2)",
-            "claim_route_set_generation_retention($1,$2,$3,$4)",
-            "renew_route_set_generation_retention_claim($1,$2,$3,$4,$5)",
-            "finish_route_set_generation_retention($1,$2,$3,$4,$5,$6)",
-        ] {
-            assert!(source.contains(signature));
-        }
-        for (left, right) in [
-            ("retention.", "selector"),
-            ("claim_token", "=%"),
-            ("expected_identity", "=%"),
-            ("expected_intent", "=%"),
-            ("route_set_digest", "=%"),
-        ] {
-            assert!(!source.contains(&format!("{left}{right}")));
-        }
+    fn retention_evidence_has_the_canonical_wire_shape() {
         let evidence = serde_json::to_value(RouteSetRetentionEvidence {
             protocol_version: 1,
             publication_id: Uuid::new_v4(),

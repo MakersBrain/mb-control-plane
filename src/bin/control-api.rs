@@ -4,7 +4,7 @@ use mb_control_plane::api::AppState;
 use mb_control_plane::auth::Authenticator;
 use mb_control_plane::invitation::InvitationVerifier;
 use mb_control_plane::persistence::{Store, TenantStore};
-use mb_control_plane::{Config, app, shutdown_signal};
+use mb_control_plane::{Config, app, shutdown_signal, supervise_shutdown};
 
 fn startup_failure(error_class: &'static str) -> ExitCode {
     eprintln!(
@@ -18,8 +18,8 @@ async fn main() -> ExitCode {
     if mb_control_plane::startup_config::validate_process("api").is_err() {
         return startup_failure("startup_contract_invalid");
     }
-    let config = match Config::from_env() {
-        Ok(config) => config,
+    let bootstrap = match Config::from_env() {
+        Ok(config) => config.into_api_bootstrap_parts(),
         Err(_) => return startup_failure("configuration_invalid"),
     };
     if mb_control_plane::validate_privacy_export_configuration().is_err() {
@@ -29,7 +29,8 @@ async fn main() -> ExitCode {
         Ok(telemetry) => telemetry,
         Err(_) => return startup_failure("telemetry_initialization_failed"),
     };
-    let store = match Store::connect(&config.database_url).await {
+    let database_url = bootstrap.database_url.expose_for_construction();
+    let store = match Store::connect(&database_url).await {
         Ok(store) => store,
         Err(error) => {
             let (error_classes, error_chain_truncated) =
@@ -42,7 +43,9 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let tenant_store = match TenantStore::connect(&config.tenant_database_url).await {
+    drop(database_url);
+    let tenant_database_url = bootstrap.tenant_database_url.expose_for_construction();
+    let tenant_store = match TenantStore::connect(&tenant_database_url).await {
         Ok(store) => store,
         Err(error) => {
             let (error_classes, error_chain_truncated) =
@@ -56,10 +59,11 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    drop(tenant_database_url);
     let auth = match Authenticator::new(
-        config.oidc_issuer.clone(),
-        config.oidc_audience.clone(),
-        config.oidc_discovery_url.clone(),
+        bootstrap.state.oidc_issuer.clone(),
+        bootstrap.state.oidc_audience.clone(),
+        bootstrap.state.oidc_discovery_url.clone(),
     ) {
         Ok(auth) => std::sync::Arc::new(auth),
         Err(_) => {
@@ -80,18 +84,19 @@ async fn main() -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
-    let invitation_verifier =
-        match InvitationVerifier::from_json_file(&config.invitation_verification_keys_file) {
-            Ok(verifier) => std::sync::Arc::new(verifier),
-            Err(_) => {
-                tracing::error!(
-                    error_class = "invitation_verification_keys_invalid",
-                    "control API startup failed"
-                );
-                return ExitCode::FAILURE;
-            }
-        };
-    let listener = match tokio::net::TcpListener::bind(config.listen).await {
+    let invitation_verifier = match InvitationVerifier::from_json_file(
+        &bootstrap.state.invitation_verification_keys_file,
+    ) {
+        Ok(verifier) => std::sync::Arc::new(verifier),
+        Err(_) => {
+            tracing::error!(
+                error_class = "invitation_verification_keys_invalid",
+                "control API startup failed"
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let listener = match tokio::net::TcpListener::bind(bootstrap.listen).await {
         Ok(listener) => listener,
         Err(error) => {
             tracing::error!(
@@ -101,8 +106,14 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    tracing::info!(address = %config.listen, "control API listening");
-    let state = match AppState::new(store, tenant_store, config, auth, invitation_verifier) {
+    tracing::info!(address = %bootstrap.listen, "control API listening");
+    let state = match AppState::new(
+        store,
+        tenant_store,
+        bootstrap.state,
+        auth,
+        invitation_verifier,
+    ) {
         Ok(state) => state,
         Err(error) => {
             let (error_classes, error_chain_truncated) =
@@ -115,14 +126,25 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if axum::serve(listener, app(state))
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .is_err()
-    {
+    let (cancel, cancelled) = tokio::sync::oneshot::channel();
+    let server = axum::serve(listener, app(state)).with_graceful_shutdown(async move {
+        let _ = cancelled.await;
+    });
+    let outcome = supervise_shutdown(shutdown_signal(), async move { server.await }, move || {
+        let _ = cancel.send(());
+    })
+    .await;
+    if outcome.service.is_err() {
         tracing::error!(
             error_class = "server_failed",
             "control API stopped unexpectedly"
+        );
+        return ExitCode::FAILURE;
+    }
+    if outcome.signal_failed() {
+        tracing::error!(
+            error_class = "shutdown_signal_failed",
+            "control API shutdown failed"
         );
         return ExitCode::FAILURE;
     }

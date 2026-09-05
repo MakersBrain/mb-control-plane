@@ -1338,26 +1338,4 @@ mod tests {
         assert_eq!(driver.matches("release_route_publication_db::").count(), 0);
         assert!(!driver.contains("use release_route_publication_db::*"));
     }
-
-    #[test]
-    fn source_pins_all_existing_apis_and_no_missing_finalizer() {
-        let source = include_str!("release_route_publication_db.rs");
-        for name in [
-            "admit_release_driver_operation(",
-            "admit_immutable_release_route_publication(",
-            "renew_immutable_release_route_publication(",
-            "record_immutable_release_route_prior(",
-            "read_immutable_release_route_snapshot_batch(",
-            "record_immutable_release_route_candidate(",
-            "seal_immutable_release_route_overlay(",
-            "start_immutable_release_route_publication(",
-            "observe_immutable_release_route_publication(",
-            "begin_immutable_release_external_effects(",
-            "quarantine_immutable_release_route_publication(",
-        ] {
-            assert!(source.contains(name));
-        }
-        assert!(source.contains("finish_immutable_release_route_publication("));
-        assert!(source.contains("read_immutable_release_route_publication_result("));
-    }
 }

@@ -190,6 +190,36 @@ pub(super) fn install_fail_closed_routes(route_root: &Path) -> anyhow::Result<us
     Ok(removed)
 }
 
+struct DatabaseSealPending(startup_generation_fs::StartupGeneration<startup_generation_fs::Sealed>);
+
+impl DatabaseSealPending {
+    fn new(
+        generation: startup_generation_fs::StartupGeneration<startup_generation_fs::Sealed>,
+    ) -> Self {
+        Self(generation)
+    }
+
+    fn confirmed(self) -> startup_generation_fs::StartupGeneration<startup_generation_fs::Sealed> {
+        self.0
+    }
+}
+
+struct DatabasePublicationStartPending(
+    startup_generation_fs::StartupGeneration<startup_generation_fs::Sealed>,
+);
+
+impl DatabasePublicationStartPending {
+    fn new(
+        generation: startup_generation_fs::StartupGeneration<startup_generation_fs::Sealed>,
+    ) -> Self {
+        Self(generation)
+    }
+
+    fn confirmed(self) -> startup_generation_fs::StartupGeneration<startup_generation_fs::Sealed> {
+        self.0
+    }
+}
+
 #[tracing::instrument(
     name = "deployment_driver.startup_routes.admit",
     skip_all,
@@ -980,7 +1010,7 @@ async fn reconcile_interrupted_publication_claim(
                 let seal = claim.seal.as_ref().ok_or_else(|| {
                     DriverError::internal("interrupted startup publication seal is missing")
                 })?;
-                startup_generation_fs::StartupGenerationDirectory::open_existing_sealed(
+                startup_generation_fs::StartupGeneration::<startup_generation_fs::Sealed>::open_existing(
                     route_root,
                     claim.effect_run_id,
                     &seal.projection_set_digest,
@@ -988,6 +1018,8 @@ async fn reconcile_interrupted_publication_claim(
                     seal.present_count,
                 )
                 .map_err(DriverError::internal)?
+                .into_unpublished()
+                .map_err(|_| DriverError::internal("sealed startup candidate requires recovery"))?
                 .dispose()
                 .map_err(DriverError::internal)?;
             }
@@ -1003,15 +1035,16 @@ async fn reconcile_interrupted_publication_claim(
         .as_ref()
         .ok_or_else(|| DriverError::internal("interrupted startup publication seal is missing"))?;
     if selected.target() == claim.staging_selector {
-        let generation =
-            startup_generation_fs::StartupGenerationDirectory::open_existing_published(
-                route_root,
-                claim.effect_run_id,
-                &seal.projection_set_digest,
-                seal.candidate_count,
-                seal.present_count,
-            )
-            .map_err(DriverError::internal)?;
+        let generation = startup_generation_fs::StartupGeneration::<
+            startup_generation_fs::PublicationStarted,
+        >::open_existing(
+            route_root,
+            claim.effect_run_id,
+            &seal.projection_set_digest,
+            seal.candidate_count,
+            seal.present_count,
+        )
+        .map_err(DriverError::internal)?;
         generation
             .observe_selected()
             .map_err(DriverError::internal)?;
@@ -1066,16 +1099,19 @@ async fn reconcile_interrupted_publication_claim(
     // A database publication-start transition can commit before the local
     // marker is installed. Exact sealed-without-marker bytes are still safely
     // disposable when both selector and worker prove the prior generation.
-    match startup_generation_fs::StartupGenerationDirectory::open_existing_sealed(
+    match startup_generation_fs::StartupGeneration::<startup_generation_fs::Sealed>::open_existing(
         route_root,
         claim.effect_run_id,
         &seal.projection_set_digest,
         seal.candidate_count,
         seal.present_count,
     ) {
-        Ok(candidate) => candidate.dispose().map_err(DriverError::internal)?,
+        Ok(candidate) => candidate
+            .into_recovery_required()
+            .dispose_after_reconciliation()
+            .map_err(DriverError::internal)?,
         Err(_) => {
-            startup_generation_fs::StartupGenerationDirectory::open_existing_published(
+            startup_generation_fs::StartupGeneration::<startup_generation_fs::PublicationStarted>::open_existing(
                 route_root,
                 claim.effect_run_id,
                 &seal.projection_set_digest,
@@ -1451,8 +1487,11 @@ async fn execute_staged_startup_publication(
     startup_publication::record_prior(state, lease, &prior_observation).await?;
     startup_publication::begin(state, lease).await?;
 
-    let mut generation = None;
-    let mut publication_started = false;
+    let mut staging_generation = None;
+    let mut sealed_generation = None;
+    let mut published_generation = None;
+    let mut cleanup_candidate = None;
+    let mut recovery_required = false;
     let effect = async {
         if lease.fleet_release_unresolved {
             return Err(DriverError::internal(
@@ -1469,7 +1508,7 @@ async fn execute_staged_startup_publication(
         observe_runtime_inventory_bounded(state, inventory_bound).await?;
         let active_container = reconcile_frozen_active_odoo(state, active_runtime).await?;
 
-        generation = Some(
+        staging_generation = Some(
             startup_generation_fs::StartupGenerationDirectory::create(
                 &state.config.route_root,
                 lease.effect_run_id,
@@ -1477,9 +1516,9 @@ async fn execute_staged_startup_publication(
             .map_err(DriverError::internal)?,
         );
         let (sealed, opened) = {
-            let mut sealer = generation
+            let mut sealer = staging_generation
                 .as_mut()
-                .expect("startup generation was created")
+                .ok_or_else(|| DriverError::internal("startup generation state is unavailable"))?
                 .begin_seal()
                 .map_err(DriverError::internal)?;
             let mut after = None;
@@ -1582,9 +1621,30 @@ async fn execute_staged_startup_publication(
                     "startup publication reserved count changed while staging",
                 ));
             }
-            let sealed = sealer.finish().map_err(DriverError::internal)?.clone();
-            (sealed, opened)
+            let plan = sealer.finish();
+            (plan, opened)
         };
+
+        let sealed_handle = match staging_generation
+            .take()
+            .ok_or_else(|| DriverError::internal("startup generation state is unavailable"))?
+            .seal(sealed)
+        {
+            Ok(sealed) => sealed,
+            Err(failure) => {
+                match failure.outcome {
+                    startup_generation_fs::SealFailureOutcome::Unpublished(candidate) => {
+                        cleanup_candidate = Some(candidate);
+                    }
+                    startup_generation_fs::SealFailureOutcome::RecoveryRequired(_) => {
+                        recovery_required = true;
+                    }
+                }
+                return Err(DriverError::internal(failure.error));
+            }
+        };
+        let sealed = sealed_handle.evidence().clone();
+        sealed_generation = Some(sealed_handle);
 
         let seal = startup_publication::StartupPublicationSeal {
             candidate_count: sealed.route_count,
@@ -1595,22 +1655,35 @@ async fn execute_staged_startup_publication(
                 "filesystem and database startup publication counts differ",
             ));
         }
+        // Database seal is commit-ambiguous from immediately before polling.
+        // Moving the handle out prevents all pre-seal cleanup on an error.
+        recovery_required = true;
+        let database_seal_pending =
+            DatabaseSealPending::new(sealed_generation.take().ok_or_else(|| {
+                DriverError::internal("sealed startup generation state is unavailable")
+            })?);
         startup_publication::seal(state, lease, &seal).await?;
+        sealed_generation = Some(database_seal_pending.confirmed());
 
-        // From immediately before this durable transition onward, every error
-        // is an unknown publication outcome and must be left to reconciliation.
-        publication_started = true;
+        // Database publication start is independently commit-ambiguous. The
+        // sealed handle again moves into the transition before it is polled.
+        let database_publication_pending =
+            DatabasePublicationStartPending::new(sealed_generation.take().ok_or_else(|| {
+                DriverError::internal("database-sealed startup generation state is unavailable")
+            })?);
         startup_publication::start_publication(state, lease, &seal.projection_set_digest).await?;
-        generation
-            .as_mut()
-            .expect("sealed startup generation is retained")
+        let (published, _) = database_publication_pending
+            .confirmed()
             .publish(&prior)
-            .map_err(DriverError::internal)?;
+            .map_err(|failure| DriverError::internal(failure.error))?;
+        published_generation = Some(published);
         reload_gateway_runtime(state, &seal.projection_set_digest).await?;
         observe_running_gateway_generation(state, &sealed.identity).await?;
-        generation
+        published_generation
             .as_ref()
-            .expect("published startup generation is retained")
+            .ok_or_else(|| {
+                DriverError::internal("published startup generation state is unavailable")
+            })?
             .observe_selected()
             .map_err(DriverError::internal)?;
         let selected = startup_generation_fs::observe_generation_selector(
@@ -1631,7 +1704,7 @@ async fn execute_staged_startup_publication(
     }
     .await;
 
-    if effect.is_err() && !publication_started {
+    if effect.is_err() && !recovery_required {
         let observed_prior =
             startup_generation_fs::observe_current_selector(&state.config.route_root)
                 .map_err(DriverError::internal)?;
@@ -1640,8 +1713,20 @@ async fn execute_staged_startup_publication(
                 "startup selector changed before prepublication cleanup",
             ));
         }
-        if let Some(candidate) = generation.take() {
+        if let Some(candidate) = cleanup_candidate.take() {
             candidate.dispose().map_err(DriverError::internal)?;
+        } else if let Some(candidate) = staging_generation.take() {
+            candidate
+                .into_unpublished()
+                .map_err(|_| DriverError::internal("startup candidate requires recovery"))?
+                .dispose()
+                .map_err(DriverError::internal)?;
+        } else if let Some(candidate) = sealed_generation.take() {
+            candidate
+                .into_unpublished()
+                .map_err(|_| DriverError::internal("sealed startup candidate requires recovery"))?
+                .dispose()
+                .map_err(DriverError::internal)?;
         }
         startup_publication::abort(state, lease, &prior_observation).await?;
     }
@@ -2413,8 +2498,11 @@ mod tests {
             .unwrap()
             .0;
         let start = staged
-            .find("publication_started = true;")
-            .expect("publication boundary must be explicit");
+            .find("recovery_required = true;")
+            .expect("database seal boundary must be explicit");
+        let database_seal = staged
+            .find("startup_publication::seal")
+            .expect("database seal transition must exist");
         let database_start = staged
             .find("startup_publication::start_publication")
             .expect("database publication transition must exist");
@@ -2422,10 +2510,11 @@ mod tests {
             .find(".publish(&prior)")
             .expect("filesystem selector publication must exist");
         let cleanup = staged
-            .find("if effect.is_err() && !publication_started")
-            .expect("prepublication cleanup must be phase-gated");
+            .find("if effect.is_err() && !recovery_required")
+            .expect("cleanup must be recovery-gated");
 
-        assert!(start < database_start);
+        assert!(start < database_seal);
+        assert!(database_seal < database_start);
         assert!(database_start < filesystem_publish);
         assert!(filesystem_publish < cleanup);
         assert!(!staged.contains("fail_closed_startup_route_rebuild"));
@@ -2475,8 +2564,8 @@ mod tests {
         assert!(recovery.contains("Phase::Staging | Phase::Sealed"));
         assert!(recovery.contains("dispose_exact_unpublished_candidate"));
         assert!(recovery.contains("std::io::ErrorKind::NotFound"));
-        assert!(recovery.contains("open_existing_sealed"));
-        assert!(recovery.contains("open_existing_published"));
+        assert!(recovery.contains("startup_generation_fs::Sealed"));
+        assert!(recovery.contains("startup_generation_fs::PublicationStarted"));
         assert!(!recovery.contains(".publish("));
         assert!(!recovery.contains("restore_prior"));
 
@@ -2485,7 +2574,7 @@ mod tests {
             .find("if selected.target() == claim.staging_selector")
             .unwrap();
         let published = recovery[candidate..]
-            .find("open_existing_published")
+            .find("startup_generation_fs::PublicationStarted")
             .unwrap()
             + candidate;
         let reload = recovery[candidate..]

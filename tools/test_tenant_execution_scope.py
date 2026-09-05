@@ -13,7 +13,8 @@ def require(condition: bool, message: str) -> None:
         raise SystemExit(message)
 
 
-persistence = (ROOT / "src/persistence.rs").read_text()
+# The transaction capability and its SQL now belong to control-persistence.
+persistence = (ROOT / "crates/control-persistence/src/lib.rs").read_text()
 api = (ROOT / "src/api.rs").read_text()
 config = (ROOT / "src/config.rs").read_text()
 workshops = (ROOT / "src/api/workshops.rs").read_text()
@@ -25,7 +26,7 @@ require(
     "select set_config('control.workshop_id',$1,true)" in persistence,
     "workshop context must be transaction-local",
 )
-require("pub tenant_store: TenantStore" in api, "AppState must own a distinct tenant pool")
+require("tenant_store: TenantStore" in api, "AppState must own a distinct tenant pool")
 require(
     "CONTROL_TENANT_DATABASE_URL" in config and "distinct_database_login" in config,
     "API configuration must require a distinct tenant database login",

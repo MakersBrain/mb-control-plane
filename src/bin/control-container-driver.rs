@@ -1,4 +1,3 @@
-use std::os::fd::{FromRawFd, RawFd};
 use std::process::ExitCode;
 
 use mb_control_plane::docker_driver::{DockerDriverConfig, DriverListen, build_application};
@@ -50,13 +49,22 @@ async fn main() -> ExitCode {
                 }
             };
             let (router, lifecycle) = application.into_parts();
+            let (cancel, cancelled) = tokio::sync::oneshot::channel();
             let signal_lifecycle = lifecycle.clone();
-            let server_result = axum::serve(listener, router)
-                .with_graceful_shutdown(async move {
-                    mb_control_plane::shutdown_signal().await;
+            let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+                let _ = cancelled.await;
+            });
+            let outcome = mb_control_plane::supervise_shutdown(
+                mb_control_plane::shutdown_signal(),
+                async move { server.await },
+                move || {
                     signal_lifecycle.begin_draining();
-                })
-                .await;
+                    let _ = cancel.send(());
+                },
+            )
+            .await;
+            let signal_failed = outcome.signal_failed();
+            let server_result = outcome.service;
             lifecycle.begin_draining();
             let lifecycle_result = lifecycle.shutdown().await;
             if server_result.is_err() {
@@ -71,7 +79,13 @@ async fn main() -> ExitCode {
                     "container driver task drain failed"
                 );
             }
-            if server_result.is_err() || lifecycle_result.is_err() {
+            if signal_failed {
+                tracing::error!(
+                    error_class = "shutdown_signal_failed",
+                    "container driver shutdown failed"
+                );
+            }
+            if server_result.is_err() || lifecycle_result.is_err() || signal_failed {
                 return ExitCode::FAILURE;
             }
         }
@@ -107,13 +121,22 @@ async fn main() -> ExitCode {
                 }
             };
             let (router, lifecycle) = application.into_parts();
+            let (cancel, cancelled) = tokio::sync::oneshot::channel();
             let signal_lifecycle = lifecycle.clone();
-            let server_result = axum::serve(listener, router)
-                .with_graceful_shutdown(async move {
-                    mb_control_plane::shutdown_signal().await;
+            let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+                let _ = cancelled.await;
+            });
+            let outcome = mb_control_plane::supervise_shutdown(
+                mb_control_plane::shutdown_signal(),
+                async move { server.await },
+                move || {
                     signal_lifecycle.begin_draining();
-                })
-                .await;
+                    let _ = cancel.send(());
+                },
+            )
+            .await;
+            let signal_failed = outcome.signal_failed();
+            let server_result = outcome.service;
             lifecycle.begin_draining();
             let lifecycle_result = lifecycle.shutdown().await;
             if server_result.is_err() {
@@ -128,7 +151,13 @@ async fn main() -> ExitCode {
                     "container driver task drain failed"
                 );
             }
-            if server_result.is_err() || lifecycle_result.is_err() {
+            if signal_failed {
+                tracing::error!(
+                    error_class = "shutdown_signal_failed",
+                    "container driver shutdown failed"
+                );
+            }
+            if server_result.is_err() || lifecycle_result.is_err() || signal_failed {
                 return ExitCode::FAILURE;
             }
         }
@@ -137,20 +166,6 @@ async fn main() -> ExitCode {
 }
 
 fn systemd_unix_listener(path: &std::path::Path) -> anyhow::Result<tokio::net::UnixListener> {
-    let activated = std::env::var("LISTEN_PID").ok().as_deref()
-        == Some(std::process::id().to_string().as_str())
-        && std::env::var("LISTEN_FDS").ok().as_deref() == Some("1");
-    if activated {
-        // SAFETY: systemd's socket-activation ABI assigns the first and only
-        // declared descriptor to fd 3. The PID and descriptor count above bind
-        // ownership to this process before it is converted exactly once.
-        let listener = unsafe { std::os::unix::net::UnixListener::from_raw_fd(3 as RawFd) };
-        listener.set_nonblocking(true)?;
-        let listener = tokio::net::UnixListener::from_std(listener)?;
-        if listener.local_addr()?.as_pathname() != Some(path) {
-            anyhow::bail!("the activated driver socket path differs from DRIVER_UNIX_SOCKET");
-        }
-        return Ok(listener);
-    }
-    anyhow::bail!("the native deployment driver requires exactly one systemd-activated socket")
+    let listener = control_driver_os::adopt_systemd_unix_listener(path)?;
+    Ok(tokio::net::UnixListener::from_std(listener)?)
 }

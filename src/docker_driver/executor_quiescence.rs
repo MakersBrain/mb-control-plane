@@ -312,7 +312,7 @@ mod tests {
         changed = identity.clone();
         changed.fleet_run_id = Uuid::new_v4();
         assert_ne!(name, changed.postgres_application_name());
-        changed = identity.clone();
+        changed = identity;
         changed.driver_operation_id = Uuid::new_v4();
         assert_ne!(name, changed.postgres_application_name());
     }

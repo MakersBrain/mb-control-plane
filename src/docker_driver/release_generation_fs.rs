@@ -133,11 +133,17 @@ pub(super) struct ReleaseRouteSealEvidence {
     pub rendered_digest: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GenerationPhase {
-    Staging,
-    Sealed,
-    Published,
+#[derive(Debug)]
+pub(super) struct Staging;
+
+#[derive(Debug)]
+pub(super) struct Sealed {
+    evidence: SealedReleaseGeneration,
+}
+
+#[derive(Debug)]
+pub(super) struct PublicationStarted {
+    evidence: SealedReleaseGeneration,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,7 +171,7 @@ pub(super) struct SealedReleaseGeneration {
 }
 
 pub(super) struct ReleaseGenerationSealer<'a> {
-    generation: &'a mut ReleaseGenerationDirectory,
+    generation: &'a mut ReleaseGenerationDirectory<Staging>,
     hasher: Sha256,
     previous_workshop: Option<Uuid>,
     route_count: usize,
@@ -174,8 +180,19 @@ pub(super) struct ReleaseGenerationSealer<'a> {
     existing_manifest_exhausted: bool,
 }
 
+pub(super) struct ReleaseSealPlan {
+    hasher: Sha256,
+    pub route_count: usize,
+}
+
 #[derive(Debug)]
-pub(super) struct ReleaseGenerationDirectory {
+pub(super) struct ReleaseGenerationDirectory<State = Staging> {
+    core: ReleaseGenerationCore,
+    state: State,
+}
+
+#[derive(Debug)]
+pub(super) struct ReleaseGenerationCore {
     root_path: PathBuf,
     root: File,
     generations: File,
@@ -184,8 +201,62 @@ pub(super) struct ReleaseGenerationDirectory {
     directory_ino: u64,
     intent: ReleaseGenerationIntent,
     name: ReleaseGenerationName,
-    phase: GenerationPhase,
-    sealed: Option<SealedReleaseGeneration>,
+}
+
+#[derive(Debug)]
+pub(super) struct UnpublishedReleaseGeneration {
+    generation: ReleaseGenerationCore,
+    expected_mode: u32,
+    identity_allowed: bool,
+}
+
+#[derive(Debug)]
+pub(super) enum ReleaseRecoveryRequired {
+    InspectionAmbiguous {
+        _generation: ReleaseGenerationCore,
+    },
+    Sealed {
+        generation: ReleaseGenerationCore,
+        evidence: SealedReleaseGeneration,
+    },
+    PublicationStarted {
+        _generation: ReleaseGenerationCore,
+        _evidence: SealedReleaseGeneration,
+    },
+}
+
+#[derive(Debug)]
+pub(super) struct ReleaseSealFailure {
+    pub error: io::Error,
+    pub outcome: ReleaseSealFailureOutcome,
+}
+
+#[derive(Debug)]
+pub(super) enum ReleaseSealFailureOutcome {
+    Unpublished(Box<UnpublishedReleaseGeneration>),
+    RecoveryRequired(Box<ReleaseRecoveryRequired>),
+}
+
+#[derive(Debug)]
+pub(super) struct ReleasePublicationFailure {
+    pub error: io::Error,
+    pub recovery: Box<ReleaseRecoveryRequired>,
+}
+
+impl<State> std::ops::Deref for ReleaseGenerationDirectory<State> {
+    type Target = ReleaseGenerationCore;
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
+
+impl<State> ReleaseGenerationDirectory<State> {
+    #[cfg(test)]
+    fn path(&self) -> PathBuf {
+        self.root_path
+            .join(GENERATIONS_DIRECTORY)
+            .join(self.name.as_str())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -230,7 +301,7 @@ struct ReleaseGenerationRetentionMarker<'a> {
     identity: &'a ReleaseOverlayGenerationIdentity,
 }
 
-impl ReleaseGenerationDirectory {
+impl ReleaseGenerationDirectory<Staging> {
     /// Create a private generation or reopen an exact preexisting staging
     /// attempt. A preexisting directory is reusable only when its canonical
     /// intent binds the same operation, fence, kind, and target slot.
@@ -277,16 +348,17 @@ impl ReleaseGenerationDirectory {
         ensure_same_filesystem(&generations, &directory)?;
         let metadata = directory.metadata()?;
         let generation = Self {
-            root_path: route_root.to_owned(),
-            root,
-            generations,
-            directory,
-            directory_dev: metadata.dev(),
-            directory_ino: metadata.ino(),
-            intent,
-            name,
-            phase: GenerationPhase::Staging,
-            sealed: None,
+            core: ReleaseGenerationCore {
+                root_path: route_root.to_owned(),
+                root,
+                generations,
+                directory,
+                directory_dev: metadata.dev(),
+                directory_ino: metadata.ino(),
+                intent,
+                name,
+            },
+            state: Staging,
         };
         generation.validate_named_directory(STAGING_MODE)?;
         generation.refuse_if_selected()?;
@@ -317,50 +389,11 @@ impl ReleaseGenerationDirectory {
         Ok(generation)
     }
 
-    pub(super) fn open_existing_sealed(
+    fn open_existing_core(
         route_root: &Path,
         intent: ReleaseGenerationIntent,
-        route_set_digest: &str,
-        route_count: usize,
-    ) -> io::Result<Self> {
-        Self::open_existing(
-            route_root,
-            intent,
-            route_set_digest,
-            route_count,
-            GenerationPhase::Sealed,
-        )
-    }
-
-    pub(super) fn open_existing_published(
-        route_root: &Path,
-        intent: ReleaseGenerationIntent,
-        route_set_digest: &str,
-        route_count: usize,
-    ) -> io::Result<Self> {
-        Self::open_existing(
-            route_root,
-            intent,
-            route_set_digest,
-            route_count,
-            GenerationPhase::Published,
-        )
-    }
-
-    fn open_existing(
-        route_root: &Path,
-        intent: ReleaseGenerationIntent,
-        route_set_digest: &str,
-        route_count: usize,
-        phase: GenerationPhase,
-    ) -> io::Result<Self> {
+    ) -> io::Result<ReleaseGenerationCore> {
         intent.validate()?;
-        validate_digest(route_set_digest, "release route-set digest")?;
-        if !(1..=MAX_RELEASE_ROUTES).contains(&route_count) {
-            return Err(invalid_input(
-                "release generation route count is outside its bound",
-            ));
-        }
         let root = open_directory(route_root)?;
         validate_directory(&root, ROUTE_ROOT_MODE, "route root")?;
         let generations = open_at_directory(&root, &cstring(GENERATIONS_DIRECTORY)?)?;
@@ -375,18 +408,7 @@ impl ReleaseGenerationDirectory {
         validate_directory(&directory, SEALED_MODE, "sealed release generation")?;
         ensure_same_filesystem(&generations, &directory)?;
         let metadata = directory.metadata()?;
-        let identity = ReleaseOverlayGenerationIdentity::new(
-            intent.fleet_run_id,
-            intent.driver_operation_id,
-            intent.original_global_fence_token,
-            intent.overlay_kind,
-            route_set_digest.to_owned(),
-            intent.target_slot.as_str(),
-        )
-        .map_err(|error| io::Error::other(error.1))?;
-        let selector =
-            PriorSelector::from_recorded(name.selector_target(), metadata.dev(), metadata.ino())?;
-        let generation = Self {
+        Ok(ReleaseGenerationCore {
             root_path: route_root.to_owned(),
             root,
             generations,
@@ -394,32 +416,11 @@ impl ReleaseGenerationDirectory {
             directory_dev: metadata.dev(),
             directory_ino: metadata.ino(),
             intent,
-            name: name.clone(),
-            phase,
-            sealed: Some(SealedReleaseGeneration {
-                name,
-                identity,
-                route_count,
-                selector,
-            }),
-        };
-        generation.validate_named_directory(SEALED_MODE)?;
-        generation.verify_sealed_bytes()?;
-        generation.validate_named_directory(SEALED_MODE)?;
-        Ok(generation)
-    }
-
-    #[cfg(test)]
-    fn path(&self) -> PathBuf {
-        self.root_path
-            .join(GENERATIONS_DIRECTORY)
-            .join(self.name.as_str())
+            name,
+        })
     }
 
     pub(super) fn begin_seal(&mut self) -> io::Result<ReleaseGenerationSealer<'_>> {
-        if self.phase != GenerationPhase::Staging {
-            return Err(invalid_state("release generation is not staging"));
-        }
         self.validate_named_directory(STAGING_MODE)?;
         self.verify_intent()?;
         let manifest_name = cstring(EVIDENCE_FILE)?;
@@ -454,17 +455,31 @@ impl ReleaseGenerationDirectory {
         })
     }
 
-    pub(super) fn sealed_evidence(&self) -> io::Result<&SealedReleaseGeneration> {
-        self.sealed
-            .as_ref()
-            .ok_or_else(|| invalid_state("release generation is not sealed"))
+    pub(super) fn seal(
+        self,
+        plan: ReleaseSealPlan,
+    ) -> Result<ReleaseGenerationDirectory<Sealed>, ReleaseSealFailure> {
+        let route_set_digest = format!("sha256:{:x}", plan.hasher.finalize());
+        let evidence =
+            match release_sealed_evidence(&self.core, &route_set_digest, plan.route_count) {
+                Ok(evidence) => evidence,
+                Err(error) => return Err(classify_release_seal_failure(self.core, None, error)),
+            };
+        match self.finish_seal(&evidence) {
+            Ok(()) => Ok(ReleaseGenerationDirectory {
+                core: self.core,
+                state: Sealed { evidence },
+            }),
+            Err(error) => Err(classify_release_seal_failure(
+                self.core,
+                Some(&evidence),
+                error,
+            )),
+        }
     }
 
-    fn finish_seal(
-        &mut self,
-        hasher: Sha256,
-        route_count: usize,
-    ) -> io::Result<&SealedReleaseGeneration> {
+    fn finish_seal(&self, evidence: &SealedReleaseGeneration) -> io::Result<()> {
+        let route_count = evidence.route_count;
         if !(1..=MAX_RELEASE_ROUTES).contains(&route_count) {
             return Err(invalid_input(
                 "release generation route count is outside its bound",
@@ -480,17 +495,7 @@ impl ReleaseGenerationDirectory {
                 "release staging directory does not match streamed evidence",
             ));
         }
-        let route_set_digest = format!("sha256:{:x}", hasher.finalize());
-        let identity = ReleaseOverlayGenerationIdentity::new(
-            self.intent.fleet_run_id,
-            self.intent.driver_operation_id,
-            self.intent.original_global_fence_token,
-            self.intent.overlay_kind,
-            route_set_digest,
-            self.intent.target_slot.as_str(),
-        )
-        .map_err(|error| io::Error::other(error.1))?;
-        let config = release_overlay_generation_config(&identity)
+        let config = release_overlay_generation_config(&evidence.identity)
             .map_err(|error| io::Error::other(error.1))?;
         write_create_only_or_verify(
             &self.directory,
@@ -513,45 +518,108 @@ impl ReleaseGenerationDirectory {
         self.directory.sync_all()?;
         self.generations.sync_all()?;
         self.validate_named_directory(SEALED_MODE)?;
-        self.phase = GenerationPhase::Sealed;
-        let selector = PriorSelector::from_recorded(
-            self.name.selector_target(),
-            self.directory_dev,
-            self.directory_ino,
-        )?;
-        self.sealed = Some(SealedReleaseGeneration {
-            name: self.name.clone(),
-            identity,
-            route_count,
-            selector,
-        });
-        self.verify_sealed_bytes()?;
+        verify_release_sealed_core(&self.core, evidence, false)?;
         self.validate_named_directory(SEALED_MODE)?;
-        Ok(self.sealed.as_ref().expect("release seal was assigned"))
+        Ok(())
+    }
+}
+
+impl ReleaseGenerationDirectory<Sealed> {
+    pub(super) fn sealed_evidence(&self) -> &SealedReleaseGeneration {
+        &self.state.evidence
     }
 
-    pub(super) fn publish(&mut self, expected_prior: &PriorSelector) -> io::Result<PriorSelector> {
+    #[cfg(test)]
+    fn verify_sealed_bytes(&self) -> io::Result<()> {
+        verify_release_sealed_core(&self.core, &self.state.evidence, false)
+    }
+
+    pub(super) fn publish(
+        self,
+        expected_prior: &PriorSelector,
+    ) -> Result<
+        (
+            ReleaseGenerationDirectory<PublicationStarted>,
+            PriorSelector,
+        ),
+        ReleasePublicationFailure,
+    > {
         self.publish_with_pre_exchange(expected_prior, || Ok(()))
     }
 
+    fn publish_with_pre_exchange(
+        self,
+        expected_prior: &PriorSelector,
+        before_exchange: impl FnOnce() -> io::Result<()>,
+    ) -> Result<
+        (
+            ReleaseGenerationDirectory<PublicationStarted>,
+            PriorSelector,
+        ),
+        ReleasePublicationFailure,
+    > {
+        self.publish_with_exchange_hooks(expected_prior, before_exchange, || Ok(()))
+    }
+
+    fn publish_with_exchange_hooks(
+        self,
+        expected_prior: &PriorSelector,
+        before_exchange: impl FnOnce() -> io::Result<()>,
+        after_exchange: impl FnOnce() -> io::Result<()>,
+    ) -> Result<
+        (
+            ReleaseGenerationDirectory<PublicationStarted>,
+            PriorSelector,
+        ),
+        ReleasePublicationFailure,
+    > {
+        let generation = ReleaseGenerationDirectory {
+            core: self.core,
+            state: PublicationStarted {
+                evidence: self.state.evidence,
+            },
+        };
+        let result = generation.publish_started(expected_prior, before_exchange, after_exchange);
+        match result {
+            Ok(prior) => Ok((generation, prior)),
+            Err(error) => Err(ReleasePublicationFailure {
+                error,
+                recovery: Box::new(ReleaseRecoveryRequired::PublicationStarted {
+                    _generation: generation.core,
+                    _evidence: generation.state.evidence,
+                }),
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_install_publication_marker(
+        self,
+    ) -> io::Result<ReleaseGenerationDirectory<PublicationStarted>> {
+        let generation = ReleaseGenerationDirectory {
+            core: self.core,
+            state: PublicationStarted {
+                evidence: self.state.evidence,
+            },
+        };
+        generation
+            .core
+            .install_publication_marker(&generation.state.evidence.identity)?;
+        Ok(generation)
+    }
+}
+
+impl ReleaseGenerationDirectory<PublicationStarted> {
     /// Resume the exact marker-before-exchange shape. The caller must have
     /// independently authenticated a durable recovery fence and the complete
     /// post-start filesystem shape before invoking this primitive.
     pub(super) fn resume_published_from_prior(
-        &mut self,
+        &self,
         expected_prior: &PriorSelector,
     ) -> io::Result<PriorSelector> {
-        if self.phase != GenerationPhase::Published {
-            return Err(invalid_state(
-                "release generation is not publication-started",
-            ));
-        }
         self.validate_named_directory(SEALED_MODE)?;
-        self.verify_sealed_bytes()?;
-        let sealed = self
-            .sealed
-            .as_ref()
-            .ok_or_else(|| invalid_state("release generation has no seal"))?;
+        verify_release_sealed_core(&self.core, &self.state.evidence, true)?;
+        let sealed = &self.state.evidence;
         verify_marker_identity(&self.directory, &sealed.identity)?;
         if observe_selector_from_handles(&self.root, &self.generations)? != *expected_prior {
             return Err(invalid_state(
@@ -570,8 +638,7 @@ impl ReleaseGenerationDirectory {
             return Err(error);
         }
         if observe_selector_from_handles(&self.root, &self.generations)? != *expected_prior
-            || observe_selector_target(&self.generations, candidate_target.clone())?
-                != sealed.selector
+            || observe_selector_target(&self.generations, candidate_target)? != sealed.selector
         {
             let _ = unlink_at(&self.root, &exchange, false);
             let _ = self.root.sync_all();
@@ -598,18 +665,7 @@ impl ReleaseGenerationDirectory {
     }
 
     #[cfg(test)]
-    pub(super) fn test_install_publication_marker(&mut self) -> io::Result<()> {
-        if self.phase != GenerationPhase::Sealed {
-            return Err(invalid_state("test release generation is not sealed"));
-        }
-        self.install_publication_marker()?;
-        self.phase = GenerationPhase::Published;
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(super) fn test_prepare_publish_exchange(&mut self) -> io::Result<()> {
-        self.test_install_publication_marker()?;
+    pub(super) fn test_prepare_publish_exchange(&self) -> io::Result<()> {
         let exchange = cstring(exchange_artifact_name(
             &self.intent,
             ReleaseSelectorExchange::Publish,
@@ -624,10 +680,10 @@ impl ReleaseGenerationDirectory {
 
     #[cfg(test)]
     pub(super) fn test_crash_after_publish_exchange(
-        &mut self,
+        &self,
         expected_prior: &PriorSelector,
     ) -> io::Result<()> {
-        self.publish_with_exchange_hooks(
+        self.exchange_after_marker(
             expected_prior,
             || Ok(()),
             || Err(invalid_state("simulated post-exchange crash")),
@@ -635,37 +691,34 @@ impl ReleaseGenerationDirectory {
         .map(drop)
     }
 
-    fn publish_with_pre_exchange(
-        &mut self,
-        expected_prior: &PriorSelector,
-        before_exchange: impl FnOnce() -> io::Result<()>,
-    ) -> io::Result<PriorSelector> {
-        self.publish_with_exchange_hooks(expected_prior, before_exchange, || Ok(()))
-    }
-
-    fn publish_with_exchange_hooks(
-        &mut self,
+    fn publish_started(
+        &self,
         expected_prior: &PriorSelector,
         before_exchange: impl FnOnce() -> io::Result<()>,
         after_exchange: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<PriorSelector> {
-        if self.phase != GenerationPhase::Sealed {
-            return Err(invalid_state(
-                "only a sealed release generation may be published",
-            ));
-        }
         self.validate_named_directory(SEALED_MODE)?;
-        self.verify_sealed_bytes()?;
-        let candidate_target = self.name.selector_target();
+        verify_release_sealed_core(&self.core, &self.state.evidence, false)?;
         let observed_before = observe_selector_from_handles(&self.root, &self.generations)?;
         if &observed_before != expected_prior {
             return Err(invalid_state(
                 "current selector differs from the recorded prior selector",
             ));
         }
-        self.install_publication_marker()?;
-        self.phase = GenerationPhase::Published;
+        self.core
+            .install_publication_marker(&self.state.evidence.identity)?;
         before_exchange()?;
+        self.exchange_after_marker(expected_prior, || Ok(()), after_exchange)
+    }
+
+    fn exchange_after_marker(
+        &self,
+        expected_prior: &PriorSelector,
+        before_exchange: impl FnOnce() -> io::Result<()>,
+        after_exchange: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<PriorSelector> {
+        before_exchange()?;
+        let candidate_target = self.name.selector_target();
 
         let exchange_name = exchange_artifact_name(&self.intent, ReleaseSelectorExchange::Publish);
         let exchange = cstring(exchange_name)?;
@@ -695,28 +748,15 @@ impl ReleaseGenerationDirectory {
     }
 
     pub(super) fn observe_selected(&self) -> io::Result<&SealedReleaseGeneration> {
-        if self.phase != GenerationPhase::Published {
-            return Err(invalid_state(
-                "release generation has not crossed publication start",
-            ));
-        }
         let expected = self.name.selector_target();
         validate_current_selector(&self.root, &expected)?;
         self.validate_named_directory(SEALED_MODE)?;
-        self.verify_sealed_bytes()?;
+        verify_release_sealed_core(&self.core, &self.state.evidence, true)?;
         validate_current_selector(&self.root, &expected)?;
-        Ok(self
-            .sealed
-            .as_ref()
-            .expect("published release generation must retain its seal"))
+        Ok(&self.state.evidence)
     }
 
     pub(super) fn restore_prior(&mut self, prior: &PriorSelector) -> io::Result<()> {
-        if self.phase != GenerationPhase::Published {
-            return Err(invalid_state(
-                "only a published release generation may restore its prior",
-            ));
-        }
         self.observe_selected()?;
         let observed_prior = observe_selector_target(&self.generations, prior.target().to_owned())?;
         if &observed_prior != prior {
@@ -747,38 +787,9 @@ impl ReleaseGenerationDirectory {
         unlink_at(&self.root, &exchange, false)?;
         self.root.sync_all()
     }
+}
 
-    pub(super) fn dispose(mut self) -> io::Result<()> {
-        if self.phase == GenerationPhase::Published {
-            return Err(invalid_state(
-                "published release generation cannot be disposed",
-            ));
-        }
-        self.refuse_if_selected()?;
-        let mode = if self.phase == GenerationPhase::Staging {
-            STAGING_MODE
-        } else {
-            SEALED_MODE
-        };
-        self.validate_named_directory(mode)?;
-        let entries = inspect_entries(
-            &self.directory,
-            true,
-            self.phase == GenerationPhase::Sealed,
-            false,
-        )?;
-        if !entries.intent_present {
-            return Err(invalid_state("release generation has no intent"));
-        }
-        dispose_entries(&self.directory, self.phase == GenerationPhase::Sealed)?;
-        self.directory.sync_all()?;
-        self.validate_named_directory(mode)?;
-        unlink_at(&self.generations, &cstring(self.name.as_str())?, true)?;
-        self.generations.sync_all()?;
-        self.phase = GenerationPhase::Published;
-        Ok(())
-    }
-
+impl ReleaseGenerationCore {
     fn write_intent(&self) -> io::Result<()> {
         write_create_only_or_verify(
             &self.directory,
@@ -797,64 +808,35 @@ impl ReleaseGenerationDirectory {
         Ok(())
     }
 
-    fn publication_marker_bytes(&self) -> io::Result<Vec<u8>> {
-        let identity = &self
-            .sealed
-            .as_ref()
-            .ok_or_else(|| invalid_state("release generation has no seal"))?
-            .identity;
+    fn publication_marker_bytes(
+        &self,
+        identity: &ReleaseOverlayGenerationIdentity,
+    ) -> io::Result<Vec<u8>> {
         let mut bytes = serde_json::to_vec(identity).map_err(io::Error::other)?;
         bytes.push(b'\n');
         Ok(bytes)
     }
 
-    fn install_publication_marker(&self) -> io::Result<()> {
+    fn install_publication_marker(
+        &self,
+        identity: &ReleaseOverlayGenerationIdentity,
+    ) -> io::Result<()> {
         write_create_only_or_verify(
             &self.directory,
             PUBLICATION_MARKER_FILE,
-            &self.publication_marker_bytes()?,
+            &self.publication_marker_bytes(identity)?,
             "release publication marker",
         )
     }
 
-    fn verify_publication_marker(&self) -> io::Result<()> {
+    fn verify_publication_marker(
+        &self,
+        identity: &ReleaseOverlayGenerationIdentity,
+    ) -> io::Result<()> {
         let file = open_at_file(&self.directory, &cstring(PUBLICATION_MARKER_FILE)?)?;
         validate_regular_file(&file, FILE_MODE, "release publication marker")?;
-        if read_bounded(file, 1024)? != self.publication_marker_bytes()? {
+        if read_bounded(file, 1024)? != self.publication_marker_bytes(identity)? {
             return Err(invalid_state("release publication marker changed"));
-        }
-        Ok(())
-    }
-
-    fn verify_sealed_bytes(&self) -> io::Result<()> {
-        self.verify_intent()?;
-        let sealed = self
-            .sealed
-            .as_ref()
-            .ok_or_else(|| invalid_state("release generation has no seal"))?;
-        let identity = read_identity(&self.directory)?;
-        if identity != sealed.identity {
-            return Err(invalid_state("release overlay identity changed"));
-        }
-        verify_evidence_manifest(
-            &self.directory,
-            sealed.route_count,
-            &sealed.identity.route_set_digest,
-        )?;
-        let published = self.phase == GenerationPhase::Published;
-        let entries = inspect_entries(&self.directory, true, true, published)?;
-        if entries.route_count != sealed.route_count
-            || !entries.intent_present
-            || !entries.evidence_present
-            || !entries.identity_present
-            || entries.publication_marker_present != published
-        {
-            return Err(invalid_state(
-                "sealed release generation membership changed",
-            ));
-        }
-        if published {
-            self.verify_publication_marker()?;
         }
         Ok(())
     }
@@ -882,25 +864,214 @@ impl ReleaseGenerationDirectory {
     }
 }
 
+fn release_sealed_evidence(
+    core: &ReleaseGenerationCore,
+    digest: &str,
+    route_count: usize,
+) -> io::Result<SealedReleaseGeneration> {
+    validate_digest(digest, "release route-set digest")?;
+    if !(1..=MAX_RELEASE_ROUTES).contains(&route_count) {
+        return Err(invalid_input(
+            "release generation route count is outside its bound",
+        ));
+    }
+    let identity = ReleaseOverlayGenerationIdentity::new(
+        core.intent.fleet_run_id,
+        core.intent.driver_operation_id,
+        core.intent.original_global_fence_token,
+        core.intent.overlay_kind,
+        digest.to_owned(),
+        core.intent.target_slot.as_str(),
+    )
+    .map_err(|error| io::Error::other(error.1))?;
+    let selector = PriorSelector::from_recorded(
+        core.name.selector_target(),
+        core.directory_dev,
+        core.directory_ino,
+    )?;
+    Ok(SealedReleaseGeneration {
+        name: core.name.clone(),
+        identity,
+        route_count,
+        selector,
+    })
+}
+
+fn verify_release_sealed_core(
+    core: &ReleaseGenerationCore,
+    sealed: &SealedReleaseGeneration,
+    started: bool,
+) -> io::Result<()> {
+    core.verify_intent()?;
+    let identity = read_identity(&core.directory)?;
+    if identity != sealed.identity {
+        return Err(invalid_state("release overlay identity changed"));
+    }
+    verify_evidence_manifest(
+        &core.directory,
+        sealed.route_count,
+        &identity.route_set_digest,
+    )?;
+    let entries = inspect_entries(&core.directory, true, true, started)?;
+    if entries.route_count != sealed.route_count
+        || !entries.intent_present
+        || !entries.evidence_present
+        || !entries.identity_present
+        || entries.publication_marker_present != started
+    {
+        return Err(invalid_state(
+            "sealed release generation membership changed",
+        ));
+    }
+    if started {
+        core.verify_publication_marker(&identity)?;
+    }
+    Ok(())
+}
+
+impl ReleaseGenerationDirectory<Sealed> {
+    pub(super) fn open_existing_sealed(
+        route_root: &Path,
+        intent: ReleaseGenerationIntent,
+        digest: &str,
+        route_count: usize,
+    ) -> io::Result<Self> {
+        let core = ReleaseGenerationDirectory::<Staging>::open_existing_core(route_root, intent)?;
+        let evidence = release_sealed_evidence(&core, digest, route_count)?;
+        verify_release_sealed_core(&core, &evidence, false)?;
+        Ok(Self {
+            core,
+            state: Sealed { evidence },
+        })
+    }
+    pub(super) fn into_unpublished(
+        self,
+    ) -> Result<UnpublishedReleaseGeneration, Box<ReleaseRecoveryRequired>> {
+        classify_release_unpublished(self.core, true, SEALED_MODE)
+    }
+}
+
+impl ReleaseGenerationDirectory<PublicationStarted> {
+    pub(super) fn open_existing_published(
+        route_root: &Path,
+        intent: ReleaseGenerationIntent,
+        digest: &str,
+        route_count: usize,
+    ) -> io::Result<Self> {
+        let core = ReleaseGenerationDirectory::<Staging>::open_existing_core(route_root, intent)?;
+        let evidence = release_sealed_evidence(&core, digest, route_count)?;
+        verify_release_sealed_core(&core, &evidence, true)?;
+        Ok(Self {
+            core,
+            state: PublicationStarted { evidence },
+        })
+    }
+}
+
+impl ReleaseGenerationDirectory<Staging> {
+    pub(super) fn into_unpublished(
+        self,
+    ) -> Result<UnpublishedReleaseGeneration, Box<ReleaseRecoveryRequired>> {
+        classify_release_unpublished(self.core, false, STAGING_MODE)
+    }
+}
+
+fn classify_release_unpublished(
+    core: ReleaseGenerationCore,
+    identity_allowed: bool,
+    expected_mode: u32,
+) -> Result<UnpublishedReleaseGeneration, Box<ReleaseRecoveryRequired>> {
+    let safe = core.refuse_if_selected().and_then(|()| {
+        core.validate_named_directory(expected_mode)?;
+        inspect_entries(&core.directory, true, identity_allowed, false)?;
+        Ok(())
+    });
+    match safe {
+        Ok(()) => Ok(UnpublishedReleaseGeneration {
+            generation: core,
+            expected_mode,
+            identity_allowed,
+        }),
+        Err(_) => Err(Box::new(ReleaseRecoveryRequired::InspectionAmbiguous {
+            _generation: core,
+        })),
+    }
+}
+
+fn classify_release_seal_failure(
+    core: ReleaseGenerationCore,
+    evidence: Option<&SealedReleaseGeneration>,
+    error: io::Error,
+) -> ReleaseSealFailure {
+    let mode = core
+        .directory
+        .metadata()
+        .map(|m| m.mode() & 0o777)
+        .unwrap_or(0);
+    let exact = core.refuse_if_selected().and_then(|()| {
+        if mode != STAGING_MODE && mode != SEALED_MODE {
+            return Err(invalid_state(
+                "release generation mode is ambiguous after seal failure",
+            ));
+        }
+        core.validate_named_directory(mode)?;
+        let entries = inspect_entries(&core.directory, true, true, false)?;
+        if entries.identity_present {
+            verify_release_sealed_core(
+                &core,
+                evidence.ok_or_else(|| {
+                    invalid_state("release identity lacks expected seal evidence")
+                })?,
+                false,
+            )?;
+        }
+        Ok(())
+    });
+    let outcome = if exact.is_ok() {
+        match classify_release_unpublished(core, true, mode) {
+            Ok(value) => ReleaseSealFailureOutcome::Unpublished(Box::new(value)),
+            Err(value) => ReleaseSealFailureOutcome::RecoveryRequired(value),
+        }
+    } else {
+        ReleaseSealFailureOutcome::RecoveryRequired(Box::new(
+            ReleaseRecoveryRequired::InspectionAmbiguous { _generation: core },
+        ))
+    };
+    ReleaseSealFailure { error, outcome }
+}
+
+impl UnpublishedReleaseGeneration {
+    pub(super) fn dispose(self) -> io::Result<()> {
+        let core = self.generation;
+        core.refuse_if_selected()?;
+        core.validate_named_directory(self.expected_mode)?;
+        dispose_entries(&core.directory, self.identity_allowed)?;
+        core.directory.sync_all()?;
+        core.validate_named_directory(self.expected_mode)?;
+        unlink_at(&core.generations, &cstring(core.name.as_str())?, true)?;
+        core.generations.sync_all()
+    }
+}
+
 impl<'a> ReleaseGenerationSealer<'a> {
-    pub(super) const fn fleet_run_id(&self) -> Uuid {
-        self.generation.intent.fleet_run_id
+    pub(super) fn fleet_run_id(&self) -> Uuid {
+        self.generation.core.intent.fleet_run_id
     }
 
-    pub(super) const fn driver_operation_id(&self) -> Uuid {
-        self.generation.intent.driver_operation_id
+    pub(super) fn driver_operation_id(&self) -> Uuid {
+        self.generation.core.intent.driver_operation_id
     }
 
-    pub(super) const fn original_global_fence_token(&self) -> i64 {
-        self.generation.intent.original_global_fence_token
+    pub(super) fn original_global_fence_token(&self) -> i64 {
+        self.generation.core.intent.original_global_fence_token
     }
 
-    pub(super) const fn overlay_kind(&self) -> ReleaseOverlayKind {
-        self.generation.intent.overlay_kind
+    pub(super) fn overlay_kind(&self) -> ReleaseOverlayKind {
+        self.generation.core.intent.overlay_kind
     }
 
-    pub(super) const fn target_slot(&self) -> ReleaseTargetSlot {
-        self.generation.intent.target_slot
+    pub(super) fn target_slot(&self) -> ReleaseTargetSlot {
+        self.generation.core.intent.target_slot
     }
 
     pub(super) fn stage_route(
@@ -1006,7 +1177,7 @@ impl<'a> ReleaseGenerationSealer<'a> {
         Ok(())
     }
 
-    pub(super) fn finish(mut self) -> io::Result<&'a SealedReleaseGeneration> {
+    pub(super) fn finish(mut self) -> io::Result<ReleaseSealPlan> {
         if !self.existing_manifest_exhausted
             && read_evidence_line(&mut self.manifest_reader)?.is_some()
         {
@@ -1015,7 +1186,10 @@ impl<'a> ReleaseGenerationSealer<'a> {
             ));
         }
         self.manifest_append.sync_all()?;
-        self.generation.finish_seal(self.hasher, self.route_count)
+        Ok(ReleaseSealPlan {
+            hasher: self.hasher,
+            route_count: self.route_count,
+        })
     }
 }
 
@@ -2013,7 +2187,9 @@ mod tests {
         ]
     }
 
-    fn seal_two(generation: &mut ReleaseGenerationDirectory) -> SealedReleaseGeneration {
+    fn seal_two(
+        mut generation: ReleaseGenerationDirectory,
+    ) -> (ReleaseGenerationDirectory<Sealed>, SealedReleaseGeneration) {
         let mut sealer = generation.begin_seal().unwrap();
         sealer
             .stage_route(
@@ -2033,7 +2209,10 @@ mod tests {
                 b"server { return 204; }\n",
             )
             .unwrap();
-        sealer.finish().unwrap().clone()
+        let plan = sealer.finish().unwrap();
+        let generation = generation.seal(plan).unwrap();
+        let evidence = generation.sealed_evidence().clone();
+        (generation, evidence)
     }
 
     fn delete_retained_release_generation(
@@ -2066,10 +2245,10 @@ mod tests {
             Uuid::new_v4(),
             ReleaseOverlayKind::Candidate,
         );
-        let mut generation =
+        let generation =
             ReleaseGenerationDirectory::create_or_open(&root.0, intent.clone()).unwrap();
-        let sealed = seal_two(&mut generation);
-        generation.publish(&prior).unwrap();
+        let (generation, sealed) = seal_two(generation);
+        let (mut generation, _) = generation.publish(&prior).unwrap();
         assert!(matches!(
             delete_retained_release_generation(&root.0, &intent, &sealed).unwrap(),
             ReleaseGenerationRetentionDeletion::ProtectedCurrent { .. }
@@ -2114,10 +2293,10 @@ mod tests {
             Uuid::new_v4(),
             ReleaseOverlayKind::Maintenance,
         );
-        let mut generation =
+        let generation =
             ReleaseGenerationDirectory::create_or_open(&root.0, intent.clone()).unwrap();
-        let sealed = seal_two(&mut generation);
-        generation.publish(&prior).unwrap();
+        let (generation, sealed) = seal_two(generation);
+        let (mut generation, _) = generation.publish(&prior).unwrap();
         generation.restore_prior(&prior).unwrap();
         let directory = generation.path();
         let before = std::fs::read_dir(&directory).unwrap().count();
@@ -2182,10 +2361,10 @@ mod tests {
             Uuid::new_v4(),
             ReleaseOverlayKind::Candidate,
         );
-        let mut generation =
+        let generation =
             ReleaseGenerationDirectory::create_or_open(&root.0, intent.clone()).unwrap();
-        let sealed = seal_two(&mut generation);
-        generation.publish(&prior).unwrap();
+        let (generation, sealed) = seal_two(generation);
+        let (mut generation, _) = generation.publish(&prior).unwrap();
         generation.restore_prior(&prior).unwrap();
         assert_eq!(
             step_retained_release_generation_deletion(
@@ -2218,10 +2397,10 @@ mod tests {
                 Uuid::new_v4(),
                 ReleaseOverlayKind::Candidate,
             );
-            let mut generation =
+            let generation =
                 ReleaseGenerationDirectory::create_or_open(&root.0, intent.clone()).unwrap();
-            let sealed = seal_two(&mut generation);
-            generation.publish(&prior).unwrap();
+            let (generation, sealed) = seal_two(generation);
+            let (mut generation, _) = generation.publish(&prior).unwrap();
             generation.restore_prior(&prior).unwrap();
             (root, intent, generation, sealed)
         };
@@ -2295,10 +2474,10 @@ mod tests {
             Uuid::new_v4(),
             ReleaseOverlayKind::Maintenance,
         );
-        let mut generation =
+        let generation =
             ReleaseGenerationDirectory::create_or_open(&root.0, intent.clone()).unwrap();
-        let sealed = seal_two(&mut generation);
-        generation.publish(&prior).unwrap();
+        let (generation, sealed) = seal_two(generation);
+        let (mut generation, _) = generation.publish(&prior).unwrap();
         generation.restore_prior(&prior).unwrap();
         let current = root.0.join(CURRENT_SELECTOR);
         let candidate = intent.name().selector_target();
@@ -2433,11 +2612,11 @@ mod tests {
         );
         let mut generation =
             ReleaseGenerationDirectory::create_or_open(&root.0, release_intent.clone()).unwrap();
-        assert!(generation.begin_seal().unwrap().finish().is_err());
-        drop(generation);
+        let plan = generation.begin_seal().unwrap().finish().unwrap();
+        assert!(generation.seal(plan).is_err());
         for invalid_count in [0, MAX_RELEASE_ROUTES + 1] {
             assert!(
-                ReleaseGenerationDirectory::open_existing_sealed(
+                ReleaseGenerationDirectory::<Sealed>::open_existing_sealed(
                     &root.0,
                     release_intent.clone(),
                     &digest('a'),
@@ -2456,11 +2635,11 @@ mod tests {
             Uuid::new_v4(),
             ReleaseOverlayKind::Maintenance,
         );
-        let mut generation =
+        let generation =
             ReleaseGenerationDirectory::create_or_open(&root.0, release_intent.clone()).unwrap();
         root.install_current("boot-live");
         let prior = observe_current_selector(&root.0).unwrap();
-        let seal = seal_two(&mut generation);
+        let (generation, seal) = seal_two(generation);
         assert_eq!(seal.route_count, 2);
         assert_eq!(seal.identity.overlay_kind, ReleaseOverlayKind::Maintenance);
         assert_eq!(
@@ -2476,7 +2655,7 @@ mod tests {
             seal.identity
         );
 
-        let captured = generation.publish(&prior).unwrap();
+        let (generation, captured) = generation.publish(&prior).unwrap();
         assert_eq!(captured, prior);
         assert_eq!(
             generation.observe_selected().unwrap().identity,
@@ -2488,19 +2667,23 @@ mod tests {
         assert_eq!(selected.target(), release_intent.name().selector_target());
 
         drop(generation);
-        let mut reopened = ReleaseGenerationDirectory::open_existing_published(
-            &root.0,
-            release_intent,
-            &seal.identity.route_set_digest,
-            seal.route_count,
-        )
-        .unwrap();
+        let mut reopened =
+            ReleaseGenerationDirectory::<PublicationStarted>::open_existing_published(
+                &root.0,
+                release_intent,
+                &seal.identity.route_set_digest,
+                seal.route_count,
+            )
+            .unwrap();
         reopened.restore_prior(&prior).unwrap();
         assert_eq!(
             observe_current_selector(&root.0).unwrap().target(),
             "generations/boot-live"
         );
-        assert!(reopened.dispose().is_err());
+        assert_eq!(
+            observe_generation_identity(&root.0, &reopened.intent, seal.route_count, true).unwrap(),
+            seal.identity
+        );
     }
 
     #[test]
@@ -2510,13 +2693,12 @@ mod tests {
         let exact_intent = intent(fleet, operation, ReleaseOverlayKind::Candidate);
         let first_root = TestRoot::new();
         let second_root = TestRoot::new();
-        let mut first =
-            ReleaseGenerationDirectory::create_or_open(&first_root.0, exact_intent.clone())
-                .unwrap();
-        let mut second =
+        let first = ReleaseGenerationDirectory::create_or_open(&first_root.0, exact_intent.clone())
+            .unwrap();
+        let second =
             ReleaseGenerationDirectory::create_or_open(&second_root.0, exact_intent).unwrap();
-        let first_seal = seal_two(&mut first);
-        let second_seal = seal_two(&mut second);
+        let (_first, first_seal) = seal_two(first);
+        let (_second, second_seal) = seal_two(second);
         assert_eq!(
             first_seal.identity.route_set_digest,
             "sha256:6e9cf63505ae80128790172e7723db882310e75df07609c557927978994374a2"
@@ -2527,12 +2709,12 @@ mod tests {
         );
 
         let third_root = TestRoot::new();
-        let mut maintenance = ReleaseGenerationDirectory::create_or_open(
+        let maintenance = ReleaseGenerationDirectory::create_or_open(
             &third_root.0,
             intent(fleet, operation, ReleaseOverlayKind::Maintenance),
         )
         .unwrap();
-        let maintenance_seal = seal_two(&mut maintenance);
+        let (_maintenance, maintenance_seal) = seal_two(maintenance);
         assert_eq!(
             first_seal.identity.route_set_digest,
             maintenance_seal.identity.route_set_digest
@@ -2714,10 +2896,10 @@ mod tests {
         let operation = Uuid::new_v4();
         let release_intent = intent(fleet, operation, ReleaseOverlayKind::Candidate);
         let reference_root = TestRoot::new();
-        let mut reference =
+        let reference =
             ReleaseGenerationDirectory::create_or_open(&reference_root.0, release_intent.clone())
                 .unwrap();
-        let expected = seal_two(&mut reference);
+        let (_reference, expected) = seal_two(reference);
 
         let retry_root = TestRoot::new();
         let mut interrupted =
@@ -2754,9 +2936,9 @@ mod tests {
         )
         .unwrap();
         drop(interrupted);
-        let mut retried =
+        let retried =
             ReleaseGenerationDirectory::create_or_open(&retry_root.0, release_intent).unwrap();
-        assert_eq!(seal_two(&mut retried).identity, expected.identity);
+        assert_eq!(seal_two(retried).1.identity, expected.identity);
 
         let partial_root = TestRoot::new();
         let partial_intent = intent(
@@ -2829,7 +3011,7 @@ mod tests {
             ReleaseGenerationDirectory::create_or_open(&root.0, release_intent).unwrap();
         std::fs::set_permissions(generation.path(), std::fs::Permissions::from_mode(0o750))
             .unwrap();
-        assert!(generation.dispose().is_err());
+        assert!(generation.into_unpublished().is_err());
 
         let temp = File::open(std::env::temp_dir()).unwrap();
         if Path::new("/dev/shm").is_dir() {
@@ -2842,19 +3024,13 @@ mod tests {
         // CI normally runs unprivileged. When this test does run as root, also
         // exercise the ownership branch instead of merely relying on the same
         // audited validator's startup coverage.
-        if unsafe { libc::geteuid() } == 0 {
-            use std::os::fd::AsRawFd as _;
-
+        if control_driver_os::test_fixture::effective_user_id() == 0 {
             let owned_path = root.0.join("wrong-owner");
             std::fs::write(&owned_path, b"evidence").unwrap();
             std::fs::set_permissions(&owned_path, std::fs::Permissions::from_mode(FILE_MODE))
                 .unwrap();
             let owned = File::open(owned_path).unwrap();
-            // SAFETY: the descriptor is live; fchown retains no reference.
-            assert_eq!(
-                unsafe { libc::fchown(owned.as_raw_fd(), 65_534, 65_534) },
-                0
-            );
+            control_driver_os::test_fixture::change_file_owner_to_nobody(&owned).unwrap();
             assert!(validate_regular_file(&owned, FILE_MODE, "wrong owner").is_err());
         }
     }
@@ -2867,22 +3043,22 @@ mod tests {
             Uuid::new_v4(),
             ReleaseOverlayKind::Maintenance,
         );
-        let mut generation =
+        let generation =
             ReleaseGenerationDirectory::create_or_open(&root.0, release_intent.clone()).unwrap();
         root.install_current("boot-live");
         let prior = observe_current_selector(&root.0).unwrap();
-        let seal = seal_two(&mut generation);
+        let (generation, seal) = seal_two(generation);
         let error = generation
             .publish_with_pre_exchange(&prior, || Err(invalid_state("simulated crash")))
             .unwrap_err();
-        assert_eq!(error.to_string(), "simulated crash");
+        assert_eq!(error.error.to_string(), "simulated crash");
         assert_eq!(
             observe_current_selector(&root.0).unwrap().target(),
             "generations/boot-live"
         );
         assert!(dispose_exact_unpublished(&root.0, &release_intent).is_err());
-        drop(generation);
-        ReleaseGenerationDirectory::open_existing_published(
+        drop(error);
+        ReleaseGenerationDirectory::<PublicationStarted>::open_existing_published(
             &root.0,
             release_intent,
             &seal.identity.route_set_digest,
@@ -2899,11 +3075,11 @@ mod tests {
             Uuid::new_v4(),
             ReleaseOverlayKind::Candidate,
         );
-        let mut generation =
+        let generation =
             ReleaseGenerationDirectory::create_or_open(&root.0, release_intent.clone()).unwrap();
         root.install_current("boot-live");
         let prior = observe_current_selector(&root.0).unwrap();
-        seal_two(&mut generation);
+        let (generation, _) = seal_two(generation);
         let route_root = root.0.clone();
         assert!(
             generation
@@ -2929,11 +3105,11 @@ mod tests {
             Uuid::new_v4(),
             ReleaseOverlayKind::Candidate,
         );
-        let mut generation =
+        let generation =
             ReleaseGenerationDirectory::create_or_open(&root.0, release_intent.clone()).unwrap();
         root.install_current("boot-live");
         let prior = observe_current_selector(&root.0).unwrap();
-        let seal = seal_two(&mut generation);
+        let (generation, seal) = seal_two(generation);
         assert!(
             generation
                 .publish_with_exchange_hooks(
@@ -2980,13 +3156,12 @@ mod tests {
             Uuid::new_v4(),
             ReleaseOverlayKind::Maintenance,
         );
-        let mut generation =
+        let generation =
             ReleaseGenerationDirectory::create_or_open(&root.0, release_intent.clone()).unwrap();
         root.install_current("boot-live");
         let prior = observe_current_selector(&root.0).unwrap();
-        let seal = seal_two(&mut generation);
-        generation.install_publication_marker().unwrap();
-        generation.phase = GenerationPhase::Published;
+        let (generation, seal) = seal_two(generation);
+        let _generation = generation.test_install_publication_marker().unwrap();
 
         let publish_artifact =
             exchange_artifact_name(&release_intent, ReleaseSelectorExchange::Publish);
@@ -3018,13 +3193,13 @@ mod tests {
             Uuid::new_v4(),
             ReleaseOverlayKind::Maintenance,
         );
-        let mut restore_generation =
+        let restore_generation =
             ReleaseGenerationDirectory::create_or_open(&restore_root.0, restore_intent.clone())
                 .unwrap();
         restore_root.install_current("boot-live");
         let restore_prior = observe_current_selector(&restore_root.0).unwrap();
-        let restore_seal = seal_two(&mut restore_generation);
-        restore_generation.publish(&restore_prior).unwrap();
+        let (restore_generation, restore_seal) = seal_two(restore_generation);
+        let (_restore_generation, _) = restore_generation.publish(&restore_prior).unwrap();
         let restore_artifact =
             exchange_artifact_name(&restore_intent, ReleaseSelectorExchange::RestorePrior);
         symlink(
@@ -3090,9 +3265,9 @@ mod tests {
             Uuid::new_v4(),
             ReleaseOverlayKind::Maintenance,
         );
-        let mut generation =
+        let generation =
             ReleaseGenerationDirectory::create_or_open(&root.0, release_intent.clone()).unwrap();
-        seal_two(&mut generation);
+        let (generation, _) = seal_two(generation);
         drop(generation);
         dispose_exact_unpublished(&root.0, &release_intent).unwrap();
         assert!(
@@ -3139,10 +3314,10 @@ mod tests {
             Uuid::new_v4(),
             ReleaseOverlayKind::Candidate,
         );
-        let mut generation =
+        let generation =
             ReleaseGenerationDirectory::create_or_open(&root.0, release_intent.clone()).unwrap();
         root.install_current("boot-live");
-        let seal = seal_two(&mut generation);
+        let (generation, seal) = seal_two(generation);
         let route_path = generation.path().join(format!("{}.conf", workshops()[0]));
         let original_route = std::fs::read(&route_path).unwrap();
         std::fs::write(&route_path, b"server { return 500; }\n").unwrap();
@@ -3201,21 +3376,17 @@ mod tests {
 
     #[test]
     fn staging_never_reads_route_bytes_from_the_live_generation() {
-        use std::ffi::CString;
-
         let root = TestRoot::new();
         let release_intent = intent(
             Uuid::new_v4(),
             Uuid::new_v4(),
             ReleaseOverlayKind::Maintenance,
         );
-        let mut generation =
+        let generation =
             ReleaseGenerationDirectory::create_or_open(&root.0, release_intent).unwrap();
         root.install_current("boot-live");
         let live_fifo = root.0.join("generations/boot-live/trap.conf");
-        let fifo = CString::new(live_fifo.as_os_str().as_encoded_bytes()).unwrap();
-        // SAFETY: the path is a valid C string and mkfifo retains no pointer.
-        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o640) }, 0);
-        seal_two(&mut generation);
+        control_driver_os::test_fixture::create_fifo(&live_fifo).unwrap();
+        let (_generation, _) = seal_two(generation);
     }
 }

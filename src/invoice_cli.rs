@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -8,10 +9,11 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
-use crate::integrations::extraction::{
-    ExtractionBrokerClient, InvoiceCapabilities, InvoiceJobClientError, InvoiceJobState,
+use crate::extraction_contract::{
+    INVOICE_JOB_SCHEMA_VERSION, InvoiceCapabilities, InvoiceJobFailureStage, InvoiceJobState,
     InvoiceJobStatusEnvelope, InvoiceJobTask,
 };
+use crate::integrations::extraction::{ExtractionBrokerClient, InvoiceJobClientError};
 use crate::invoice_input::{
     InspectedInput, LogicalGroup, LogicalSource, MediaType, groups_for_file_mode,
     groups_for_page_mode, inspect_inputs_best_effort, inspect_manifest,
@@ -21,7 +23,7 @@ use crate::invoice_input::{
 #[command(
     name = "mb-invoice-extract",
     version,
-    about = "Extract normalized supplier invoices"
+    about = "Classify and extract business documents"
 )]
 pub struct Cli {
     #[arg(long, value_enum, default_value_t = LogFormat::Compact, global = true)]
@@ -33,14 +35,15 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     #[command(
-        about = "Extract a deterministic invoice batch",
-        long_about = "Extract a deterministic invoice batch as normalized JSON.\n\nProvider-backed work is billable and requires --yes. This operator CLI does not use a workshop identity or PostgreSQL usage reservations, and never writes to Odoo or Paperless."
+        about = "Extract a deterministic business-document batch",
+        long_about = "Classify and extract a deterministic business-document batch as typed JSON.\n\nProvider-backed work is billable and requires --yes. This operator CLI does not use a workshop identity or PostgreSQL usage reservations, and never writes to Odoo or Paperless."
     )]
     Extract(ExtractArgs),
 }
 
 #[derive(Debug, Args)]
 struct ExtractArgs {
+    /// PDF, PNG, JPEG, or EML inputs, or directories containing them.
     #[arg(value_name = "INPUT", required_unless_present_any = ["manifest", "sequence"])]
     inputs: Vec<PathBuf>,
     #[arg(long, value_name = "IMAGE", num_args = 1.., conflicts_with = "manifest")]
@@ -55,6 +58,9 @@ struct ExtractArgs {
     output: Option<PathBuf>,
     #[arg(long)]
     pretty: bool,
+    #[arg(long)]
+    /// Emit privacy-safe live progress to stderr.
+    progress: bool,
     #[arg(long)]
     recursive: bool,
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=2))]
@@ -109,7 +115,7 @@ struct RunMetadata {
 struct AggregateOutput {
     schema_version: u32,
     run: RunMetadata,
-    invoices: Vec<InvoiceRecord>,
+    documents: Vec<InvoiceRecord>,
     errors: Vec<ErrorRecord>,
 }
 
@@ -118,7 +124,10 @@ struct InvoiceRecord {
     id: String,
     sources: Vec<OutputSource>,
     grouping: GroupingOutput,
-    invoice: Value,
+    document_type: String,
+    document: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    invoice: Option<Value>,
     field_confidence: Value,
     requires_review: bool,
     extraction_origin: &'static str,
@@ -145,6 +154,8 @@ struct ErrorRecord {
     input: Option<String>,
     sources: Vec<OutputSource>,
     code: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stage: Option<String>,
     retryable: bool,
 }
 
@@ -243,6 +254,13 @@ async fn run(cli: Cli) -> anyhow::Result<std::process::ExitCode> {
         anyhow::bail!("no supported input files were found");
     }
     tracing::Span::current().record("input_count", inputs.len());
+    if args.progress {
+        eprintln!(
+            "mb-invoice-extract: inspected {} usable input(s); skipped {} invalid input(s)",
+            inputs.len(),
+            inspection_failures.len()
+        );
+    }
     for input in &inputs {
         let digest = input.sha256.get(..12).unwrap_or(&input.sha256);
         let size_class = match input.bytes.len() {
@@ -337,6 +355,12 @@ async fn run(cli: Cli) -> anyhow::Result<std::process::ExitCode> {
             "provider_policy": provider_policy,
             "broker": broker,
         });
+        if args.progress {
+            eprintln!(
+                "mb-invoice-extract: dry run planned {} logical group(s), up to {} provider page(s)",
+                estimate["logical_group_count"], estimate["provider_page_upper_bound"]
+            );
+        }
         write_value(&estimate, args.format, args.pretty, args.output.as_deref())?;
         return Ok(std::process::ExitCode::SUCCESS);
     }
@@ -349,6 +373,7 @@ async fn run(cli: Cli) -> anyhow::Result<std::process::ExitCode> {
             input: Some(display_path(&failure.path)),
             sources: Vec::new(),
             code: failure.code.into(),
+            stage: None,
             retryable: false,
         })
         .collect::<Vec<_>>();
@@ -388,6 +413,9 @@ async fn run(cli: Cli) -> anyhow::Result<std::process::ExitCode> {
             anyhow::bail!("no configured provider supports the requested grouping capabilities");
         }
         if effective_mode == GroupMode::Auto {
+            if args.progress {
+                eprintln!("mb-invoice-extract: starting automatic page probes");
+            }
             let (auto_invoices, auto_errors) = execute_auto(
                 &client,
                 &capabilities,
@@ -398,12 +426,15 @@ async fn run(cli: Cli) -> anyhow::Result<std::process::ExitCode> {
                 args.fail_fast,
                 args.concurrency,
                 args.max_pages,
+                args.progress,
             )
             .await;
             invoices.extend(auto_invoices);
             errors.extend(auto_errors);
         } else {
             if args.fail_fast {
+                let total = pending.len();
+                let mut completed = 0_usize;
                 for group in pending {
                     match execute_group(
                         &client,
@@ -419,9 +450,14 @@ async fn run(cli: Cli) -> anyhow::Result<std::process::ExitCode> {
                         Ok(mut record) => {
                             record.grouping.method = run_group_mode;
                             invoices.push(record);
+                            completed += 1;
+                            report_progress(args.progress, completed, total, None);
                         }
                         Err(error) => {
+                            let code = progress_error(&error);
                             errors.push(error_record(&group, &inputs, &error));
+                            completed += 1;
+                            report_progress(args.progress, completed, total, Some(&code));
                             break;
                         }
                     }
@@ -429,11 +465,21 @@ async fn run(cli: Cli) -> anyhow::Result<std::process::ExitCode> {
                 ensure_complete_coverage(&inputs, &invoices, &mut errors)?;
                 pending = Vec::new();
             }
+            let total = pending.len();
+            if args.progress && total > 0 {
+                eprintln!(
+                    "mb-invoice-extract: submitting {total} page group(s) with concurrency {}",
+                    args.concurrency
+                );
+            }
+            let completed = AtomicUsize::new(0);
+            let show_progress = args.progress;
             let outcomes = stream::iter(pending.into_iter().map(|group| {
                 let client = &client;
                 let capabilities = &capabilities;
                 let inputs = &inputs;
                 let provider_policy = &provider_policy;
+                let completed = &completed;
                 async move {
                     let outcome = execute_group(
                         client,
@@ -445,6 +491,9 @@ async fn run(cli: Cli) -> anyhow::Result<std::process::ExitCode> {
                         timeout,
                     )
                     .await;
+                    let position = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                    let error_code = outcome.as_ref().err().map(progress_error);
+                    report_progress(show_progress, position, total, error_code.as_deref());
                     (group, outcome)
                 }
             }))
@@ -470,20 +519,37 @@ async fn run(cli: Cli) -> anyhow::Result<std::process::ExitCode> {
     errors.sort_by(|left, right| left.id.cmp(&right.id));
     let requires_review = invoices.iter().any(|invoice| invoice.requires_review);
     let output = AggregateOutput {
-        schema_version: 1,
+        schema_version: 2,
         run: RunMetadata {
             group_mode: run_group_mode,
             provider_policy: provider_policy_metadata,
             broker_instance_id,
         },
-        invoices,
+        documents: invoices,
         errors,
     };
+    if args.progress {
+        eprintln!(
+            "mb-invoice-extract: finished with {} document(s) and {} error(s)",
+            output.documents.len(),
+            output.errors.len()
+        );
+    }
     write_aggregate(&output, args.format, args.pretty, args.output.as_deref())?;
     if args.strict && (!output.errors.is_empty() || requires_review) {
         Ok(std::process::ExitCode::from(2))
     } else {
         Ok(std::process::ExitCode::SUCCESS)
+    }
+}
+
+fn report_progress(enabled: bool, completed: usize, total: usize, error_code: Option<&str>) {
+    if !enabled {
+        return;
+    }
+    match error_code {
+        Some(code) => eprintln!("mb-invoice-extract: [{completed}/{total}] failed ({code})"),
+        None => eprintln!("mb-invoice-extract: [{completed}/{total}] extracted"),
     }
 }
 
@@ -517,6 +583,7 @@ fn ensure_complete_coverage(
                         sha256: input.sha256.clone(),
                     }],
                     code: "not_processed".into(),
+                    stage: None,
                     retryable: false,
                 });
             }
@@ -542,7 +609,9 @@ fn structured_record(group: &LogicalGroup, inputs: &[InspectedInput]) -> Option<
             confidence: None,
             evidence: vec!["structured_invoice".into()],
         },
-        invoice,
+        document_type: "invoice".into(),
+        document: invoice_document(&invoice, requires_review),
+        invoice: Some(invoice),
         field_confidence,
         requires_review,
         extraction_origin: "structured",
@@ -550,10 +619,23 @@ fn structured_record(group: &LogicalGroup, inputs: &[InspectedInput]) -> Option<
     })
 }
 
+fn invoice_document(invoice: &Value, requires_review: bool) -> Value {
+    json!({
+        "document_type": "invoice",
+        "title": null,
+        "language": null,
+        "references": [],
+        "parties": [],
+        "dates": [],
+        "payload": {"type": "invoice", "data": invoice},
+        "requires_review": requires_review
+    })
+}
+
 struct ProbedPage {
     group: LogicalGroup,
     probe: crate::invoice::InvoicePageProbe,
-    candidate_invoice: Value,
+    candidate_invoice: Option<Value>,
     field_confidence: Value,
     requires_review: bool,
     provider: Option<Value>,
@@ -575,11 +657,56 @@ async fn execute_auto(
     fail_fast: bool,
     concurrency: u8,
     max_pages: u8,
+    progress: bool,
 ) -> (Vec<InvoiceRecord>, Vec<ErrorRecord>) {
     let mut invoices = Vec::new();
     let mut errors = Vec::new();
     let mut next_id = 1_usize;
-    for sequence in automatic_sequences(inputs) {
+    let sequences = automatic_sequences(inputs);
+    let probe_total = sequences
+        .iter()
+        .filter(|sequence| {
+            !matches!(
+                sequence.as_slice(),
+                [(input_index, 1)] if inputs[*input_index].media == MediaType::Eml
+            )
+        })
+        .map(Vec::len)
+        .sum::<usize>();
+    let mut probe_completed = 0_usize;
+    for sequence in sequences {
+        if let [(input_index, 1)] = sequence.as_slice()
+            && inputs[*input_index].media == MediaType::Eml
+        {
+            let group = LogicalGroup {
+                id: format!("document-{next_id:04}"),
+                sources: vec![LogicalSource {
+                    input_index: *input_index,
+                    pages: vec![1],
+                }],
+            };
+            next_id += 1;
+            match execute_group(
+                client,
+                capabilities,
+                inputs,
+                &group,
+                provider_policy,
+                run_id,
+                timeout,
+            )
+            .await
+            {
+                Ok(mut record) => {
+                    record.grouping.method = "auto";
+                    record.grouping.confidence = Some(1.0);
+                    record.grouping.evidence = vec!["email_container_boundary".into()];
+                    invoices.push(record);
+                }
+                Err(error) => errors.push(error_record(&group, inputs, &error)),
+            }
+            continue;
+        }
         let mut segment = Vec::new();
         let probe_concurrency = if fail_fast {
             1
@@ -594,9 +721,7 @@ async fn execute_auto(
                     pages: vec![page],
                 }],
             };
-            let native_pdf_selection =
-                policy_supports_native_page_selection(capabilities, provider_policy);
-            let outcome = match prepare_group(&page_group, inputs, native_pdf_selection) {
+            let outcome = match prepare_group(&page_group, inputs, false) {
                 Ok(prepared) => {
                     let key = job_key(
                         run_id,
@@ -625,6 +750,17 @@ async fn execute_auto(
         .buffered(probe_concurrency);
         futures_util::pin_mut!(work);
         while let Some((page_group, outcome)) = work.next().await {
+            probe_completed += 1;
+            if progress {
+                eprintln!(
+                    "mb-invoice-extract: page probe [{probe_completed}/{probe_total}] {}",
+                    if outcome.is_ok() {
+                        "classified"
+                    } else {
+                        "failed"
+                    }
+                );
+            }
             match outcome {
                 Ok(probe) => segment.push(probe),
                 Err(failure) => {
@@ -648,6 +784,7 @@ async fn execute_auto(
                             input: None,
                             sources: output_sources(&page_group, inputs),
                             code: "input_materialization_failed".into(),
+                            stage: None,
                             retryable: false,
                         },
                         ProbeFailure::Job(error) => error_record(&page_group, inputs, &error),
@@ -718,7 +855,7 @@ async fn flush_probe_segment(
         let id = format!("invoice-{:04}", *next_id);
         *next_id += 1;
         let selected = &segment[decision.start..decision.start + usize::from(decision.page_count)];
-        if decision.page_count == 1 {
+        if decision.page_count == 1 && selected[0].candidate_invoice.is_some() {
             let page = &selected[0];
             invoices.push(InvoiceRecord {
                 id,
@@ -732,6 +869,11 @@ async fn flush_probe_segment(
                         .map(|evidence| snake_case_evidence(*evidence))
                         .collect(),
                 },
+                document_type: "invoice".into(),
+                document: invoice_document(
+                    page.candidate_invoice.as_ref().unwrap_or(&Value::Null),
+                    page.requires_review || decision.requires_review,
+                ),
                 invoice: page.candidate_invoice.clone(),
                 field_confidence: page.field_confidence.clone(),
                 requires_review: page.requires_review || decision.requires_review,
@@ -775,7 +917,7 @@ fn automatic_sequences(inputs: &[InspectedInput]) -> Vec<Vec<(usize, usize)>> {
     let mut sequences = Vec::<Vec<(usize, usize)>>::new();
     let mut image_sequence_indexes = std::collections::BTreeMap::<&str, usize>::new();
     for (input_index, input) in inputs.iter().enumerate() {
-        if input.media == MediaType::Pdf {
+        if matches!(input.media, MediaType::Pdf | MediaType::Eml) {
             sequences.push(
                 (1..=input.page_count)
                     .map(|page| (input_index, page))
@@ -816,6 +958,60 @@ fn parse_probe_result(
     group: &LogicalGroup,
     inputs: &[InspectedInput],
 ) -> Result<ProbedPage, InvoiceJobClientError> {
+    if result.get("kind").and_then(Value::as_str) == Some("document_page_probe") {
+        let payload = result
+            .get("result")
+            .ok_or(InvoiceJobClientError::Contract)?;
+        let document_probe: crate::document::DocumentPageProbe = serde_json::from_value(
+            payload
+                .get("probe")
+                .cloned()
+                .ok_or(InvoiceJobClientError::Contract)?,
+        )
+        .map_err(|_| InvoiceJobClientError::Contract)?;
+        let logical_source = &group.sources[0];
+        let input = inputs
+            .get(logical_source.input_index)
+            .ok_or(InvoiceJobClientError::Contract)?;
+        let page = crate::invoice::PageNumber::new(
+            u32::try_from(logical_source.pages[0]).map_err(|_| InvoiceJobClientError::Contract)?,
+        )
+        .map_err(|_| InvoiceJobClientError::Contract)?;
+        let page_marker = match (document_probe.page_current, document_probe.page_total) {
+            (Some(current), Some(total)) => crate::invoice::PageMarker::new(current, total),
+            _ => None,
+        };
+        return Ok(ProbedPage {
+            group: group.clone(),
+            probe: crate::invoice::InvoicePageProbe {
+                document_type: Some(document_probe.document_type),
+                document_references: document_probe.references,
+                supplier_name: document_probe.party_keys.first().cloned(),
+                supplier_vat: None,
+                invoice_number: None,
+                invoice_date: None,
+                due_date: None,
+                currency: None,
+                untaxed_amount: None,
+                tax_amount: None,
+                total_amount: None,
+                provider_item_count: 0,
+                field_confidence: Default::default(),
+                page_marker,
+                has_total_label: document_probe.ends_document,
+                new_invoice_heading: document_probe.starts_document,
+                source: crate::invoice::PageIdentity {
+                    source: display_path(&input.path),
+                    page,
+                },
+                content_digest: input.sha256.clone(),
+            },
+            candidate_invoice: None,
+            field_confidence: json!({}),
+            requires_review: true,
+            provider: payload.get("provider").cloned(),
+        });
+    }
     let result = provider_payload(&result, "page_probe")?;
     let candidate_invoice = result
         .get("candidate_invoice")
@@ -846,7 +1042,7 @@ fn parse_probe_result(
     Ok(ProbedPage {
         group: group.clone(),
         probe,
-        candidate_invoice,
+        candidate_invoice: Some(candidate_invoice),
         field_confidence,
         requires_review,
         provider,
@@ -864,6 +1060,14 @@ fn legacy_probe(
     let text = |name: &str| value.get(name).and_then(Value::as_str).map(str::to_owned);
     let decimal = |name: &str| text(name).and_then(|value| value.parse::<Decimal>().ok());
     Some(crate::invoice::InvoicePageProbe {
+        document_type: Some(crate::document::DocumentKind::Invoice),
+        document_references: text("invoice_number")
+            .map(|value| crate::document::DocumentReference {
+                kind: "invoice_number".into(),
+                value,
+            })
+            .into_iter()
+            .collect(),
         supplier_name: text("supplier_name"),
         supplier_vat: text("supplier_vat"),
         invoice_number: text("invoice_number"),
@@ -913,12 +1117,8 @@ async fn execute_group(
         .map(|source| source.pages.len())
         .sum::<usize>();
     tracing::Span::current().record("page_count", page_count);
-    let prepared = prepare_group(
-        group,
-        inputs,
-        policy_supports_native_page_selection(capabilities, provider_policy),
-    )
-    .map_err(|_| InvoiceJobClientError::Contract)?;
+    let prepared =
+        prepare_group(group, inputs, false).map_err(|_| InvoiceJobClientError::Contract)?;
     if prepared.bytes.len() as u64 > capabilities.limits.maximum_source_bytes {
         return Err(InvoiceJobClientError::Http(413));
     }
@@ -939,6 +1139,51 @@ async fn execute_group(
         timeout,
     )
     .await?;
+    if result.get("kind").and_then(Value::as_str) == Some("document") {
+        let result = result
+            .get("result")
+            .ok_or(InvoiceJobClientError::Contract)?;
+        let document = result
+            .get("document")
+            .cloned()
+            .ok_or(InvoiceJobClientError::Contract)?;
+        let document_type = document
+            .get("document_type")
+            .and_then(Value::as_str)
+            .ok_or(InvoiceJobClientError::Contract)?
+            .to_owned();
+        let requires_review = document
+            .get("requires_review")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let invoice = document
+            .get("payload")
+            .filter(|payload| payload.get("type").and_then(Value::as_str) == Some("invoice"))
+            .and_then(|payload| payload.get("data"))
+            .cloned();
+        let field_confidence = result
+            .get("field_confidence")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let provider = result.get("provider").cloned();
+        let _ = client.delete_invoice_job(&job_key).await;
+        return Ok(InvoiceRecord {
+            id: group.id.clone(),
+            sources: output_sources(group, inputs),
+            grouping: GroupingOutput {
+                method: "explicit",
+                confidence: None,
+                evidence: Vec::new(),
+            },
+            document_type,
+            document,
+            invoice,
+            field_confidence,
+            requires_review,
+            extraction_origin: "provider",
+            provider,
+        });
+    }
     let result = provider_payload(&result, "invoice")?;
     let invoice = result
         .get("invoice")
@@ -968,7 +1213,9 @@ async fn execute_group(
             confidence: None,
             evidence: Vec::new(),
         },
-        invoice,
+        document_type: "invoice".into(),
+        document: invoice_document(&invoice, requires_review),
+        invoice: Some(invoice),
         field_confidence,
         requires_review,
         extraction_origin: "provider",
@@ -1058,13 +1305,23 @@ async fn execute_prepared_job(
     let remaining = timeout.saturating_sub(started.elapsed());
     let completed = poll_job(client, status, &capabilities.broker_instance_id, remaining).await?;
     if completed.state != InvoiceJobState::Succeeded {
-        return Err(if completed.state == InvoiceJobState::UnknownOutcome {
-            InvoiceJobClientError::UnknownOutcome
-        } else {
-            InvoiceJobClientError::Http(if completed.retryable { 503 } else { 422 })
-        });
+        return Err(terminal_job_error(&completed));
     }
     completed.result.ok_or(InvoiceJobClientError::Contract)
+}
+
+fn terminal_job_error(completed: &InvoiceJobStatusEnvelope) -> InvoiceJobClientError {
+    if completed.state == InvoiceJobState::UnknownOutcome {
+        return InvoiceJobClientError::UnknownOutcome;
+    }
+    match completed.error.as_ref() {
+        Some(error) => InvoiceJobClientError::JobFailed {
+            stage: error.stage,
+            class: error.class.clone(),
+            retryable: error.retryable,
+        },
+        None => InvoiceJobClientError::Contract,
+    }
 }
 
 fn is_retryable_admission(status: &InvoiceJobStatusEnvelope) -> bool {
@@ -1196,20 +1453,6 @@ fn prepare_group(
     })
 }
 
-fn policy_supports_native_page_selection(
-    capabilities: &InvoiceCapabilities,
-    provider_policy: &[String],
-) -> bool {
-    !provider_policy.is_empty()
-        && provider_policy.iter().all(|provider_id| {
-            capabilities
-                .providers
-                .iter()
-                .find(|provider| provider.id == *provider_id)
-                .is_some_and(|provider| provider.page_selection)
-        })
-}
-
 fn output_sources(group: &LogicalGroup, inputs: &[InspectedInput]) -> Vec<OutputSource> {
     group
         .sources
@@ -1261,7 +1504,7 @@ fn job_key(
 }
 
 fn validate_capabilities(capabilities: &InvoiceCapabilities) -> anyhow::Result<()> {
-    if capabilities.schema_version != 1
+    if capabilities.schema_version != INVOICE_JOB_SCHEMA_VERSION
         || capabilities.broker_instance_id.is_empty()
         || capabilities.providers.is_empty()
         || capabilities.limits.maximum_source_bytes == 0
@@ -1282,12 +1525,14 @@ fn validate_capabilities(capabilities: &InvoiceCapabilities) -> anyhow::Result<(
             || provider.maximum_source_bytes == 0
             || provider.maximum_source_bytes > capabilities.limits.maximum_source_bytes
             || provider.maximum_pages == 0
-            || provider.maximum_pages > capabilities.limits.maximum_selected_pages
+            || usize::try_from(provider.maximum_pages).map_or(true, |maximum| {
+                maximum > crate::invoice_input::MAX_BATCH_PAGES
+            })
             || provider.supported_media.is_empty()
             || provider.supported_media.iter().any(|media| {
                 !matches!(
                     media.as_str(),
-                    "application/pdf" | "image/png" | "image/jpeg"
+                    "application/pdf" | "image/png" | "image/jpeg" | "message/rfc822"
                 )
             })
         {
@@ -1305,10 +1550,61 @@ fn safe_error_code(error: &InvoiceJobClientError) -> String {
         InvoiceJobClientError::Http(413) => "too_large",
         InvoiceJobClientError::Http(429) => "rate_limited",
         InvoiceJobClientError::Http(409) => "job_conflict",
-        InvoiceJobClientError::Http(_) => "provider_failed",
+        InvoiceJobClientError::Http(400) => "broker_bad_request",
+        InvoiceJobClientError::Http(404) => "job_not_found",
+        InvoiceJobClientError::Http(422) => "broker_unprocessable",
+        InvoiceJobClientError::Http(500) => "broker_internal",
+        InvoiceJobClientError::Http(502) => "broker_bad_gateway",
+        InvoiceJobClientError::Http(_) => "broker_http_error",
+        InvoiceJobClientError::JobFailed { class, .. } => match class.as_str() {
+            "invalid_request"
+            | "source_too_large"
+            | "invalid_source"
+            | "request_rejected"
+            | "queue_full"
+            | "admission_busy"
+            | "page_budget_exhausted"
+            | "broker_draining"
+            | "provider_unavailable"
+            | "broker_unavailable"
+            | "job_conflict"
+            | "job_not_found"
+            | "rejected"
+            | "unauthorized"
+            | "rate_limited"
+            | "upstream_unavailable"
+            | "unknown_outcome"
+            | "document_too_large"
+            | "contract_drift"
+            | "result_too_large"
+            | "broker_shutdown" => class,
+            _ => "broker_job_failed",
+        },
         InvoiceJobClientError::Contract => "contract_drift",
     }
     .into()
+}
+
+fn safe_error_stage(error: &InvoiceJobClientError) -> Option<String> {
+    match error {
+        InvoiceJobClientError::JobFailed { stage, .. } => Some(
+            match stage {
+                InvoiceJobFailureStage::Admission => "admission",
+                InvoiceJobFailureStage::Validation => "validation",
+                InvoiceJobFailureStage::Provider => "provider",
+                InvoiceJobFailureStage::Result => "result",
+                InvoiceJobFailureStage::Lifecycle => "lifecycle",
+            }
+            .into(),
+        ),
+        InvoiceJobClientError::Http(_) => Some("broker_http".into()),
+        _ => None,
+    }
+}
+
+fn progress_error(error: &InvoiceJobClientError) -> String {
+    let code = safe_error_code(error);
+    safe_error_stage(error).map_or_else(|| code.clone(), |stage| format!("{stage}/{code}"))
 }
 
 fn error_record(
@@ -1321,10 +1617,14 @@ fn error_record(
         input: None,
         sources: output_sources(group, inputs),
         code: safe_error_code(error),
-        retryable: matches!(
-            error,
-            InvoiceJobClientError::Transport | InvoiceJobClientError::Http(429 | 503)
-        ),
+        stage: safe_error_stage(error),
+        retryable: match error {
+            InvoiceJobClientError::JobFailed { retryable, .. } => *retryable,
+            _ => matches!(
+                error,
+                InvoiceJobClientError::Transport | InvoiceJobClientError::Http(429 | 503)
+            ),
+        },
     }
 }
 
@@ -1339,12 +1639,12 @@ fn write_aggregate(
         OutputFormat::Json => serde_json::to_vec(output)?,
         OutputFormat::Jsonl => {
             let mut bytes = Vec::new();
-            for invoice in &output.invoices {
+            for invoice in &output.documents {
                 serde_json::to_writer(
                     &mut bytes,
                     &JsonlRecord {
-                        schema_version: 1,
-                        kind: "invoice",
+                        schema_version: 2,
+                        kind: "document",
                         record: invoice,
                     },
                 )?;
@@ -1354,7 +1654,7 @@ fn write_aggregate(
                 serde_json::to_writer(
                     &mut bytes,
                     &JsonlRecord {
-                        schema_version: 1,
+                        schema_version: 2,
                         kind: "error",
                         record: error,
                     },
@@ -1444,6 +1744,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn terminal_broker_classes_remain_actionable() {
+        let status = |class: &str| InvoiceJobStatusEnvelope {
+            schema_version: 1,
+            broker_instance_id: "instance-1".into(),
+            job_key: "job-1".into(),
+            state: InvoiceJobState::Failed,
+            retryable: false,
+            retry_after_seconds: None,
+            error: Some(crate::integrations::extraction::InvoiceJobError {
+                stage: InvoiceJobFailureStage::Provider,
+                class: class.into(),
+                retryable: false,
+            }),
+            result: None,
+        };
+
+        assert!(matches!(
+            terminal_job_error(&status("contract_drift")),
+            InvoiceJobClientError::JobFailed {
+                stage: InvoiceJobFailureStage::Provider,
+                class,
+                retryable: false,
+            } if class == "contract_drift"
+        ));
+        assert!(matches!(
+            terminal_job_error(&status("result_too_large")),
+            InvoiceJobClientError::JobFailed { class, .. } if class == "result_too_large"
+        ));
+        assert!(matches!(
+            terminal_job_error(&status("unauthorized")),
+            InvoiceJobClientError::JobFailed { class, .. } if class == "unauthorized"
+        ));
+    }
+
+    #[test]
+    fn broker_document_limit_may_exceed_per_job_page_selection_limit() {
+        let capabilities = InvoiceCapabilities {
+            schema_version: 1,
+            broker_instance_id: "instance-1".into(),
+            providers: vec![crate::integrations::extraction::InvoiceProviderCapability {
+                id: "azure-document-intelligence".into(),
+                model: "prebuilt-invoice".into(),
+                version: "0.1.0".into(),
+                supported_media: vec!["application/pdf".into()],
+                maximum_source_bytes: crate::invoice_input::MAX_SOURCE_BYTES,
+                maximum_pages: crate::invoice_input::MAX_BATCH_PAGES as u32,
+                page_selection: true,
+                page_probe: true,
+                multi_page: true,
+            }],
+            limits: crate::integrations::extraction::InvoiceJobLimits {
+                maximum_source_bytes: crate::invoice_input::MAX_SOURCE_BYTES,
+                maximum_selected_pages: 100,
+                maximum_provider_policy: 1,
+            },
+        };
+
+        validate_capabilities(&capabilities).unwrap();
+    }
+
+    #[test]
     fn job_keys_are_stable_but_task_scoped() {
         let run = Uuid::nil();
         let group = LogicalGroup {
@@ -1484,6 +1845,7 @@ mod tests {
                 format: OutputFormat::Json,
                 output: Some(output.clone()),
                 pretty: false,
+                progress: false,
                 recursive: false,
                 max_pages: 2,
                 yes: false,
@@ -1498,8 +1860,8 @@ mod tests {
 
         assert_eq!(run(cli).await.unwrap(), std::process::ExitCode::SUCCESS);
         let result: Value = serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
-        assert_eq!(result["invoices"][0]["extraction_origin"], "structured");
-        assert!(result["invoices"][0]["provider"].is_null());
+        assert_eq!(result["documents"][0]["extraction_origin"], "structured");
+        assert!(result["documents"][0]["provider"].is_null());
         assert!(result["run"]["broker_instance_id"].is_null());
         std::fs::remove_dir_all(directory).unwrap();
     }

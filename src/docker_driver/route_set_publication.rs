@@ -25,8 +25,8 @@ use super::gateway::{
 use super::route_generation_fs::{PriorSelector, observe_current_selector};
 use super::route_projection::{PaperlessRouteMode, RouteProjection};
 use super::route_set_generation_fs::{
-    RouteSetGenerationDirectory, RouteSetGenerationIntent, RouteSetSealEvidence,
-    SealedRouteSetGeneration,
+    PublicationStarted, RouteSetGenerationDirectory, RouteSetGenerationIntent,
+    RouteSetSealEvidence, Sealed, SealedRouteSetGeneration,
 };
 use super::route_set_prior::PriorLoadedIdentity;
 use super::route_set_publication_db::{
@@ -887,7 +887,8 @@ struct LocalPublicationFilesystem<'a> {
     route_root: &'a Path,
     prepared: Option<PreparedFrozenRouteSet>,
     generation: Option<RouteSetGenerationDirectory>,
-    sealed: Option<SealedRouteSetGeneration>,
+    sealed_generation: Option<RouteSetGenerationDirectory<Sealed>>,
+    published_generation: Option<RouteSetGenerationDirectory<PublicationStarted>>,
 }
 
 impl LocalPublicationFilesystem<'_> {
@@ -913,7 +914,8 @@ impl PublicationFilesystem for LocalPublicationFilesystem<'_> {
         runtime: &FrozenRouteRuntimeContext,
         snapshot: &[FrozenSnapshotItem],
     ) -> Result<(), DriverError> {
-        if self.prepared.is_some() || self.generation.is_some() {
+        if self.prepared.is_some() || self.generation.is_some() || self.sealed_generation.is_some()
+        {
             return Err(failure(PublicationPhase::Preparation));
         }
         let items = snapshot
@@ -931,7 +933,8 @@ impl PublicationFilesystem for LocalPublicationFilesystem<'_> {
     }
 
     fn begin(&mut self, lease: &RouteSetPublicationLease) -> Result<(), DriverError> {
-        if self.prepared.is_none() || self.generation.is_some() {
+        if self.prepared.is_none() || self.generation.is_some() || self.sealed_generation.is_some()
+        {
             return Err(failure(PublicationPhase::Preparation));
         }
         let intent = RouteSetGenerationIntent::new(
@@ -957,7 +960,7 @@ impl PublicationFilesystem for LocalPublicationFilesystem<'_> {
             .prepared
             .take()
             .ok_or_else(|| failure(PublicationPhase::Staging))?;
-        let sealed = {
+        let plan = {
             let mut sealer = self
                 .generation_mut()?
                 .begin_seal()
@@ -968,21 +971,33 @@ impl PublicationFilesystem for LocalPublicationFilesystem<'_> {
             if !prepared.is_complete() {
                 return Err(failure(PublicationPhase::Staging));
             }
-            sealer.finish().map_err(DriverError::internal)?.clone()
+            sealer.finish().map_err(DriverError::internal)?
         };
         self.prepared = Some(prepared);
-        self.sealed = Some(sealed.clone());
+        let generation = self
+            .generation
+            .take()
+            .ok_or_else(|| failure(PublicationPhase::Staging))?;
+        let sealed_generation = generation
+            .seal(plan)
+            .map_err(|failure| DriverError::internal(failure.error))?;
+        let sealed = sealed_generation.evidence().clone();
+        self.sealed_generation = Some(sealed_generation);
         Ok(sealed)
     }
 
     fn publish(&mut self, prior: &PriorSelector) -> Result<(), DriverError> {
-        let captured = self
-            .generation_mut()?
+        let sealed = self
+            .sealed_generation
+            .take()
+            .ok_or_else(|| failure(PublicationPhase::Publishing))?;
+        let (published, captured) = sealed
             .publish(prior)
-            .map_err(DriverError::internal)?;
+            .map_err(|failure| DriverError::internal(failure.error))?;
         if &captured != prior {
             return Err(failure(PublicationPhase::Publishing));
         }
+        self.published_generation = Some(published);
         Ok(())
     }
 
@@ -990,7 +1005,9 @@ impl PublicationFilesystem for LocalPublicationFilesystem<'_> {
         &mut self,
     ) -> Result<(PriorSelector, RouteSetGenerationIdentity), DriverError> {
         let sealed = self
-            .generation_mut()?
+            .published_generation
+            .as_ref()
+            .ok_or_else(|| failure(PublicationPhase::Observation))?
             .observe_selected()
             .map_err(DriverError::internal)?
             .clone();
@@ -1046,7 +1063,8 @@ async fn execute_route_set_owned(
         route_root: &state.config.route_root,
         prepared: None,
         generation: None,
-        sealed: None,
+        sealed_generation: None,
+        published_generation: None,
     };
     let mut runtime = GatewayPublicationRuntime { state };
     let result = execute_route_set_with_ports(
@@ -1447,7 +1465,8 @@ async fn execute_recovery_route_set_owned(
         route_root: &state.config.route_root,
         prepared: None,
         generation: None,
-        sealed: None,
+        sealed_generation: None,
+        published_generation: None,
     };
     let mut runtime = GatewayPublicationRuntime { state };
     let preflight = observe_bound_prior(&mut filesystem, &mut runtime).await?;
@@ -1534,7 +1553,9 @@ async fn execute_recovery_route_set_owned(
             }
             cleanup.wait().await;
             return Err(report_failure(PublicationFailure::new(
-                *phase.lock().expect("publication phase mutex is poisoned"),
+                *phase
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
                 risk,
                 error,
             )));
@@ -1957,7 +1978,11 @@ async fn coordinate_startup_acquired(
     if recorded != lease.snapshot_count {
         return Err(failure(PublicationPhase::SnapshotRead));
     }
-    let sealed = sealer.finish().map_err(DriverError::internal)?.clone();
+    let plan = sealer.finish().map_err(DriverError::internal)?;
+    let sealed_generation = generation
+        .seal(plan)
+        .map_err(|failure| DriverError::internal(failure.error))?;
+    let sealed = sealed_generation.evidence().clone();
     tracing::Span::current().record("publication.phase", "sealing");
     match route_set_startup_publication_db::seal_startup_publication(
         &state.ledger,
@@ -1981,7 +2006,9 @@ async fn coordinate_startup_acquired(
         _ => return Err(failure(PublicationPhase::StartAttempted)),
     }
     tracing::Span::current().record("publication.phase", "publishing");
-    generation.publish(prior).map_err(DriverError::internal)?;
+    let (_published_generation, _captured_prior) = sealed_generation
+        .publish(prior)
+        .map_err(|failure| DriverError::internal(failure.error))?;
     tracing::Span::current().record("publication.phase", "runtime_reload");
     reload_gateway_runtime(state, &sealed.identity.route_set_digest).await?;
     tracing::Span::current().record("publication.phase", "observation");
@@ -2228,11 +2255,13 @@ where
                 "publication.phase",
                 phase
                     .lock()
-                    .expect("publication phase mutex is poisoned")
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .as_str(),
             );
             Err(report_failure(PublicationFailure::new(
-                *phase.lock().expect("publication phase mutex is poisoned"),
+                *phase
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
                 risk,
                 error,
             )))
@@ -2452,7 +2481,9 @@ fn accept_observe(outcome: ObserveRouteSetPublicationOutcome) -> Result<(), Driv
 }
 
 fn set_phase(current: &StdMutex<PublicationPhase>, phase: PublicationPhase) {
-    *current.lock().expect("publication phase mutex is poisoned") = phase;
+    *current
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = phase;
     tracing::Span::current().record("publication.phase", phase.as_str());
 }
 
@@ -4286,7 +4317,8 @@ mod tests {
             route_root: &path,
             prepared: None,
             generation: None,
-            sealed: None,
+            sealed_generation: None,
+            published_generation: None,
         };
         let runtime = FrozenRouteRuntimeContext {
             odoo_upstream: "odoo".into(),

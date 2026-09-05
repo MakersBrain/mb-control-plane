@@ -1,0 +1,8 @@
+# Exact reviewed unsafe authority. Scope and block count are intentionally line-number independent.
+source	scope	kind	unsafe_blocks	reason	purpose	owner
+crates/control-driver-os/src/lib.rs	test_fixture	module	8	test fixtures require serialized process environment and Unix libc operations	serialize and restore process-global test state and construct hostile Unix fixtures	control-driver
+crates/control-driver-os/src/lib.rs	descriptor	module	22	descriptor-relative filesystem capabilities require audited libc calls	perform descriptor-relative filesystem operations without following attacker-controlled paths	control-driver
+crates/control-driver-os/src/lib.rs	adopt_unix_listener	function	1	the systemd ABI transfers ownership of a validated inherited descriptor	adopt one validated inherited systemd descriptor	control-driver
+crates/control-driver-os/src/lib.rs	ensure_descriptor_open	function	1	fcntl is required to validate an inherited descriptor before adoption	validate an inherited descriptor before ownership transfer	control-driver
+crates/control-driver-os/src/lib.rs	socket_option	function	1	getsockopt is required to validate an inherited Unix listener	validate inherited socket domain,type,and listening state	control-driver
+crates/control-driver-os/src/lib.rs	host_lock	module	6	descriptor-relative host locks require audited libc filesystem calls	open and validate host locks without following attacker-controlled paths	control-driver

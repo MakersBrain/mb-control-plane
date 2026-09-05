@@ -61,8 +61,8 @@ pub(super) async fn create_workshop(
     let workshop_id = Uuid::new_v4();
     let database_id = Uuid::new_v4();
     let database_ref = opaque_database_ref(database_id);
-    let public_hostname = format!("{}.{}", body.slug, state.config.tenant_domain);
-    let paperless_hostname = format!("docs-{}.{}", body.slug, state.config.tenant_domain);
+    let public_hostname = format!("{}.{}", body.slug, state.tenant_domain);
+    let paperless_hostname = format!("docs-{}.{}", body.slug, state.tenant_domain);
     let operation_id = Uuid::new_v4();
     let correlation_id = Uuid::new_v4();
     let trace_context = crate::telemetry::current_trace_context();
@@ -241,6 +241,7 @@ pub(super) async fn members(
 #[derive(Deserialize, ToSchema)]
 pub(crate) struct InviteBody {
     email: String,
+    #[schema(value_type = crate::api::contracts::WorkshopRoleSchema)]
     role: WorkshopRole,
     #[serde(default = "default_locale")]
     locale: String,
@@ -269,9 +270,9 @@ pub(super) async fn invitations(
                         ApiError::Internal(anyhow::anyhow!("invalid stored workshop role"))
                     })?,
                     locale: row.3,
-                    expires_at: api_timestamp(row.4),
+                    expires_at: api_timestamp(row.4)?,
                     sent_count: row.5,
-                    last_sent_at: api_timestamp(row.6),
+                    last_sent_at: api_timestamp(row.6)?,
                 })
             })
             .collect::<ApiResult<Vec<_>>>()?,
@@ -359,7 +360,7 @@ pub(super) async fn invite(
     sqlx::query("insert into control.invitations(id,workshop_id,email,role,locale,invited_by,idempotency_key,expires_at) values($1,$2,$3,$4,$5,$6,$7,$8)")
         .bind(invitation_id).bind(id).bind(&email).bind(body.role.as_str()).bind(&body.locale).bind(actor).bind(&key).bind(expires_at).execute(&mut *tx).await?;
     sqlx::query("insert into control.outbox(id,kind,recipient,template,payload,invitation_id,token_generation,capability_issued_at,capability_expires_at,signing_key_id,workshop_id) values($1,'invitation',$2,'workshop-invitation',$3,$4,1,$5,$6,$7,$8)")
-        .bind(outbox_id).bind(&email).bind(json!({"invitation_id":invitation_id,"workshop_id":id,"role":body.role,"locale":body.locale,"idempotency_key":key})).bind(invitation_id).bind(issued_at).bind(expires_at).bind(&state.config.invitation_signing_key_id).bind(id).execute(&mut *tx).await?;
+        .bind(outbox_id).bind(&email).bind(json!({"invitation_id":invitation_id,"workshop_id":id,"role":body.role,"locale":body.locale,"idempotency_key":key})).bind(invitation_id).bind(issued_at).bind(expires_at).bind(&state.invitation_signing_key_id).bind(id).execute(&mut *tx).await?;
     let operation_id = Store::enqueue(
         &mut tx,
         NewOperation {
@@ -477,7 +478,7 @@ pub(super) async fn resend_invitation(
     let generation = sqlx::query_scalar::<_, i32>("update control.invitations set token_generation=token_generation+1,sent_count=sent_count+1,last_sent_at=$2,expires_at=$3 where id=$1 and workshop_id=$4 and accepted_at is null and revoked_at is null and expires_at>now() returning token_generation")
         .bind(id).bind(issued_at).bind(expires_at).bind(row.0).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
     sqlx::query("insert into control.outbox(id,kind,recipient,template,payload,invitation_id,token_generation,capability_issued_at,capability_expires_at,signing_key_id,workshop_id) values($1,'invitation',$2,'workshop-invitation',$3,$4,$5,$6,$7,$8,$9)")
-        .bind(outbox_id).bind(&row.1).bind(json!({"invitation_id":id,"workshop_id":row.0,"role":row.2,"locale":row.3})).bind(id).bind(generation).bind(issued_at).bind(expires_at).bind(&state.config.invitation_signing_key_id).bind(row.0).execute(&mut *tx).await?;
+        .bind(outbox_id).bind(&row.1).bind(json!({"invitation_id":id,"workshop_id":row.0,"role":row.2,"locale":row.3})).bind(id).bind(generation).bind(issued_at).bind(expires_at).bind(&state.invitation_signing_key_id).bind(row.0).execute(&mut *tx).await?;
     let operation_id = Store::enqueue(
         &mut tx,
         NewOperation {
@@ -799,6 +800,7 @@ fn invitation_response_headers() -> HeaderMap {
 
 #[derive(Deserialize, ToSchema)]
 pub(crate) struct RoleBody {
+    #[schema(value_type = crate::api::contracts::WorkshopRoleSchema)]
     role: WorkshopRole,
 }
 
@@ -1089,15 +1091,17 @@ pub(super) async fn ownership_transfers(
     tx.commit().await?;
     Ok(Json(
         rows.into_iter()
-            .map(|row| OwnershipTransferResponse {
-                id: row.0,
-                from_user_id: row.1,
-                to_user_id: row.2,
-                expires_at: api_timestamp(row.3),
-                can_accept: row.2 == actor,
-                etag: format!("\"workshop-{id}-v{}\"", row.4),
+            .map(|row| {
+                Ok(OwnershipTransferResponse {
+                    id: row.0,
+                    from_user_id: row.1,
+                    to_user_id: row.2,
+                    expires_at: api_timestamp(row.3)?,
+                    can_accept: row.2 == actor,
+                    etag: format!("\"workshop-{id}-v{}\"", row.4),
+                })
             })
-            .collect(),
+            .collect::<ApiResult<Vec<_>>>()?,
     ))
 }
 

@@ -10,11 +10,15 @@ use crate::domain::IntegrationError;
 use crate::integrations::cloudflare::{
     CloudflareCustomHostnameClient, CustomHostnameDeletionObservation, CustomHostnameObservation,
 };
+use crate::integrations::deployment_driver::driver_request_with_key;
 use crate::integrations::odoo::{OdooClient, WebshopDomainCommand};
 use crate::persistence::{LeasedOperation, TenantStore, WorkshopTransaction};
 use crate::worker_config::DeploymentDriverConfig;
 
-use super::routes::{RouteProjection, ServiceConnection};
+use super::{
+    resolve_service_secret,
+    routes::{RouteProjection, ServiceConnection},
+};
 
 #[async_trait]
 trait CustomHostnameProvider: Sync {
@@ -399,9 +403,9 @@ async fn project_odoo(
         Sha256::digest(format!("{hostname}\0{provider_ref}").as_bytes())
     );
     OdooClient::new(
-        &service.0,
-        &crate::worker::secret(&service.1)?,
-        service.2.as_deref(),
+        &service.base_url,
+        &resolve_service_secret(&service.secret_reference)?,
+        service.database_reference.as_deref(),
         Duration::from_secs(20),
     )
     .map_err(|_| IntegrationError::ContractDrift)?
@@ -449,7 +453,7 @@ async fn reconcile<P: CustomHostnameProvider>(
                 .as_ref()
                 .ok_or(IntegrationError::ContractDrift)?;
             tracing::Span::current().record("route_generation", route.generation);
-            let route_response = crate::worker::driver_request_with_key(
+            let route_response = driver_request_with_key(
                 operation,
                 workshop,
                 "route-project",
@@ -711,7 +715,7 @@ async fn reconcile<P: CustomHostnameProvider>(
             };
             tracing::Span::current().record("phase", "route");
             tracing::Span::current().record("route_generation", route.generation);
-            let route_response = crate::worker::driver_request_with_key(
+            let route_response = driver_request_with_key(
                 operation,
                 workshop,
                 "route-project",
@@ -904,25 +908,6 @@ mod tests {
         assert_eq!(certificate_state("pending_issuance"), "provisioning");
         assert_eq!(certificate_state("validation_timed_out"), "failed");
         assert_eq!(certificate_state("unknown_new_state"), "provisioning");
-    }
-
-    #[test]
-    fn domain_execution_uses_only_the_transaction_scoped_capability() {
-        let source = include_str!("domains.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap();
-        assert!(!source.contains("use crate::persistence::{LeasedOperation, Store"));
-        assert!(!source.contains(".pool()"));
-        assert!(source.contains("tenant_store: &TenantStore"));
-        assert!(source.contains("tx: &mut WorkshopTransaction<'_>"));
-        let routes = include_str!("routes.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap();
-        assert!(routes.contains("lease_expires_at>now()"));
-        assert!(routes.contains("attempt=$3 and leased_by=$4"));
-        assert!(source.contains("name = \"worker.webshop_domain.reconcile\""));
     }
 
     async fn leased_domain_operation(

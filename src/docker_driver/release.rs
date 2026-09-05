@@ -2157,7 +2157,7 @@ mod tests {
         });
         assert!(verify_engine_image_identity(&inspect, &subject, &manifest, &config).is_ok());
 
-        let mut wrong_manifest = inspect.clone();
+        let mut wrong_manifest = inspect;
         wrong_manifest["Descriptor"]["digest"] = json!(format!("sha256:{}", "d".repeat(64)));
         assert!(
             verify_engine_image_identity(&wrong_manifest, &subject, &manifest, &config).is_err()

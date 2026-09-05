@@ -988,9 +988,56 @@ fn decrement_active(shared: &Shared, kind: DriverTaskKind) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex as StdMutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     use super::*;
+    use tracing::field::{Field, Visit};
+    use tracing::{Event, Subscriber};
+    use tracing_subscriber::Layer;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    #[derive(Clone, Default)]
+    struct RecordedTracing(Arc<StdMutex<Vec<String>>>);
+
+    struct TracingVisitor<'a>(&'a mut String);
+
+    impl Visit for TracingVisitor<'_> {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            use std::fmt::Write as _;
+            let _ = write!(self.0, "{}={value:?};", field.name());
+        }
+    }
+
+    impl<S: Subscriber> Layer<S> for RecordedTracing {
+        fn on_new_span(
+            &self,
+            attributes: &tracing::span::Attributes<'_>,
+            _id: &tracing::span::Id,
+            _context: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut rendered = String::new();
+            attributes.record(&mut TracingVisitor(&mut rendered));
+            self.0.lock().unwrap().push(rendered);
+        }
+
+        fn on_record(
+            &self,
+            _span: &tracing::span::Id,
+            values: &tracing::span::Record<'_>,
+            _context: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut rendered = String::new();
+            values.record(&mut TracingVisitor(&mut rendered));
+            self.0.lock().unwrap().push(rendered);
+        }
+
+        fn on_event(&self, event: &Event<'_>, _context: tracing_subscriber::layer::Context<'_, S>) {
+            let mut rendered = String::new();
+            event.record(&mut TracingVisitor(&mut rendered));
+            self.0.lock().unwrap().push(rendered);
+        }
+    }
 
     fn supervisor(
         capacity: usize,
@@ -1548,24 +1595,27 @@ mod tests {
         assert_eq!(snapshot.queued(), 0);
     }
 
-    #[test]
-    fn supervisor_logging_surface_contains_only_safe_fields() {
-        let source = include_str!("task_supervisor.rs");
-        let forbidden = [
-            ["?", "join_error"].concat(),
-            ["%", "join_error"].concat(),
-            ["panic", ".payload"].concat(),
-            ["execution", "_token"].concat(),
-            ["lease", "_token"].concat(),
-            ["request", "_digest"].concat(),
-            ["raw", "_error"].concat(),
-        ];
-        for forbidden in forbidden {
-            assert!(
-                !source.contains(&forbidden),
-                "unsafe log surface: {forbidden}"
-            );
-        }
+    #[tokio::test(flavor = "current_thread")]
+    async fn supervisor_failure_tracing_records_only_bounded_fields() {
+        let recorded = RecordedTracing::default();
+        let subscriber = tracing_subscriber::registry().with(recorded.clone());
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let (handle, lifecycle) = supervisor(1);
+        let failed = handle
+            .try_spawn_admitted(
+                DriverTaskMetadata::new(DriverTaskKind::RouteSetRecovery, None),
+                |_| async { Err::<(), _>(DriverTaskFailure::new("lease_lost").unwrap()) },
+            )
+            .unwrap();
+        assert!(matches!(
+            failed.wait().await,
+            Err(DriverTaskWaitError::Failed(_))
+        ));
+        assert!(matches!(
+            lifecycle.drain().await,
+            Err(DrainError::TasksFailed { failed: 1, .. })
+        ));
+        let rendered = recorded.0.lock().unwrap().join("\n");
         for required in [
             "task.id",
             "task.root_id",
@@ -1573,7 +1623,22 @@ mod tests {
             "task.outcome",
             "error_class",
         ] {
-            assert!(source.contains(required), "missing safe field: {required}");
+            assert!(
+                rendered.contains(required),
+                "missing safe field: {required}"
+            );
+        }
+        for forbidden in [
+            "execution_token",
+            "lease_token",
+            "request_digest",
+            "raw_error",
+            "panic_payload",
+        ] {
+            assert!(
+                !rendered.contains(forbidden),
+                "unsafe log field: {forbidden}"
+            );
         }
     }
 }

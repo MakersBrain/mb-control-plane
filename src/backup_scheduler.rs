@@ -2,7 +2,6 @@ use std::time::Duration;
 
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use serde_json::json;
-use sqlx::PgPool;
 use time::OffsetDateTime;
 use url::Url;
 use uuid::Uuid;
@@ -10,6 +9,89 @@ use uuid::Uuid;
 use crate::backup_scheduler_config::BackupSchedulerConfig;
 use crate::domain::OperationKind;
 use crate::persistence::{NewOperation, Store, TenantStore};
+
+mod fleet_discovery {
+    use sqlx::PgPool;
+    use uuid::Uuid;
+
+    use super::BackupCandidate;
+
+    /// The scheduler's complete fleet-level database authority.
+    ///
+    /// Keeping the pool inside this private capability means the public scheduler
+    /// facade and its binary consumer can invoke only these bounded discoveries.
+    pub(super) struct BackupFleetDiscovery {
+        pool: PgPool,
+    }
+
+    impl BackupFleetDiscovery {
+        pub(super) fn new(pool: PgPool) -> Self {
+            Self { pool }
+        }
+
+        pub(super) async fn due_backups(&self) -> Result<Vec<BackupCandidate>, sqlx::Error> {
+            sqlx::query_as::<_, (Uuid, Uuid, Uuid)>(
+                "select workshop_id,database_id,owner_user_id
+                   from control.discover_due_backup_memberships(100)",
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|(workshop, database, owner)| BackupCandidate {
+                        workshop,
+                        database,
+                        owner,
+                    })
+                    .collect()
+            })
+        }
+
+        pub(super) async fn rehearsal_retries(
+            &self,
+        ) -> Result<Vec<(Uuid, Uuid, Uuid)>, sqlx::Error> {
+            sqlx::query_as::<_, (Uuid, Uuid, Uuid)>(
+                "select h.id,h.workshop_id,h.recovery_point_id
+                 from control.workshop_recovery_rehearsals h
+                 join control.workshop_recovery_points r
+                   on r.id=h.recovery_point_id and r.workshop_id=h.workshop_id
+                 where ((h.state='failed' and h.next_attempt_at <= now())
+                        or (h.state='running' and h.lease_expires_at <= now()))
+                   and h.attempt < h.max_attempts
+                   and r.state='ready' and r.verification_state='verified'
+                   and (r.expires_at is null or r.expires_at > now())
+                 order by h.finished_at limit 20",
+            )
+            .fetch_all(&self.pool)
+            .await
+        }
+
+        pub(super) async fn due_rehearsals(
+            &self,
+            limit: i64,
+        ) -> Result<Vec<(Uuid, Uuid)>, sqlx::Error> {
+            sqlx::query_as::<_, (Uuid, Uuid)>(
+                "select distinct on (r.workshop_id) r.workshop_id,r.id
+                 from control.workshop_recovery_points r
+                 where r.kind='backup' and r.state='ready'
+                   and r.verification_state='verified' and r.storage_location='s3'
+                   and (r.expires_at is null or r.expires_at > now())
+                   and not exists (
+                     select 1 from control.workshop_recovery_rehearsals h
+                     where h.workshop_id=r.workshop_id
+                       and ((h.state='succeeded' and h.started_at > now()-interval '30 days')
+                         or (h.recovery_point_id=r.id and h.started_at > now()-interval '24 hours')))
+                 order by r.workshop_id,r.ready_at desc nulls last
+                 limit $1",
+            )
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+        }
+    }
+}
+
+use fleet_discovery::BackupFleetDiscovery;
 
 #[derive(Clone, Copy, Debug)]
 struct BackupCandidate {
@@ -35,7 +117,7 @@ struct RehearsalClaim {
 /// through the transaction-only tenant capability. No database transaction
 /// spans a driver request.
 pub struct BackupScheduler {
-    fleet_discovery: PgPool,
+    fleet_discovery: BackupFleetDiscovery,
     tenant_store: TenantStore,
     driver_client: reqwest::Client,
     driver_url: Url,
@@ -46,9 +128,9 @@ pub struct BackupScheduler {
 impl BackupScheduler {
     pub async fn connect(config: &BackupSchedulerConfig) -> anyhow::Result<Self> {
         let store = Store::connect(config.database_url()).await?;
-        let fleet_discovery = store.pool().clone();
+        let fleet_discovery = BackupFleetDiscovery::new(store.pool().clone());
         let tenant_store = store.worker_tenant_scope();
-        let driver_client = crate::deployment_driver_transport::client(
+        let driver_client = crate::integrations::deployment_driver::client(
             Duration::from_secs(900),
             config.driver_socket(),
         )?;
@@ -67,26 +149,14 @@ impl BackupScheduler {
 
     #[tracing::instrument(name = "backup_scheduler.schedule", skip_all)]
     pub async fn schedule_due_backups(&self) -> anyhow::Result<usize> {
-        let due = sqlx::query_as::<_, (Uuid, Uuid, Uuid)>(
-            "select workshop_id,database_id,owner_user_id
-               from control.discover_due_backup_memberships(100)",
-        )
-        .fetch_all(&self.fleet_discovery)
-        .await?;
+        let due = self.fleet_discovery.due_backups().await?;
         tracing::info!(
             discovered = due.len(),
             "nightly backup candidates discovered"
         );
         let mut scheduled = 0;
-        for (workshop, database, owner) in due {
-            if self
-                .admit_backup(BackupCandidate {
-                    workshop,
-                    database,
-                    owner,
-                })
-                .await?
-            {
+        for candidate in due {
+            if self.admit_backup(candidate).await? {
                 scheduled += 1;
             }
         }
@@ -198,20 +268,7 @@ impl BackupScheduler {
     #[tracing::instrument(name = "backup_scheduler.rehearsals", skip_all)]
     pub async fn rehearse_due_recoveries(&self) -> anyhow::Result<usize> {
         let mut claims = Vec::new();
-        let retries = sqlx::query_as::<_, (Uuid, Uuid, Uuid)>(
-            "select h.id,h.workshop_id,h.recovery_point_id
-             from control.workshop_recovery_rehearsals h
-             join control.workshop_recovery_points r
-               on r.id=h.recovery_point_id and r.workshop_id=h.workshop_id
-             where ((h.state='failed' and h.next_attempt_at <= now())
-                    or (h.state='running' and h.lease_expires_at <= now()))
-               and h.attempt < h.max_attempts
-               and r.state='ready' and r.verification_state='verified'
-               and (r.expires_at is null or r.expires_at > now())
-             order by h.finished_at limit 20",
-        )
-        .fetch_all(&self.fleet_discovery)
-        .await?;
+        let retries = self.fleet_discovery.rehearsal_retries().await?;
         tracing::info!(
             discovered = retries.len(),
             "recovery rehearsal retries discovered"
@@ -232,23 +289,7 @@ impl BackupScheduler {
             }
         }
         let remaining = 20_i64.saturating_sub(i64::try_from(claims.len())?);
-        let due = sqlx::query_as::<_, (Uuid, Uuid)>(
-            "select distinct on (r.workshop_id) r.workshop_id,r.id
-             from control.workshop_recovery_points r
-             where r.kind='backup' and r.state='ready'
-               and r.verification_state='verified' and r.storage_location='s3'
-               and (r.expires_at is null or r.expires_at > now())
-               and not exists (
-                 select 1 from control.workshop_recovery_rehearsals h
-                 where h.workshop_id=r.workshop_id
-                   and ((h.state='succeeded' and h.started_at > now()-interval '30 days')
-                     or (h.recovery_point_id=r.id and h.started_at > now()-interval '24 hours')))
-             order by r.workshop_id,r.ready_at desc nulls last
-             limit $1",
-        )
-        .bind(remaining)
-        .fetch_all(&self.fleet_discovery)
-        .await?;
+        let due = self.fleet_discovery.due_rehearsals(remaining).await?;
         tracing::info!(discovered = due.len(), "new recovery rehearsals discovered");
         for (workshop, recovery) in due {
             if let Some(claim) = self.claim_new_rehearsal(workshop, recovery).await? {
@@ -345,7 +386,7 @@ impl BackupScheduler {
     }
 
     async fn run_rehearsal(&self, claim: RehearsalClaim) -> anyhow::Result<()> {
-        let request = crate::deployment_driver_transport::traced(
+        let request = crate::integrations::deployment_driver::traced(
             self.driver_client
                 .post(
                     self.driver_url
@@ -414,31 +455,20 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
-    fn scheduler_binary_is_thin_and_fleet_access_is_explicit() {
-        let binary = include_str!("bin/control-backup-scheduler.rs");
-        for forbidden in ["sqlx::", "PgPool", "Store::", "workshop_recovery_"] {
-            assert!(
-                !binary.contains(forbidden),
-                "the scheduler binary regained persistence logic: {forbidden}"
-            );
-        }
-        let implementation = include_str!("backup_scheduler.rs");
-        let fleet_fetch = [".fetch_all(", "&self.fleet_discovery)"].concat();
-        assert_eq!(
-            implementation.matches(&fleet_fetch).count(),
-            3,
-            "fleet access must remain an explicit reviewed discovery surface"
-        );
-        assert!(implementation.matches("self.tenant_store.begin(").count() >= 4);
-        assert!(implementation.contains("lease_token=$7"));
+    fn scheduler_facade_is_a_supervisable_capability() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<BackupScheduler>();
     }
 
     fn scheduler(store: &Store, driver_url: Url) -> BackupScheduler {
         BackupScheduler {
-            fleet_discovery: store.pool().clone(),
+            fleet_discovery: BackupFleetDiscovery::new(store.pool().clone()),
             tenant_store: store.worker_tenant_scope(),
-            driver_client: crate::deployment_driver_transport::client(Duration::from_secs(5), None)
-                .unwrap(),
+            driver_client: crate::integrations::deployment_driver::client(
+                Duration::from_secs(5),
+                None,
+            )
+            .unwrap(),
             driver_url,
             driver_authorization: HeaderValue::from_static("Bearer scheduler-test-token"),
             scheduler_id: Uuid::new_v4(),

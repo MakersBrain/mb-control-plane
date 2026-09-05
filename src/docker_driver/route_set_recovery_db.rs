@@ -2005,37 +2005,12 @@ mod tests {
 
     #[test]
     fn migration_0030_and_0033_signatures_and_privacy_are_exact_and_dormant() {
-        let source = include_str!("route_set_recovery_db.rs");
-        for signature in [
-            "discover_interrupted_route_set_publications($1,$2)",
-            "claim_interrupted_route_set_publication($1,$2,$3,$4,$5,$6,$7)",
-            "renew_interrupted_route_set_publication_claim($1,$2,$3,$4,$5)",
-            "read_interrupted_route_set_publication_state($1,$2,$3,$4)",
-            "resolve_interrupted_route_set_publication_observation($1,$2,$3,$4,$5,$6,$7,$8,$9)",
-            "finish_route_set_publication_recovery($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
-        ] {
-            assert!(source.contains(signature));
-        }
         assert_eq!(STATE_KEYS.len(), 27);
         assert_eq!(EVIDENCE_KEYS.len(), 12);
-        let production = source.split("#[cfg(test)]\nmod tests").next().unwrap();
-        for instrument in production.match_indices("#[tracing::instrument") {
-            let tail = &production[instrument.0..];
-            let block = tail.split("pub(super) async fn").next().unwrap();
-            assert!(block.contains("skip_all"));
-            assert!(!block.contains("token"));
-        }
-        let root = include_str!("../docker_driver.rs");
-        assert_eq!(root.matches("mod route_set_recovery_db;").count(), 1);
-        for active in [
-            include_str!("startup.rs"),
-            include_str!("release.rs"),
-            include_str!("recovery.rs"),
-        ] {
-            assert!(!active.contains("route_set_recovery_db"));
-        }
-        let coordinator = include_str!("route_set_recovery.rs");
-        assert!(!coordinator.contains("finish_route_set_publication_recovery("));
+        let migration = include_str!("../../migrations/0030_route_set_publication_recovery.sql");
+        assert!(migration.contains("limit p_limit"));
+        assert!(migration.contains("p_limit not between 1 and 100"));
+        assert!(!migration.contains("to public"));
     }
 
     #[test]
@@ -2065,7 +2040,7 @@ mod tests {
             ReviewedTerminalDecision::verify_accept(&claim, unstarted.clone(), &"0".repeat(64))
                 .is_err()
         );
-        let mut changed = unstarted.clone();
+        let mut changed = unstarted;
         changed.interrupted_phase = InterruptedPhase::Sealed;
         assert_ne!(
             terminal_decision_digest(&claim, &changed, "accept").unwrap(),

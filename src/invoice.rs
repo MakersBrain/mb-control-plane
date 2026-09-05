@@ -179,6 +179,10 @@ impl PageMarker {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InvoicePageProbe {
+    #[serde(default)]
+    pub document_type: Option<crate::document::DocumentKind>,
+    #[serde(default)]
+    pub document_references: Vec<crate::document::DocumentReference>,
     pub supplier_name: Option<String>,
     pub supplier_vat: Option<String>,
     pub invoice_number: Option<String>,
@@ -349,6 +353,16 @@ pub fn normalize_azure_page_probe(
     let candidate = normalized.pop().ok_or(IntegrationError::ContractDrift)?;
     let invoice = &candidate.invoice;
     let probe = InvoicePageProbe {
+        document_type: Some(crate::document::DocumentKind::Invoice),
+        document_references: invoice
+            .invoice_number
+            .as_ref()
+            .map(|value| crate::document::DocumentReference {
+                kind: "invoice_number".into(),
+                value: value.clone(),
+            })
+            .into_iter()
+            .collect(),
         supplier_name: invoice.supplier_name.clone(),
         supplier_vat: invoice.supplier_vat.clone(),
         invoice_number: invoice.invoice_number.clone(),

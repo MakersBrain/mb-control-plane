@@ -1,0 +1,45 @@
+//! Durable-operation worker application boundary for the control plane.
+#![deny(missing_docs)]
+#![forbid(unsafe_code)]
+
+use control_domain::IntegrationError;
+use serde_json::Value;
+use uuid::Uuid;
+
+/// Authenticated deployment-driver request capability.
+pub mod deployment_driver;
+/// Pure classification of deployment-driver protocol responses.
+pub mod driver_response;
+/// Durable-operation execution errors and dispatcher policy.
+pub mod operation_policy;
+/// Queue-owned worker capability policy.
+pub mod queue_policy;
+
+/// Parses one UUID field from a durable-operation payload.
+///
+/// # Errors
+///
+/// Returns [`IntegrationError::ContractDrift`] when the field is absent, is not
+/// a string, or does not contain a UUID.
+pub fn payload_uuid(payload: &Value, key: &str) -> Result<Uuid, IntegrationError> {
+    payload
+        .get(key)
+        .and_then(Value::as_str)
+        .and_then(|value| Uuid::parse_str(value).ok())
+        .ok_or(IntegrationError::ContractDrift)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn payload_uuid_rejects_missing_or_non_uuid_fields() {
+        assert_eq!(
+            payload_uuid(&json!({"database_id":"not-a-uuid"}), "database_id"),
+            Err(IntegrationError::ContractDrift)
+        );
+    }
+}

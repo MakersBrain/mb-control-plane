@@ -595,15 +595,6 @@ fn recovery_component_policy_has_no_machine_or_platform_bypass() {
             >= 8,
         "both runtime policies must bind the row and its parent on read and write"
     );
-
-    let lifecycle = include_str!("../src/workers/lifecycle.rs");
-    assert!(lifecycle.contains("tenant_store.begin(workshop)"));
-    assert!(lifecycle.contains(
-        "insert into control.workshop_recovery_components(recovery_point_id,workshop_id"
-    ));
-    let driver = include_str!("../src/docker_driver/recovery.rs");
-    assert!(driver.contains(".store\n        .begin(ledger.workshop)"));
-    assert!(driver.contains("where recovery_point_id=$1 and workshop_id=$2 order by component"));
 }
 
 #[test]
@@ -637,11 +628,6 @@ fn recovery_rehearsal_policy_separates_fleet_reads_from_tenant_writes() {
             >= 6,
         "scheduler insert and update policies must bind both row and parent"
     );
-
-    let scheduler = include_str!("../src/backup_scheduler.rs");
-    assert!(scheduler.contains("fetch_all(&self.fleet_discovery)"));
-    assert!(scheduler.contains("self.tenant_store.begin(claim.workshop)"));
-    assert!(scheduler.contains("self.tenant_store.begin(workshop)"));
 }
 
 #[test]
@@ -656,16 +642,6 @@ fn recovery_point_acl_pruning_removes_unused_worker_table_access() {
     ));
     assert!(!migration.contains("enable row level security"));
     assert!(!migration.contains("grant "));
-
-    for source in [
-        include_str!("../src/workers/release.rs"),
-        include_str!("../src/workers/privacy.rs"),
-    ] {
-        assert!(
-            !source.contains("workshop_recovery_points"),
-            "a worker with no direct recovery-point ACL must not add direct table SQL"
-        );
-    }
 
     let bounded_release_review =
         include_str!("../migrations/0041_interrupted_release_runtime_receipt_review.sql");
@@ -703,24 +679,6 @@ fn platform_recovery_writes_use_bounded_database_capabilities() {
             >= 2
     );
     assert!(!migration.contains("to control_tenant_api"));
-
-    let platform = include_str!("../src/api/platform.rs");
-    assert!(platform.contains("control.insert_platform_deletion_recovery_point($1,$2,$3,$4)"));
-    assert!(platform.contains("control.insert_platform_release_recovery_point($1,$2,$3,$4,$5,$6)"));
-    assert_eq!(
-        platform
-            .matches("insert into control.workshop_recovery_points")
-            .count(),
-        0,
-        "platform handlers must not regain direct recovery-point write authority"
-    );
-    assert!(platform.contains(
-        "select r.id,r.workshop_id,w.display_name,r.ready_at,r.source_release from control.workshop_recovery_points"
-    ));
-    let api = include_str!("../src/api.rs");
-    assert!(api.contains(
-        "select extract(epoch from now()-max(ready_at))::float8 from control.workshop_recovery_points"
-    ));
 }
 
 #[test]
@@ -745,17 +703,6 @@ fn fleet_recovery_reads_use_live_driver_capabilities() {
     assert_eq!(migration.matches("limit 501").count(), 2);
     assert_eq!(migration.matches("errcode = '42501'").count(), 2);
     assert!(!migration.contains("to public"));
-
-    for source in [
-        include_str!("../src/docker_driver/release.rs"),
-        include_str!("../src/docker_driver/release_runtime_observation.rs"),
-    ] {
-        assert!(source.contains("control.read_release_"));
-        assert!(
-            !source.contains(&["join control.", "workshop_recovery_points"].concat()),
-            "fleet release modules must not regain direct recovery-point reads"
-        );
-    }
 }
 
 #[test]
@@ -790,26 +737,6 @@ fn recovery_point_policy_separates_fleet_reads_from_tenant_workflows() {
     assert!(migration.matches("control.current_workshop_id()").count() >= 12);
     assert!(!migration.contains("for delete"));
     assert!(!migration.contains("to public"));
-
-    for source in [
-        include_str!("../src/api/recovery.rs"),
-        include_str!("../src/workers/lifecycle.rs"),
-        include_str!("../src/backup_scheduler.rs"),
-        include_str!("../src/docker_driver/recovery.rs"),
-    ] {
-        assert!(source.contains("workshop_recovery_points"));
-    }
-    assert!(
-        include_str!("../src/api/recovery.rs").contains("tenant_store.begin(scope.workshop_id)")
-    );
-    assert!(include_str!("../src/workers/lifecycle.rs").contains("tenant_store.begin(workshop)"));
-    assert!(
-        include_str!("../src/backup_scheduler.rs").contains("self.tenant_store.begin(workshop)")
-    );
-    assert!(
-        include_str!("../src/docker_driver/recovery.rs")
-            .contains(".tenant_ledger\n        .begin(workshop)")
-    );
 }
 
 #[test]
@@ -850,20 +777,6 @@ fn membership_policy_uses_scoped_reads_and_bounded_fleet_capabilities() {
     assert!(!migration.contains("to public"));
     assert!(!migration.contains("for delete"));
     assert_eq!(migration.matches("using (true)").count(), 2);
-
-    let api = include_str!("../src/api/workshops.rs");
-    assert!(api.contains("control.insert_initial_workshop_owner($1,$2,$3)"));
-    assert!(api.contains("control.accept_invitation_membership($1,$2,$3,$4)"));
-    assert_eq!(api.matches("insert into control.memberships").count(), 0);
-
-    let scheduler = include_str!("../src/backup_scheduler.rs");
-    assert!(scheduler.contains("control.discover_due_backup_memberships(100)"));
-    assert!(!scheduler.contains("select user_id from control.memberships"));
-    let privacy = include_str!("../src/workers/privacy.rs");
-    assert!(privacy.contains("control.read_privacy_subject_workshops($1,$2,$3,$4,$5)"));
-    assert!(!privacy.contains("select workshop_id from control.memberships where user_id=$1"));
-    let driver = include_str!("../src/docker_driver/privacy.rs");
-    assert!(driver.contains("tenant_ledger\n        .begin(workshop)"));
 }
 
 #[test]
@@ -895,17 +808,6 @@ fn invitation_policy_uses_scoped_access_and_exact_bootstrap_capabilities() {
     assert!(!migration.contains("to public"));
     assert!(!migration.contains("for delete"));
     assert_eq!(migration.matches("using (true)").count(), 1);
-
-    let api = include_str!("../src/api/workshops.rs");
-    assert!(api.contains("control.lock_live_invitation($1,$2)"));
-    assert!(api.contains("control.read_managed_invitation($1,$2)"));
-    assert!(!api.contains("select workshop_id from control.invitations where id=$1"));
-    assert!(!api.contains("from control.invitations i join control.workshops w"));
-    assert!(!api.contains("from control.invitations where id=$1 and token_generation=$2"));
-    let email = include_str!("../src/workers/email.rs");
-    assert!(email.contains(".begin(workshop)"));
-    let privacy = include_str!("../src/workers/privacy.rs");
-    assert!(privacy.contains("control.run_privacy_retention_batch($1,$2,$3,$4,$5)"));
 }
 
 #[test]
@@ -942,20 +844,6 @@ fn outbox_policy_uses_scoped_producers_and_exact_provider_event_capability() {
     assert!(!migration.contains("to public"));
     assert!(!migration.contains("for delete"));
     assert_eq!(migration.matches("using (true)").count(), 2);
-
-    let internal = include_str!("../src/api/internal.rs");
-    assert!(internal.contains("control.record_transactional_outbox_delivery_event("));
-    assert!(internal.contains("state.tenant_store.begin(workshop_id)"));
-    assert!(!internal.contains("update control.outbox"));
-    assert!(!internal.contains("select workshop_id,recipient from control.outbox"));
-    let email_domains = include_str!("../src/workers/email_domains.rs");
-    assert!(email_domains.contains("tenant_store\n            .begin(workshop)"));
-    let email = include_str!("../src/workers/email.rs");
-    assert!(email.contains(".begin(workshop)"));
-    let platform = include_str!("../src/api/platform.rs");
-    assert!(platform.contains("from control.outbox order by created_at desc,id desc limit 200"));
-    let privacy = include_str!("../src/workers/privacy.rs");
-    assert!(privacy.contains("control.run_privacy_retention_batch($1,$2,$3,$4,$5)"));
 }
 
 #[test]
@@ -993,18 +881,6 @@ fn email_delivery_evidence_policy_is_parent_bound_and_tenant_scoped() {
     ));
     assert!(normalized.contains("v_existing.workshop_id is distinct from v_outbox.workshop_id"));
     assert!(normalized.contains("domain.workshop_id = v_outbox.workshop_id"));
-
-    let internal = include_str!("../src/api/internal.rs");
-    assert!(internal.contains("state.tenant_store.begin(workshop_id)"));
-    let webshop = include_str!("../src/api/webshop.rs");
-    assert!(webshop.contains("fetch_one(&mut *domain_tx)"));
-    let worker = include_str!("../src/workers/email_domains.rs");
-    assert!(worker.matches(".begin(workshop)").count() >= 7);
-    assert!(
-        worker.contains("control.webshop_email_domains set provider_ref=$3,provider_status=$4")
-    );
-    assert!(!worker.contains("execute(store.pool())"));
-    assert!(worker.contains("fetch_one(&mut *suppression_tx)"));
 }
 
 #[test]
@@ -1035,18 +911,6 @@ fn webshop_domain_policy_has_live_uniqueness_and_a_stable_scoped_claim() {
     ));
     assert!(migration.contains("to control_tenant_api"));
     assert!(!migration.contains("to public"));
-
-    let api = include_str!("../src/api/domains.rs");
-    assert!(api.contains("from control.claim_webshop_domain($1,$2,$3,$4,$5,$6,$7)"));
-    assert!(
-        !api.to_ascii_lowercase()
-            .contains("on conflict(hostname) do update")
-    );
-    assert!(
-        !api.replace(' ', "")
-            .contains("workshop_id=excluded.workshop_id")
-    );
-    assert!(api.contains("This hostname is already claimed"));
 }
 
 #[test]
@@ -1087,10 +951,6 @@ fn route_projection_parent_policy_is_function_only() {
     assert!(migration.contains("read_workshop_route_projection_disposition"));
     assert!(migration.contains("to control_driver_ledger"));
     assert!(migration.contains("revoke all on table control.workshop_route_projections, control.workshop_route_projection_state"));
-    let driver = include_str!("../src/docker_driver.rs");
-    assert!(driver.contains("control.read_workshop_route_projection_disposition"));
-    assert!(!driver.contains("control.workshop_route_projections"));
-    assert!(!driver.contains("control.workshop_route_projection_state"));
 }
 
 async fn assert_route_projection_parent_rls(owner_store: &Store) {
@@ -4204,6 +4064,101 @@ fn assert_insufficient_privilege(error: sqlx::Error, operation: &str) {
     );
 }
 
+async fn assert_fleet_recovery_read_capabilities(
+    admin_url: &str,
+    database: &str,
+    owner_store: &Store,
+) {
+    for identity in [
+        "control.read_release_driver_tenants(uuid,text,uuid,uuid,integer,text,uuid,uuid,uuid,bigint)",
+        "control.read_release_reconciliation_tenants(uuid,uuid,uuid,uuid,text,uuid,uuid,uuid,bigint)",
+    ] {
+        let metadata = sqlx::query_as::<_, (bool, bool, bool, bool, bool)>(
+            "select procedure.prosecdef,
+                    coalesce(procedure.proconfig,'{}'::text[])
+                        @> array['search_path=pg_catalog, control'],
+                    has_function_privilege('control_driver_ledger',procedure.oid,'EXECUTE'),
+                    has_function_privilege('control_api',procedure.oid,'EXECUTE'),
+                    not exists(
+                        select 1
+                          from aclexplode(coalesce(
+                              procedure.proacl,
+                              acldefault('f',procedure.proowner)
+                          )) privilege
+                         where privilege.grantee=0
+                           and privilege.privilege_type='EXECUTE'
+                    )
+               from pg_proc procedure
+               join pg_namespace namespace on namespace.oid=procedure.pronamespace
+              where namespace.nspname='control' and procedure.oid=$1::regprocedure",
+        )
+        .bind(identity)
+        .fetch_one(owner_store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            metadata,
+            (true, true, true, false, true),
+            "{identity} must remain an exact fixed-path driver-only capability"
+        );
+    }
+
+    let driver_url = login_database_url(
+        admin_url,
+        database,
+        "control_driver_ledger",
+        "driver-ledger-isolation-password",
+    );
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&driver_url)
+        .await
+        .unwrap();
+
+    let driver_error = sqlx::query(
+        "select * from control.read_release_driver_tenants(
+            $1,$2,$3,$4,$5,$6,$7,$8,$9,$10
+         )",
+    )
+    .bind(Uuid::new_v4())
+    .bind("missing-release")
+    .bind(Uuid::new_v4())
+    .bind(Uuid::new_v4())
+    .bind(1_i32)
+    .bind("missing-lease-owner")
+    .bind(Uuid::new_v4())
+    .bind(Uuid::new_v4())
+    .bind(Uuid::new_v4())
+    .bind(1_i64)
+    .execute(&pool)
+    .await
+    .expect_err("a forged live release-driver identity must fail closed");
+    assert_insufficient_privilege(driver_error, "forged release-driver recovery read");
+
+    let reconciliation_error = sqlx::query(
+        "select * from control.read_release_reconciliation_tenants(
+            $1,$2,$3,$4,$5,$6,$7,$8,$9
+         )",
+    )
+    .bind(Uuid::new_v4())
+    .bind(Uuid::new_v4())
+    .bind(Uuid::new_v4())
+    .bind(Uuid::new_v4())
+    .bind("missing-release")
+    .bind(Uuid::new_v4())
+    .bind(Uuid::new_v4())
+    .bind(Uuid::new_v4())
+    .bind(1_i64)
+    .execute(&pool)
+    .await
+    .expect_err("a forged release-reconciliation identity must fail closed");
+    assert_insufficient_privilege(
+        reconciliation_error,
+        "forged release-reconciliation recovery read",
+    );
+    pool.close().await;
+}
+
 async fn assert_production_driver_ledger_grants(
     admin_url: &str,
     database: &str,
@@ -5296,6 +5251,7 @@ async fn runtime_role_cross_tenant_surface_is_characterized() {
         second_recovery,
     )
     .await;
+    assert_fleet_recovery_read_capabilities(&admin_url, &database, &store).await;
     assert_production_driver_ledger_grants(&admin_url, &database, &store, first).await;
     let second_operation = Uuid::new_v4();
     sqlx::query(

@@ -104,8 +104,8 @@ fn verification(value: Value) -> BTreeMap<String, EmailDomainVerificationRespons
         .collect()
 }
 
-fn response(row: Row, can_manage: bool) -> EmailDomainResponse {
-    EmailDomainResponse {
+fn response(row: Row, can_manage: bool) -> ApiResult<EmailDomainResponse> {
+    Ok(EmailDomainResponse {
         id: row.id,
         domain_name: row.domain_name,
         sender_local_part: row.sender_local_part,
@@ -114,13 +114,13 @@ fn response(row: Row, can_manage: bool) -> EmailDomainResponse {
         provider_status: row.provider_status,
         dns_records: dns_records(row.dns_records),
         verification: verification(row.verification),
-        test_delivered_at: row.test_delivered_at.map(api_timestamp),
-        last_health_checked_at: row.last_health_checked_at.map(api_timestamp),
+        test_delivered_at: row.test_delivered_at.map(api_timestamp).transpose()?,
+        last_health_checked_at: row.last_health_checked_at.map(api_timestamp).transpose()?,
         last_error_class: row.last_error_class,
         operation_id: row.operation_id,
         version: row.version,
         can_manage,
-    }
+    })
 }
 async fn require_webshop_enabled(state: &AppState, workshop: Uuid) -> ApiResult<()> {
     let enabled=sqlx::query_scalar::<_,bool>("select exists(select 1 from control.workshop_modules where workshop_id=$1 and module_key='webshop' and state='enabled')").bind(workshop).fetch_one(state.store.pool()).await?;
@@ -160,7 +160,7 @@ pub(super) async fn list(
     Ok(Json(
         rows.into_iter()
             .map(|r| response(r, scope.role.can_manage_modules()))
-            .collect(),
+            .collect::<ApiResult<Vec<_>>>()?,
     ))
 }
 
@@ -172,7 +172,7 @@ pub(super) async fn create(
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let workshop = scope.workshop_id;
     require_webshop_enabled(&state, workshop).await?;
-    let domain = domains::normalize_custom_hostname(&body.domain_name, &state.config.tenant_domain)
+    let domain = domains::normalize_custom_hostname(&body.domain_name, &state.tenant_domain)
         .map_err(ApiError::Validation)?;
     let sender = local_part(&body.sender_local_part)?;
     let client_key = idempotency(&headers)?;
@@ -248,7 +248,7 @@ pub(super) async fn create(
         .bind(workshop)
         .fetch_one(&mut *tx)
         .await?;
-    let public = serde_json::to_value(response(row, true))
+    let public = serde_json::to_value(response(row, true)?)
         .map_err(|error| ApiError::Internal(error.into()))?;
     audit_command(
         &mut tx,

@@ -34,8 +34,6 @@ changing CLI arguments, grouping logic, manifests, or normalized output.
 - Sending extracted invoices to Odoo or changing Paperless documents.
 - Replacing the existing `invoice-capture` worker.
 - Guaranteeing perfect automatic separation of arbitrary scanned documents.
-- Implementing an additional LLM provider in the first version. The provider
-  boundary and capability model required to add one are in scope.
 - Including original document bytes in JSON output.
 
 ## Proposed executable and commands
@@ -70,11 +68,58 @@ mb-invoice-extract extract batch.pdf --group auto --dry-run
 ```
 
 The CLI accepts repeated files and directories. Supported file extensions and
-media types are PDF, PNG, JPEG, and JPG. Directory entries are processed in a
-stable lexical order. Recursive traversal is opt-in through `--recursive`.
+media types are PDF, PNG, JPEG, JPG, and EML. EML files are bounded first-class
+inputs for a configured document-understanding provider. The broker parses
+selected headers, bounded text/HTML bodies, and bounded PDF, PNG, or JPEG
+attachments locally; it never loads remote content or submits an opaque EML
+file to an upstream API. Azure invoice extraction does not accept EML.
+Directory entries are processed in a stable order. Recursive traversal is
+opt-in through `--recursive`.
+
+## General document understanding
+
+The optional `openai-document-understanding` provider uses the OpenAI Responses
+API with `gpt-5.6-luna`. It classifies mixed business documents as invoice,
+credit note, receipt, utility bill, quote, delivery order, purchase order,
+contract, terms and conditions, statement, correspondence, or other. Results
+use a discriminated, versioned payload: common references, parties, and dates
+remain provider-neutral, while each document type has a closed type-specific
+structure. Missing values remain absent and arbitrary model-generated keys are
+rejected.
+
+Page probes return the document type, printed reference pairs, party keys,
+page-number markers, and start/end signals. Automatic grouping hard-splits
+different document types or conflicting references and strongly joins adjacent
+pages carrying the same typed reference. A singleton probe is followed by a
+full extraction instead of treating the lightweight probe as final output.
+
+Mixed-document runs configure:
+
+- `DOCUMENT_EXTRACTION_PRIMARY=openai-document-understanding`;
+- `DOCUMENT_EXTRACTION_FALLBACKS=azure-document-intelligence` when Azure is
+  configured and invoice-only fallback is desired;
+- `DOCUMENT_OPENAI_ENDPOINT=https://api.openai.com/v1/responses`;
+- `DOCUMENT_OPENAI_MODEL=gpt-5.6-luna`;
+- `DOCUMENT_OPENAI_PROJECT_ID` is the OpenAI project ID associated with the project service-account key;
+- `DOCUMENT_OPENAI_KEY` as a runtime-secret reference.
+
+The request disables storage, declares no tools, keeps document content out of
+developer instructions, uses a strict JSON schema, and validates bounds again
+after decoding. The provider credential remains broker-only.
 
 JSON is written to stdout unless `--output` is specified. Progress and
 diagnostics are written to stderr so stdout remains machine-readable.
+Aggregate JSON schema version 2 writes successful records under `documents`.
+Each record contains `document_type` and a discriminated `document.payload`;
+invoice records also retain the legacy normalized `invoice` member during the
+compatibility period.
+`--progress` emits privacy-safe live counters and closed failure stages/classes
+(for example, `provider/rate_limited` or `validation/invalid_source`) without
+file names, invoice fields, upstream response text, or provider payloads.
+`--pretty` controls only final JSON formatting and can be combined with
+`--progress`. JSON error records preserve the same optional `stage` and safe
+`code` so an operator can distinguish admission, validation, provider, result,
+and broker-lifecycle failures.
 
 ## Configuration
 
@@ -132,10 +177,9 @@ invoice.
 ### Page mode
 
 `--group page` treats every PDF page and every image as an independent invoice.
-For a capable provider, PDF pages are selected through a native page-range
-request such as Azure Document Intelligence's `pages` parameter. Otherwise a
-bounded materialized page is supplied according to the provider capability
-contract.
+Each selected PDF page is first materialized as a bounded, self-contained PDF
+whose pages are renumbered from one. This keeps oversized source PDFs and
+provider-specific page-number behavior outside the broker contract.
 
 ### Automatic mode
 
@@ -451,11 +495,14 @@ separate compatibility qualification.
 
 ### Error and retry contract
 
-The job status envelope preserves a privacy-safe error class and an optional
-bounded `retry_after_seconds`. Azure 429 responses must no longer collapse into
-an undifferentiated 502 for CLI jobs. HTTP status remains meaningful for request
-validation and authorization; provider execution failures are terminal or
-retryable job states in the JSON envelope.
+The job status envelope preserves a privacy-safe closed failure stage
+(`admission`, `validation`, `provider`, `result`, or `lifecycle`), a closed error
+class, and an optional bounded `retry_after_seconds`. Azure 429 responses must
+no longer collapse into an undifferentiated 502 for CLI jobs. Authenticated
+request validation and admission failures use the same structured envelope;
+authorization failures remain plain HTTP errors. Provider execution failures
+are terminal or retryable job states in the JSON envelope. Raw upstream error
+text and provider response bodies are never returned.
 
 The CLI retry matrix is explicit:
 

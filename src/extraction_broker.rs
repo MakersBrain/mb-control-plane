@@ -12,7 +12,7 @@ use axum::{Json, Router};
 use base64::Engine;
 use opentelemetry::propagation::Extractor;
 use opentelemetry::trace::TraceContextExt as _;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::Semaphore;
@@ -22,15 +22,26 @@ use tower_http::trace::TraceLayer;
 use tracing::Instrument as _;
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
+use crate::extraction_contract::INVOICE_JOB_SCHEMA_VERSION;
+pub use crate::extraction_contract::{
+    InvoiceCapabilities, InvoiceJobCreateRequest, InvoiceJobError, InvoiceJobFailureStage,
+    InvoiceJobLimits, InvoiceJobState, InvoiceJobTask, InvoiceProviderCapability,
+};
 use crate::integrations::azure::AzureInvoiceClient;
 use crate::integrations::inventory_vision::{InventoryVisionClient, VisionProviderKind};
+use crate::integrations::openai_document::OpenAiDocumentClient;
 use crate::integrations::product_lookup::UpcItemDbClient;
+
+/// Compatibility name retained for existing broker consumers.
+pub use crate::extraction_contract::InvoiceProviderCapability as InvoiceProviderDescriptor;
+/// The broker specializes the wire-neutral envelope to its typed provider result.
+pub type InvoiceJobStatusEnvelope =
+    crate::extraction_contract::InvoiceJobStatusEnvelope<crate::invoice::ProviderInvoiceResult>;
 
 const MAX_SOURCE_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_AZURE_API_VERSION: &str = "2024-11-30";
 const DEFAULT_AZURE_POLL_INTERVAL: Duration = Duration::from_millis(2_000);
 const MAX_AZURE_POLL_INTERVAL: Duration = Duration::from_secs(300);
-const INVOICE_JOB_SCHEMA_VERSION: u32 = 1;
 const MAX_INVOICE_JOB_RESULT_BYTES: usize = 4 * 1024 * 1024;
 
 struct BrokerHeaderExtractor<'a>(&'a HeaderMap);
@@ -76,6 +87,7 @@ pub struct BrokerConfig {
     pub listen: SocketAddr,
     token: String,
     azure: Option<AzureInvoiceClient>,
+    openai_document: Option<OpenAiDocumentClient>,
     azure_version: String,
     vision: Vec<InventoryVisionClient>,
     product_lookup: Option<UpcItemDbClient>,
@@ -136,94 +148,6 @@ struct InvoiceJobIdentity {
     pages: Option<Vec<u32>>,
     page_count: u32,
     provider_policy: Vec<String>,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InvoiceJobTask {
-    Invoice,
-    PageProbe,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InvoiceJobState {
-    Queued,
-    Submitting,
-    Running,
-    Succeeded,
-    Failed,
-    Cancelled,
-    UnknownOutcome,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct InvoiceJobCreateRequest {
-    pub schema_version: u32,
-    pub job_key: String,
-    pub source_sha256: String,
-    pub task: InvoiceJobTask,
-    pub mimetype: String,
-    pub source_base64: String,
-    #[serde(default)]
-    pub pages: Option<Vec<u32>>,
-    #[serde(default)]
-    pub provider_policy: Vec<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct InvoiceJobError {
-    pub class: String,
-    pub retryable: bool,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct InvoiceJobStatusEnvelope {
-    pub schema_version: u32,
-    pub broker_instance_id: String,
-    pub job_key: String,
-    pub state: InvoiceJobState,
-    pub retryable: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub retry_after_seconds: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<InvoiceJobError>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub result: Option<crate::invoice::ProviderInvoiceResult>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct InvoiceProviderDescriptor {
-    pub id: String,
-    pub model: String,
-    pub version: String,
-    pub supported_media: Vec<String>,
-    pub maximum_source_bytes: u64,
-    pub maximum_pages: u32,
-    pub page_selection: bool,
-    pub page_probe: bool,
-    pub multi_page: bool,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct InvoiceJobLimits {
-    pub maximum_source_bytes: u64,
-    pub maximum_selected_pages: u32,
-    pub maximum_provider_policy: u32,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct InvoiceCapabilities {
-    pub schema_version: u32,
-    pub broker_instance_id: String,
-    pub providers: Vec<InvoiceProviderDescriptor>,
-    pub limits: InvoiceJobLimits,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -289,6 +213,36 @@ impl BrokerConfig {
             )?)
         };
         let vision = vision_clients_from_env()?;
+        let openai_document_endpoint =
+            broker_configuration("BROKER_DOCUMENT_OPENAI_ENDPOINT")?.unwrap_or_default();
+        let openai_document_key = broker_secret("BROKER_DOCUMENT_OPENAI_KEY")?.unwrap_or_default();
+        let openai_document_model =
+            broker_configuration("BROKER_DOCUMENT_OPENAI_MODEL")?.unwrap_or_default();
+        let openai_document_project_id =
+            broker_configuration("BROKER_DOCUMENT_OPENAI_PROJECT_ID")?.unwrap_or_default();
+        let document_values = [
+            openai_document_endpoint.trim(),
+            openai_document_key.trim(),
+            openai_document_model.trim(),
+            openai_document_project_id.trim(),
+        ];
+        if document_values.iter().any(|value| !value.is_empty())
+            && document_values.iter().any(|value| value.is_empty())
+        {
+            anyhow::bail!(
+                "OpenAI document endpoint, key, model, and project ID must be configured together"
+            );
+        }
+        let openai_document = if openai_document_endpoint.trim().is_empty() {
+            None
+        } else {
+            Some(OpenAiDocumentClient::new(
+                &openai_document_endpoint,
+                &openai_document_key,
+                &openai_document_model,
+                &openai_document_project_id,
+            )?)
+        };
         let lookup_endpoint =
             broker_configuration("BROKER_UPCITEMDB_ENDPOINT")?.unwrap_or_default();
         let product_lookup = if lookup_endpoint.trim().is_empty() {
@@ -302,15 +256,33 @@ impl BrokerConfig {
         };
         let invoice_primary = broker_configuration("BROKER_INVOICE_PROVIDER_PRIMARY")?
             .unwrap_or_else(|| "azure-document-intelligence".into());
-        if invoice_primary != "azure-document-intelligence" {
-            anyhow::bail!("BROKER_INVOICE_PROVIDER_PRIMARY is not a supported provider");
-        }
         let invoice_fallbacks =
             broker_configuration("BROKER_INVOICE_PROVIDER_FALLBACKS")?.unwrap_or_default();
-        if !invoice_fallbacks.trim().is_empty() {
-            anyhow::bail!("BROKER_INVOICE_PROVIDER_FALLBACKS contains an unsupported provider");
+        let mut invoice_provider_policy = vec![invoice_primary];
+        invoice_provider_policy.extend(
+            invoice_fallbacks
+                .split(',')
+                .map(str::trim)
+                .filter(|provider| !provider.is_empty())
+                .map(str::to_owned),
+        );
+        if invoice_provider_policy.len() > 4 {
+            anyhow::bail!("invoice provider policy may contain at most four providers");
         }
-        let invoice_provider_policy = vec![invoice_primary];
+        let mut configured = Vec::new();
+        if azure.is_some() {
+            configured.push("azure-document-intelligence");
+        }
+        if openai_document.is_some() {
+            configured.push("openai-document-understanding");
+        }
+        let mut unique = std::collections::BTreeSet::new();
+        if invoice_provider_policy
+            .iter()
+            .any(|provider| !configured.contains(&provider.as_str()) || !unique.insert(provider))
+        {
+            anyhow::bail!("invoice provider policy contains an unavailable or duplicate provider");
+        }
         let invoice_jobs = InvoiceJobConfig {
             token: crate::runtime_secret::required("BROKER_INVOICE_CLI_TOKEN")
                 .map_err(anyhow::Error::msg)?,
@@ -340,6 +312,7 @@ impl BrokerConfig {
             listen: network.listen,
             token,
             azure,
+            openai_document,
             azure_version: network.azure_api_version,
             vision,
             product_lookup,
@@ -375,15 +348,14 @@ fn bounded_env_usize(
 impl From<BrokerConfig> for BrokerState {
     fn from(config: BrokerConfig) -> Self {
         let max_concurrency = config.invoice_jobs.max_concurrency;
-        let invoice_providers = config
-            .azure
-            .as_ref()
-            .cloned()
-            .map(|provider| {
-                Arc::new(provider) as Arc<dyn crate::invoice::InvoiceExtractionProvider>
-            })
-            .into_iter()
-            .collect();
+        let mut invoice_providers =
+            Vec::<Arc<dyn crate::invoice::InvoiceExtractionProvider>>::new();
+        if let Some(provider) = config.azure.as_ref().cloned() {
+            invoice_providers.push(Arc::new(provider));
+        }
+        if let Some(provider) = config.openai_document.as_ref().cloned() {
+            invoice_providers.push(Arc::new(provider));
+        }
         Self {
             token: config.token,
             azure: config.azure,
@@ -550,6 +522,7 @@ pub async fn shutdown_invoice_jobs(state: &Arc<BrokerState>, drain_timeout: Dura
                 entry.state = InvoiceJobState::UnknownOutcome;
                 entry.source = None;
                 entry.error = Some(InvoiceJobError {
+                    stage: InvoiceJobFailureStage::Lifecycle,
                     class: "broker_shutdown".into(),
                     retryable: false,
                 });
@@ -597,6 +570,7 @@ fn public_provider_descriptor(
                 crate::invoice::InvoiceMediaType::Pdf => "application/pdf".into(),
                 crate::invoice::InvoiceMediaType::Png => "image/png".into(),
                 crate::invoice::InvoiceMediaType::Jpeg => "image/jpeg".into(),
+                crate::invoice::InvoiceMediaType::Eml => "message/rfc822".into(),
             })
             .collect(),
         maximum_source_bytes: descriptor.maximum_source_size,
@@ -618,8 +592,14 @@ async fn invoice_capabilities(
         schema_version: INVOICE_JOB_SCHEMA_VERSION,
         broker_instance_id: state.broker_instance_id.clone(),
         providers: state
-            .invoice_providers
+            .invoice_provider_policy
             .iter()
+            .filter_map(|provider_id| {
+                state
+                    .invoice_providers
+                    .iter()
+                    .find(|provider| provider.descriptor().id.as_str() == provider_id)
+            })
             .map(|provider| public_provider_descriptor(provider.descriptor()))
             .collect(),
         limits: InvoiceJobLimits {
@@ -640,21 +620,59 @@ async fn create_invoice_job(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     if !state.invoice_accepting.load(Ordering::Acquire) {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        return admission_response_with_status(
+            &state,
+            &request.job_key,
+            "broker_draining",
+            1,
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
     }
     let (identity, source, page_count) =
         match validate_invoice_job_request(&request, &state.invoice_provider_policy) {
             Ok(validated) => validated,
-            Err(status) => return status.into_response(),
+            Err(status) => {
+                let class = match status {
+                    StatusCode::PAYLOAD_TOO_LARGE => "source_too_large",
+                    StatusCode::UNPROCESSABLE_ENTITY => "invalid_source",
+                    StatusCode::BAD_REQUEST => "invalid_request",
+                    _ => "request_rejected",
+                };
+                return failure_response(
+                    &state,
+                    &request.job_key,
+                    InvoiceJobFailureStage::Validation,
+                    class,
+                    false,
+                    None,
+                    status,
+                );
+            }
         };
     if state.invoice_providers.is_empty() {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        return admission_response_with_status(
+            &state,
+            &request.job_key,
+            "provider_unavailable",
+            1,
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
     }
 
     let now = Instant::now();
     let mut jobs = match state.invoice_jobs.lock() {
         Ok(jobs) => jobs,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(_) => {
+            return failure_response(
+                &state,
+                &request.job_key,
+                InvoiceJobFailureStage::Lifecycle,
+                "broker_unavailable",
+                true,
+                Some(1),
+                StatusCode::SERVICE_UNAVAILABLE,
+            );
+        }
     };
     jobs.retain(|_, entry| invoice_job_is_retained(entry, now));
     if let Some(existing) = jobs.get(&request.job_key) {
@@ -662,7 +680,15 @@ async fn create_invoice_job(
         // matching retry and a changed payload remain conflicts after delete.
         let _digest_matches = existing.source_sha256 == request.source_sha256;
         if existing.tombstone || existing.identity.as_ref() != Some(&identity) {
-            return StatusCode::CONFLICT.into_response();
+            return failure_response(
+                &state,
+                &request.job_key,
+                InvoiceJobFailureStage::Validation,
+                "job_conflict",
+                false,
+                None,
+                StatusCode::CONFLICT,
+            );
         }
         return (
             StatusCode::ACCEPTED,
@@ -749,7 +775,17 @@ async fn create_invoice_job(
     );
     let mut tasks = match state.invoice_tasks.lock() {
         Ok(tasks) => tasks,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(_) => {
+            return failure_response(
+                &state,
+                &request.job_key,
+                InvoiceJobFailureStage::Lifecycle,
+                "broker_unavailable",
+                true,
+                Some(1),
+                StatusCode::SERVICE_UNAVAILABLE,
+            );
+        }
     };
     if !state.invoice_accepting.load(Ordering::Acquire) {
         if let Ok(mut jobs) = state.invoice_jobs.lock()
@@ -766,8 +802,7 @@ async fn create_invoice_job(
             StatusCode::SERVICE_UNAVAILABLE,
         );
     }
-    let task =
-        tokio::spawn(run_invoice_job(Arc::clone(&state), request.job_key.clone()).instrument(span));
+    let task = tokio::spawn(run_invoice_job(Arc::clone(&state), request.job_key).instrument(span));
     tasks.retain(|task| !task.is_finished());
     tasks.push(task);
     drop(tasks);
@@ -796,21 +831,52 @@ fn admission_response_with_status(
     retry_after: u64,
     status: StatusCode,
 ) -> Response {
+    failure_response(
+        state,
+        job_key,
+        InvoiceJobFailureStage::Admission,
+        class,
+        true,
+        Some(retry_after),
+        status,
+    )
+}
+
+fn failure_response(
+    state: &BrokerState,
+    job_key: &str,
+    stage: InvoiceJobFailureStage,
+    class: &str,
+    retryable: bool,
+    retry_after: Option<u64>,
+    status: StatusCode,
+) -> Response {
     let body = InvoiceJobStatusEnvelope {
         schema_version: INVOICE_JOB_SCHEMA_VERSION,
         broker_instance_id: state.broker_instance_id.clone(),
-        job_key: job_key.to_owned(),
+        job_key: if job_key.len() <= 128
+            && job_key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            job_key.to_owned()
+        } else {
+            String::new()
+        },
         state: InvoiceJobState::Failed,
-        retryable: true,
-        retry_after_seconds: Some(retry_after),
+        retryable,
+        retry_after_seconds: retry_after,
         error: Some(InvoiceJobError {
+            stage,
             class: class.into(),
-            retryable: true,
+            retryable,
         }),
         result: None,
     };
     let mut response = (status, Json(body)).into_response();
-    if let Ok(value) = retry_after.to_string().parse() {
+    if let Some(retry_after) = retry_after
+        && let Ok(value) = retry_after.to_string().parse()
+    {
         response.headers_mut().insert(header::RETRY_AFTER, value);
     }
     response
@@ -827,14 +893,32 @@ async fn get_invoice_job(
     let now = Instant::now();
     let mut jobs = match state.invoice_jobs.lock() {
         Ok(jobs) => jobs,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(_) => {
+            return failure_response(
+                &state,
+                &job_key,
+                InvoiceJobFailureStage::Lifecycle,
+                "broker_unavailable",
+                true,
+                Some(1),
+                StatusCode::SERVICE_UNAVAILABLE,
+            );
+        }
     };
     jobs.retain(|_, entry| invoice_job_is_retained(entry, now));
     match jobs.get(&job_key) {
         Some(entry) if !entry.tombstone => {
             Json(job_envelope(&state, &job_key, entry)).into_response()
         }
-        _ => StatusCode::NOT_FOUND.into_response(),
+        _ => failure_response(
+            &state,
+            &job_key,
+            InvoiceJobFailureStage::Lifecycle,
+            "job_not_found",
+            false,
+            None,
+            StatusCode::NOT_FOUND,
+        ),
     }
 }
 
@@ -919,7 +1003,7 @@ fn validate_invoice_job_request(
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
         || !matches!(
             request.mimetype.as_str(),
-            "image/jpeg" | "image/png" | "application/pdf"
+            "image/jpeg" | "image/png" | "application/pdf" | "message/rfc822"
         )
         || !provider_policy_is_ordered_subset(&request.provider_policy, configured_provider_policy)
     {
@@ -1081,6 +1165,7 @@ async fn run_invoice_job(state: Arc<BrokerState>, job_key: String) {
         "application/pdf" => crate::invoice::InvoiceMediaType::Pdf,
         "image/png" => crate::invoice::InvoiceMediaType::Png,
         "image/jpeg" => crate::invoice::InvoiceMediaType::Jpeg,
+        "message/rfc822" => crate::invoice::InvoiceMediaType::Eml,
         _ => return,
     };
     let invoice_task = match identity.task {
@@ -1184,7 +1269,13 @@ async fn run_invoice_job(state: Arc<BrokerState>, job_key: String) {
         {
             Ok(result)
         }
-        Ok(_) => Err(("result_too_large", false, None, InvoiceJobState::Failed)),
+        Ok(_) => Err((
+            InvoiceJobFailureStage::Result,
+            "result_too_large",
+            false,
+            None,
+            InvoiceJobState::Failed,
+        )),
         Err(error) => {
             let class = invoice_provider_error_class(&error);
             tracing::warn!(provider = %selected_provider, operation = "invoice-job", outcome = "failure", error_class = class, "invoice provider call failed");
@@ -1200,7 +1291,13 @@ async fn run_invoice_job(state: Arc<BrokerState>, job_key: String) {
             } else {
                 InvoiceJobState::Failed
             };
-            Err((class, retryable, retry_after, terminal_state))
+            Err((
+                InvoiceJobFailureStage::Provider,
+                class,
+                retryable,
+                retry_after,
+                terminal_state,
+            ))
         }
     };
     if let Ok(mut jobs) = state.invoice_jobs.lock()
@@ -1216,9 +1313,10 @@ async fn run_invoice_job(state: Arc<BrokerState>, job_key: String) {
                 entry.state = InvoiceJobState::Succeeded;
                 entry.result = Some(result);
             }
-            Err((class, retryable, retry_after_seconds, terminal_state)) => {
+            Err((stage, class, retryable, retry_after_seconds, terminal_state)) => {
                 entry.state = terminal_state;
                 entry.error = Some(InvoiceJobError {
+                    stage,
                     class: class.into(),
                     retryable,
                 });
@@ -2053,11 +2151,13 @@ mod tests {
     async fn provider_fallback_occurs_only_after_safe_known_failure() {
         let (error, first_calls, second_calls) =
             run_fake_provider_policy(crate::invoice::InvoiceProviderError::Unavailable).await;
+        assert_eq!(error.stage, InvoiceJobFailureStage::Provider);
         assert_eq!(error.class, "unauthorized");
         assert_eq!((first_calls, second_calls), (3, 1));
 
         let (error, first_calls, second_calls) =
             run_fake_provider_policy(crate::invoice::InvoiceProviderError::UnknownOutcome).await;
+        assert_eq!(error.stage, InvoiceJobFailureStage::Provider);
         assert_eq!(error.class, "unknown_outcome");
         assert_eq!((first_calls, second_calls), (1, 0));
     }
@@ -2085,6 +2185,48 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn invoice_capabilities_follow_configured_policy_order() {
+        let mut state = test_state("worker-secret");
+        let first_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let second_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        state.invoice_providers = vec![
+            fake_invoice_provider(
+                "azure-provider",
+                crate::invoice::InvoiceProviderError::Unavailable,
+                first_calls,
+            ),
+            fake_invoice_provider(
+                "openai-provider",
+                crate::invoice::InvoiceProviderError::Unavailable,
+                second_calls,
+            ),
+        ];
+        state.invoice_provider_policy = vec!["openai-provider".into(), "azure-provider".into()];
+        let response = app(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/invoice-capabilities")
+                    .header(header::AUTHORIZATION, "Bearer invoice-cli-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let capabilities: InvoiceCapabilities = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            capabilities
+                .providers
+                .iter()
+                .map(|provider| provider.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["openai-provider", "azure-provider"]
+        );
+    }
+
     #[test]
     fn invoice_job_validation_binds_the_digest_and_pages_to_pdf_inputs() {
         let providers = vec!["azure-document-intelligence".into()];
@@ -2103,6 +2245,13 @@ mod tests {
         let (_, decoded, pages) = validate_invoice_job_request(&request, &providers).unwrap();
         assert_eq!(decoded, source);
         assert_eq!(pages, 1);
+        let email = b"From: sender@example.test\r\nSubject: invoice\r\n\r\nBody";
+        request.mimetype = "message/rfc822".into();
+        request.source_base64 = base64::engine::general_purpose::STANDARD.encode(email);
+        request.source_sha256 = format!("{:x}", Sha256::digest(email));
+        let (_, decoded, pages) = validate_invoice_job_request(&request, &providers).unwrap();
+        assert_eq!(decoded, email);
+        assert_eq!(pages, 1);
 
         request.source_sha256 = "00".repeat(32);
         assert_eq!(
@@ -2115,6 +2264,45 @@ mod tests {
             validate_invoice_job_request(&request, &providers).unwrap_err(),
             StatusCode::BAD_REQUEST
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn authenticated_validation_failures_expose_only_stage_and_closed_class() {
+        let router = app(test_state("worker-secret"));
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/invoice-jobs")
+                    .header(header::AUTHORIZATION, "Bearer invoice-cli-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "schema_version": 1,
+                            "job_key": "validation-job",
+                            "source_sha256": "00".repeat(32),
+                            "task": "invoice",
+                            "mimetype": "image/png",
+                            "source_base64": base64::engine::general_purpose::STANDARD
+                                .encode(b"bounded-image-fixture"),
+                            "pages": null,
+                            "provider_policy": ["azure-document-intelligence"]
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let envelope: InvoiceJobStatusEnvelope = serde_json::from_slice(&body).unwrap();
+        let error = envelope.error.unwrap();
+        assert_eq!(error.stage, InvoiceJobFailureStage::Validation);
+        assert_eq!(error.class, "invalid_source");
+        assert!(!error.retryable);
     }
 
     #[tokio::test(flavor = "current_thread")]

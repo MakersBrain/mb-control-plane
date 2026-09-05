@@ -1029,12 +1029,8 @@ mod tests {
         }
         assert_eq!(incremental, batch);
         assert_eq!(
-            incremental_sealer
-                .finish()
-                .unwrap()
-                .identity
-                .route_set_digest,
-            batch_sealer.finish().unwrap().identity.route_set_digest
+            incremental_sealer.finish().unwrap().route_set_digest(),
+            batch_sealer.finish().unwrap().route_set_digest()
         );
     }
 }

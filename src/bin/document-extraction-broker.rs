@@ -40,17 +40,30 @@ async fn main() -> ExitCode {
     };
     let state = Arc::new(BrokerState::from(config));
     let shutdown_state = Arc::clone(&state);
-    if axum::serve(listener, app_shared(state))
-        .with_graceful_shutdown(async move {
-            mb_control_plane::shutdown_signal().await;
-            shutdown_invoice_jobs(&shutdown_state, Duration::from_secs(30)).await;
-        })
-        .await
-        .is_err()
-    {
+    let (cancel, cancelled) = tokio::sync::oneshot::channel();
+    let server = axum::serve(listener, app_shared(state)).with_graceful_shutdown(async move {
+        let _ = cancelled.await;
+        shutdown_invoice_jobs(&shutdown_state, Duration::from_secs(30)).await;
+    });
+    let outcome = mb_control_plane::supervise_shutdown(
+        mb_control_plane::shutdown_signal(),
+        async move { server.await },
+        move || {
+            let _ = cancel.send(());
+        },
+    )
+    .await;
+    if outcome.service.is_err() {
         tracing::error!(
             error_class = "server_failed",
             "document extraction broker stopped unexpectedly"
+        );
+        return ExitCode::FAILURE;
+    }
+    if outcome.signal_failed() {
+        tracing::error!(
+            error_class = "shutdown_signal_failed",
+            "document extraction broker shutdown failed"
         );
         return ExitCode::FAILURE;
     }

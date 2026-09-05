@@ -47,17 +47,19 @@ pub(super) async fn platform_overview(
         degraded_services,
         attention: attention
             .into_iter()
-            .map(|row| AttentionOperationResponse {
-                id: row.0,
-                kind: row.1,
-                state: row.2,
-                failure_class: row.3,
-                workshop_id: row.4,
-                workshop_name: row.5,
-                created_at: api_timestamp(row.6),
-                progress_percent: row.7,
+            .map(|row| -> ApiResult<_> {
+                Ok(AttentionOperationResponse {
+                    id: row.0,
+                    kind: row.1,
+                    state: row.2,
+                    failure_class: row.3,
+                    workshop_id: row.4,
+                    workshop_name: row.5,
+                    created_at: api_timestamp(row.6)?,
+                    progress_percent: row.7,
+                })
             })
-            .collect(),
+            .collect::<ApiResult<Vec<_>>>()?,
     }))
 }
 
@@ -72,17 +74,19 @@ pub(super) async fn platform_workshops(
     .await?;
     Ok(Json(
         rows.into_iter()
-            .map(|row| PlatformWorkshopResponse {
-                id: row.0,
-                slug: row.1,
-                display_name: row.2,
-                status: row.3,
-                plan: row.4,
-                created_at: api_timestamp(row.5),
-                member_count: row.6,
-                degraded_service_count: row.7,
+            .map(|row| -> ApiResult<_> {
+                Ok(PlatformWorkshopResponse {
+                    id: row.0,
+                    slug: row.1,
+                    display_name: row.2,
+                    status: row.3,
+                    plan: row.4,
+                    created_at: api_timestamp(row.5)?,
+                    member_count: row.6,
+                    degraded_service_count: row.7,
+                })
             })
-            .collect(),
+            .collect::<ApiResult<Vec<_>>>()?,
     ))
 }
 
@@ -123,7 +127,7 @@ pub(super) async fn platform_workshop(
         plan: workshop.3,
         legal_name: workshop.4,
         country_code: workshop.5,
-        created_at: api_timestamp(workshop.6),
+        created_at: api_timestamp(workshop.6)?,
         version: workshop.7,
         etag: format!("\"workshop-{id}-v{}\"", workshop.7),
         members: members
@@ -140,7 +144,7 @@ pub(super) async fn platform_workshop(
             .into_iter()
             .map(|row| {
                 let external_url = service_external_url(
-                    &state.config,
+                    state.as_ref(),
                     &row.0,
                     &workshop_slug,
                     primary_hostname_for_services.as_deref(),
@@ -157,33 +161,43 @@ pub(super) async fn platform_workshop(
                 }
             })
             .collect(),
-        entitlement: entitlement.map(|row| EntitlementResponse {
-            version: row.0,
-            plan: row.1,
-            status: row.2,
-            limits: row.3,
-            expires_at: row.4.map(api_timestamp),
-            updated_at: api_timestamp(row.5),
-        }),
+        entitlement: entitlement
+            .map(|row| -> ApiResult<_> {
+                Ok(EntitlementResponse {
+                    version: row.0,
+                    plan: row.1,
+                    status: row.2,
+                    limits: row.3,
+                    expires_at: row.4.map(api_timestamp).transpose()?,
+                    updated_at: api_timestamp(row.5)?,
+                })
+            })
+            .transpose()?,
         usage: usage
             .into_iter()
-            .map(|row| UsageCounterResponse {
-                metric: row.0,
-                quantity: row.1,
-                updated_at: api_timestamp(row.2),
+            .map(|row| {
+                Ok(UsageCounterResponse {
+                    metric: row.0,
+                    quantity: row.1,
+                    updated_at: api_timestamp(row.2)?,
+                })
             })
-            .collect(),
+            .collect::<ApiResult<Vec<_>>>()?,
         primary_hostname,
         operations,
-        deletion: deletion.map(|row| WorkshopDeletionResponse {
-            state: row.0,
-            operation_id: row.1,
-            final_recovery_point_id: row.2,
-            requested_at: api_timestamp(row.3),
-            quarantined_at: row.4.map(api_timestamp),
-            purge_after: api_timestamp(row.5),
-            failure_class: row.6,
-        }),
+        deletion: deletion
+            .map(|row| -> ApiResult<_> {
+                Ok(WorkshopDeletionResponse {
+                    state: row.0,
+                    operation_id: row.1,
+                    final_recovery_point_id: row.2,
+                    requested_at: api_timestamp(row.3)?,
+                    quarantined_at: row.4.map(api_timestamp).transpose()?,
+                    purge_after: api_timestamp(row.5)?,
+                    failure_class: row.6,
+                })
+            })
+            .transpose()?,
     }))
 }
 
@@ -399,9 +413,10 @@ pub(super) async fn platform_reconcile_workshop(
     let tenant=sqlx::query_as::<_,(Uuid,String,String,String)>("select d.id,w.slug,d.database_ref,d.public_hostname from control.workshops w join control.odoo_databases d on d.workshop_id=w.id where w.id=$1 and w.status<>'deleted' and d.kind='primary' and d.deleted_at is null and d.public_hostname is not null")
         .bind(id).fetch_optional(&mut *snapshot_tx).await?.ok_or(ApiError::NotFound)?;
     let paperless_enabled=sqlx::query_scalar::<_,bool>("select exists(select 1 from control.workshop_modules where workshop_id=$1 and module_key='documents' and state='enabled')").bind(id).fetch_one(&mut *snapshot_tx).await?;
-    let custom_hostnames = crate::worker::routable_custom_hostnames(&mut snapshot_tx).await?;
+    let custom_hostnames =
+        crate::persistence::route_projection::routable_custom_hostnames(&mut snapshot_tx).await?;
     snapshot_tx.commit().await?;
-    let payload = json!({"database_id":tenant.0,"database_ref":tenant.2,"public_hostname":tenant.3,"paperless_hostname":format!("docs-{}.{}",tenant.1,state.config.tenant_domain),"paperless_enabled":paperless_enabled,"custom_hostnames":custom_hostnames});
+    let payload = json!({"database_id":tenant.0,"database_ref":tenant.2,"public_hostname":tenant.3,"paperless_hostname":format!("docs-{}.{}",tenant.1,state.tenant_domain),"paperless_enabled":paperless_enabled,"custom_hostnames":custom_hostnames});
     let operation_id = Store::enqueue(
         &mut tx,
         NewOperation {
@@ -484,24 +499,25 @@ async fn platform_operation_rows(
     let rows = sqlx::query_as::<_, (Uuid,String,String,Option<String>,Option<Uuid>,Option<String>,i32,i32,OffsetDateTime,Option<OffsetDateTime>,i16,Option<String>,Option<String>)>(
         "select o.id,o.kind,o.state,o.failure_class,o.workshop_id,w.display_name,o.attempt,o.max_attempts,o.created_at,o.finished_at,o.progress_percent,o.progress_phase,o.progress_message from control.operations o left join control.workshops w on w.id=o.workshop_id where ($1::uuid is null or o.workshop_id=$1) and ($2::text is null or o.state=$2) order by o.created_at desc,o.id desc limit $3",
     ).bind(workshop).bind(operation_state).bind(limit).fetch_all(state.store.pool()).await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| PlatformOperationResponse {
-            id: row.0,
-            kind: row.1,
-            state: row.2,
-            failure_class: row.3,
-            workshop_id: row.4,
-            workshop_name: row.5,
-            attempt: row.6,
-            max_attempts: row.7,
-            created_at: api_timestamp(row.8),
-            finished_at: row.9.map(api_timestamp),
-            progress_percent: row.10,
-            progress_phase: row.11,
-            progress_message: row.12,
+    rows.into_iter()
+        .map(|row| {
+            Ok(PlatformOperationResponse {
+                id: row.0,
+                kind: row.1,
+                state: row.2,
+                failure_class: row.3,
+                workshop_id: row.4,
+                workshop_name: row.5,
+                attempt: row.6,
+                max_attempts: row.7,
+                created_at: api_timestamp(row.8)?,
+                finished_at: row.9.map(api_timestamp).transpose()?,
+                progress_percent: row.10,
+                progress_phase: row.11,
+                progress_message: row.12,
+            })
         })
-        .collect())
+        .collect::<ApiResult<Vec<_>>>()
 }
 
 pub(super) async fn platform_users(
@@ -513,17 +529,19 @@ pub(super) async fn platform_users(
     ).fetch_all(state.store.pool()).await?;
     Ok(Json(
         rows.into_iter()
-            .map(|row| PlatformUserResponse {
-                id: row.0,
-                email: row.1,
-                display_name: row.2,
-                locale: row.3,
-                created_at: api_timestamp(row.4),
-                disabled_at: row.5.map(api_timestamp),
-                identity_linked: row.6,
-                workshop_count: row.7,
+            .map(|row| {
+                Ok(PlatformUserResponse {
+                    id: row.0,
+                    email: row.1,
+                    display_name: row.2,
+                    locale: row.3,
+                    created_at: api_timestamp(row.4)?,
+                    disabled_at: row.5.map(api_timestamp).transpose()?,
+                    identity_linked: row.6,
+                    workshop_count: row.7,
+                })
             })
-            .collect(),
+            .collect::<ApiResult<Vec<_>>>()?,
     ))
 }
 
@@ -552,15 +570,17 @@ pub(super) async fn platform_status(
         },
         queues: queues
             .into_iter()
-            .map(|row| QueueStatusResponse {
-                queue: row.0,
-                queued: row.1,
-                running: row.2,
-                failed: row.3,
-                oldest_active_at: row.4.map(api_timestamp),
-                last_finished_at: row.5.map(api_timestamp),
+            .map(|row| {
+                Ok(QueueStatusResponse {
+                    queue: row.0,
+                    queued: row.1,
+                    running: row.2,
+                    failed: row.3,
+                    oldest_active_at: row.4.map(api_timestamp).transpose()?,
+                    last_finished_at: row.5.map(api_timestamp).transpose()?,
+                })
             })
-            .collect(),
+            .collect::<ApiResult<Vec<_>>>()?,
         services: services
             .into_iter()
             .map(|row| ServiceStatusResponse {
@@ -569,34 +589,44 @@ pub(super) async fn platform_status(
                 count: row.2,
             })
             .collect(),
-        newest_verified_backup: newest_backup.map(|row| BackupStatusResponse {
-            id: row.0,
-            workshop_id: row.1,
-            workshop_name: row.2,
-            ready_at: api_timestamp(row.3),
-            source_release: row.4,
-        }),
-        latest_rehearsal: rehearsal.map(|row| RehearsalStatusResponse {
-            id: row.0,
-            workshop_id: row.1,
-            state: row.2,
-            safe_error: row.3,
-            started_at: api_timestamp(row.4),
-            finished_at: row.5.map(api_timestamp),
-        }),
+        newest_verified_backup: newest_backup
+            .map(|row| -> ApiResult<_> {
+                Ok(BackupStatusResponse {
+                    id: row.0,
+                    workshop_id: row.1,
+                    workshop_name: row.2,
+                    ready_at: api_timestamp(row.3)?,
+                    source_release: row.4,
+                })
+            })
+            .transpose()?,
+        latest_rehearsal: rehearsal
+            .map(|row| -> ApiResult<_> {
+                Ok(RehearsalStatusResponse {
+                    id: row.0,
+                    workshop_id: row.1,
+                    state: row.2,
+                    safe_error: row.3,
+                    started_at: api_timestamp(row.4)?,
+                    finished_at: row.5.map(api_timestamp).transpose()?,
+                })
+            })
+            .transpose()?,
         workers: workers
             .into_iter()
-            .map(|row| WorkerStatusResponse {
-                worker_id: row.0,
-                queue: row.1,
-                release_id: row.2,
-                started_at: api_timestamp(row.3),
-                last_heartbeat_at: api_timestamp(row.4),
-                active_operation_id: row.5,
-                shutdown_at: row.6.map(api_timestamp),
-                fresh: row.7,
+            .map(|row| {
+                Ok(WorkerStatusResponse {
+                    worker_id: row.0,
+                    queue: row.1,
+                    release_id: row.2,
+                    started_at: api_timestamp(row.3)?,
+                    last_heartbeat_at: api_timestamp(row.4)?,
+                    active_operation_id: row.5,
+                    shutdown_at: row.6.map(api_timestamp).transpose()?,
+                    fresh: row.7,
+                })
             })
-            .collect(),
+            .collect::<ApiResult<Vec<_>>>()?,
     }))
 }
 
@@ -612,19 +642,21 @@ pub(super) async fn platform_releases(
     .await?;
     Ok(Json(
         rows.into_iter()
-            .map(|row| ApplicationReleaseResponse {
-                id: row.0,
-                status: row.1,
-                source_commit: row.2,
-                odoo_subject_digest: row.3,
-                extension_subject_digest: row.4,
-                change_class: row.5,
-                odoo_version: row.6,
-                version: row.7,
-                published_at: api_timestamp(row.8),
-                updated_at: api_timestamp(row.9),
+            .map(|row| {
+                Ok(ApplicationReleaseResponse {
+                    id: row.0,
+                    status: row.1,
+                    source_commit: row.2,
+                    odoo_subject_digest: row.3,
+                    extension_subject_digest: row.4,
+                    change_class: row.5,
+                    odoo_version: row.6,
+                    version: row.7,
+                    published_at: api_timestamp(row.8)?,
+                    updated_at: api_timestamp(row.9)?,
+                })
             })
-            .collect(),
+            .collect::<ApiResult<Vec<_>>>()?,
     ))
 }
 
@@ -827,8 +859,8 @@ pub(super) async fn platform_release(
             required_postconditions: row.11,
             manifest: row.12,
             version,
-            published_at: api_timestamp(row.14),
-            updated_at: api_timestamp(row.15),
+            published_at: api_timestamp(row.14)?,
+            updated_at: api_timestamp(row.15)?,
             runtime_slots: slots
                 .into_iter()
                 .map(|slot| RuntimeReleaseSlotResponse {
@@ -870,21 +902,23 @@ pub(super) async fn platform_release_tenants(
     ).bind(&id).fetch_all(state.store.pool()).await?;
     Ok(Json(
         rows.into_iter()
-            .map(|row| TenantReleaseAdoptionResponse {
-                workshop_id: row.0,
-                workshop_name: row.1,
-                database_id: row.2,
-                release_id: row.3,
-                source_release_id: row.4,
-                state: row.5,
-                operation_id: row.6,
-                backup_recovery_id: row.7,
-                failure_class: row.8,
-                evidence: row.9,
-                version: row.10,
-                updated_at: api_timestamp(row.11),
+            .map(|row| {
+                Ok(TenantReleaseAdoptionResponse {
+                    workshop_id: row.0,
+                    workshop_name: row.1,
+                    database_id: row.2,
+                    release_id: row.3,
+                    source_release_id: row.4,
+                    state: row.5,
+                    operation_id: row.6,
+                    backup_recovery_id: row.7,
+                    failure_class: row.8,
+                    evidence: row.9,
+                    version: row.10,
+                    updated_at: api_timestamp(row.11)?,
+                })
             })
-            .collect(),
+            .collect::<ApiResult<Vec<_>>>()?,
     ))
 }
 
@@ -1256,17 +1290,19 @@ pub(super) async fn platform_email_deliveries(
     ).fetch_all(state.store.pool()).await?;
     Ok(Json(
         rows.into_iter()
-            .map(|row| EmailDeliveryResponse {
-                id: row.0,
-                recipient: row.1,
-                template: row.2,
-                state: row.3,
-                attempts: row.4,
-                next_attempt_at: api_timestamp(row.5),
-                created_at: api_timestamp(row.6),
-                sent_at: row.7.map(api_timestamp),
+            .map(|row| {
+                Ok(EmailDeliveryResponse {
+                    id: row.0,
+                    recipient: row.1,
+                    template: row.2,
+                    state: row.3,
+                    attempts: row.4,
+                    next_attempt_at: api_timestamp(row.5)?,
+                    created_at: api_timestamp(row.6)?,
+                    sent_at: row.7.map(api_timestamp).transpose()?,
+                })
             })
-            .collect(),
+            .collect::<ApiResult<Vec<_>>>()?,
     ))
 }
 
@@ -1285,19 +1321,21 @@ pub(super) async fn platform_audit_events(
     ).bind(query.limit.unwrap_or(100).clamp(1,200)).fetch_all(state.store.pool()).await?;
     Ok(Json(
         rows.into_iter()
-            .map(|row| AuditEventResponse {
-                id: row.0,
-                actor_email: row.1,
-                workshop_id: row.2,
-                workshop_name: row.3,
-                action: row.4,
-                target_type: row.5,
-                target_id: row.6,
-                correlation_id: row.7,
-                outcome: row.8,
-                detail: row.9,
-                created_at: api_timestamp(row.10),
+            .map(|row| {
+                Ok(AuditEventResponse {
+                    id: row.0,
+                    actor_email: row.1,
+                    workshop_id: row.2,
+                    workshop_name: row.3,
+                    action: row.4,
+                    target_type: row.5,
+                    target_id: row.6,
+                    correlation_id: row.7,
+                    outcome: row.8,
+                    detail: row.9,
+                    created_at: api_timestamp(row.10)?,
+                })
             })
-            .collect(),
+            .collect::<ApiResult<Vec<_>>>()?,
     ))
 }

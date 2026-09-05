@@ -47,6 +47,8 @@ fi
 for required in \
   compose/control_api_database_url \
   compose/control_tenant_api_database_url \
+  compose/invoice_cli_broker_token \
+  compose/document_openai_key \
   derived/rauthy_api_keys.json \
   derived/rauthy_enc_key_active \
   database/RAUTHY_BOOTSTRAP_ADMIN_EMAIL \

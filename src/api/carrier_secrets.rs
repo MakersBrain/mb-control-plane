@@ -72,16 +72,19 @@ async fn odoo(
     state: &AppState,
     workshop: Uuid,
 ) -> ApiResult<crate::integrations::odoo::OdooClient> {
-    let (url, secret_ref, database_ref) = crate::worker::service(&state.store, workshop, "odoo")
-        .await
-        .map_err(|_| ApiError::Conflict("Odoo carrier configuration is unavailable"))?;
-    let token = crate::worker::secret(&secret_ref)
+    let endpoint = crate::persistence::service_instances::find(&state.store, workshop, "odoo")
+        .await?
+        .ok_or(ApiError::Conflict(
+            "Odoo carrier configuration is unavailable",
+        ))?;
+    let token = crate::runtime_secret::SecretReferenceResolver
+        .resolve(&endpoint.secret_reference)
         .map_err(|_| ApiError::Conflict("Odoo carrier configuration is unavailable"))?;
     crate::integrations::odoo::OdooClient::new(
-        &url,
+        &endpoint.base_url,
         &token,
-        database_ref.as_deref(),
-        state.config.request_timeout,
+        endpoint.database_reference.as_deref(),
+        state.request_timeout,
     )
     .map_err(ApiError::Internal)
 }
@@ -235,9 +238,12 @@ async fn driver(
         .deployment_driver_client
         .post(format!(
             "{}v1/tenants/{workshop}/{action}",
-            state.config.deployment_driver_url.as_str()
+            state.deployment_driver_url.as_str()
         ))
-        .bearer_auth(&state.config.deployment_driver_token)
+        .header(
+            header::AUTHORIZATION,
+            state.deployment_driver_authorization.clone(),
+        )
         .header("idempotency-key", format!("carrier-secret:{key}"))
         .json(payload)
         .with_current_trace_context()
@@ -674,7 +680,9 @@ pub(super) async fn resolve(
     .fetch_optional(state.store.pool())
     .await?
     .ok_or(ApiError::NotFound)?;
-    let serialized = crate::worker::secret(&reference).map_err(|_| ApiError::NotFound)?;
+    let serialized = crate::runtime_secret::SecretReferenceResolver
+        .resolve(&reference)
+        .map_err(|_| ApiError::NotFound)?;
     let credentials: Value =
         serde_json::from_str(&serialized).map_err(|error| ApiError::Internal(error.into()))?;
     let valid = serde_json::from_value::<CarrierCredentials>(credentials.clone())

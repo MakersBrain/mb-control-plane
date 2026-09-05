@@ -2,11 +2,17 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use base64::Engine;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 
 use crate::domain::IntegrationError;
+use crate::extraction_contract::{
+    INVOICE_JOB_SCHEMA_VERSION, InvoiceJobCreateRequest, is_supported_schema_version,
+};
+pub use crate::extraction_contract::{
+    InvoiceCapabilities, InvoiceJobError, InvoiceJobFailureStage, InvoiceJobLimits,
+    InvoiceJobState, InvoiceJobStatusEnvelope, InvoiceJobTask, InvoiceProviderCapability,
+};
 use crate::outbound_http::TraceRequestBuilderExt as _;
 
 use super::{bounded_body, classify_status};
@@ -42,100 +48,7 @@ pub struct ExtractionBrokerClient {
     timeout: Duration,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct InvoiceCapabilities {
-    pub schema_version: u32,
-    pub broker_instance_id: String,
-    pub providers: Vec<InvoiceProviderCapability>,
-    pub limits: InvoiceJobLimits,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct InvoiceProviderCapability {
-    pub id: String,
-    pub model: String,
-    #[serde(default)]
-    pub version: String,
-    #[serde(default)]
-    pub supported_media: Vec<String>,
-    pub maximum_source_bytes: u64,
-    pub maximum_pages: u32,
-    pub page_selection: bool,
-    pub page_probe: bool,
-    pub multi_page: bool,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct InvoiceJobLimits {
-    pub maximum_source_bytes: u64,
-    pub maximum_selected_pages: u32,
-    pub maximum_provider_policy: u32,
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum InvoiceJobTask {
-    Invoice,
-    PageProbe,
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum InvoiceJobState {
-    Queued,
-    Submitting,
-    Running,
-    Succeeded,
-    Failed,
-    Cancelled,
-    UnknownOutcome,
-}
-
-impl InvoiceJobState {
-    pub fn terminal(self) -> bool {
-        matches!(
-            self,
-            Self::Succeeded | Self::Failed | Self::Cancelled | Self::UnknownOutcome
-        )
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct InvoiceJobStatusEnvelope {
-    pub schema_version: u32,
-    pub broker_instance_id: String,
-    pub job_key: String,
-    pub state: InvoiceJobState,
-    pub retryable: bool,
-    pub retry_after_seconds: Option<u64>,
-    pub error: Option<InvoiceJobError>,
-    pub result: Option<Value>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct InvoiceJobError {
-    pub class: String,
-    pub retryable: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct InvoiceJobCreateRequest<'a> {
-    schema_version: u32,
-    job_key: &'a str,
-    source_sha256: &'a str,
-    task: InvoiceJobTask,
-    mimetype: &'a str,
-    source_base64: String,
-    pages: Option<&'a [u32]>,
-    provider_policy: &'a [String],
-}
-
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InvoiceJobClientError {
     #[error("broker transport failed before a response was received")]
     Transport,
@@ -143,6 +56,12 @@ pub enum InvoiceJobClientError {
     UnknownOutcome,
     #[error("broker returned HTTP {0}")]
     Http(u16),
+    #[error("broker job failed during {stage:?}: {class}")]
+    JobFailed {
+        stage: InvoiceJobFailureStage,
+        class: String,
+        retryable: bool,
+    },
     #[error("broker response violated the invoice job contract")]
     Contract,
 }
@@ -197,7 +116,11 @@ impl ExtractionBrokerClient {
             .send()
             .await
             .map_err(|_| InvoiceJobClientError::Transport)?;
-        decode_invoice_response(response).await
+        let capabilities: InvoiceCapabilities = decode_invoice_response(response).await?;
+        if !is_supported_schema_version(capabilities.schema_version) {
+            return Err(InvoiceJobClientError::Contract);
+        }
+        Ok(capabilities)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -216,14 +139,14 @@ impl ExtractionBrokerClient {
             .join("/v1/invoice-jobs")
             .map_err(|_| InvoiceJobClientError::Contract)?;
         let request = InvoiceJobCreateRequest {
-            schema_version: 1,
-            job_key,
-            source_sha256,
+            schema_version: INVOICE_JOB_SCHEMA_VERSION,
+            job_key: job_key.to_owned(),
+            source_sha256: source_sha256.to_owned(),
             task,
-            mimetype,
+            mimetype: mimetype.to_owned(),
             source_base64: base64::engine::general_purpose::STANDARD.encode(source),
-            pages,
-            provider_policy,
+            pages: pages.map(<[u32]>::to_vec),
+            provider_policy: provider_policy.to_vec(),
         };
         let response = self
             .request(reqwest::Method::POST, url)
@@ -242,8 +165,14 @@ impl ExtractionBrokerClient {
         let body = bounded_body(response, MAX_RESPONSE_BYTES)
             .await
             .map_err(|_| InvoiceJobClientError::Contract)?;
-        if status.is_success() || matches!(status.as_u16(), 429 | 503) {
-            serde_json::from_slice(&body).map_err(|_| InvoiceJobClientError::Contract)
+        if let Ok(envelope) = serde_json::from_slice::<InvoiceJobStatusEnvelope>(&body) {
+            if is_supported_schema_version(envelope.schema_version) {
+                return Ok(envelope);
+            }
+            return Err(InvoiceJobClientError::Contract);
+        }
+        if status.is_success() {
+            Err(InvoiceJobClientError::Contract)
         } else {
             Err(InvoiceJobClientError::Http(status.as_u16()))
         }
@@ -255,7 +184,7 @@ impl ExtractionBrokerClient {
     ) -> Result<InvoiceJobStatusEnvelope, InvoiceJobClientError> {
         let mut url = self
             .endpoint
-            .join("/v1/invoice-jobs/")
+            .join("/v1/invoice-jobs")
             .map_err(|_| InvoiceJobClientError::Contract)?;
         url.path_segments_mut()
             .map_err(|_| InvoiceJobClientError::Contract)?
@@ -266,7 +195,7 @@ impl ExtractionBrokerClient {
             .send()
             .await
             .map_err(|_| InvoiceJobClientError::Transport)?;
-        decode_invoice_response(response).await
+        decode_invoice_job_response(response).await
     }
 
     pub async fn delete_invoice_job(
@@ -275,7 +204,7 @@ impl ExtractionBrokerClient {
     ) -> Result<Option<InvoiceJobStatusEnvelope>, InvoiceJobClientError> {
         let mut url = self
             .endpoint
-            .join("/v1/invoice-jobs/")
+            .join("/v1/invoice-jobs")
             .map_err(|_| InvoiceJobClientError::Contract)?;
         url.path_segments_mut()
             .map_err(|_| InvoiceJobClientError::Contract)?
@@ -289,7 +218,11 @@ impl ExtractionBrokerClient {
         if response.status() == reqwest::StatusCode::NO_CONTENT {
             return Ok(None);
         }
-        decode_invoice_response(response).await.map(Some)
+        let envelope: InvoiceJobStatusEnvelope = decode_invoice_response(response).await?;
+        if !is_supported_schema_version(envelope.schema_version) {
+            return Err(InvoiceJobClientError::Contract);
+        }
+        Ok(Some(envelope))
     }
 
     pub async fn ready(&self) -> Result<(), IntegrationError> {
@@ -461,6 +394,26 @@ async fn decode_invoice_response<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&body).map_err(|_| InvoiceJobClientError::Contract)
 }
 
+async fn decode_invoice_job_response(
+    response: reqwest::Response,
+) -> Result<InvoiceJobStatusEnvelope, InvoiceJobClientError> {
+    let status = response.status();
+    let body = bounded_body(response, MAX_RESPONSE_BYTES)
+        .await
+        .map_err(|_| InvoiceJobClientError::Contract)?;
+    if let Ok(envelope) = serde_json::from_slice::<InvoiceJobStatusEnvelope>(&body) {
+        if is_supported_schema_version(envelope.schema_version) {
+            return Ok(envelope);
+        }
+        return Err(InvoiceJobClientError::Contract);
+    }
+    if status.is_success() {
+        Err(InvoiceJobClientError::Contract)
+    } else {
+        Err(InvoiceJobClientError::Http(status.as_u16()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,7 +547,11 @@ mod tests {
                 "state": "failed",
                 "retryable": true,
                 "retry_after_seconds": 3,
-                "error": {"class": "queue_full", "retryable": true}
+                "error": {
+                    "stage": "admission",
+                    "class": "queue_full",
+                    "retryable": true
+                }
             })))
             .expect(1)
             .mount(&server)
@@ -619,6 +576,65 @@ mod tests {
             .unwrap();
         assert_eq!(status.state, InvoiceJobState::Failed);
         assert_eq!(status.retry_after_seconds, Some(3));
-        assert_eq!(status.error.unwrap().class, "queue_full");
+        let error = status.error.unwrap();
+        assert_eq!(error.stage, InvoiceJobFailureStage::Admission);
+        assert_eq!(error.class, "queue_full");
+    }
+
+    #[tokio::test]
+    async fn invoice_job_poll_and_delete_use_the_exact_single_slash_path() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/invoice-jobs/job-1"))
+            .and(header("authorization", "Bearer invoice-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "schema_version": 1,
+                "broker_instance_id": "instance-1",
+                "job_key": "job-1",
+                "state": "succeeded",
+                "retryable": false,
+                "result": {}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/v1/invoice-jobs/job-1"))
+            .and(header("authorization", "Bearer invoice-token"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client =
+            ExtractionBrokerClient::new(&server.uri(), "invoice-token", Duration::from_secs(2))
+                .unwrap();
+        assert_eq!(
+            client.invoice_job("job-1").await.unwrap().state,
+            InvoiceJobState::Succeeded
+        );
+        assert!(client.delete_invoice_job("job-1").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn invoice_job_client_rejects_an_unsupported_literal_fixture() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/invoice-jobs/job-v2"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                r#"{"schema_version":2,"broker_instance_id":"instance-1","job_key":"job-v2","state":"succeeded","retryable":false,"result":{}}"#,
+                "application/json",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client =
+            ExtractionBrokerClient::new(&server.uri(), "invoice-token", Duration::from_secs(2))
+                .unwrap();
+        assert_eq!(
+            client.invoice_job("job-v2").await.unwrap_err(),
+            InvoiceJobClientError::Contract
+        );
     }
 }

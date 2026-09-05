@@ -8,12 +8,20 @@ pub const MAX_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_BATCH_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_BATCH_PAGES: usize = 2_000;
 
+#[derive(Debug)]
+struct InputCandidate {
+    path: PathBuf,
+    sequence: String,
+    bytes: Option<Vec<u8>>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaType {
     Pdf,
     Png,
     Jpeg,
+    Eml,
 }
 
 impl MediaType {
@@ -22,6 +30,7 @@ impl MediaType {
             Self::Pdf => "application/pdf",
             Self::Png => "image/png",
             Self::Jpeg => "image/jpeg",
+            Self::Eml => "message/rfc822",
         }
     }
 }
@@ -69,6 +78,8 @@ pub enum InputError {
     BatchLimit,
     #[error("malformed or encrypted PDF: {0}")]
     InvalidPdf(PathBuf),
+    #[error("malformed email container: {0}")]
+    InvalidEmail(PathBuf),
     #[error("invalid manifest: {0}")]
     Manifest(String),
     #[error("input read failed: {0}")]
@@ -128,7 +139,7 @@ pub fn inspect_inputs_best_effort(
     let mut total_bytes = 0_u64;
     let mut total_pages = 0_usize;
     for candidate in candidates {
-        let candidate_path = candidate.0.clone();
+        let candidate_path = candidate.path.clone();
         match inspect_candidates(vec![candidate]) {
             Ok(mut inspected) => {
                 let mut input = inspected.pop().ok_or(InputError::BatchLimit)?;
@@ -157,7 +168,7 @@ fn expand_argument_best_effort(
     path: &Path,
     recursive: bool,
     top_ordinal: usize,
-    output: &mut Vec<(PathBuf, String)>,
+    output: &mut Vec<InputCandidate>,
     failures: &mut Vec<InspectionFailure>,
 ) {
     let metadata = match std::fs::symlink_metadata(path) {
@@ -176,7 +187,7 @@ fn expand_argument_best_effort(
             code: "symlink_rejected",
         });
     } else if metadata.is_file() {
-        output.push((path.to_owned(), format!("argument-{top_ordinal}")));
+        append_file_best_effort(path, format!("argument-{top_ordinal}"), output, failures);
     } else if metadata.is_dir() {
         expand_directory_best_effort(path, recursive, top_ordinal, output, failures);
     } else {
@@ -191,7 +202,7 @@ fn expand_directory_best_effort(
     directory: &Path,
     recursive: bool,
     top_ordinal: usize,
-    output: &mut Vec<(PathBuf, String)>,
+    output: &mut Vec<InputCandidate>,
     failures: &mut Vec<InspectionFailure>,
 ) {
     let read_dir = match std::fs::read_dir(directory) {
@@ -223,7 +234,9 @@ fn expand_directory_best_effort(
                 path,
                 code: "symlink_rejected",
             }),
-            Ok(file_type) if file_type.is_file() => output.push((path, sequence.clone())),
+            Ok(file_type) if file_type.is_file() => {
+                append_file_best_effort(&path, sequence.clone(), output, failures);
+            }
             Ok(file_type) if file_type.is_dir() && recursive => {
                 expand_directory_best_effort(&path, true, top_ordinal, output, failures);
             }
@@ -243,6 +256,7 @@ fn input_error_code(error: &InputError) -> &'static str {
         InputError::Unsupported(_) => "unsupported_media",
         InputError::SourceSize(_) => "source_size",
         InputError::InvalidPdf(_) => "invalid_pdf",
+        InputError::InvalidEmail(_) => "invalid_email",
         InputError::Manifest(_) => "invalid_manifest",
         InputError::BatchLimit => "batch_limit",
     }
@@ -255,6 +269,7 @@ fn input_error_path(error: &InputError) -> Option<PathBuf> {
         | InputError::Unsupported(path)
         | InputError::SourceSize(path)
         | InputError::InvalidPdf(path)
+        | InputError::InvalidEmail(path)
         | InputError::Read(path) => Some(path.clone()),
         InputError::BatchLimit | InputError::Manifest(_) => None,
     }
@@ -264,7 +279,7 @@ fn expand_argument(
     path: &Path,
     recursive: bool,
     top_ordinal: usize,
-    output: &mut Vec<(PathBuf, String)>,
+    output: &mut Vec<InputCandidate>,
 ) -> Result<(), InputError> {
     let metadata =
         std::fs::symlink_metadata(path).map_err(|_| InputError::Unavailable(path.to_owned()))?;
@@ -272,7 +287,7 @@ fn expand_argument(
         return Err(InputError::Symlink(path.to_owned()));
     }
     if metadata.is_file() {
-        output.push((path.to_owned(), format!("argument-{top_ordinal}")));
+        output.extend(expand_file(path, format!("argument-{top_ordinal}"))?);
         return Ok(());
     }
     if !metadata.is_dir() {
@@ -285,7 +300,7 @@ fn expand_directory(
     directory: &Path,
     recursive: bool,
     top_ordinal: usize,
-    output: &mut Vec<(PathBuf, String)>,
+    output: &mut Vec<InputCandidate>,
 ) -> Result<(), InputError> {
     let mut entries = std::fs::read_dir(directory)
         .map_err(|_| InputError::Unavailable(directory.to_owned()))?
@@ -302,7 +317,7 @@ fn expand_directory(
             return Err(InputError::Symlink(path));
         }
         if file_type.is_file() {
-            output.push((path, sequence.clone()));
+            output.extend(expand_file(&path, sequence.clone())?);
         } else if file_type.is_dir() && recursive {
             expand_directory(&path, true, top_ordinal, output)?;
         }
@@ -310,16 +325,22 @@ fn expand_directory(
     Ok(())
 }
 
-fn inspect_candidates(
-    candidates: Vec<(PathBuf, String)>,
-) -> Result<Vec<InspectedInput>, InputError> {
+fn inspect_candidates(candidates: Vec<InputCandidate>) -> Result<Vec<InspectedInput>, InputError> {
     let mut total_bytes = 0_u64;
     let mut total_pages = 0_usize;
     let mut output = Vec::with_capacity(candidates.len());
-    for (ordinal, (path, sequence)) in candidates.into_iter().enumerate() {
-        let metadata =
-            std::fs::symlink_metadata(&path).map_err(|_| InputError::Unavailable(path.clone()))?;
-        let length = metadata.len();
+    for (ordinal, candidate) in candidates.into_iter().enumerate() {
+        let InputCandidate {
+            path,
+            sequence,
+            bytes,
+        } = candidate;
+        let length = match &bytes {
+            Some(bytes) => bytes.len() as u64,
+            None => std::fs::symlink_metadata(&path)
+                .map_err(|_| InputError::Unavailable(path.clone()))?
+                .len(),
+        };
         if length == 0 || length > MAX_SOURCE_BYTES {
             return Err(InputError::SourceSize(path));
         }
@@ -329,11 +350,14 @@ fn inspect_candidates(
         if total_bytes > MAX_BATCH_BYTES {
             return Err(InputError::BatchLimit);
         }
-        let bytes = std::fs::read(&path).map_err(|_| InputError::Read(path.clone()))?;
+        let bytes = match bytes {
+            Some(bytes) => bytes,
+            None => std::fs::read(&path).map_err(|_| InputError::Read(path.clone()))?,
+        };
         let media = detect_media(&path, &bytes)?;
         let page_count = match media {
             MediaType::Pdf => inspect_pdf(&path, &bytes)?,
-            MediaType::Png | MediaType::Jpeg => 1,
+            MediaType::Png | MediaType::Jpeg | MediaType::Eml => 1,
         };
         total_pages = total_pages
             .checked_add(page_count)
@@ -354,6 +378,29 @@ fn inspect_candidates(
     Ok(output)
 }
 
+fn append_file_best_effort(
+    path: &Path,
+    sequence: String,
+    output: &mut Vec<InputCandidate>,
+    failures: &mut Vec<InspectionFailure>,
+) {
+    match expand_file(path, sequence) {
+        Ok(candidates) => output.extend(candidates),
+        Err(error) => failures.push(InspectionFailure {
+            path: input_error_path(&error).unwrap_or_else(|| path.to_owned()),
+            code: input_error_code(&error),
+        }),
+    }
+}
+
+fn expand_file(path: &Path, sequence: String) -> Result<Vec<InputCandidate>, InputError> {
+    Ok(vec![InputCandidate {
+        path: path.to_owned(),
+        sequence,
+        bytes: None,
+    }])
+}
+
 fn detect_media(path: &Path, bytes: &[u8]) -> Result<MediaType, InputError> {
     let extension = path
         .extension()
@@ -365,6 +412,8 @@ fn detect_media(path: &Path, bytes: &[u8]) -> Result<MediaType, InputError> {
         MediaType::Png
     } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
         MediaType::Jpeg
+    } else if extension.as_deref() == Some("eml") && mailparse::parse_mail(bytes).is_ok() {
+        MediaType::Eml
     } else {
         return Err(InputError::Unsupported(path.to_owned()));
     };
@@ -373,6 +422,7 @@ fn detect_media(path: &Path, bytes: &[u8]) -> Result<MediaType, InputError> {
         (MediaType::Pdf, Some("pdf"))
             | (MediaType::Png, Some("png"))
             | (MediaType::Jpeg, Some("jpg" | "jpeg"))
+            | (MediaType::Eml, Some("eml"))
     );
     if !extension_matches {
         return Err(InputError::Unsupported(path.to_owned()));
@@ -448,7 +498,11 @@ pub fn inspect_manifest(
             if !unique_paths.contains_key(&path) {
                 let index = candidates.len();
                 unique_paths.insert(path.clone(), index);
-                candidates.push((path, format!("manifest-{index}")));
+                candidates.push(InputCandidate {
+                    path,
+                    sequence: format!("manifest-{index}"),
+                    bytes: None,
+                });
             }
         }
     }
@@ -493,10 +547,10 @@ pub fn inspect_manifest(
                     }
                     parse_page_range(source.pages.as_deref(), input.page_count)?
                 }
-                MediaType::Png | MediaType::Jpeg => {
+                MediaType::Png | MediaType::Jpeg | MediaType::Eml => {
                     if source.pages.is_some() {
                         return Err(InputError::Manifest(
-                            "image sources must not specify pages".into(),
+                            "single-part sources must not specify pages".into(),
                         ));
                     }
                     vec![1]
@@ -607,6 +661,45 @@ mod tests {
         assert_eq!(inputs.len(), 1);
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].code, "unsupported_media");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn email_containers_are_preserved_for_document_understanding() {
+        let directory =
+            std::env::temp_dir().join(format!("invoice-email-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let email = directory.join("message.eml");
+        std::fs::write(
+            &email,
+            b"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nprivate body\r\n--x\r\nContent-Type: image/jpeg\r\nContent-Disposition: inline; filename=logo.jpg\r\nContent-Transfer-Encoding: base64\r\n\r\n/9j/2Q==\r\n--x\r\nContent-Type: image/jpeg\r\nContent-Disposition: attachment; filename=invoice.jpg\r\nContent-Transfer-Encoding: base64\r\n\r\n/9j/2Q==\r\n--x--\r\n",
+        )
+        .unwrap();
+
+        let inputs = inspect_inputs(std::slice::from_ref(&email), false).unwrap();
+
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].media, MediaType::Eml);
+        assert_eq!(inputs[0].path, email);
+        assert!(inputs[0].bytes.windows(4).any(|value| value == b"body"));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn email_without_supported_attachments_is_supported() {
+        let directory =
+            std::env::temp_dir().join(format!("invoice-email-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let email = directory.join("message.eml");
+        std::fs::write(
+            &email,
+            b"Content-Type: text/plain\r\n\r\nemail body is not an invoice attachment\r\n",
+        )
+        .unwrap();
+
+        let inputs = inspect_inputs(std::slice::from_ref(&email), false).unwrap();
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].media, MediaType::Eml);
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

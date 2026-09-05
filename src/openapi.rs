@@ -32,7 +32,7 @@ use crate::api::contracts::{
     ServiceStatusResponse, StateCommandResponse, TargetStateResponse,
     TenantReleaseAdoptionResponse, UsageCounterResponse, VersionedOperationCommandResponse,
     WorkerStatusResponse, WorkshopCreateCommandResponse, WorkshopDeletionCommandResponse,
-    WorkshopDeletionResponse, WorkshopSummaryResponse,
+    WorkshopDeletionResponse, WorkshopRoleSchema, WorkshopSummaryResponse,
 };
 use crate::api::domains::{CustomDomainCreateBody, WebshopDomainResponse};
 use crate::api::email_domains::{EmailDomainCreateBody, EmailDomainResponse};
@@ -50,12 +50,11 @@ use crate::api::{
     AdoptReleaseBody, CreateWorkshop, DeleteWorkshopBody, DuplicateBody, InvitationTokenBody,
     InviteBody, RecoveryPointBody, RestoreBody, RoleBody, TransferBody,
 };
-use crate::domain::WorkshopRole;
 
 #[derive(OpenApi)]
 #[openapi(components(schemas(
     MeResponse,
-    WorkshopRole,
+    WorkshopRoleSchema,
     WorkshopSummaryResponse,
     TargetStateResponse,
     MemberResponse,
@@ -805,6 +804,14 @@ export async function callControlApi<T = unknown>(baseUrl: string, bearerToken: 
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn workshop_role_schema_preserves_the_domain_wire_values() {
+        assert_eq!(
+            document()["components"]["schemas"]["WorkshopRole"]["enum"],
+            json!(["viewer", "artisan", "accountant", "studio_manager", "owner"])
+        );
+    }
 
     #[test]
     fn contract_uses_the_handler_owned_route_registrations() {

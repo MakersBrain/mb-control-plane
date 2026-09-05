@@ -1,11 +1,8 @@
-use std::ffi::CString;
-use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd as _, FromRawFd as _};
-use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::time::Duration;
+
+use control_driver_os::DescriptorRelativeHostLock;
 
 const LOCK_DIRECTORY: &str = ".driver-locks";
 const SHARED_ODOO_LOCK: &str = "shared-odoo.lock";
@@ -20,26 +17,21 @@ const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 /// lock, including during unwinding.
 #[derive(Debug)]
 pub(super) struct SharedOdooHostGuard {
-    _file: File,
-    _directory: File,
+    lock: DescriptorRelativeHostLock,
 }
 
 impl SharedOdooHostGuard {
     pub(super) fn prepare(route_root: &Path) -> io::Result<()> {
-        open_lock_directory(route_root).map(drop)
+        DescriptorRelativeHostLock::prepare(route_root, LOCK_DIRECTORY)
     }
 
     pub(super) async fn acquire(route_root: &Path) -> io::Result<Self> {
-        let directory = open_lock_directory(route_root)?;
-        let file = open_lock_file(&directory, true)?;
+        let lock = DescriptorRelativeHostLock::open(route_root, LOCK_DIRECTORY, SHARED_ODOO_LOCK)?;
         loop {
-            match file.try_lock() {
+            match lock.try_lock() {
                 Ok(()) => {
-                    validate_open_file_identity(&file, &directory)?;
-                    return Ok(Self {
-                        _file: file,
-                        _directory: directory,
-                    });
+                    lock.validate_named_identity()?;
+                    return Ok(Self { lock });
                 }
                 Err(std::fs::TryLockError::WouldBlock) => {
                     tokio::time::sleep(LOCK_RETRY_INTERVAL).await;
@@ -53,8 +45,7 @@ impl SharedOdooHostGuard {
     /// the same advisory-lock open file description after its caller drops.
     pub(super) fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
-            _file: self._file.try_clone()?,
-            _directory: self._directory.try_clone()?,
+            lock: self.lock.try_clone()?,
         })
     }
 }
@@ -62,120 +53,6 @@ impl SharedOdooHostGuard {
 #[cfg(test)]
 fn lock_path(route_root: &Path) -> std::path::PathBuf {
     route_root.join(LOCK_DIRECTORY).join(SHARED_ODOO_LOCK)
-}
-
-fn effective_uid() -> u32 {
-    // SAFETY: `geteuid` has no preconditions and does not dereference memory.
-    unsafe { libc::geteuid() }
-}
-
-fn validate_owned_directory(file: &File, expected_mode: u32) -> io::Result<()> {
-    let metadata = file.metadata()?;
-    if !metadata.file_type().is_dir()
-        || metadata.uid() != effective_uid()
-        || metadata.mode() & 0o7777 != expected_mode
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "shared Odoo lock directory has unsafe ownership, type, or mode",
-        ));
-    }
-    Ok(())
-}
-
-fn open_lock_directory(route_root: &Path) -> io::Result<File> {
-    let root = open_directory(route_root)?;
-    validate_owned_directory(&root, 0o750)?;
-    let name = CString::new(LOCK_DIRECTORY).expect("the lock directory name has no NUL");
-    // SAFETY: both the validated directory descriptor and C string remain live
-    // for the call; mkdirat copies the path and writes no Rust-owned memory.
-    let created = unsafe { libc::mkdirat(root.as_raw_fd(), name.as_ptr(), 0o700) };
-    if created != 0 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::EEXIST) {
-            return Err(error);
-        }
-    }
-    let directory = open_at_directory(&root, &name)?;
-    validate_owned_directory(&directory, 0o700)?;
-    Ok(directory)
-}
-
-fn open_directory(path: &Path) -> io::Result<File> {
-    let path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "lock root contains a NUL"))?;
-    // SAFETY: the C string is NUL terminated and live for the call. On success
-    // ownership of the returned descriptor is immediately transferred to File.
-    let descriptor = unsafe {
-        libc::open(
-            path.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    owned_file(descriptor)
-}
-
-fn open_at_directory(parent: &File, name: &CString) -> io::Result<File> {
-    // SAFETY: the parent descriptor and C string are valid and live for the
-    // call. `O_NOFOLLOW|O_DIRECTORY` rejects a substituted symlink or file.
-    let descriptor = unsafe {
-        libc::openat(
-            parent.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    owned_file(descriptor)
-}
-
-fn open_lock_file(directory: &File, create: bool) -> io::Result<File> {
-    let name = CString::new(SHARED_ODOO_LOCK).expect("the lock file name has no NUL");
-    let flags =
-        libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC | if create { libc::O_CREAT } else { 0 };
-    // SAFETY: the directory descriptor and C string are valid and live for the
-    // call. On success ownership is transferred immediately to File.
-    let descriptor = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags, 0o600) };
-    let file = owned_file(descriptor)?;
-    validate_lock_metadata(&file.metadata()?)?;
-    Ok(file)
-}
-
-fn owned_file(descriptor: libc::c_int) -> io::Result<File> {
-    if descriptor < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: a non-negative descriptor returned by open/openat is uniquely
-    // owned here and is transferred exactly once to File.
-    Ok(unsafe { File::from_raw_fd(descriptor) })
-}
-
-fn validate_lock_metadata(metadata: &std::fs::Metadata) -> io::Result<()> {
-    if !metadata.file_type().is_file()
-        || metadata.uid() != effective_uid()
-        || metadata.mode() & 0o7777 != 0o600
-        || metadata.nlink() != 1
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "shared Odoo lock file has unsafe ownership, type, mode, or link count",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_open_file_identity(file: &File, directory: &File) -> io::Result<()> {
-    let opened = file.metadata()?;
-    validate_lock_metadata(&opened)?;
-    let named_file = open_lock_file(directory, false)?;
-    let named = named_file.metadata()?;
-    validate_lock_metadata(&named)?;
-    if opened.dev() != named.dev() || opened.ino() != named.ino() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "shared Odoo lock file identity changed while acquiring authority",
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

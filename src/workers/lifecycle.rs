@@ -1,12 +1,15 @@
+use std::future::Future;
+
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::domain::IntegrationError;
+use crate::integrations::deployment_driver::driver_request_with_key;
+use crate::operation::payload_uuid;
 use crate::persistence::{
     LeasedOperation, TenantStore, WorkshopTransaction, lock_current_operation_lease,
 };
 use crate::privacy_crypto;
-use crate::worker::{driver_request_with_key, payload_uuid};
 use crate::worker_config::DeploymentDriverConfig;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +36,38 @@ enum LifecycleCommand {
         source_database: Uuid,
         target_database: Uuid,
     },
+}
+
+enum LifecycleRouteGate {
+    NoProjectionRequired,
+    TombstoneConfirmed(super::routes::ConfirmedRouteApplication),
+}
+
+impl LifecycleRouteGate {
+    fn new(
+        command: LifecycleCommand,
+        confirmation: Option<super::routes::ConfirmedRouteApplication>,
+    ) -> Result<Self, IntegrationError> {
+        match (command, confirmation) {
+            (LifecycleCommand::Delete { .. }, Some(confirmation)) => {
+                Ok(Self::TombstoneConfirmed(confirmation))
+            }
+            (LifecycleCommand::Delete { .. }, None) => Err(IntegrationError::UnknownOutcome),
+            (_, None) => Ok(Self::NoProjectionRequired),
+            (_, Some(_)) => Err(IntegrationError::ContractDrift),
+        }
+    }
+
+    async fn run<T>(
+        self,
+        effect: impl Future<Output = Result<T, IntegrationError>>,
+    ) -> Result<T, IntegrationError> {
+        match self {
+            Self::NoProjectionRequired => {}
+            Self::TombstoneConfirmed(_confirmation) => {}
+        }
+        effect.await
+    }
 }
 
 impl LifecycleCommand {
@@ -365,7 +400,7 @@ pub(crate) async fn run(
 ) -> Result<(), IntegrationError> {
     let command = LifecycleCommand::decode(operation)?;
     tracing::Span::current().record("lifecycle_action", command.action());
-    if let LifecycleCommand::Delete { database, recovery } = command {
+    let tombstone_confirmation = if let LifecycleCommand::Delete { database, recovery } = command {
         tracing::Span::current().record("phase", "route_tombstone.materialize");
         let mut route_tx = tenant_store
             .begin(workshop)
@@ -404,7 +439,7 @@ pub(crate) async fn run(
             .await
             .map_err(|_| IntegrationError::Unavailable)?;
         tracing::Span::current().record("phase", "route_tombstone.apply");
-        super::routes::apply(
+        let confirmation = super::routes::apply(
             operation,
             workshop,
             "lifecycle-delete-tombstone",
@@ -412,7 +447,11 @@ pub(crate) async fn run(
             deployment_driver,
         )
         .await?;
-    }
+        Some(confirmation)
+    } else {
+        None
+    };
+    let route_gate = LifecycleRouteGate::new(command, tombstone_confirmation)?;
     tracing::Span::current().record("phase", "lifecycle");
     let maintenance = if matches!(command, LifecycleCommand::Restore { .. }) {
         let mut validation = tenant_store
@@ -447,15 +486,16 @@ pub(crate) async fn run(
         None
     };
     prepare(tenant_store, workshop, operation, command).await?;
-    let value = driver_request_with_key(
-        operation,
-        workshop,
-        "lifecycle",
-        &operation.id.to_string(),
-        &operation.payload,
-        deployment_driver,
-    )
-    .await?;
+    let value = route_gate
+        .run(driver_request_with_key(
+            operation,
+            workshop,
+            "lifecycle",
+            &operation.id.to_string(),
+            &operation.payload,
+            deployment_driver,
+        ))
+        .await?;
     finalize(
         tenant_store,
         workshop,
@@ -1015,9 +1055,47 @@ pub(crate) async fn failed(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use super::*;
     use crate::persistence::Store;
     use wiremock::MockServer;
+
+    #[test]
+    fn delete_route_gate_rejects_missing_tombstone_confirmation() {
+        let command = LifecycleCommand::Delete {
+            database: Uuid::new_v4(),
+            recovery: Uuid::new_v4(),
+        };
+        assert!(matches!(
+            LifecycleRouteGate::new(command, None),
+            Err(IntegrationError::UnknownOutcome)
+        ));
+    }
+
+    #[tokio::test]
+    async fn confirmed_tombstone_precedes_lifecycle_driver_effect() {
+        let events = Arc::new(Mutex::new(vec!["tombstone_confirmed"]));
+        let effect_events = events.clone();
+        let gate = LifecycleRouteGate::new(
+            LifecycleCommand::Delete {
+                database: Uuid::new_v4(),
+                recovery: Uuid::new_v4(),
+            },
+            Some(super::super::routes::ConfirmedRouteApplication::for_test()),
+        )
+        .unwrap();
+        gate.run(async move {
+            effect_events.lock().unwrap().push("lifecycle_effect");
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["tombstone_confirmed", "lifecycle_effect"]
+        );
+    }
 
     #[test]
     fn maintenance_receipts_are_exactly_bound_to_the_effect_and_workshop() {

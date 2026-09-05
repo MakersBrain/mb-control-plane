@@ -424,6 +424,7 @@ impl InvoiceExtractionProvider for AzureInvoiceClient {
             InvoiceMediaType::Pdf => "application/pdf",
             InvoiceMediaType::Png => "image/png",
             InvoiceMediaType::Jpeg => "image/jpeg",
+            InvoiceMediaType::Eml => return Err(InvoiceProviderError::Rejected),
         };
         let result = self
             .analyze_with_pages(request.source, mimetype, selection.as_ref())

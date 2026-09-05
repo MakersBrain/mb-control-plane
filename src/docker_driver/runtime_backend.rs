@@ -1724,7 +1724,7 @@ mod tests {
         let admitted = format!("registry.test/runtime@sha256:{}", "a".repeat(64));
         std::fs::write(
             grants.join("active.json"),
-            serde_json::to_vec(&json!({"images":{"runtime":admitted.clone()}})).unwrap(),
+            serde_json::to_vec(&json!({"images":{"runtime":admitted}})).unwrap(),
         )
         .unwrap();
         let backend = QuadletBackend {

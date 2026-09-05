@@ -1,27 +1,31 @@
-.PHONY: check test build topology-secret-check topology-odoo-isolation-check configure configure-tunnel compose-config compose-tunnel-config up up-tunnel down down-tunnel workspace-config up-workspace down-workspace workspace-status purge-workspace workspace-recovery-prepare workspace-recovery-test
+.PHONY: check test workspace-governance build topology-secret-check topology-odoo-isolation-check configure configure-tunnel compose-config compose-tunnel-config up up-tunnel down down-tunnel workspace-config up-workspace down-workspace workspace-status purge-workspace workspace-recovery-prepare workspace-recovery-test
 export CARGO_TARGET_DIR ?= /tmp/mb-control-target
 
 check:
-	cargo fmt --check
+	./tools/verify-rust-architecture.sh
 	python3 tools/validate_contract.py
+	python3 tools/test_validate_contract.py
 	python3 tools/test_compose_secret_canary.py
 	python3 tools/test_local_secret_bootstrap.py
 	python3 tools/test_dynamic_secret_boundary.py
 	python3 tools/test_privacy_deployment_gate.py
 	python3 tools/test_tenant_query_scope.py
 	python3 tools/test_tenant_execution_scope.py
-	python3 tools/test_worker_execution_scope.py
 	python3 tools/test_release_host_guard.py
 	python3 tools/test_environment_access.py
 	python3 tools/test_http_client_construction.py
 	python3 tools/test_log_safety.py
+	python3 tools/test_verify_github_oidc_claims.py
 	python3 tools/test_topology_odoo_isolation.py --self-test
 	python3 tools/test_workspace_configuration.py
-	cargo clippy --locked --all-targets -- -D warnings
 	npm --prefix web run check
 
 test:
-	cargo test --locked
+	cargo test --workspace --all-features --locked -- --test-threads=1
+	cargo test --doc --workspace --locked
+
+workspace-governance:
+	./tools/verify-rust-architecture.sh
 
 topology-secret-check:
 	./tools/test_docker_secret_subpath.sh

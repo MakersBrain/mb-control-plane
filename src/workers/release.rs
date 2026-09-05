@@ -3,14 +3,92 @@ use std::{
     time::Duration,
 };
 
+use async_trait::async_trait;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::domain::IntegrationError;
+use crate::integrations::deployment_driver::release_driver_request_with_key;
 use crate::persistence::{LeasedOperation, Store};
-use crate::worker::release_driver_request_with_key;
 use crate::worker_config::DeploymentDriverConfig;
+
+use super::OperationExecutionError;
+
+#[async_trait]
+trait ReleaseLockPort {
+    type Release;
+    type FleetRun;
+
+    async fn lock_operation(&mut self) -> Result<bool, IntegrationError>;
+    async fn lock_release(&mut self) -> Result<Self::Release, IntegrationError>;
+    async fn lock_fleet_run(&mut self) -> Result<Self::FleetRun, IntegrationError>;
+}
+
+async fn acquire_release_locks<P>(
+    port: &mut P,
+) -> Result<Option<(P::Release, P::FleetRun)>, IntegrationError>
+where
+    P: ReleaseLockPort,
+{
+    if !port.lock_operation().await? {
+        return Ok(None);
+    }
+    let release = port.lock_release().await?;
+    let fleet_run = port.lock_fleet_run().await?;
+    Ok(Some((release, fleet_run)))
+}
+
+struct TerminalFailureLockPort<'borrow, 'transaction> {
+    transaction: &'borrow mut Transaction<'transaction, Postgres>,
+    operation: &'borrow LeasedOperation,
+    release_id: &'borrow str,
+}
+
+#[async_trait]
+impl ReleaseLockPort for TerminalFailureLockPort<'_, '_> {
+    type Release = Option<String>;
+    type FleetRun = Option<(Uuid, String)>;
+
+    async fn lock_operation(&mut self) -> Result<bool, IntegrationError> {
+        sqlx::query_scalar::<_, Uuid>(
+            "select id from control.operations
+             where id=$1 and state='in_flight' and leased_by=$2 and attempt=$3
+               and lease_expires_at>now()
+             for update",
+        )
+        .bind(self.operation.id)
+        .bind(&self.operation.leased_by)
+        .bind(self.operation.attempt)
+        .fetch_optional(&mut **self.transaction)
+        .await
+        .map(|row| row.is_some())
+        .map_err(|_| IntegrationError::Unavailable)
+    }
+
+    async fn lock_release(&mut self) -> Result<Self::Release, IntegrationError> {
+        sqlx::query_scalar::<_, String>(
+            "select status from control.application_releases where id=$1 for update",
+        )
+        .bind(self.release_id)
+        .fetch_optional(&mut **self.transaction)
+        .await
+        .map_err(|_| IntegrationError::Unavailable)
+    }
+
+    async fn lock_fleet_run(&mut self) -> Result<Self::FleetRun, IntegrationError> {
+        sqlx::query_as::<_, (Uuid, String)>(
+            "select id,state from control.release_fleet_runs
+             where operation_id=$1 and release_id=$2 for update",
+        )
+        .bind(self.operation.id)
+        .bind(self.release_id)
+        .fetch_optional(&mut **self.transaction)
+        .await
+        .map_err(|_| IntegrationError::Unavailable)
+    }
+}
 
 #[tracing::instrument(
     name = "release.record_terminal_failure",
@@ -44,40 +122,18 @@ async fn record_terminal_failure(
         .begin()
         .await
         .map_err(|_| IntegrationError::Unavailable)?;
-    let current_lease = sqlx::query_scalar::<_, Uuid>(
-        "select id from control.operations
-         where id=$1 and state='in_flight' and leased_by=$2 and attempt=$3
-           and lease_expires_at>now()
-         for update",
-    )
-    .bind(operation.id)
-    .bind(&operation.leased_by)
-    .bind(operation.attempt)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|_| IntegrationError::Unavailable)?;
-    if current_lease.is_none() {
+    let mut locks = TerminalFailureLockPort {
+        transaction: &mut tx,
+        operation,
+        release_id,
+    };
+    let locked = acquire_release_locks(&mut locks).await?;
+    let Some((release_status, run)) = locked else {
         tx.commit()
             .await
             .map_err(|_| IntegrationError::Unavailable)?;
         return Ok(());
-    }
-    let release_status = sqlx::query_scalar::<_, String>(
-        "select status from control.application_releases where id=$1 for update",
-    )
-    .bind(release_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|_| IntegrationError::Unavailable)?;
-    let run = sqlx::query_as::<_, (Uuid, String)>(
-        "select id,state from control.release_fleet_runs
-         where operation_id=$1 and release_id=$2 for update",
-    )
-    .bind(operation.id)
-    .bind(release_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|_| IntegrationError::Unavailable)?;
+    };
     let release_active = release_status.as_deref() == Some("active");
     let run_active = run.as_ref().is_some_and(|(_, state)| state == "active");
     match (release_active, run_active) {
@@ -381,7 +437,7 @@ pub(crate) async fn adopt(
     store: &Store,
     operation: &LeasedOperation,
     deployment_driver: &DeploymentDriverConfig,
-) -> Result<(), IntegrationError> {
+) -> Result<(), OperationExecutionError> {
     let release_id = operation
         .payload
         .get("release_id")
@@ -391,8 +447,10 @@ pub(crate) async fn adopt(
         Some("preflight") => {
             release_preflight(store, operation, release_id, deployment_driver).await
         }
-        Some("adopt") => release_fleet_adopt(store, operation, release_id, deployment_driver).await,
-        _ => Err(IntegrationError::ContractDrift),
+        Some("adopt") => release_fleet_adopt(store, operation, release_id, deployment_driver)
+            .await
+            .map_err(OperationExecutionError::from),
+        _ => Err(IntegrationError::ContractDrift.into()),
     }
 }
 
@@ -402,6 +460,43 @@ async fn release_driver_receipt_matches(
     target_key: &str,
     evidence: &Value,
 ) -> Result<bool, IntegrationError> {
+    let receipt = release_driver_receipt(operation, target_key, evidence)?;
+    sqlx::query_scalar(
+        "select exists(select 1 from control.deployment_driver_operations
+         where id=$1 and action='release' and state='succeeded'
+           and control_operation_id=$2 and control_operation_attempt=$3
+           and control_operation_lease_owner=$4 and target_key=$5
+           and response->'evidence'=$6
+           and (response->'evidence'->>'driver_fence_token')::bigint=$7)",
+    )
+    .bind(receipt.driver_operation_id)
+    .bind(receipt.control_operation_id)
+    .bind(receipt.control_operation_attempt)
+    .bind(receipt.control_operation_lease_owner)
+    .bind(receipt.target_key)
+    .bind(receipt.evidence)
+    .bind(receipt.driver_fence_token)
+    .fetch_one(store.pool())
+    .await
+    .map_err(|_| IntegrationError::Unavailable)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ReleaseDriverReceipt<'a> {
+    driver_operation_id: Uuid,
+    driver_fence_token: i64,
+    control_operation_id: Uuid,
+    control_operation_attempt: i32,
+    control_operation_lease_owner: &'a str,
+    target_key: &'a str,
+    evidence: &'a Value,
+}
+
+fn release_driver_receipt<'a>(
+    operation: &'a LeasedOperation,
+    target_key: &'a str,
+    evidence: &'a Value,
+) -> Result<ReleaseDriverReceipt<'a>, IntegrationError> {
     let driver_operation_id = evidence
         .get("driver_operation_id")
         .and_then(Value::as_str)
@@ -412,24 +507,26 @@ async fn release_driver_receipt_matches(
         .and_then(Value::as_i64)
         .filter(|value| *value > 0)
         .ok_or(IntegrationError::ContractDrift)?;
-    sqlx::query_scalar(
-        "select exists(select 1 from control.deployment_driver_operations
-         where id=$1 and action='release' and state='succeeded'
-           and control_operation_id=$2 and control_operation_attempt=$3
-           and control_operation_lease_owner=$4 and target_key=$5
-           and response->'evidence'=$6
-           and (response->'evidence'->>'driver_fence_token')::bigint=$7)",
-    )
-    .bind(driver_operation_id)
-    .bind(operation.id)
-    .bind(operation.attempt)
-    .bind(&operation.leased_by)
-    .bind(target_key)
-    .bind(evidence)
-    .bind(driver_fence_token)
-    .fetch_one(store.pool())
-    .await
-    .map_err(|_| IntegrationError::Unavailable)
+    Ok(ReleaseDriverReceipt {
+        driver_operation_id,
+        driver_fence_token,
+        control_operation_id: operation.id,
+        control_operation_attempt: operation.attempt,
+        control_operation_lease_owner: &operation.leased_by,
+        target_key,
+        evidence,
+    })
+}
+
+fn validate_activation_cas(
+    run_activated: u64,
+    release_activated: u64,
+) -> Result<(), IntegrationError> {
+    if run_activated == 1 && release_activated == 1 {
+        Ok(())
+    } else {
+        Err(IntegrationError::UnknownOutcome)
+    }
 }
 
 async fn release_preflight(
@@ -437,7 +534,7 @@ async fn release_preflight(
     operation: &LeasedOperation,
     release_id: &str,
     deployment_driver: &DeploymentDriverConfig,
-) -> Result<(), IntegrationError> {
+) -> Result<(), OperationExecutionError> {
     let (manifest_value, manifest_digest, status) = sqlx::query_as::<_, (Value, String, String)>(
         "select manifest,manifest_digest,status from control.application_releases where id=$1",
     )
@@ -456,7 +553,7 @@ async fn release_preflight(
         Sha256::digest(serde_jcs::to_vec(&manifest).map_err(|_| IntegrationError::ContractDrift)?)
     );
     if computed_manifest_digest != manifest_digest {
-        return Err(IntegrationError::ContractDrift);
+        return Err(IntegrationError::ContractDrift.into());
     }
     let active_registry = sqlx::query_scalar::<_, i32>(
         "select version from control.capability_registry_versions where active",
@@ -465,10 +562,10 @@ async fn release_preflight(
     .await
     .map_err(|_| IntegrationError::Unavailable)?;
     if u32::try_from(active_registry).ok() != Some(manifest.capability_registry_version) {
-        return Err(IntegrationError::Rejected);
+        return Err(IntegrationError::Rejected.into());
     }
     if manifest.release_id != release_id {
-        return Err(IntegrationError::ContractDrift);
+        return Err(IntegrationError::ContractDrift.into());
     }
     verify_release_provenance(&manifest).await?;
     let sources = sqlx::query_scalar::<_, String>(
@@ -481,7 +578,7 @@ async fn release_preflight(
         .iter()
         .any(|source| !manifest.upgradeable_from.contains(source))
     {
-        return Err(IntegrationError::Rejected);
+        return Err(IntegrationError::Rejected.into());
     }
     let tenants = sqlx::query_as::<_, (Uuid, Uuid, String)>(
         "select w.id,d.id,d.database_ref
@@ -498,18 +595,9 @@ async fn release_preflight(
         "tenants":tenants.iter().map(|row|json!({"workshop_id":row.0,"database_id":row.1,"database_ref":row.2})).collect::<Vec<_>>(),
         "verified":{"manifest":true,"directional_compatibility":true,"oci_digest_bound":true}
     });
-    match store
-        .operation_checkpoint(operation.id)
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?
-    {
-        Some(existing) if existing == checkpoint => {}
-        Some(_) => return Err(IntegrationError::ContractDrift),
-        None => store
-            .save_operation_checkpoint(operation, &checkpoint)
-            .await
-            .map_err(|_| IntegrationError::Unavailable)?,
-    }
+    store
+        .save_operation_checkpoint(operation, &checkpoint)
+        .await?;
     if tenants.is_empty() {
         let prepared = release_driver_request_with_key(
             operation,
@@ -535,7 +623,7 @@ async fn release_preflight(
                 .and_then(Value::as_bool)
                 != Some(true)
         {
-            return Err(IntegrationError::ContractDrift);
+            return Err(IntegrationError::ContractDrift.into());
         }
         if !release_driver_receipt_matches(
             store,
@@ -545,7 +633,7 @@ async fn release_preflight(
         )
         .await?
         {
-            return Err(IntegrationError::ContractDrift);
+            return Err(IntegrationError::ContractDrift.into());
         }
     }
     let mut tx = store
@@ -574,7 +662,7 @@ async fn release_preflight(
     .map_err(|_| IntegrationError::Unavailable)?
     .ok_or(IntegrationError::NotFound)?;
     if current != status {
-        return Err(IntegrationError::UnknownOutcome);
+        return Err(IntegrationError::UnknownOutcome.into());
     }
     if current == "preflighting" {
         let changed = sqlx::query(
@@ -587,7 +675,7 @@ async fn release_preflight(
         .map_err(|_| IntegrationError::Unavailable)?
         .rows_affected();
         if changed != 1 {
-            return Err(IntegrationError::UnknownOutcome);
+            return Err(IntegrationError::UnknownOutcome.into());
         }
         current = "canary".into();
     }
@@ -602,14 +690,74 @@ async fn release_preflight(
         .map_err(|_| IntegrationError::Unavailable)?
         .rows_affected();
         if changed != 1 {
-            return Err(IntegrationError::UnknownOutcome);
+            return Err(IntegrationError::UnknownOutcome.into());
         }
         current = "prepared".into();
     }
     if current != "prepared" {
-        return Err(IntegrationError::Rejected);
+        return Err(IntegrationError::Rejected.into());
     }
-    tx.commit().await.map_err(|_| IntegrationError::Unavailable)
+    tx.commit()
+        .await
+        .map_err(|_| OperationExecutionError::Integration(IntegrationError::Unavailable))
+}
+
+type ActivationReleaseLock = (String, String, String, Value);
+type ActivationFleetRunLock = Option<(String, Value, i64, Option<i64>)>;
+
+struct ActivationLockPort<'borrow, 'transaction> {
+    transaction: &'borrow mut Transaction<'transaction, Postgres>,
+    operation: &'borrow LeasedOperation,
+    release_id: &'borrow str,
+    fleet_run_id: Uuid,
+}
+
+#[async_trait]
+impl ReleaseLockPort for ActivationLockPort<'_, '_> {
+    type Release = ActivationReleaseLock;
+    type FleetRun = ActivationFleetRunLock;
+
+    async fn lock_operation(&mut self) -> Result<bool, IntegrationError> {
+        sqlx::query_scalar::<_, Uuid>(
+            "select id from control.operations
+             where id=$1 and state='in_flight' and leased_by=$2 and attempt=$3
+               and lease_expires_at>now()
+             for update",
+        )
+        .bind(self.operation.id)
+        .bind(&self.operation.leased_by)
+        .bind(self.operation.attempt)
+        .fetch_optional(&mut **self.transaction)
+        .await
+        .map_err(|_| IntegrationError::Unavailable)?
+        .ok_or(IntegrationError::UnknownOutcome)
+        .map(|_| true)
+    }
+
+    async fn lock_release(&mut self) -> Result<Self::Release, IntegrationError> {
+        sqlx::query_as::<_, ActivationReleaseLock>(
+            "select odoo_subject_digest,extension_subject_digest,status,manifest
+             from control.application_releases where id=$1 for update",
+        )
+        .bind(self.release_id)
+        .fetch_one(&mut **self.transaction)
+        .await
+        .map_err(|_| IntegrationError::Unavailable)
+    }
+
+    async fn lock_fleet_run(&mut self) -> Result<Self::FleetRun, IntegrationError> {
+        sqlx::query_as::<_, (String, Value, i64, Option<i64>)>(
+            "select state,tenant_snapshot,fleet_generation,driver_fence_token
+             from control.release_fleet_runs
+             where id=$1 and operation_id=$2 and release_id=$3 for update",
+        )
+        .bind(self.fleet_run_id)
+        .bind(self.operation.id)
+        .bind(self.release_id)
+        .fetch_optional(&mut **self.transaction)
+        .await
+        .map_err(|_| IntegrationError::Unavailable)
+    }
 }
 
 async fn release_fleet_adopt(
@@ -674,16 +822,8 @@ async fn release_fleet_adopt(
         .get("extension_volume")
         .and_then(Value::as_str)
         .ok_or(IntegrationError::ContractDrift)?;
-    let driver_operation_id = evidence
-        .get("driver_operation_id")
-        .and_then(Value::as_str)
-        .and_then(|value| Uuid::parse_str(value).ok())
-        .ok_or(IntegrationError::ContractDrift)?;
-    let driver_fence_token = evidence
-        .get("driver_fence_token")
-        .and_then(Value::as_i64)
-        .filter(|value| *value > 0)
-        .ok_or(IntegrationError::ContractDrift)?;
+    let receipt_target = format!("fleet/{}", run.0);
+    let receipt = release_driver_receipt(operation, &receipt_target, &evidence)?;
     let driver_action_id = evidence
         .get("driver_action_id")
         .and_then(Value::as_str)
@@ -717,27 +857,14 @@ async fn release_fleet_adopt(
         .begin()
         .await
         .map_err(|_| IntegrationError::Unavailable)?;
-    sqlx::query_scalar::<_, Uuid>(
-        "select id from control.operations
-         where id=$1 and state='in_flight' and leased_by=$2 and attempt=$3
-           and lease_expires_at>now()
-         for update",
-    )
-    .bind(operation.id)
-    .bind(&operation.leased_by)
-    .bind(operation.attempt)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|_| IntegrationError::Unavailable)?
-    .ok_or(IntegrationError::UnknownOutcome)?;
-    let release_identity = sqlx::query_as::<_, (String, String, String, Value)>(
-        "select odoo_subject_digest,extension_subject_digest,status,manifest
-         from control.application_releases where id=$1 for update",
-    )
-    .bind(release_id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|_| IntegrationError::Unavailable)?;
+    let mut locks = ActivationLockPort {
+        transaction: &mut tx,
+        operation,
+        release_id,
+        fleet_run_id: run.0,
+    };
+    let locked = acquire_release_locks(&mut locks).await?;
+    let (release_identity, locked_run) = locked.ok_or(IntegrationError::UnknownOutcome)?;
     let manifest: crate::release::ApplicationReleaseManifest =
         serde_json::from_value(release_identity.3).map_err(|_| IntegrationError::ContractDrift)?;
     if release_identity.0 != odoo_subject_digest
@@ -747,22 +874,11 @@ async fn release_fleet_adopt(
     {
         return Err(IntegrationError::ContractDrift);
     }
-    let locked_run = sqlx::query_as::<_, (String, Value, i64, Option<i64>)>(
-        "select state,tenant_snapshot,fleet_generation,driver_fence_token
-         from control.release_fleet_runs
-         where id=$1 and operation_id=$2 and release_id=$3 for update",
-    )
-    .bind(run.0)
-    .bind(operation.id)
-    .bind(release_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|_| IntegrationError::Unavailable)?
-    .ok_or(IntegrationError::NotFound)?;
+    let locked_run = locked_run.ok_or(IntegrationError::NotFound)?;
     if !matches!(locked_run.0.as_str(), "preparing" | "activating")
         || evidence.get("tenant_snapshot") != Some(&locked_run.1)
         || evidence.get("fleet_generation").and_then(Value::as_i64) != Some(locked_run.2)
-        || locked_run.3 != Some(driver_fence_token)
+        || locked_run.3 != Some(receipt.driver_fence_token)
     {
         return Err(IntegrationError::Rejected);
     }
@@ -773,12 +889,12 @@ async fn release_fleet_adopt(
            and control_operation_lease_owner=$4
            and target_key=$5 and response->'evidence'=$6)",
     )
-    .bind(driver_operation_id)
-    .bind(operation.id)
-    .bind(operation.attempt)
-    .bind(&operation.leased_by)
-    .bind(format!("fleet/{}", run.0))
-    .bind(&evidence)
+    .bind(receipt.driver_operation_id)
+    .bind(receipt.control_operation_id)
+    .bind(receipt.control_operation_attempt)
+    .bind(receipt.control_operation_lease_owner)
+    .bind(receipt.target_key)
+    .bind(receipt.evidence)
     .fetch_one(&mut *tx)
     .await
     .map_err(|_| IntegrationError::Unavailable)?;
@@ -849,7 +965,7 @@ async fn release_fleet_adopt(
             != Some(intent.6.as_str())
         || intent.7.as_deref() != Some(intent.6.as_str())
         || !intent.8
-        || intent.9 != Some(driver_fence_token)
+        || intent.9 != Some(receipt.driver_fence_token)
         || intent.10 != driver_action_id
         || intent.11 != Some(1)
     {
@@ -957,15 +1073,74 @@ async fn release_fleet_adopt(
     .await
     .map_err(|_| IntegrationError::Unavailable)?
     .rows_affected();
-    if run_activated != 1 || release_activated != 1 {
-        return Err(IntegrationError::UnknownOutcome);
-    }
+    validate_activation_cas(run_activated, release_activated)?;
     tx.commit().await.map_err(|_| IntegrationError::Unavailable)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct RecordingLockPort {
+        effects: Vec<&'static str>,
+        operation_is_current: bool,
+        fail_at: Option<&'static str>,
+    }
+
+    impl RecordingLockPort {
+        fn healthy() -> Self {
+            Self {
+                effects: Vec::new(),
+                operation_is_current: true,
+                fail_at: None,
+            }
+        }
+
+        fn record(&mut self, effect: &'static str) -> Result<(), IntegrationError> {
+            self.effects.push(effect);
+            if self.fail_at == Some(effect) {
+                Err(IntegrationError::Unavailable)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ReleaseLockPort for RecordingLockPort {
+        type Release = ();
+        type FleetRun = ();
+
+        async fn lock_operation(&mut self) -> Result<bool, IntegrationError> {
+            self.record("operation")?;
+            Ok(self.operation_is_current)
+        }
+
+        async fn lock_release(&mut self) -> Result<Self::Release, IntegrationError> {
+            self.record("release")
+        }
+
+        async fn lock_fleet_run(&mut self) -> Result<Self::FleetRun, IntegrationError> {
+            self.record("fleet_run")
+        }
+    }
+
+    fn receipt_operation() -> LeasedOperation {
+        LeasedOperation {
+            id: Uuid::new_v4(),
+            kind: "odoo.release.adopt".into(),
+            workshop_id: None,
+            target_user_id: None,
+            desired_epoch: None,
+            payload: json!({}),
+            attempt: 3,
+            max_attempts: 5,
+            leased_by: "release-worker".into(),
+            reconciling: false,
+            trace_parent: None,
+            trace_state: None,
+        }
+    }
 
     async fn release_race_fixture(store: &Store) -> (String, LeasedOperation, Uuid) {
         let suffix = Uuid::new_v4().simple().to_string();
@@ -1057,29 +1232,51 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn release_locks_are_acquired_in_shared_authority_order() {
+        let mut port = RecordingLockPort::healthy();
+
+        acquire_release_locks(&mut port).await.unwrap();
+
+        assert_eq!(port.effects, ["operation", "release", "fleet_run"]);
+    }
+
+    #[tokio::test]
+    async fn stale_operation_authority_stops_before_release_effects() {
+        let mut port = RecordingLockPort {
+            operation_is_current: false,
+            ..RecordingLockPort::healthy()
+        };
+
+        acquire_release_locks(&mut port).await.unwrap();
+
+        assert_eq!(port.effects, ["operation"]);
+    }
+
+    #[tokio::test]
+    async fn release_lock_failure_stops_before_fleet_run_effects() {
+        let mut port = RecordingLockPort {
+            fail_at: Some("release"),
+            ..RecordingLockPort::healthy()
+        };
+
+        let result = acquire_release_locks(&mut port).await;
+
+        assert_eq!(
+            (result, port.effects),
+            (
+                Err(IntegrationError::Unavailable),
+                vec!["operation", "release"]
+            )
+        );
+    }
+
     #[test]
-    fn activation_and_failure_paths_share_lock_order_and_terminal_cas() {
-        let source = include_str!("release.rs");
-        let production = source.split("#[cfg(test)]").next().unwrap();
-        let failure = production
-            .split("async fn record_terminal_failure(")
-            .nth(1)
-            .unwrap()
-            .split("pub(crate) fn validate_configuration")
-            .next()
-            .unwrap();
-        let finalization = production
-            .split("let mut tx = store\n        .begin()")
-            .last()
-            .unwrap();
-        for path in [failure, finalization] {
-            let operation_lock = path.find("from control.operations").unwrap();
-            let release_lock = path.find("from control.application_releases").unwrap();
-            let run_lock = path.find("from control.release_fleet_runs").unwrap();
-            assert!(operation_lock < release_lock && release_lock < run_lock);
-            assert!(path.contains("for update"));
-        }
-        assert!(finalization.contains("run_activated != 1 || release_activated != 1"));
+    fn activation_requires_both_terminal_compare_and_swaps() {
+        assert_eq!(
+            validate_activation_cas(1, 0),
+            Err(IntegrationError::UnknownOutcome)
+        );
     }
 
     #[test]
@@ -1128,35 +1325,54 @@ mod tests {
     }
 
     #[test]
-    fn initial_and_fleet_release_evidence_require_the_exact_driver_receipt() {
-        let source = include_str!("release.rs");
-        assert!(source.contains("async fn release_driver_receipt_matches("));
-        assert!(source.contains("and control_operation_lease_owner=$4 and target_key=$5"));
-        assert!(source.contains("&format!(\"initial/{release_id}\")"));
-        assert!(source.contains(".bind(format!(\"fleet/{}\", run.0))"));
-        assert!(source.contains("and response->'evidence'=$6"));
-        let preflight_finalization = source
-            .split("async fn release_preflight(")
-            .nth(1)
-            .unwrap()
-            .split("async fn release_fleet_adopt(")
-            .next()
-            .unwrap()
-            .split("let mut tx = store")
-            .last()
-            .unwrap();
-        assert!(preflight_finalization.contains("from control.operations"));
-        assert!(preflight_finalization.contains("lease_expires_at>now()"));
-        assert!(preflight_finalization.contains("for update"));
-        assert!(
-            preflight_finalization
-                .find("from control.operations")
-                .unwrap()
-                < preflight_finalization
-                    .find("from control.application_releases")
-                    .unwrap(),
-            "initial release finalization must lock current worker authority before release state"
+    fn release_receipt_is_bound_to_the_exact_worker_authority_and_target() {
+        let operation = receipt_operation();
+        let driver_operation_id = Uuid::new_v4();
+        let evidence = json!({
+            "driver_operation_id": driver_operation_id,
+            "driver_fence_token": 7,
+        });
+
+        let receipt = release_driver_receipt(&operation, "fleet/run-id", &evidence).unwrap();
+
+        assert_eq!(
+            receipt,
+            ReleaseDriverReceipt {
+                driver_operation_id,
+                driver_fence_token: 7,
+                control_operation_id: operation.id,
+                control_operation_attempt: operation.attempt,
+                control_operation_lease_owner: &operation.leased_by,
+                target_key: "fleet/run-id",
+                evidence: &evidence,
+            }
         );
+    }
+
+    #[test]
+    fn release_receipt_rejects_an_invalid_driver_operation_id() {
+        let operation = receipt_operation();
+        let evidence = json!({
+            "driver_operation_id": "not-a-uuid",
+            "driver_fence_token": 7,
+        });
+
+        let result = release_driver_receipt(&operation, "initial/release-id", &evidence);
+
+        assert_eq!(result, Err(IntegrationError::ContractDrift));
+    }
+
+    #[test]
+    fn release_receipt_rejects_a_non_positive_fence_token() {
+        let operation = receipt_operation();
+        let evidence = json!({
+            "driver_operation_id": Uuid::new_v4(),
+            "driver_fence_token": 0,
+        });
+
+        let result = release_driver_receipt(&operation, "initial/release-id", &evidence);
+
+        assert_eq!(result, Err(IntegrationError::ContractDrift));
     }
 
     #[tokio::test]

@@ -35,16 +35,17 @@ async fn odoo(
     state: &AppState,
     workshop: Uuid,
 ) -> ApiResult<crate::integrations::odoo::OdooClient> {
-    let (url, secret_ref, database_ref) = crate::worker::service(&state.store, workshop, "odoo")
-        .await
-        .map_err(|_| ApiError::Conflict("Odoo SMTP configuration is unavailable"))?;
-    let token = crate::worker::secret(&secret_ref)
+    let endpoint = crate::persistence::service_instances::find(&state.store, workshop, "odoo")
+        .await?
+        .ok_or(ApiError::Conflict("Odoo SMTP configuration is unavailable"))?;
+    let token = crate::runtime_secret::SecretReferenceResolver
+        .resolve(&endpoint.secret_reference)
         .map_err(|_| ApiError::Conflict("Odoo SMTP configuration is unavailable"))?;
     crate::integrations::odoo::OdooClient::new(
-        &url,
+        &endpoint.base_url,
         &token,
-        database_ref.as_deref(),
-        state.config.request_timeout,
+        endpoint.database_reference.as_deref(),
+        state.request_timeout,
     )
     .map_err(ApiError::Internal)
 }

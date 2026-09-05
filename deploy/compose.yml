@@ -40,8 +40,8 @@ services:
       OTEL_TRACES_SAMPLER_ARG: ${OTEL_TRACES_SAMPLER_ARG:-0.1}
       BROKER_TOKEN: "@/run/secrets/document_extraction_token"
       BROKER_INVOICE_CLI_TOKEN: "@/run/secrets/invoice_cli_broker_token"
-      BROKER_INVOICE_PROVIDER_PRIMARY: azure-document-intelligence
-      BROKER_INVOICE_PROVIDER_FALLBACKS: ""
+      BROKER_INVOICE_PROVIDER_PRIMARY: ${DOCUMENT_EXTRACTION_PRIMARY:-azure-document-intelligence}
+      BROKER_INVOICE_PROVIDER_FALLBACKS: ${DOCUMENT_EXTRACTION_FALLBACKS:-}
       BROKER_INVOICE_JOB_MAX_COUNT: "128"
       BROKER_INVOICE_JOB_TTL_SECONDS: "3600"
       BROKER_INVOICE_MAX_CONCURRENCY: "1"
@@ -52,6 +52,10 @@ services:
       BROKER_AZURE_KEY: "@/run/secrets/azure_document_key"
       BROKER_AZURE_API_VERSION: ${AZURE_DOCUMENT_API_VERSION:-2024-11-30}
       BROKER_AZURE_POLL_INTERVAL_MS: "2000"
+      BROKER_DOCUMENT_OPENAI_ENDPOINT: ${DOCUMENT_OPENAI_ENDPOINT:-}
+      BROKER_DOCUMENT_OPENAI_KEY: "@/run/secrets/document_openai_key"
+      BROKER_DOCUMENT_OPENAI_MODEL: ${DOCUMENT_OPENAI_MODEL:-}
+      BROKER_DOCUMENT_OPENAI_PROJECT_ID: ${DOCUMENT_OPENAI_PROJECT_ID:-}
       BROKER_VISION_PRIMARY: ${INVENTORY_VISION_PRIMARY:-}
       BROKER_VISION_SECONDARY: ${INVENTORY_VISION_SECONDARY:-}
       BROKER_OPENAI_ENDPOINT: ${INVENTORY_OPENAI_ENDPOINT:-}
@@ -72,6 +76,7 @@ services:
       - document_extraction_token
       - invoice_cli_broker_token
       - azure_document_key
+      - document_openai_key
       - inventory_openai_key
       - inventory_azure_multimodal_key
       - inventory_gemini_key
@@ -86,7 +91,8 @@ services:
     image: mb-control:local
     build: {context: ..}
     profiles: ["tools"]
-    command: ["/usr/local/bin/mb-invoice-extract", "--help"]
+    entrypoint: ["/usr/local/bin/mb-invoice-extract"]
+    command: ["--help"]
     environment:
       CONTROL_EXTRACTION_BROKER_URL: http://document-extraction:8080
       CONTROL_INVOICE_CLI_BROKER_TOKEN: "@/run/secrets/invoice_cli_broker_token"
@@ -720,6 +726,7 @@ secrets:
   control_rauthy_admin_key: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_rauthy_admin_key"}
   control_rauthy_deployment_key: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_rauthy_deployment_key"}
   azure_document_key: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/azure_document_key"}
+  document_openai_key: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/document_openai_key"}
   inventory_openai_key: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/inventory_openai_key"}
   inventory_azure_multimodal_key: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/inventory_azure_multimodal_key"}
   inventory_gemini_key: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/inventory_gemini_key"}

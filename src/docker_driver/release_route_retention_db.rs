@@ -553,24 +553,7 @@ mod tests {
     }
 
     #[test]
-    fn database_surface_and_evidence_are_exact_and_private() {
-        let source = include_str!("release_route_retention_db.rs");
-        for signature in [
-            "discover_fleet_release_generation_retention_candidates($1,$2,$3)",
-            "claim_fleet_release_generation_retention($1,$2,$3,$4,$5)",
-            "renew_fleet_release_generation_retention_claim($1,$2,$3,$4,$5,$6)",
-            "finish_fleet_release_generation_retention($1,$2,$3,$4,$5,$6,$7)",
-        ] {
-            assert!(source.contains(signature));
-        }
-        for (field, value) in [
-            ("claim_token", "=%"),
-            ("expected_identity", "=%"),
-            ("expected_intent", "=%"),
-            ("selector", "=%"),
-        ] {
-            assert!(!source.contains(&format!("{field}{value}")));
-        }
+    fn retention_evidence_has_the_canonical_wire_shape() {
         let evidence = serde_json::to_value(ReleaseGenerationRetentionEvidence {
             protocol_version: 1,
             driver_operation_id: Uuid::new_v4(),

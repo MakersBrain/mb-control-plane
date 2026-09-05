@@ -1607,7 +1607,7 @@ mod tests {
             changed.target_route_fence_token().unwrap() + 1,
         );
         mismatches.push(changed);
-        let mut changed = identity.clone();
+        let mut changed = identity;
         changed.route_set_digest = format!("sha256:{}", "c".repeat(64));
         mismatches.push(changed);
 

@@ -8,6 +8,10 @@ pub const AMBIGUOUS_THRESHOLD: i32 = 5;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GroupingEvidence {
+    SameDocumentType,
+    DifferentDocumentType,
+    SameDocumentReference,
+    DifferentDocumentReference,
     SameInvoiceNumber,
     DifferentInvoiceNumber,
     SameSupplierVat,
@@ -47,6 +51,36 @@ pub fn score_adjacent(first: &InvoicePageProbe, second: &InvoicePageProbe) -> Pa
     let mut positive = false;
     let mut negative = false;
     let mut evidence = Vec::new();
+
+    if let (Some(left), Some(right)) = (first.document_type, second.document_type) {
+        if left == right {
+            score += 3;
+            positive = true;
+            evidence.push(GroupingEvidence::SameDocumentType);
+        } else {
+            score -= 12;
+            hard_split = true;
+            negative = true;
+            evidence.push(GroupingEvidence::DifferentDocumentType);
+        }
+    }
+    let shared_reference = first.document_references.iter().any(|left| {
+        second.document_references.iter().any(|right| {
+            left.kind.eq_ignore_ascii_case(&right.kind)
+                && left.value.trim().eq_ignore_ascii_case(right.value.trim())
+                && !left.value.trim().is_empty()
+        })
+    });
+    if shared_reference {
+        score += 10;
+        positive = true;
+        evidence.push(GroupingEvidence::SameDocumentReference);
+    } else if !first.document_references.is_empty() && !second.document_references.is_empty() {
+        score -= 10;
+        hard_split = true;
+        negative = true;
+        evidence.push(GroupingEvidence::DifferentDocumentReference);
+    }
 
     compare_exact(
         first.invoice_number.as_deref(),
@@ -242,6 +276,8 @@ mod tests {
 
     fn probe(index: u32) -> InvoicePageProbe {
         InvoicePageProbe {
+            document_type: None,
+            document_references: Vec::new(),
             source: PageIdentity {
                 source: "batch.pdf".into(),
                 page: PageNumber::new(index).unwrap(),
@@ -279,6 +315,23 @@ mod tests {
         let score = score_adjacent(&first, &second);
         assert!(score.score >= MERGE_THRESHOLD);
         assert!(!score.hard_split);
+    }
+
+    #[test]
+    fn generic_document_references_merge_and_type_changes_split() {
+        let mut first = probe(1);
+        let mut second = probe(2);
+        first.document_type = Some(crate::document::DocumentKind::Contract);
+        second.document_type = Some(crate::document::DocumentKind::Contract);
+        first.document_references = vec![crate::document::DocumentReference {
+            kind: "contract_number".into(),
+            value: "C-123".into(),
+        }];
+        second.document_references = first.document_references.clone();
+        assert!(score_adjacent(&first, &second).score >= MERGE_THRESHOLD);
+
+        second.document_type = Some(crate::document::DocumentKind::DeliveryOrder);
+        assert!(score_adjacent(&first, &second).hard_split);
     }
 
     #[test]

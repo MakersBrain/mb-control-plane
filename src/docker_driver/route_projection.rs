@@ -664,7 +664,7 @@ mod tests {
             .is_err()
         );
 
-        let mut hostname = base.clone();
+        let mut hostname = base;
         hostname["public_hostname"] = json!("Tenant..example.test");
         assert!(
             RouteProjection::parse(&hostname, &digest(&hostname), RouteDisposition::Present)

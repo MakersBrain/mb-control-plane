@@ -57,13 +57,22 @@ async fn main() -> ExitCode {
         }
     };
     let (router, lifecycle) = application.into_parts();
+    let (cancel, cancelled) = tokio::sync::oneshot::channel();
     let signal_lifecycle = lifecycle.clone();
-    let server_result = axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            mb_control_plane::shutdown_signal().await;
+    let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+        let _ = cancelled.await;
+    });
+    let outcome = mb_control_plane::supervise_shutdown(
+        mb_control_plane::shutdown_signal(),
+        async move { server.await },
+        move || {
             signal_lifecycle.begin_draining();
-        })
-        .await;
+            let _ = cancel.send(());
+        },
+    )
+    .await;
+    let signal_failed = outcome.signal_failed();
+    let server_result = outcome.service;
     lifecycle.begin_draining();
     let lifecycle_result = lifecycle.shutdown().await;
     if server_result.is_err() {
@@ -78,7 +87,13 @@ async fn main() -> ExitCode {
             "Docker driver task drain failed"
         );
     }
-    if server_result.is_ok() && lifecycle_result.is_ok() {
+    if signal_failed {
+        tracing::error!(
+            error_class = "shutdown_signal_failed",
+            "Docker driver shutdown failed"
+        );
+    }
+    if server_result.is_ok() && lifecycle_result.is_ok() && !signal_failed {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

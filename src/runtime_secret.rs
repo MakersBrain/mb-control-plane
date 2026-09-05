@@ -1,7 +1,124 @@
 use std::path::Path;
 
+use thiserror::Error;
+
 const SECRET_REFERENCE_PREFIX: &str = "@/run/secrets/";
 const MAXIMUM_SECRET_BYTES: u64 = 64 * 1024;
+
+/// Owned secret material that is redacted from diagnostics.
+#[derive(PartialEq, Eq)]
+pub struct SecretString(Box<str>);
+
+impl SecretString {
+    pub fn new(value: String) -> Self {
+        Self(value.into_boxed_str())
+    }
+
+    /// Exposes secret material only while constructing its narrow runtime capability.
+    pub fn expose_for_construction(self) -> String {
+        self.0.into_string()
+    }
+}
+
+impl From<String> for SecretString {
+    fn from(value: String) -> Self {
+        Self::new(value)
+    }
+}
+
+impl From<&str> for SecretString {
+    fn from(value: &str) -> Self {
+        Self::new(value.to_owned())
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SecretString([REDACTED])")
+    }
+}
+
+/// Bounded classification for resolving a durable service-secret reference.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+pub enum SecretReferenceError {
+    #[error("secret reference is invalid")]
+    InvalidReference,
+    #[error("secret reference is unavailable")]
+    Unavailable,
+}
+
+/// Resolves validated service-secret references at an external-effect boundary.
+///
+/// The resolver owns no secret material. It validates the logical reference,
+/// constrains configured filesystem roots after canonicalization, and returns
+/// the value only to the caller constructing an authenticated integration.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SecretReferenceResolver;
+
+impl SecretReferenceResolver {
+    pub fn resolve(&self, reference: &str) -> Result<String, SecretReferenceError> {
+        validate_service_reference(reference)?;
+        let root_variable = if reference.ends_with("/paperless") {
+            "CONTROL_PAPERLESS_SECRET_ROOT"
+        } else {
+            "CONTROL_SECRET_ROOT"
+        };
+        let configured_root =
+            configuration(root_variable).map_err(|_| SecretReferenceError::Unavailable)?;
+        if let Some(root) = configured_root {
+            if root.trim().is_empty() {
+                return Err(SecretReferenceError::Unavailable);
+            }
+            let root =
+                std::fs::canonicalize(root).map_err(|_| SecretReferenceError::Unavailable)?;
+            let resolved = std::fs::canonicalize(root.join(reference))
+                .map_err(|_| SecretReferenceError::Unavailable)?;
+            if !resolved.starts_with(&root) {
+                return Err(SecretReferenceError::InvalidReference);
+            }
+            let value = std::fs::read_to_string(resolved)
+                .map_err(|_| SecretReferenceError::Unavailable)?
+                .trim_end_matches(['\r', '\n'])
+                .to_owned();
+            if value.is_empty() {
+                return Err(SecretReferenceError::Unavailable);
+            }
+            return Ok(value);
+        }
+
+        let name = format!(
+            "CONTROL_SECRET__{}",
+            reference
+                .chars()
+                .map(|character| if character.is_ascii_alphanumeric() {
+                    character.to_ascii_uppercase()
+                } else {
+                    '_'
+                })
+                .collect::<String>()
+        );
+        environment(&name)
+            .map_err(|_| SecretReferenceError::Unavailable)?
+            .filter(|value| !value.trim().is_empty())
+            .ok_or(SecretReferenceError::Unavailable)
+    }
+}
+
+fn validate_service_reference(reference: &str) -> Result<(), SecretReferenceError> {
+    if reference.is_empty()
+        || reference.len() > 180
+        || !reference.split('/').all(|segment| {
+            !segment.is_empty()
+                && segment.len() <= 64
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
+    {
+        return Err(SecretReferenceError::InvalidReference);
+    }
+    Ok(())
+}
 
 pub fn environment(name: &str) -> Result<Option<String>, String> {
     let raw = match std::env::var(name) {
@@ -105,8 +222,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn secret_string_debug_is_redacted() {
+        let secret = SecretString::new("sentinel-secret-value".into());
+        let rendered = format!("{secret:?}");
+        assert_eq!(rendered, "SecretString([REDACTED])");
+    }
+
+    #[test]
     fn direct_secret_values_are_rejected() {
         assert!(resolve("FIXTURE", "direct-value".into()).is_err());
+    }
+
+    #[test]
+    fn service_references_reject_empty_traversal_and_oversized_segments() {
+        let resolver = SecretReferenceResolver;
+        for reference in ["", "docker//odoo", "docker/../odoo"] {
+            assert_eq!(
+                resolver.resolve(reference),
+                Err(SecretReferenceError::InvalidReference)
+            );
+        }
+        let oversized = format!("docker/{}/odoo", "a".repeat(65));
+        assert_eq!(
+            resolver.resolve(&oversized),
+            Err(SecretReferenceError::InvalidReference)
+        );
     }
 
     #[test]

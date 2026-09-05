@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::{InvoicePageProbe, NormalizedInvoice, PageIdentity, PageRange};
+use crate::document::{ClassifiedDocument, DocumentPageProbe};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
@@ -59,6 +60,7 @@ pub enum InvoiceMediaType {
     Pdf,
     Png,
     Jpeg,
+    Eml,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,10 +135,27 @@ pub struct ProviderPageProbeResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderDocumentResult {
+    pub document: ClassifiedDocument,
+    pub field_confidence: super::FieldConfidence,
+    pub provider: ProviderMetadata,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderDocumentPageProbeResult {
+    pub probe: DocumentPageProbe,
+    pub provider: ProviderMetadata,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "result", rename_all = "snake_case")]
 pub enum ProviderInvoiceResult {
     Invoice(Box<ProviderExtractResult>),
     PageProbe(Box<ProviderPageProbeResult>),
+    Document(Box<ProviderDocumentResult>),
+    DocumentPageProbe(Box<ProviderDocumentPageProbeResult>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]

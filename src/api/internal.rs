@@ -713,7 +713,7 @@ async fn queue_tenant_reconciliation(
     .fetch_optional(&mut *snapshot_tx)
     .await?
     .ok_or(ApiError::NotFound)?;
-    let paperless_hostname = format!("docs-{}.{}", tenant.1, state.config.tenant_domain);
+    let paperless_hostname = format!("docs-{}.{}", tenant.1, state.tenant_domain);
     let paperless_enabled = sqlx::query_scalar::<_, bool>(
         "select exists(select 1 from control.workshop_modules
          where workshop_id=$1 and module_key='documents' and state='enabled')",
@@ -721,7 +721,8 @@ async fn queue_tenant_reconciliation(
     .bind(workshop_id)
     .fetch_one(&mut *snapshot_tx)
     .await?;
-    let custom_hostnames = crate::worker::routable_custom_hostnames(&mut snapshot_tx).await?;
+    let custom_hostnames =
+        crate::persistence::route_projection::routable_custom_hostnames(&mut snapshot_tx).await?;
     snapshot_tx.commit().await?;
     let payload = json!({
         "database_id": tenant.0,

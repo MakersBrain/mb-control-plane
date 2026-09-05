@@ -346,11 +346,17 @@ pub(super) struct RouteSetSealEvidence {
     pub rendered_digest: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GenerationPhase {
-    Staging,
-    Sealed,
-    Published,
+#[derive(Debug)]
+pub(super) struct Staging;
+
+#[derive(Debug)]
+pub(super) struct Sealed {
+    evidence: SealedRouteSetGeneration,
+}
+
+#[derive(Debug)]
+pub(super) struct PublicationStarted {
+    evidence: SealedRouteSetGeneration,
 }
 
 #[derive(Clone, Debug)]
@@ -363,7 +369,7 @@ pub(super) struct SealedRouteSetGeneration {
 }
 
 pub(super) struct RouteSetGenerationSealer<'a> {
-    generation: &'a mut RouteSetGenerationDirectory,
+    generation: &'a mut RouteSetGenerationDirectory<Staging>,
     hasher: Sha256,
     previous_workshop: Option<Uuid>,
     route_count: usize,
@@ -373,8 +379,66 @@ pub(super) struct RouteSetGenerationSealer<'a> {
     existing_manifest_exhausted: bool,
 }
 
+pub(super) struct RouteSetSealPlan {
+    hasher: Sha256,
+    pub route_count: usize,
+    pub present_route_count: usize,
+}
+
+impl RouteSetSealPlan {
+    pub(super) fn route_set_digest(&self) -> String {
+        format!("sha256:{:x}", self.hasher.clone().finalize())
+    }
+}
+
 #[derive(Debug)]
-pub(super) struct RouteSetGenerationDirectory {
+pub(super) struct RouteSetGenerationDirectory<State = Staging> {
+    core: RouteSetGenerationDirectoryCore,
+    state: State,
+}
+
+#[derive(Debug)]
+pub(super) struct UnpublishedRouteSetGeneration {
+    generation: RouteSetGenerationDirectoryCore,
+    expected_mode: u32,
+    identity_allowed: bool,
+}
+
+#[derive(Debug)]
+pub(super) enum RouteSetRecoveryRequired {
+    InspectionAmbiguous {
+        _generation: RouteSetGenerationDirectoryCore,
+    },
+    Sealed {
+        generation: RouteSetGenerationDirectoryCore,
+        evidence: SealedRouteSetGeneration,
+    },
+    PublicationStarted {
+        _generation: RouteSetGenerationDirectoryCore,
+        _evidence: SealedRouteSetGeneration,
+    },
+}
+
+#[derive(Debug)]
+pub(super) struct RouteSetPublicationFailure {
+    pub error: io::Error,
+    pub recovery: Box<RouteSetRecoveryRequired>,
+}
+
+#[derive(Debug)]
+pub(super) struct RouteSetSealFailure {
+    pub error: io::Error,
+    pub outcome: RouteSetSealFailureOutcome,
+}
+
+#[derive(Debug)]
+pub(super) enum RouteSetSealFailureOutcome {
+    Unpublished(Box<UnpublishedRouteSetGeneration>),
+    RecoveryRequired(Box<RouteSetRecoveryRequired>),
+}
+
+#[derive(Debug)]
+pub(super) struct RouteSetGenerationDirectoryCore {
     root_path: PathBuf,
     root: File,
     generations: File,
@@ -383,11 +447,26 @@ pub(super) struct RouteSetGenerationDirectory {
     directory_ino: u64,
     intent: RouteSetGenerationIntent,
     name: RouteSetGenerationName,
-    phase: GenerationPhase,
-    sealed: Option<SealedRouteSetGeneration>,
 }
 
-impl RouteSetGenerationDirectory {
+impl<State> std::ops::Deref for RouteSetGenerationDirectory<State> {
+    type Target = RouteSetGenerationDirectoryCore;
+
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
+
+impl<State> RouteSetGenerationDirectory<State> {
+    #[cfg(test)]
+    fn path(&self) -> PathBuf {
+        self.root_path
+            .join(GENERATIONS_DIRECTORY)
+            .join(self.name.as_str())
+    }
+}
+
+impl RouteSetGenerationDirectory<Staging> {
     pub(super) fn create_or_open(
         route_root: &Path,
         intent: RouteSetGenerationIntent,
@@ -431,16 +510,17 @@ impl RouteSetGenerationDirectory {
         ensure_same_filesystem(&generations, &directory)?;
         let metadata = directory.metadata()?;
         let generation = Self {
-            root_path: route_root.to_owned(),
-            root,
-            generations,
-            directory,
-            directory_dev: metadata.dev(),
-            directory_ino: metadata.ino(),
-            intent,
-            name,
-            phase: GenerationPhase::Staging,
-            sealed: None,
+            core: RouteSetGenerationDirectoryCore {
+                root_path: route_root.to_owned(),
+                root,
+                generations,
+                directory,
+                directory_dev: metadata.dev(),
+                directory_ino: metadata.ino(),
+                intent,
+                name,
+            },
+            state: Staging,
         };
         generation.validate_named_directory(STAGING_MODE)?;
         generation.refuse_if_selected()?;
@@ -471,51 +551,11 @@ impl RouteSetGenerationDirectory {
         Ok(generation)
     }
 
-    pub(super) fn open_existing_sealed(
+    fn open_existing_core(
         route_root: &Path,
         intent: RouteSetGenerationIntent,
-        route_set_digest: &str,
-        route_count: usize,
-        present_route_count: usize,
-    ) -> io::Result<Self> {
-        Self::open_existing(
-            route_root,
-            intent,
-            route_set_digest,
-            route_count,
-            present_route_count,
-            GenerationPhase::Sealed,
-        )
-    }
-
-    pub(super) fn open_existing_published(
-        route_root: &Path,
-        intent: RouteSetGenerationIntent,
-        route_set_digest: &str,
-        route_count: usize,
-        present_route_count: usize,
-    ) -> io::Result<Self> {
-        Self::open_existing(
-            route_root,
-            intent,
-            route_set_digest,
-            route_count,
-            present_route_count,
-            GenerationPhase::Published,
-        )
-    }
-
-    fn open_existing(
-        route_root: &Path,
-        intent: RouteSetGenerationIntent,
-        route_set_digest: &str,
-        route_count: usize,
-        present_route_count: usize,
-        phase: GenerationPhase,
-    ) -> io::Result<Self> {
+    ) -> io::Result<RouteSetGenerationDirectoryCore> {
         intent.validate()?;
-        validate_digest(route_set_digest, "route-set digest")?;
-        validate_counts(route_count, present_route_count)?;
         let root = open_directory(route_root)?;
         validate_directory(&root, ROUTE_ROOT_MODE, "route root")?;
         let generations = open_at_directory(&root, &cstring(GENERATIONS_DIRECTORY)?)?;
@@ -530,10 +570,7 @@ impl RouteSetGenerationDirectory {
         validate_directory(&directory, SEALED_MODE, "sealed route-set generation")?;
         ensure_same_filesystem(&generations, &directory)?;
         let metadata = directory.metadata()?;
-        let identity = intent.identity(route_set_digest.to_owned())?;
-        let selector =
-            PriorSelector::from_recorded(name.selector_target(), metadata.dev(), metadata.ino())?;
-        let generation = Self {
+        Ok(RouteSetGenerationDirectoryCore {
             root_path: route_root.to_owned(),
             root,
             generations,
@@ -541,33 +578,11 @@ impl RouteSetGenerationDirectory {
             directory_dev: metadata.dev(),
             directory_ino: metadata.ino(),
             intent,
-            name: name.clone(),
-            phase,
-            sealed: Some(SealedRouteSetGeneration {
-                name,
-                identity,
-                route_count,
-                present_route_count,
-                selector,
-            }),
-        };
-        generation.validate_named_directory(SEALED_MODE)?;
-        generation.verify_sealed_bytes()?;
-        generation.validate_named_directory(SEALED_MODE)?;
-        Ok(generation)
-    }
-
-    #[cfg(test)]
-    fn path(&self) -> PathBuf {
-        self.root_path
-            .join(GENERATIONS_DIRECTORY)
-            .join(self.name.as_str())
+            name,
+        })
     }
 
     pub(super) fn begin_seal(&mut self) -> io::Result<RouteSetGenerationSealer<'_>> {
-        if self.phase != GenerationPhase::Staging {
-            return Err(invalid_state("route-set generation is not staging"));
-        }
         self.validate_named_directory(STAGING_MODE)?;
         self.verify_intent()?;
         let manifest_name = cstring(EVIDENCE_FILE)?;
@@ -599,12 +614,40 @@ impl RouteSetGenerationDirectory {
         })
     }
 
-    fn finish_seal(
-        &mut self,
-        hasher: Sha256,
-        route_count: usize,
-        present_route_count: usize,
-    ) -> io::Result<&SealedRouteSetGeneration> {
+    pub(super) fn seal(
+        self,
+        plan: RouteSetSealPlan,
+    ) -> Result<RouteSetGenerationDirectory<Sealed>, RouteSetSealFailure> {
+        let RouteSetSealPlan {
+            hasher,
+            route_count,
+            present_route_count,
+        } = plan;
+        let route_set_digest = format!("sha256:{:x}", hasher.finalize());
+        let evidence = match sealed_evidence(
+            &self.core,
+            &route_set_digest,
+            route_count,
+            present_route_count,
+        ) {
+            Ok(evidence) => evidence,
+            Err(error) => return Err(classify_seal_failure(self.core, None, error)),
+        };
+        match self.seal_inner(&evidence) {
+            Ok(evidence) => Ok(RouteSetGenerationDirectory {
+                core: self.core,
+                state: Sealed { evidence },
+            }),
+            Err(error) => Err(classify_seal_failure(self.core, Some(&evidence), error)),
+        }
+    }
+
+    fn seal_inner(
+        &self,
+        evidence: &SealedRouteSetGeneration,
+    ) -> io::Result<SealedRouteSetGeneration> {
+        let route_count = evidence.route_count;
+        let present_route_count = evidence.present_route_count;
         validate_counts(route_count, present_route_count)?;
         let entries = inspect_entries(&self.directory, true, true, false)?;
         if entries.total_route_count != present_route_count
@@ -616,10 +659,8 @@ impl RouteSetGenerationDirectory {
                 "route-set staging membership differs from evidence",
             ));
         }
-        let route_set_digest = format!("sha256:{:x}", hasher.finalize());
-        let identity = self.intent.identity(route_set_digest)?;
-        let config =
-            route_set_generation_config(&identity).map_err(|error| io::Error::other(error.1))?;
+        let config = route_set_generation_config(&evidence.identity)
+            .map_err(|error| io::Error::other(error.1))?;
         write_create_only_or_verify(
             &self.directory,
             ROUTE_SET_GENERATION_FILE,
@@ -640,60 +681,106 @@ impl RouteSetGenerationDirectory {
         self.directory.sync_all()?;
         self.generations.sync_all()?;
         self.validate_named_directory(SEALED_MODE)?;
-        let selector = PriorSelector::from_recorded(
-            self.name.selector_target(),
-            self.directory_dev,
-            self.directory_ino,
-        )?;
-        self.phase = GenerationPhase::Sealed;
-        self.sealed = Some(SealedRouteSetGeneration {
-            name: self.name.clone(),
-            identity,
-            route_count,
-            present_route_count,
-            selector,
-        });
-        self.verify_sealed_bytes()?;
+        verify_sealed_core(&self.core, evidence, false)?;
         self.validate_named_directory(SEALED_MODE)?;
-        Ok(self.sealed.as_ref().expect("route-set seal was assigned"))
+        Ok(evidence.clone())
+    }
+}
+
+impl RouteSetGenerationDirectory<Sealed> {
+    pub(super) fn evidence(&self) -> &SealedRouteSetGeneration {
+        &self.state.evidence
     }
 
-    pub(super) fn publish(&mut self, expected_prior: &PriorSelector) -> io::Result<PriorSelector> {
+    #[cfg(test)]
+    fn verify_sealed_bytes(&self) -> io::Result<()> {
+        verify_sealed_core(&self.core, &self.state.evidence, false)
+    }
+
+    pub(super) fn publish(
+        self,
+        expected_prior: &PriorSelector,
+    ) -> Result<
+        (
+            RouteSetGenerationDirectory<PublicationStarted>,
+            PriorSelector,
+        ),
+        RouteSetPublicationFailure,
+    > {
         self.publish_with_hooks(expected_prior, || Ok(()), || Ok(()))
     }
 
     fn publish_with_hooks(
-        &mut self,
+        self,
         expected_prior: &PriorSelector,
         before_exchange: impl FnOnce() -> io::Result<()>,
         after_exchange: impl FnOnce() -> io::Result<()>,
-    ) -> io::Result<PriorSelector> {
-        if self.phase != GenerationPhase::Sealed {
-            return Err(invalid_state("only a sealed route-set may be published"));
+    ) -> Result<
+        (
+            RouteSetGenerationDirectory<PublicationStarted>,
+            PriorSelector,
+        ),
+        RouteSetPublicationFailure,
+    > {
+        let generation = RouteSetGenerationDirectory {
+            core: self.core,
+            state: PublicationStarted {
+                evidence: self.state.evidence,
+            },
+        };
+        let result = (|| {
+            generation.validate_named_directory(SEALED_MODE)?;
+            verify_sealed_core(&generation.core, &generation.state.evidence, false)?;
+            if &observe_selector_from_handles(&generation.root, &generation.generations)?
+                != expected_prior
+            {
+                return Err(invalid_state(
+                    "current selector differs from recorded prior",
+                ));
+            }
+            generation
+                .core
+                .install_publication_marker(&generation.state.evidence.identity)?;
+            generation.exchange_to_candidate(expected_prior, before_exchange, after_exchange)
+        })();
+        match result {
+            Ok(prior) => Ok((generation, prior)),
+            Err(error) => Err(RouteSetPublicationFailure {
+                error,
+                recovery: Box::new(RouteSetRecoveryRequired::PublicationStarted {
+                    _generation: generation.core,
+                    _evidence: generation.state.evidence,
+                }),
+            }),
         }
-        self.validate_named_directory(SEALED_MODE)?;
-        self.verify_sealed_bytes()?;
-        if &observe_selector_from_handles(&self.root, &self.generations)? != expected_prior {
-            return Err(invalid_state(
-                "current selector differs from recorded prior",
-            ));
-        }
-        self.install_publication_marker()?;
-        self.phase = GenerationPhase::Published;
-        self.exchange_to_candidate(expected_prior, before_exchange, after_exchange)
     }
 
+    #[cfg(test)]
+    fn install_marker_for_test(
+        self,
+    ) -> io::Result<RouteSetGenerationDirectory<PublicationStarted>> {
+        let generation = RouteSetGenerationDirectory {
+            core: self.core,
+            state: PublicationStarted {
+                evidence: self.state.evidence,
+            },
+        };
+        generation
+            .core
+            .install_publication_marker(&generation.state.evidence.identity)?;
+        Ok(generation)
+    }
+}
+
+impl RouteSetGenerationDirectory<PublicationStarted> {
     fn exchange_to_candidate(
-        &mut self,
+        &self,
         expected_prior: &PriorSelector,
         before_exchange: impl FnOnce() -> io::Result<()>,
         after_exchange: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<PriorSelector> {
-        if self.phase != GenerationPhase::Published {
-            return Err(invalid_state("route-set publication marker is absent"));
-        }
         self.validate_named_directory(SEALED_MODE)?;
-        self.verify_sealed_bytes()?;
+        verify_sealed_core(&self.core, &self.state.evidence, true)?;
         let candidate_target = self.name.selector_target();
         before_exchange()?;
         let artifact = cstring(exchange_artifact_name(
@@ -713,11 +800,8 @@ impl RouteSetGenerationDirectory {
                 ));
             }
             self.validate_named_directory(SEALED_MODE)?;
-            self.verify_sealed_bytes()?;
-            let sealed = self
-                .sealed
-                .as_ref()
-                .ok_or_else(|| invalid_state("route-set has no seal"))?;
+            verify_sealed_core(&self.core, &self.state.evidence, true)?;
+            let sealed = &self.state.evidence;
             if observe_selector_target(&self.generations, candidate_target.clone())?
                 != sealed.selector
             {
@@ -752,33 +836,22 @@ impl RouteSetGenerationDirectory {
     }
 
     fn resume_published_from_prior(
-        &mut self,
+        &self,
         expected_prior: &PriorSelector,
     ) -> io::Result<PriorSelector> {
         self.exchange_to_candidate(expected_prior, || Ok(()), || Ok(()))
     }
 
     pub(super) fn observe_selected(&self) -> io::Result<&SealedRouteSetGeneration> {
-        if self.phase != GenerationPhase::Published {
-            return Err(invalid_state("route-set publication has not started"));
-        }
         let expected = self.name.selector_target();
         validate_current_selector(&self.root, &expected)?;
         self.validate_named_directory(SEALED_MODE)?;
-        self.verify_sealed_bytes()?;
+        verify_sealed_core(&self.core, &self.state.evidence, true)?;
         validate_current_selector(&self.root, &expected)?;
-        Ok(self
-            .sealed
-            .as_ref()
-            .expect("published route-set has a seal"))
+        Ok(&self.state.evidence)
     }
 
     fn restore_prior(&mut self, prior: &PriorSelector) -> io::Result<()> {
-        if self.phase != GenerationPhase::Published {
-            return Err(invalid_state(
-                "only a published route-set may restore prior",
-            ));
-        }
         self.observe_selected()?;
         if &observe_selector_target(&self.generations, prior.target().to_owned())? != prior {
             return Err(invalid_state("recorded prior selector identity changed"));
@@ -806,36 +879,9 @@ impl RouteSetGenerationDirectory {
         unlink_at(&self.root, &artifact, false)?;
         self.root.sync_all()
     }
+}
 
-    pub(super) fn dispose(mut self) -> io::Result<()> {
-        if self.phase == GenerationPhase::Published {
-            return Err(invalid_state("published route-set cannot be disposed"));
-        }
-        self.refuse_if_selected()?;
-        let mode = if self.phase == GenerationPhase::Staging {
-            STAGING_MODE
-        } else {
-            SEALED_MODE
-        };
-        self.validate_named_directory(mode)?;
-        let entries = inspect_entries(
-            &self.directory,
-            true,
-            self.phase == GenerationPhase::Sealed,
-            false,
-        )?;
-        if !entries.intent_present {
-            return Err(invalid_state("route-set has no exact intent"));
-        }
-        dispose_entries(&self.directory, self.phase == GenerationPhase::Sealed)?;
-        self.directory.sync_all()?;
-        self.validate_named_directory(mode)?;
-        unlink_at(&self.generations, &cstring(self.name.as_str())?, true)?;
-        self.generations.sync_all()?;
-        self.phase = GenerationPhase::Published;
-        Ok(())
-    }
-
+impl RouteSetGenerationDirectoryCore {
     fn write_intent(&self) -> io::Result<()> {
         write_create_only_or_verify(
             &self.directory,
@@ -849,50 +895,13 @@ impl RouteSetGenerationDirectory {
         verify_intent_file(&self.directory, &self.intent)
     }
 
-    fn install_publication_marker(&self) -> io::Result<()> {
-        let identity = &self
-            .sealed
-            .as_ref()
-            .ok_or_else(|| invalid_state("route-set has no seal"))?
-            .identity;
+    fn install_publication_marker(&self, identity: &RouteSetGenerationIdentity) -> io::Result<()> {
         write_create_only_or_verify(
             &self.directory,
             PUBLICATION_MARKER_FILE,
             &identity_line(identity)?,
             "route-set publication marker",
         )
-    }
-
-    fn verify_sealed_bytes(&self) -> io::Result<()> {
-        self.verify_intent()?;
-        let sealed = self
-            .sealed
-            .as_ref()
-            .ok_or_else(|| invalid_state("route-set has no seal"))?;
-        let identity = read_identity(&self.directory)?;
-        if identity != sealed.identity {
-            return Err(invalid_state("route-set identity changed"));
-        }
-        verify_evidence_manifest(
-            &self.directory,
-            sealed.route_count,
-            sealed.present_route_count,
-            &identity.route_set_digest,
-        )?;
-        let published = self.phase == GenerationPhase::Published;
-        let entries = inspect_entries(&self.directory, true, true, published)?;
-        if entries.total_route_count != sealed.present_route_count
-            || !entries.intent_present
-            || !entries.evidence_present
-            || !entries.identity_present
-            || entries.publication_marker_present != published
-        {
-            return Err(invalid_state("sealed route-set membership changed"));
-        }
-        if published {
-            verify_marker_identity(&self.directory, &identity)?;
-        }
-        Ok(())
     }
 
     fn validate_named_directory(&self, mode: u32) -> io::Result<()> {
@@ -918,16 +927,221 @@ impl RouteSetGenerationDirectory {
     }
 }
 
-impl<'a> RouteSetGenerationSealer<'a> {
-    pub(super) const fn publication_kind(&self) -> RouteSetPublicationKind {
-        self.generation.intent.publication_kind
+fn sealed_evidence(
+    core: &RouteSetGenerationDirectoryCore,
+    route_set_digest: &str,
+    route_count: usize,
+    present_route_count: usize,
+) -> io::Result<SealedRouteSetGeneration> {
+    validate_digest(route_set_digest, "route-set digest")?;
+    validate_counts(route_count, present_route_count)?;
+    let identity = core.intent.identity(route_set_digest.to_owned())?;
+    let selector = PriorSelector::from_recorded(
+        core.name.selector_target(),
+        core.directory_dev,
+        core.directory_ino,
+    )?;
+    Ok(SealedRouteSetGeneration {
+        name: core.name.clone(),
+        identity,
+        route_count,
+        present_route_count,
+        selector,
+    })
+}
+
+fn verify_sealed_core(
+    core: &RouteSetGenerationDirectoryCore,
+    sealed: &SealedRouteSetGeneration,
+    publication_started: bool,
+) -> io::Result<()> {
+    core.verify_intent()?;
+    let identity = read_identity(&core.directory)?;
+    if identity != sealed.identity {
+        return Err(invalid_state("route-set identity changed"));
+    }
+    verify_evidence_manifest(
+        &core.directory,
+        sealed.route_count,
+        sealed.present_route_count,
+        &identity.route_set_digest,
+    )?;
+    let entries = inspect_entries(&core.directory, true, true, publication_started)?;
+    if entries.total_route_count != sealed.present_route_count
+        || !entries.intent_present
+        || !entries.evidence_present
+        || !entries.identity_present
+        || entries.publication_marker_present != publication_started
+    {
+        return Err(invalid_state("sealed route-set membership changed"));
+    }
+    if publication_started {
+        verify_marker_identity(&core.directory, &identity)?;
+    }
+    Ok(())
+}
+
+impl RouteSetGenerationDirectory<Sealed> {
+    pub(super) fn open_existing_sealed(
+        route_root: &Path,
+        intent: RouteSetGenerationIntent,
+        route_set_digest: &str,
+        route_count: usize,
+        present_route_count: usize,
+    ) -> io::Result<Self> {
+        let core = RouteSetGenerationDirectory::<Staging>::open_existing_core(route_root, intent)?;
+        let evidence = sealed_evidence(&core, route_set_digest, route_count, present_route_count)?;
+        verify_sealed_core(&core, &evidence, false)?;
+        Ok(Self {
+            core,
+            state: Sealed { evidence },
+        })
     }
 
-    pub(super) const fn target_workshop_id(&self) -> Option<Uuid> {
-        match self.generation.intent.target_scope() {
-            Some((workshop_id, _)) => Some(workshop_id),
-            None => None,
+    pub(super) fn into_unpublished(
+        self,
+    ) -> Result<UnpublishedRouteSetGeneration, Box<RouteSetRecoveryRequired>> {
+        classify_unpublished(self.core, true, SEALED_MODE)
+    }
+
+    pub(super) fn into_recovery_required(self) -> RouteSetRecoveryRequired {
+        RouteSetRecoveryRequired::Sealed {
+            generation: self.core,
+            evidence: self.state.evidence,
         }
+    }
+}
+
+impl RouteSetGenerationDirectory<PublicationStarted> {
+    pub(super) fn open_existing_published(
+        route_root: &Path,
+        intent: RouteSetGenerationIntent,
+        route_set_digest: &str,
+        route_count: usize,
+        present_route_count: usize,
+    ) -> io::Result<Self> {
+        let core = RouteSetGenerationDirectory::<Staging>::open_existing_core(route_root, intent)?;
+        let evidence = sealed_evidence(&core, route_set_digest, route_count, present_route_count)?;
+        verify_sealed_core(&core, &evidence, true)?;
+        Ok(Self {
+            core,
+            state: PublicationStarted { evidence },
+        })
+    }
+}
+
+impl RouteSetGenerationDirectory<Staging> {
+    pub(super) fn into_unpublished(
+        self,
+    ) -> Result<UnpublishedRouteSetGeneration, Box<RouteSetRecoveryRequired>> {
+        classify_unpublished(self.core, false, STAGING_MODE)
+    }
+}
+
+fn classify_unpublished(
+    core: RouteSetGenerationDirectoryCore,
+    identity_allowed: bool,
+    expected_mode: u32,
+) -> Result<UnpublishedRouteSetGeneration, Box<RouteSetRecoveryRequired>> {
+    match inspect_entries(&core.directory, true, identity_allowed, false) {
+        Ok(entries)
+            if entries.intent_present
+                && !entries.publication_marker_present
+                && (!entries.identity_present || identity_allowed) =>
+        {
+            Ok(UnpublishedRouteSetGeneration {
+                generation: core,
+                expected_mode,
+                identity_allowed,
+            })
+        }
+        Ok(_) | Err(_) => Err(Box::new(RouteSetRecoveryRequired::InspectionAmbiguous {
+            _generation: core,
+        })),
+    }
+}
+
+fn classify_seal_failure(
+    core: RouteSetGenerationDirectoryCore,
+    evidence: Option<&SealedRouteSetGeneration>,
+    error: io::Error,
+) -> RouteSetSealFailure {
+    let mode = core
+        .directory
+        .metadata()
+        .map(|metadata| metadata.mode() & 0o777)
+        .unwrap_or(0);
+    let exact = core.refuse_if_selected().and_then(|()| {
+        if mode != STAGING_MODE && mode != SEALED_MODE {
+            return Err(invalid_state(
+                "route-set generation mode is ambiguous after seal failure",
+            ));
+        }
+        core.validate_named_directory(mode)?;
+        let entries = inspect_entries(&core.directory, true, true, false)?;
+        if entries.identity_present {
+            let evidence = evidence.ok_or_else(|| {
+                invalid_state("route-set identity exists without expected seal evidence")
+            })?;
+            verify_sealed_core(&core, evidence, false)?;
+        }
+        Ok(())
+    });
+    let outcome = if exact.is_ok() {
+        match classify_unpublished(core, true, mode) {
+            Ok(candidate) => RouteSetSealFailureOutcome::Unpublished(Box::new(candidate)),
+            Err(recovery) => RouteSetSealFailureOutcome::RecoveryRequired(recovery),
+        }
+    } else {
+        RouteSetSealFailureOutcome::RecoveryRequired(Box::new(
+            RouteSetRecoveryRequired::InspectionAmbiguous { _generation: core },
+        ))
+    };
+    RouteSetSealFailure { error, outcome }
+}
+
+impl UnpublishedRouteSetGeneration {
+    pub(super) fn dispose(self) -> io::Result<()> {
+        let core = self.generation;
+        core.refuse_if_selected()?;
+        core.validate_named_directory(self.expected_mode)?;
+        dispose_entries(&core.directory, self.identity_allowed)?;
+        core.directory.sync_all()?;
+        core.validate_named_directory(self.expected_mode)?;
+        unlink_at(&core.generations, &cstring(core.name.as_str())?, true)?;
+        core.generations.sync_all()
+    }
+}
+
+impl RouteSetRecoveryRequired {
+    pub(super) fn dispose_after_reconciliation(self) -> io::Result<()> {
+        let Self::Sealed {
+            generation,
+            evidence,
+        } = self
+        else {
+            return Err(invalid_state(
+                "only reconciled sealed route-set evidence may be disposed",
+            ));
+        };
+        verify_sealed_core(&generation, &evidence, false)?;
+        classify_unpublished(generation, true, SEALED_MODE)
+            .map_err(|_| invalid_state("route-set generation still requires recovery"))?
+            .dispose()
+    }
+}
+
+impl<'a> RouteSetGenerationSealer<'a> {
+    pub(super) fn publication_kind(&self) -> RouteSetPublicationKind {
+        self.generation.core.intent.publication_kind
+    }
+
+    pub(super) fn target_workshop_id(&self) -> Option<Uuid> {
+        self.generation
+            .core
+            .intent
+            .target_scope()
+            .map(|(workshop_id, _)| workshop_id)
     }
 
     pub(super) fn stage_present(
@@ -1126,7 +1340,7 @@ impl<'a> RouteSetGenerationSealer<'a> {
         Ok(())
     }
 
-    pub(super) fn finish(mut self) -> io::Result<&'a SealedRouteSetGeneration> {
+    pub(super) fn finish(mut self) -> io::Result<RouteSetSealPlan> {
         if self.route_count == 0 && self.generation.intent.startup_effect_run_id().is_none() {
             return Err(invalid_input(
                 "workshop-scoped route-set must contain at least one route",
@@ -1138,8 +1352,11 @@ impl<'a> RouteSetGenerationSealer<'a> {
             return Err(invalid_state("route-set manifest has unconsumed rows"));
         }
         self.manifest_append.sync_all()?;
-        self.generation
-            .finish_seal(self.hasher, self.route_count, self.present_route_count)
+        Ok(RouteSetSealPlan {
+            hasher: self.hasher,
+            route_count: self.route_count,
+            present_route_count: self.present_route_count,
+        })
     }
 }
 
@@ -1861,14 +2078,14 @@ pub(super) fn resume_post_start_publication_forward(
             Ok(ForwardPublicationResume::Resumed)
         }
         PostStartPublicationInspection::SealedBeforeMarker => {
-            let mut generation = RouteSetGenerationDirectory::open_existing_sealed(
+            let generation = RouteSetGenerationDirectory::<Sealed>::open_existing_sealed(
                 route_root,
                 intent.clone(),
                 &evidence.identity.route_set_digest,
                 evidence.route_count,
                 evidence.present_route_count,
             )?;
-            generation.publish(prior)?;
+            generation.publish(prior).map_err(|failure| failure.error)?;
             Ok(ForwardPublicationResume::Resumed)
         }
         PostStartPublicationInspection::MarkerBeforeExchange
@@ -1882,13 +2099,14 @@ pub(super) fn resume_post_start_publication_forward(
                     SelectorExchange::Publish,
                 )?;
             }
-            let mut generation = RouteSetGenerationDirectory::open_existing_published(
-                route_root,
-                intent.clone(),
-                &evidence.identity.route_set_digest,
-                evidence.route_count,
-                evidence.present_route_count,
-            )?;
+            let generation =
+                RouteSetGenerationDirectory::<PublicationStarted>::open_existing_published(
+                    route_root,
+                    intent.clone(),
+                    &evidence.identity.route_set_digest,
+                    evidence.route_count,
+                    evidence.present_route_count,
+                )?;
             generation.resume_published_from_prior(prior)?;
             Ok(ForwardPublicationResume::Resumed)
         }
@@ -2526,11 +2744,33 @@ fn validate_named_identity(
 }
 
 #[cfg(test)]
+#[allow(unused_mut)] // Crash-matrix setup mirrors mutable filesystem epochs for readability.
 mod tests {
     use std::fs::{DirBuilder, hard_link};
+    use std::marker::PhantomData;
     use std::os::unix::fs::{DirBuilderExt as _, symlink};
 
     use super::*;
+
+    trait HasStagingAuthority {}
+    impl HasStagingAuthority for RouteSetGenerationDirectory<Staging> {}
+
+    struct AuthorityProbe<T>(PhantomData<T>);
+    trait AmbiguousWhenStaging<A> {
+        fn probe() {}
+    }
+    impl<T> AmbiguousWhenStaging<()> for AuthorityProbe<T> {}
+    impl<T: HasStagingAuthority> AmbiguousWhenStaging<u8> for AuthorityProbe<T> {}
+
+    fn assert_no_staging_authority<T>() {
+        let _ = <AuthorityProbe<T> as AmbiguousWhenStaging<_>>::probe;
+    }
+
+    #[test]
+    fn sealed_and_publication_started_handles_have_no_staging_authority() {
+        assert_no_staging_authority::<RouteSetGenerationDirectory<Sealed>>();
+        assert_no_staging_authority::<RouteSetGenerationDirectory<PublicationStarted>>();
+    }
 
     fn exclusive_original_writer_authority() -> ExclusiveOriginalWriterResumeAuthority {
         ExclusiveOriginalWriterResumeAuthority { _private: () }
@@ -2589,7 +2829,12 @@ mod tests {
         RouteSetGenerationIntent::new(Uuid::new_v4(), kind, 41, workshops()[0], 73).unwrap()
     }
 
-    fn seal_generation(generation: &mut RouteSetGenerationDirectory) -> SealedRouteSetGeneration {
+    fn seal_generation(
+        mut generation: RouteSetGenerationDirectory,
+    ) -> (
+        RouteSetGenerationDirectory<Sealed>,
+        SealedRouteSetGeneration,
+    ) {
         let mut sealer = generation.begin_seal().unwrap();
         sealer
             .stage_present(
@@ -2603,7 +2848,10 @@ mod tests {
         sealer
             .stage_absent(workshops()[1], 8, &digest('c'), &digest('d'))
             .unwrap();
-        sealer.finish().unwrap().clone()
+        let plan = sealer.finish().unwrap();
+        let generation = generation.seal(plan).unwrap();
+        let evidence = generation.evidence().clone();
+        (generation, evidence)
     }
 
     fn publication_evidence(sealed: &SealedRouteSetGeneration) -> RouteSetPublicationEvidence<'_> {
@@ -2663,7 +2911,9 @@ mod tests {
         );
         assert!(intent_value.get("target_workshop_id").is_none());
         let mut generation = RouteSetGenerationDirectory::create_or_open(&root.0, intent).unwrap();
-        let sealed = generation.begin_seal().unwrap().finish().unwrap().clone();
+        let plan = generation.begin_seal().unwrap().finish().unwrap();
+        let generation = generation.seal(plan).unwrap();
+        let sealed = generation.evidence();
         assert_eq!(sealed.route_count, 0);
         assert_eq!(sealed.present_route_count, 0);
         assert_eq!(sealed.identity.startup_effect_run_id(), Some(effect_run_id));
@@ -2691,9 +2941,9 @@ mod tests {
             .unwrap();
         assert_eq!(present.applied_rendered_digest, None);
         assert_eq!(absent.applied_rendered_digest, None);
-        let sealed = sealer.finish().unwrap();
-        assert_eq!(sealed.route_count, 2);
-        assert_eq!(sealed.present_route_count, 1);
+        let plan = sealer.finish().unwrap();
+        assert_eq!(plan.route_count, 2);
+        assert_eq!(plan.present_route_count, 1);
     }
 
     #[test]
@@ -2728,8 +2978,8 @@ mod tests {
         let intent = intent(RouteSetPublicationKind::Projection);
         let mut generation =
             RouteSetGenerationDirectory::create_or_open(&root.0, intent.clone()).unwrap();
-        let sealed = seal_generation(&mut generation);
-        generation.publish(&prior).unwrap();
+        let (generation, sealed) = seal_generation(generation);
+        let (mut generation, _) = generation.publish(&prior).unwrap();
         assert!(matches!(
             delete_retained_route_set_generation(
                 &root.0,
@@ -2798,8 +3048,8 @@ mod tests {
         let intent = intent(RouteSetPublicationKind::Projection);
         let mut generation =
             RouteSetGenerationDirectory::create_or_open(&root.0, intent.clone()).unwrap();
-        let sealed = seal_generation(&mut generation);
-        generation.publish(&prior).unwrap();
+        let (generation, sealed) = seal_generation(generation);
+        let (mut generation, _) = generation.publish(&prior).unwrap();
         generation.restore_prior(&prior).unwrap();
         let directory = generation.path();
         let marker = RouteSetRetentionMarker {
@@ -2839,8 +3089,8 @@ mod tests {
         let intent = intent(RouteSetPublicationKind::Projection);
         let mut generation =
             RouteSetGenerationDirectory::create_or_open(&root.0, intent.clone()).unwrap();
-        let sealed = seal_generation(&mut generation);
-        generation.publish(&prior).unwrap();
+        let (generation, sealed) = seal_generation(generation);
+        let (mut generation, _) = generation.publish(&prior).unwrap();
         generation.restore_prior(&prior).unwrap();
         let observed = intent.identity(digest('f')).unwrap();
         let identity_path = generation.path().join(ROUTE_SET_GENERATION_FILE);
@@ -2879,8 +3129,8 @@ mod tests {
         let intent = intent(RouteSetPublicationKind::Projection);
         let mut generation =
             RouteSetGenerationDirectory::create_or_open(&root.0, intent.clone()).unwrap();
-        let sealed = seal_generation(&mut generation);
-        generation.publish(&prior).unwrap();
+        let (generation, sealed) = seal_generation(generation);
+        let (mut generation, _) = generation.publish(&prior).unwrap();
         generation.restore_prior(&prior).unwrap();
         let directory = generation.path();
         let before = std::fs::read_dir(&directory).unwrap().count();
@@ -2929,8 +3179,8 @@ mod tests {
         let intent = intent(RouteSetPublicationKind::Projection);
         let mut generation =
             RouteSetGenerationDirectory::create_or_open(&root.0, intent.clone()).unwrap();
-        let sealed = seal_generation(&mut generation);
-        generation.publish(&prior).unwrap();
+        let (generation, sealed) = seal_generation(generation);
+        let (mut generation, _) = generation.publish(&prior).unwrap();
         generation.restore_prior(&prior).unwrap();
         let current = root.0.join(CURRENT_SELECTOR);
         let candidate = intent.name().selector_target();
@@ -2960,8 +3210,8 @@ mod tests {
         let intent = intent(RouteSetPublicationKind::Projection);
         let mut generation =
             RouteSetGenerationDirectory::create_or_open(&root.0, intent.clone()).unwrap();
-        let sealed = seal_generation(&mut generation);
-        generation.publish(&prior).unwrap();
+        let (generation, sealed) = seal_generation(generation);
+        let (mut generation, _) = generation.publish(&prior).unwrap();
         generation.restore_prior(&prior).unwrap();
         let route = std::fs::read_dir(generation.path())
             .unwrap()
@@ -3039,7 +3289,7 @@ mod tests {
         assert!(!forward_resume.contains("SelectorExchange::Restore"));
         assert!(!forward_resume.contains("restore_prior"));
         let production = include_str!("route_set_generation_fs.rs")
-            .split("#[cfg(test)]\nmod tests")
+            .split("\nmod tests {")
             .next()
             .unwrap();
         assert_eq!(
@@ -3072,7 +3322,7 @@ mod tests {
             RouteSetGenerationDirectory::create_or_open(&root.0, publication.clone()).unwrap();
         root.install_current("boot-live");
         let prior = observe_current_selector(&root.0).unwrap();
-        let sealed = seal_generation(&mut generation);
+        let (generation, sealed) = seal_generation(generation);
         assert_eq!(sealed.route_count, 2);
         assert_eq!(sealed.present_route_count, 1);
         assert!(
@@ -3091,7 +3341,7 @@ mod tests {
         );
 
         drop(generation);
-        let mut generation = RouteSetGenerationDirectory::open_existing_sealed(
+        let generation = RouteSetGenerationDirectory::<Sealed>::open_existing_sealed(
             &root.0,
             publication.clone(),
             &sealed.identity.route_set_digest,
@@ -3099,7 +3349,8 @@ mod tests {
             1,
         )
         .unwrap();
-        assert_eq!(generation.publish(&prior).unwrap(), prior);
+        let (generation, captured) = generation.publish(&prior).unwrap();
+        assert_eq!(captured, prior);
         assert_eq!(
             generation.observe_selected().unwrap().identity,
             sealed.identity
@@ -3109,17 +3360,21 @@ mod tests {
             sealed.selector
         );
         drop(generation);
-        let mut reopened = RouteSetGenerationDirectory::open_existing_published(
-            &root.0,
-            publication,
-            &sealed.identity.route_set_digest,
-            2,
-            1,
-        )
-        .unwrap();
+        let mut reopened =
+            RouteSetGenerationDirectory::<PublicationStarted>::open_existing_published(
+                &root.0,
+                publication,
+                &sealed.identity.route_set_digest,
+                2,
+                1,
+            )
+            .unwrap();
         reopened.restore_prior(&prior).unwrap();
         assert_eq!(observe_current_selector(&root.0).unwrap(), prior);
-        assert!(reopened.dispose().is_err());
+        assert_eq!(
+            observe_generation_identity(&root.0, &reopened.intent, 2, 1, true).unwrap(),
+            sealed.identity
+        );
     }
 
     #[test]
@@ -3130,7 +3385,7 @@ mod tests {
             intent(RouteSetPublicationKind::Projection),
         )
         .unwrap();
-        let first_seal = seal_generation(&mut first);
+        let (_first, first_seal) = seal_generation(first);
         assert_eq!(
             first_seal.identity.route_set_digest,
             "sha256:ed57e110d146e261900657e93e91e3ac339f04deed975d8422be1ab9d106569b"
@@ -3142,7 +3397,7 @@ mod tests {
             intent(RouteSetPublicationKind::RecoveryMaintenance),
         )
         .unwrap();
-        let second_seal = seal_generation(&mut second);
+        let (_second, second_seal) = seal_generation(second);
         assert_eq!(
             first_seal.identity.route_set_digest,
             second_seal.identity.route_set_digest
@@ -3242,7 +3497,7 @@ mod tests {
         drop(empty);
         for (total, present) in [(0, 0), (MAX_ROUTES + 1, 0), (1, 2)] {
             assert!(
-                RouteSetGenerationDirectory::open_existing_sealed(
+                RouteSetGenerationDirectory::<Sealed>::open_existing_sealed(
                     &empty_root.0,
                     empty_intent.clone(),
                     &digest('a'),
@@ -3260,7 +3515,7 @@ mod tests {
         let publication = intent(RouteSetPublicationKind::Projection);
         let mut generation =
             RouteSetGenerationDirectory::create_or_open(&root.0, publication).unwrap();
-        let sealed = seal_generation(&mut generation);
+        let (generation, sealed) = seal_generation(generation);
         let route = generation.path().join(format!("{}.conf", workshops()[0]));
         let original_route = std::fs::read(&route).unwrap();
         std::fs::write(&route, b"server { return 500; }\n").unwrap();
@@ -3337,7 +3592,7 @@ mod tests {
         std::fs::rename(&original, &moved).unwrap();
         std::fs::create_dir(&original).unwrap();
         std::fs::set_permissions(&original, std::fs::Permissions::from_mode(STAGING_MODE)).unwrap();
-        assert!(generation.dispose().is_err());
+        assert!(generation.into_unpublished().unwrap().dispose().is_err());
     }
 
     #[test]
@@ -3348,20 +3603,21 @@ mod tests {
             RouteSetGenerationDirectory::create_or_open(&root.0, publication.clone()).unwrap();
         root.install_current("boot-live");
         let prior = observe_current_selector(&root.0).unwrap();
-        let sealed = seal_generation(&mut generation);
-        assert!(
-            generation
-                .publish_with_hooks(
-                    &prior,
-                    || Err(invalid_state("simulated marker crash")),
-                    || Ok(()),
-                )
-                .is_err()
-        );
+        let (generation, sealed) = seal_generation(generation);
+        let failure = generation
+            .publish_with_hooks(
+                &prior,
+                || Err(invalid_state("simulated marker crash")),
+                || Ok(()),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            *failure.recovery,
+            RouteSetRecoveryRequired::PublicationStarted { .. }
+        ));
         assert_eq!(observe_current_selector(&root.0).unwrap(), prior);
         assert!(dispose_exact_unpublished(&root.0, &publication).is_err());
-        drop(generation);
-        RouteSetGenerationDirectory::open_existing_published(
+        RouteSetGenerationDirectory::<PublicationStarted>::open_existing_published(
             &root.0,
             publication,
             &sealed.identity.route_set_digest,
@@ -3376,7 +3632,7 @@ mod tests {
             RouteSetGenerationDirectory::create_or_open(&race_root.0, race_intent.clone()).unwrap();
         race_root.install_current("boot-live");
         let race_prior = observe_current_selector(&race_root.0).unwrap();
-        let raced_seal = seal_generation(&mut raced);
+        let (raced, raced_seal) = seal_generation(raced);
         let path = race_root.0.clone();
         assert!(
             raced
@@ -3406,7 +3662,7 @@ mod tests {
             RouteSetGenerationDirectory::create_or_open(&tamper_root.0, tamper_intent).unwrap();
         tamper_root.install_current("boot-live");
         let tamper_prior = observe_current_selector(&tamper_root.0).unwrap();
-        let tamper_seal = seal_generation(&mut tampered);
+        let (tampered, tamper_seal) = seal_generation(tampered);
         let route = tampered.path().join(format!("{}.conf", workshops()[0]));
         assert!(
             tampered
@@ -3436,7 +3692,7 @@ mod tests {
             disposable_intent.clone(),
         )
         .unwrap();
-        seal_generation(&mut disposable);
+        let (disposable, _) = seal_generation(disposable);
         drop(disposable);
         dispose_exact_unpublished(&disposable_root.0, &disposable_intent).unwrap();
         assert!(
@@ -3452,7 +3708,7 @@ mod tests {
             RouteSetGenerationDirectory::create_or_open(&root.0, publication.clone()).unwrap();
         root.install_current("boot-live");
         let prior = observe_current_selector(&root.0).unwrap();
-        let sealed = seal_generation(&mut generation);
+        let (generation, sealed) = seal_generation(generation);
         assert!(
             generation
                 .publish_with_hooks(
@@ -3505,9 +3761,8 @@ mod tests {
                 .unwrap();
         prepared_root.install_current("boot-live");
         let prepared_prior = observe_current_selector(&prepared_root.0).unwrap();
-        let prepared_seal = seal_generation(&mut prepared);
-        prepared.install_publication_marker().unwrap();
-        prepared.phase = GenerationPhase::Published;
+        let (prepared, prepared_seal) = seal_generation(prepared);
+        let _prepared = prepared.install_marker_for_test().unwrap();
         let prepared_artifact = exchange_artifact_name(&prepared_intent, SelectorExchange::Publish);
         symlink(
             prepared_intent.name().selector_target(),
@@ -3554,7 +3809,7 @@ mod tests {
                 .unwrap();
         restore_root.install_current("boot-live");
         let restore_prior = observe_current_selector(&restore_root.0).unwrap();
-        let restore_seal = seal_generation(&mut restore);
+        let (restore, restore_seal) = seal_generation(restore);
         restore.publish(&restore_prior).unwrap();
         let restore_artifact = exchange_artifact_name(&restore_intent, SelectorExchange::Restore);
         symlink(
@@ -3688,7 +3943,7 @@ mod tests {
         let mut generation =
             RouteSetGenerationDirectory::create_or_open(&sealed_root.0, sealed_intent.clone())
                 .unwrap();
-        let sealed = seal_generation(&mut generation);
+        let (generation, sealed) = seal_generation(generation);
         assert_eq!(
             inspect_pre_start_candidate(
                 &sealed_root.0,
@@ -3699,8 +3954,7 @@ mod tests {
             .unwrap(),
             PreStartCandidateInspection::SealedNotPublished
         );
-        generation.install_publication_marker().unwrap();
-        generation.phase = GenerationPhase::Published;
+        let _generation = generation.install_marker_for_test().unwrap();
         assert!(
             inspect_pre_start_candidate(
                 &sealed_root.0,
@@ -3750,16 +4004,14 @@ mod tests {
             let prior = observe_current_selector(&root.0).unwrap();
             let mut generation =
                 RouteSetGenerationDirectory::create_or_open(&root.0, publication.clone()).unwrap();
-            let sealed = seal_generation(&mut generation);
+            let (generation, sealed) = seal_generation(generation);
             match crash {
                 "before_marker" => {}
                 "marker" => {
-                    generation.install_publication_marker().unwrap();
-                    generation.phase = GenerationPhase::Published;
+                    let _generation = generation.install_marker_for_test().unwrap();
                 }
                 "prepared" => {
-                    generation.install_publication_marker().unwrap();
-                    generation.phase = GenerationPhase::Published;
+                    let _generation = generation.install_marker_for_test().unwrap();
                     symlink(
                         sealed.selector.target(),
                         root.0.join(exchange_artifact_name(
@@ -3781,7 +4033,7 @@ mod tests {
                     );
                 }
                 "selected" => {
-                    generation.publish(&prior).unwrap();
+                    let _ = generation.publish(&prior).unwrap();
                 }
                 _ => unreachable!(),
             }
@@ -3837,8 +4089,8 @@ mod tests {
             let prior = observe_current_selector(&root.0).unwrap();
             let mut generation =
                 RouteSetGenerationDirectory::create_or_open(&root.0, publication.clone()).unwrap();
-            let sealed = seal_generation(&mut generation);
-            generation.publish(&prior).unwrap();
+            let (generation, sealed) = seal_generation(generation);
+            let _ = generation.publish(&prior).unwrap();
             let restore_artifact = root.0.join(exchange_artifact_name(
                 &publication,
                 SelectorExchange::Restore,
@@ -3894,9 +4146,8 @@ mod tests {
         let prior = observe_current_selector(&root.0).unwrap();
         let mut generation =
             RouteSetGenerationDirectory::create_or_open(&root.0, publication.clone()).unwrap();
-        let sealed = seal_generation(&mut generation);
-        generation.install_publication_marker().unwrap();
-        generation.phase = GenerationPhase::Published;
+        let (generation, sealed) = seal_generation(generation);
+        let generation = generation.install_marker_for_test().unwrap();
         let artifact = exchange_artifact_name(&publication, SelectorExchange::Publish);
         symlink(prior.target(), root.0.join(&artifact)).unwrap();
         assert_eq!(
@@ -3952,9 +4203,8 @@ mod tests {
             let prior = observe_current_selector(&root.0).unwrap();
             let mut generation =
                 RouteSetGenerationDirectory::create_or_open(&root.0, publication.clone()).unwrap();
-            let sealed = seal_generation(&mut generation);
-            generation.install_publication_marker().unwrap();
-            generation.phase = GenerationPhase::Published;
+            let (generation, sealed) = seal_generation(generation);
+            let generation = generation.install_marker_for_test().unwrap();
             let marker = generation.path().join(PUBLICATION_MARKER_FILE);
             match attack {
                 "symlink" => {
@@ -3987,7 +4237,7 @@ mod tests {
         let prior = observe_current_selector(&root.0).unwrap();
         let mut generation =
             RouteSetGenerationDirectory::create_or_open(&root.0, publication.clone()).unwrap();
-        let sealed = seal_generation(&mut generation);
+        let (_generation, sealed) = seal_generation(generation);
         let foreign_intent = RouteSetGenerationIntent::new(
             Uuid::new_v4(),
             publication.publication_kind,
@@ -4029,17 +4279,13 @@ mod tests {
 
     #[test]
     fn staging_does_not_read_bytes_from_current() {
-        use std::ffi::CString;
-
         let root = TestRoot::new();
         let publication = intent(RouteSetPublicationKind::Projection);
         let mut generation =
             RouteSetGenerationDirectory::create_or_open(&root.0, publication).unwrap();
         root.install_current("boot-live");
         let live_fifo = root.0.join("generations/boot-live/trap.conf");
-        let fifo = CString::new(live_fifo.as_os_str().as_encoded_bytes()).unwrap();
-        // SAFETY: mkfifo retains no pointer and the C string is valid.
-        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o640) }, 0);
-        seal_generation(&mut generation);
+        control_driver_os::test_fixture::create_fifo(&live_fifo).unwrap();
+        let (_generation, _) = seal_generation(generation);
     }
 }

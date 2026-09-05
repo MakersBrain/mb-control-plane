@@ -45,23 +45,29 @@ pub(super) async fn database(
     tx.commit().await?;
     Ok(Json(DatabaseResponse {
         can_manage: scope.role.can_manage_database(),
-        primary: primary.map(|row| PrimaryDatabaseResponse {
-            id: row.0,
-            public_hostname: row.1,
-            state: row.2,
-            created_at: api_timestamp(row.3),
-            last_restored_at: row.4.map(api_timestamp),
-        }),
+        primary: primary
+            .map(|row| -> ApiResult<_> {
+                Ok(PrimaryDatabaseResponse {
+                    id: row.0,
+                    public_hostname: row.1,
+                    state: row.2,
+                    created_at: api_timestamp(row.3)?,
+                    last_restored_at: row.4.map(api_timestamp).transpose()?,
+                })
+            })
+            .transpose()?,
         duplicates: duplicates
             .into_iter()
-            .map(|row| DuplicateDatabaseResponse {
-                id: row.0,
-                label: row.1,
-                state: row.2,
-                routable: false,
-                created_at: api_timestamp(row.3),
+            .map(|row| {
+                Ok(DuplicateDatabaseResponse {
+                    id: row.0,
+                    label: row.1,
+                    state: row.2,
+                    routable: false,
+                    created_at: api_timestamp(row.3)?,
+                })
             })
-            .collect(),
+            .collect::<ApiResult<Vec<_>>>()?,
         recovery_points: recovery
             .into_iter()
             .map(|row| {
@@ -69,30 +75,30 @@ pub(super) async fn database(
                     && row.state == "ready"
                     && row.verified_at.is_some()
                     && row.archive_size_bytes.is_some();
-                RecoveryPointResponse {
+                Ok(RecoveryPointResponse {
                     id: row.id,
                     kind: row.kind,
                     label: row.label,
                     state: row.state,
                     size_bytes: row.size_bytes,
-                    created_at: api_timestamp(row.created_at),
-                    ready_at: row.ready_at.map(api_timestamp),
+                    created_at: api_timestamp(row.created_at)?,
+                    ready_at: row.ready_at.map(api_timestamp).transpose()?,
                     operation_id: row.operation_id,
                     operation_state: row.operation_state,
                     component_scope: row.component_scope,
                     format_version: row.format_version,
                     storage_location: row.storage_location,
-                    verified_at: row.verified_at.map(api_timestamp),
-                    expires_at: row.expires_at.map(api_timestamp),
+                    verified_at: row.verified_at.map(api_timestamp).transpose()?,
+                    expires_at: row.expires_at.map(api_timestamp).transpose()?,
                     progress_percent: row.progress_percent,
                     progress_phase: row.progress_phase,
                     progress_message: row.progress_message,
-                    progress_updated_at: row.progress_updated_at.map(api_timestamp),
+                    progress_updated_at: row.progress_updated_at.map(api_timestamp).transpose()?,
                     archive_size_bytes: row.archive_size_bytes,
                     downloadable,
-                }
+                })
             })
-            .collect(),
+            .collect::<ApiResult<Vec<_>>>()?,
     }))
 }
 
@@ -145,9 +151,12 @@ pub(super) async fn download_backup(
         .deployment_driver_client
         .post(format!(
             "{}v1/tenants/{workshop}/download",
-            state.config.deployment_driver_url.as_str()
+            state.deployment_driver_url.as_str()
         ))
-        .bearer_auth(&state.config.deployment_driver_token)
+        .header(
+            header::AUTHORIZATION,
+            state.deployment_driver_authorization.clone(),
+        )
         .header("idempotency-key", Uuid::new_v4().to_string())
         .json(&json!({"recovery_point_id": recovery}))
         .with_current_trace_context()

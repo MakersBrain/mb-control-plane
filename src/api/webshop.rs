@@ -104,7 +104,7 @@ async fn dashboard(
     .fetch_optional(state.store.pool())
     .await?
     .ok_or(ApiError::NotFound)?;
-    let odoo_url = service_external_url(&state.config, "odoo", &route.0, route.1.as_deref());
+    let odoo_url = service_external_url(state, "odoo", &route.0, route.1.as_deref());
     let row = sqlx::query_as::<_, OnboardingRow>(
         "select b.state,b.observation,b.odoo_issues,b.operation_id,o.state as operation_state,b.last_error_class,
                 b.last_checked_at,b.completed_at,b.version
@@ -337,10 +337,14 @@ async fn dashboard(
         operation_state: row.as_ref().and_then(|value| value.operation_state.clone()),
         last_checked_at: row
             .as_ref()
-            .and_then(|value| value.last_checked_at.map(api_timestamp)),
+            .and_then(|value| value.last_checked_at)
+            .map(api_timestamp)
+            .transpose()?,
         completed_at: row
             .as_ref()
-            .and_then(|value| value.completed_at.map(api_timestamp)),
+            .and_then(|value| value.completed_at)
+            .map(api_timestamp)
+            .transpose()?,
         checks,
         issues,
         can_manage,

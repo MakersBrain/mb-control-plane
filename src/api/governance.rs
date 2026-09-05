@@ -1,30 +1,32 @@
 use super::*;
 
 pub(super) async fn platform_roles_list(
-    State(state): State<Arc<AppState>>,
+    State(state): State<state::PlatformState>,
     Extension(_scope): Extension<PlatformScope>,
 ) -> ApiResult<Json<Vec<PlatformRoleResponse>>> {
     let rows = sqlx::query_as::<_, (Uuid,Uuid,String,String,Option<String>,String,OffsetDateTime,Option<OffsetDateTime>,Option<String>,i64)>(
         "select r.id,r.user_id,u.email,r.role,g.email,r.grant_reason_code,r.granted_at,r.revoked_at,r.revoke_reason_code,r.version from control.platform_role_assignments r join control.users u on u.id=r.user_id left join control.users g on g.id=r.granted_by order by r.granted_at desc,r.id",
     )
-    .fetch_all(state.store.pool())
+    .fetch_all(state.store().pool())
     .await?;
     Ok(Json(
         rows.into_iter()
-            .map(|row| PlatformRoleResponse {
-                id: row.0,
-                user_id: row.1,
-                email: row.2,
-                role: row.3,
-                granted_by_email: row.4,
-                grant_reason_code: row.5,
-                granted_at: api_timestamp(row.6),
-                revoked_at: row.7.map(api_timestamp),
-                revoke_reason_code: row.8,
-                version: row.9,
-                etag: format!("\"platform-role-{}-v{}\"", row.0, row.9),
+            .map(|row| {
+                Ok(PlatformRoleResponse {
+                    id: row.0,
+                    user_id: row.1,
+                    email: row.2,
+                    role: row.3,
+                    granted_by_email: row.4,
+                    grant_reason_code: row.5,
+                    granted_at: api_timestamp(row.6)?,
+                    revoked_at: row.7.map(api_timestamp).transpose()?,
+                    revoke_reason_code: row.8,
+                    version: row.9,
+                    etag: format!("\"platform-role-{}-v{}\"", row.0, row.9),
+                })
             })
-            .collect(),
+            .collect::<ApiResult<Vec<_>>>()?,
     ))
 }
 
@@ -36,7 +38,7 @@ pub(crate) struct PlatformRoleGrant {
 }
 
 pub(super) async fn platform_role_grant(
-    State(state): State<Arc<AppState>>,
+    State(state): State<state::PlatformState>,
     headers: HeaderMap,
     Extension(scope): Extension<PlatformScope>,
     Json(body): Json<PlatformRoleGrant>,
@@ -60,7 +62,7 @@ pub(super) async fn platform_role_grant(
     let semantic = json!({"user_id":body.user_id,"role":body.role,"reason_code":body.reason_code});
     let correlation = Uuid::new_v4();
     let assignment_id = Uuid::new_v4();
-    let mut tx = state.store.begin().await?;
+    let mut tx = state.store().begin().await?;
     revalidate_platform_scope(&mut tx, &scope).await?;
     let command_id = match admit_command(
         &mut tx,
@@ -148,7 +150,7 @@ pub(crate) struct PlatformRoleRevoke {
 }
 
 pub(super) async fn platform_role_revoke(
-    State(state): State<Arc<AppState>>,
+    State(state): State<state::PlatformState>,
     headers: HeaderMap,
     Extension(scope): Extension<PlatformScope>,
     Path(id): Path<Uuid>,
@@ -164,7 +166,7 @@ pub(super) async fn platform_role_revoke(
     let key = idempotency(&headers)?.to_owned();
     let semantic = json!({"reason_code":body.reason_code});
     let correlation = Uuid::new_v4();
-    let mut tx = state.store.begin().await?;
+    let mut tx = state.store().begin().await?;
     revalidate_platform_scope(&mut tx, &scope).await?;
     let command_id = match admit_command(
         &mut tx,
@@ -230,44 +232,157 @@ pub(super) async fn platform_role_revoke(
     Ok((etag(&resource, expected + 1)?, Json(response)))
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn privacy_scope_and_export_effect_boundaries_are_explicit() {
-        let source = include_str!("governance.rs");
-        let create = source
-            .rsplit_once("pub(super) async fn create_privacy_request(")
-            .unwrap()
-            .1
-            .split("pub(super) async fn privacy_requests(")
-            .next()
-            .unwrap();
-        assert!(create.contains("state.tenant_store.begin(*workshop)"));
-        assert!(create.contains("workshop_id=$1 and user_id=$2 and status='active'"));
-
-        let consume = source
-            .rsplit_once("pub(super) async fn consume_privacy_export(")
-            .unwrap()
-            .1
-            .split("pub(super) async fn platform_privacy_request_decision(")
-            .next()
-            .unwrap();
-        let consumed = consume.find("consume_data_subject_export").unwrap();
-        let commit = consume.find("tx.commit()").unwrap();
-        let file_read = consume.find("read_export_artifact").unwrap();
-        let decrypt = consume.find("decrypt_export_with_key_id").unwrap();
-        assert!(consumed < commit && commit < file_read && file_read < decrypt);
-    }
-}
-
 #[derive(Deserialize, utoipa::ToSchema)]
 pub(crate) struct CreatePrivacyRequest {
     request_type: String,
     workshop_ids: Option<Vec<Uuid>>,
 }
 
+async fn authorize_privacy_workshops<F, Fut>(workshops: &[Uuid], mut authorize: F) -> ApiResult<()>
+where
+    F: FnMut(Uuid) -> Fut,
+    Fut: std::future::Future<Output = ApiResult<bool>>,
+{
+    for &workshop in workshops {
+        if !authorize(workshop).await? {
+            return Err(ApiError::Forbidden);
+        }
+    }
+    Ok(())
+}
+
+async fn execute_export_boundaries<C, CommitFuture, R, D>(
+    commit_claim: C,
+    read_ciphertext: R,
+    decrypt: D,
+) -> ApiResult<Vec<u8>>
+where
+    C: FnOnce() -> CommitFuture,
+    CommitFuture: std::future::Future<Output = ApiResult<()>>,
+    R: FnOnce() -> ApiResult<Vec<u8>>,
+    D: FnOnce(&[u8]) -> ApiResult<Vec<u8>>,
+{
+    commit_claim().await?;
+    let ciphertext = read_ciphertext()?;
+    decrypt(&ciphertext)
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn privacy_scope_authorization_checks_each_requested_workshop_and_stops_on_denial() {
+        let first = Uuid::new_v4();
+        let denied = Uuid::new_v4();
+        let skipped = Uuid::new_v4();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let recording = observed.clone();
+
+        let result = authorize_privacy_workshops(&[first, denied, skipped], move |workshop| {
+            let recording = recording.clone();
+            async move {
+                recording.lock().unwrap().push(workshop);
+                Ok(workshop != denied)
+            }
+        })
+        .await;
+
+        assert!(matches!(result, Err(ApiError::Forbidden)));
+        assert_eq!(*observed.lock().unwrap(), vec![first, denied]);
+    }
+
+    #[tokio::test]
+    async fn export_claim_commits_before_read_and_decrypt() {
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let commit = observed.clone();
+        let read = observed.clone();
+        let decrypt = observed.clone();
+
+        let plaintext = execute_export_boundaries(
+            move || async move {
+                commit.lock().unwrap().push("commit");
+                Ok(())
+            },
+            move || {
+                read.lock().unwrap().push("read");
+                Ok(vec![1, 2, 3])
+            },
+            move |ciphertext| {
+                decrypt.lock().unwrap().push("decrypt");
+                Ok(ciphertext.to_vec())
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(plaintext, vec![1, 2, 3]);
+        assert_eq!(*observed.lock().unwrap(), vec!["commit", "read", "decrypt"]);
+    }
+
+    #[tokio::test]
+    async fn export_commit_failure_prevents_read_and_decrypt() {
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let commit = observed.clone();
+        let read = observed.clone();
+        let decrypt = observed.clone();
+
+        let result = execute_export_boundaries(
+            move || async move {
+                commit.lock().unwrap().push("commit");
+                Err(ApiError::Internal(anyhow::anyhow!(
+                    "bounded fixture failure"
+                )))
+            },
+            move || {
+                read.lock().unwrap().push("read");
+                Ok(Vec::new())
+            },
+            move |_| {
+                decrypt.lock().unwrap().push("decrypt");
+                Ok(Vec::new())
+            },
+        )
+        .await;
+
+        assert!(matches!(result, Err(ApiError::Internal(_))));
+        assert_eq!(*observed.lock().unwrap(), vec!["commit"]);
+    }
+
+    #[tokio::test]
+    async fn export_read_failure_prevents_decrypt() {
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let commit = observed.clone();
+        let read = observed.clone();
+        let decrypt = observed.clone();
+
+        let result = execute_export_boundaries(
+            move || async move {
+                commit.lock().unwrap().push("commit");
+                Ok(())
+            },
+            move || {
+                read.lock().unwrap().push("read");
+                Err(ApiError::Internal(anyhow::anyhow!(
+                    "bounded fixture failure"
+                )))
+            },
+            move |_| {
+                decrypt.lock().unwrap().push("decrypt");
+                Ok(Vec::new())
+            },
+        )
+        .await;
+
+        assert!(matches!(result, Err(ApiError::Internal(_))));
+        assert_eq!(*observed.lock().unwrap(), vec!["commit", "read"]);
+    }
+}
+
 pub(super) async fn create_privacy_request(
-    State(state): State<Arc<AppState>>,
+    State(state): State<state::PlatformState>,
     headers: HeaderMap,
     Extension(who): Extension<Principal>,
     Json(body): Json<CreatePrivacyRequest>,
@@ -290,27 +405,30 @@ pub(super) async fn create_privacy_request(
         return Err(ApiError::Validation("workshop scopes must be unique"));
     }
     if !workshops.is_empty() {
-        for workshop in &workshops {
-            let mut tx = state.tenant_store.begin(*workshop).await?;
-            let authorized = sqlx::query_scalar::<_, bool>(
-                "select exists(select 1 from control.memberships
+        let authority_state = state.clone();
+        authorize_privacy_workshops(&workshops, move |workshop| {
+            let state = authority_state.clone();
+            async move {
+                let mut tx = state.tenant_store().begin(workshop).await?;
+                let authorized = sqlx::query_scalar::<_, bool>(
+                    "select exists(select 1 from control.memberships
                  where workshop_id=$1 and user_id=$2 and status='active')",
-            )
-            .bind(workshop)
-            .bind(who.user_id)
-            .fetch_one(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            if !authorized {
-                return Err(ApiError::Forbidden);
+                )
+                .bind(workshop)
+                .bind(who.user_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                Ok(authorized)
             }
-        }
+        })
+        .await?;
     }
     let client_key = idempotency(&headers)?.to_owned();
     let request_id = Uuid::new_v4();
     let semantic = json!({"request_type":body.request_type,"workshop_ids":workshops});
     let correlation = Uuid::new_v4();
-    let mut tx = state.store.begin().await?;
+    let mut tx = state.store().begin().await?;
     let command_id = match admit_command(
         &mut tx,
         NewCommand {
@@ -399,49 +517,49 @@ pub(super) async fn create_privacy_request(
 }
 
 pub(super) async fn privacy_requests(
-    State(state): State<Arc<AppState>>,
+    State(state): State<state::PlatformState>,
     Extension(who): Extension<Principal>,
 ) -> ApiResult<Json<Vec<PrivacyRequestResponse>>> {
     Ok(Json(privacy_request_rows(&state, Some(who.user_id)).await?))
 }
 
 pub(super) async fn platform_privacy_requests(
-    State(state): State<Arc<AppState>>,
+    State(state): State<state::PlatformState>,
     Extension(_scope): Extension<PlatformScope>,
 ) -> ApiResult<Json<Vec<PrivacyRequestResponse>>> {
     Ok(Json(privacy_request_rows(&state, None).await?))
 }
 
 pub(super) async fn platform_privacy_overview(
-    State(state): State<Arc<AppState>>,
+    State(state): State<state::PlatformState>,
     Extension(_scope): Extension<PlatformScope>,
 ) -> ApiResult<Json<PrivacyOverviewResponse>> {
     let platform = sqlx::query_as::<_, (Option<String>,Option<String>,bool,Option<i32>,Option<i32>,Option<String>,i64,OffsetDateTime)>(
         "select controller_ref,dpo_ref,production_personal_data_allowed,approved_retention_policy_version,approved_processing_register_version,dpia_approval_ref,version,updated_at from control.privacy_platform_state where singleton",
     )
-    .fetch_one(state.store.pool())
+    .fetch_one(state.store().pool())
     .await?;
     let policies = sqlx::query_as::<_, (i32,String,String,Option<String>,Option<OffsetDateTime>,OffsetDateTime)>(
         "select version,status,policy_digest,approval_ref,approved_at,created_at from control.retention_policy_versions order by version desc",
-    ).fetch_all(state.store.pool()).await?;
+    ).fetch_all(state.store().pool()).await?;
     let registers = sqlx::query_as::<_, (i32,String,String,Option<String>,Option<OffsetDateTime>,OffsetDateTime)>(
         "select version,status,register_digest,approval_ref,approved_at,created_at from control.processing_register_versions order by version desc",
-    ).fetch_all(state.store.pool()).await?;
+    ).fetch_all(state.store().pool()).await?;
     let processors = sqlx::query_as::<_, (String,String,String,bool,String,Option<OffsetDateTime>)>(
         "select provider_key,purpose_key,region,eea,status,valid_until from control.processor_approvals order by provider_key,purpose_key",
-    ).fetch_all(state.store.pool()).await?;
+    ).fetch_all(state.store().pool()).await?;
     let retention_runs = sqlx::query_as::<_, (Uuid,Option<i32>,bool,String,Value,OffsetDateTime,Option<OffsetDateTime>)>(
         "select id,policy_version,dry_run,state,evidence,created_at,completed_at from control.retention_runs order by created_at desc,id desc limit 25",
-    ).fetch_all(state.store.pool()).await?;
+    ).fetch_all(state.store().pool()).await?;
     let incidents = sqlx::query_as::<_, (Uuid,OffsetDateTime,Option<OffsetDateTime>,Option<OffsetDateTime>,String,Option<String>,Option<bool>,i64)>(
         "select id,discovered_at,controller_awareness_at,authority_deadline_at,containment_state,risk_level,notification_required,version from control.privacy_incidents order by discovered_at desc,id desc limit 50",
-    ).fetch_all(state.store.pool()).await?;
+    ).fetch_all(state.store().pool()).await?;
     let processor_tasks=sqlx::query_as::<_,(Uuid,Uuid,String,String,String,Option<String>,Option<String>,i64,OffsetDateTime)>("select id,data_subject_request_id,processor_key,action,state,acknowledgement_ref,safe_error_class,version,updated_at from control.data_subject_processor_tasks order by updated_at desc,id desc limit 200")
-        .fetch_all(state.store.pool()).await?;
+        .fetch_all(state.store().pool()).await?;
     let legal_holds=sqlx::query_as::<_,(Uuid,Value,String,String,OffsetDateTime,OffsetDateTime,Option<OffsetDateTime>,Option<String>,i64)>("select id,scope,reason_code,approval_ref,imposed_at,expires_at,released_at,release_reason_code,version from control.legal_holds order by imposed_at desc,id desc limit 100")
-        .fetch_all(state.store.pool()).await?;
+        .fetch_all(state.store().pool()).await?;
     let erasure_restore_replays=sqlx::query_as::<_,(Uuid,Uuid,Uuid,Uuid,Vec<String>,Vec<String>,String,Option<String>,Option<OffsetDateTime>,Option<OffsetDateTime>,OffsetDateTime)>("select id,tombstone_id,recovery_point_id,operation_id,required_locations,completed_locations,state,safe_error_class,started_at,completed_at,created_at from control.erasure_restore_replays order by created_at desc,id desc limit 200")
-        .fetch_all(state.store.pool()).await?;
+        .fetch_all(state.store().pool()).await?;
     let legal_holds = legal_holds
         .into_iter()
         .map(|row| {
@@ -452,9 +570,9 @@ pub(super) async fn platform_privacy_overview(
                 scope,
                 reason_code: row.2,
                 approval_ref: row.3,
-                imposed_at: api_timestamp(row.4),
-                expires_at: api_timestamp(row.5),
-                released_at: row.6.map(api_timestamp),
+                imposed_at: api_timestamp(row.4)?,
+                expires_at: api_timestamp(row.5)?,
+                released_at: row.6.map(api_timestamp).transpose()?,
                 release_reason_code: row.7,
                 version: row.8,
                 etag: format!("\"privacy-legal-hold-{}-v{}\"", row.0, row.8),
@@ -470,99 +588,113 @@ pub(super) async fn platform_privacy_overview(
             approved_processing_register_version: platform.4,
             dpia_approval_ref: platform.5,
             version: platform.6,
-            updated_at: api_timestamp(platform.7),
+            updated_at: api_timestamp(platform.7)?,
         },
         retention_policies: policies
             .into_iter()
-            .map(|row| PrivacyPolicyVersionResponse {
-                version: row.0,
-                status: row.1,
-                digest: row.2,
-                approval_ref: row.3,
-                approved_at: row.4.map(api_timestamp),
-                created_at: api_timestamp(row.5),
+            .map(|row| {
+                Ok(PrivacyPolicyVersionResponse {
+                    version: row.0,
+                    status: row.1,
+                    digest: row.2,
+                    approval_ref: row.3,
+                    approved_at: row.4.map(api_timestamp).transpose()?,
+                    created_at: api_timestamp(row.5)?,
+                })
             })
-            .collect(),
+            .collect::<ApiResult<Vec<_>>>()?,
         processing_registers: registers
             .into_iter()
-            .map(|row| PrivacyPolicyVersionResponse {
-                version: row.0,
-                status: row.1,
-                digest: row.2,
-                approval_ref: row.3,
-                approved_at: row.4.map(api_timestamp),
-                created_at: api_timestamp(row.5),
+            .map(|row| {
+                Ok(PrivacyPolicyVersionResponse {
+                    version: row.0,
+                    status: row.1,
+                    digest: row.2,
+                    approval_ref: row.3,
+                    approved_at: row.4.map(api_timestamp).transpose()?,
+                    created_at: api_timestamp(row.5)?,
+                })
             })
-            .collect(),
+            .collect::<ApiResult<Vec<_>>>()?,
         processors: processors
             .into_iter()
-            .map(|row| ProcessorApprovalResponse {
-                provider_key: row.0,
-                purpose_key: row.1,
-                region: row.2,
-                eea: row.3,
-                status: row.4,
-                valid_until: row.5.map(api_timestamp),
+            .map(|row| {
+                Ok(ProcessorApprovalResponse {
+                    provider_key: row.0,
+                    purpose_key: row.1,
+                    region: row.2,
+                    eea: row.3,
+                    status: row.4,
+                    valid_until: row.5.map(api_timestamp).transpose()?,
+                })
             })
-            .collect(),
+            .collect::<ApiResult<Vec<_>>>()?,
         retention_runs: retention_runs
             .into_iter()
-            .map(|row| RetentionRunResponse {
-                id: row.0,
-                policy_version: row.1,
-                dry_run: row.2,
-                state: row.3,
-                evidence: row.4,
-                created_at: api_timestamp(row.5),
-                completed_at: row.6.map(api_timestamp),
+            .map(|row| {
+                Ok(RetentionRunResponse {
+                    id: row.0,
+                    policy_version: row.1,
+                    dry_run: row.2,
+                    state: row.3,
+                    evidence: row.4,
+                    created_at: api_timestamp(row.5)?,
+                    completed_at: row.6.map(api_timestamp).transpose()?,
+                })
             })
-            .collect(),
+            .collect::<ApiResult<Vec<_>>>()?,
         incidents: incidents
             .into_iter()
-            .map(|row| PrivacyIncidentResponse {
-                id: row.0,
-                discovered_at: api_timestamp(row.1),
-                controller_awareness_at: row.2.map(api_timestamp),
-                authority_deadline_at: row.3.map(api_timestamp),
-                containment_state: row.4,
-                risk_level: row.5,
-                notification_required: row.6,
-                version: row.7,
-                etag: format!("\"privacy-incident-{}-v{}\"", row.0, row.7),
+            .map(|row| {
+                Ok(PrivacyIncidentResponse {
+                    id: row.0,
+                    discovered_at: api_timestamp(row.1)?,
+                    controller_awareness_at: row.2.map(api_timestamp).transpose()?,
+                    authority_deadline_at: row.3.map(api_timestamp).transpose()?,
+                    containment_state: row.4,
+                    risk_level: row.5,
+                    notification_required: row.6,
+                    version: row.7,
+                    etag: format!("\"privacy-incident-{}-v{}\"", row.0, row.7),
+                })
             })
-            .collect(),
+            .collect::<ApiResult<Vec<_>>>()?,
         processor_tasks: processor_tasks
             .into_iter()
-            .map(|row| ProcessorTaskResponse {
-                id: row.0,
-                data_subject_request_id: row.1,
-                processor_key: row.2,
-                action: row.3,
-                state: row.4,
-                acknowledgement_ref: row.5,
-                safe_error_class: row.6,
-                version: row.7,
-                updated_at: api_timestamp(row.8),
-                etag: format!("\"privacy-processor-task-{}-v{}\"", row.0, row.7),
+            .map(|row| {
+                Ok(ProcessorTaskResponse {
+                    id: row.0,
+                    data_subject_request_id: row.1,
+                    processor_key: row.2,
+                    action: row.3,
+                    state: row.4,
+                    acknowledgement_ref: row.5,
+                    safe_error_class: row.6,
+                    version: row.7,
+                    updated_at: api_timestamp(row.8)?,
+                    etag: format!("\"privacy-processor-task-{}-v{}\"", row.0, row.7),
+                })
             })
-            .collect(),
+            .collect::<ApiResult<Vec<_>>>()?,
         legal_holds,
         erasure_restore_replays: erasure_restore_replays
             .into_iter()
-            .map(|row| ErasureRestoreReplayResponse {
-                id: row.0,
-                tombstone_id: row.1,
-                recovery_point_id: row.2,
-                operation_id: row.3,
-                required_locations: row.4,
-                completed_locations: row.5,
-                state: row.6,
-                safe_error_class: row.7,
-                started_at: row.8.map(api_timestamp),
-                completed_at: row.9.map(api_timestamp),
-                created_at: api_timestamp(row.10),
+            .map(|row| {
+                Ok(ErasureRestoreReplayResponse {
+                    id: row.0,
+                    tombstone_id: row.1,
+                    recovery_point_id: row.2,
+                    operation_id: row.3,
+                    required_locations: row.4,
+                    completed_locations: row.5,
+                    state: row.6,
+                    safe_error_class: row.7,
+                    started_at: row.8.map(api_timestamp).transpose()?,
+                    completed_at: row.9.map(api_timestamp).transpose()?,
+                    created_at: api_timestamp(row.10)?,
+                })
             })
-            .collect(),
+            .collect::<ApiResult<Vec<_>>>()?,
     }))
 }
 
@@ -573,7 +705,7 @@ pub(crate) struct CreateRetentionRun {
 }
 
 pub(super) async fn platform_privacy_retention_run(
-    State(state): State<Arc<AppState>>,
+    State(state): State<state::PlatformState>,
     headers: HeaderMap,
     Extension(scope): Extension<PlatformScope>,
     Json(body): Json<CreateRetentionRun>,
@@ -586,7 +718,7 @@ pub(super) async fn platform_privacy_retention_run(
     let semantic = json!({"policy_version":body.policy_version,"dry_run":body.dry_run});
     let correlation = Uuid::new_v4();
     let run_id = Uuid::new_v4();
-    let mut tx = state.store.begin().await?;
+    let mut tx = state.store().begin().await?;
     revalidate_platform_scope(&mut tx, &scope).await?;
     let command_id = match admit_command(
         &mut tx,
@@ -707,58 +839,60 @@ pub(super) async fn platform_privacy_retention_run(
 }
 
 pub(super) async fn privacy_request_rows(
-    state: &AppState,
+    state: &state::PlatformState,
     subject: Option<Uuid>,
 ) -> ApiResult<Vec<PrivacyRequestResponse>> {
     sqlx::query_scalar::<_, i64>("select control.purge_expired_data_subject_exports()")
-        .fetch_one(state.store.pool())
+        .fetch_one(state.store().pool())
         .await?;
     let rows=sqlx::query_as::<_,(Uuid,Uuid,String,String,String,OffsetDateTime,OffsetDateTime,Option<OffsetDateTime>,Option<String>,i64,OffsetDateTime)>("select r.id,r.subject_user_id,u.email,r.request_type,r.status,r.requested_at,r.due_at,r.extended_due_at,r.decision_code,r.version,r.updated_at from control.data_subject_requests r join control.users u on u.id=r.subject_user_id where $1::uuid is null or r.subject_user_id=$1 order by r.requested_at desc,r.id")
-        .bind(subject).fetch_all(state.store.pool()).await?;
+        .bind(subject).fetch_all(state.store().pool()).await?;
     let exports = sqlx::query_as::<_,(Uuid,Uuid,String,Option<OffsetDateTime>,OffsetDateTime,Option<OffsetDateTime>,Option<String>,Option<i64>)>(
         "select e.data_subject_request_id,e.id,e.state,e.ready_at,e.expires_at,e.consumed_at,e.filename,e.plaintext_size
          from control.data_subject_export_status e join control.data_subject_requests r on r.id=e.data_subject_request_id
          where $1::uuid is null or r.subject_user_id=$1",
-    ).bind(subject).fetch_all(state.store.pool()).await?
+    ).bind(subject).fetch_all(state.store().pool()).await?
         .into_iter().map(|row| (row.0,row)).collect::<std::collections::HashMap<_,_>>();
-    Ok(rows
-        .into_iter()
+    rows.into_iter()
         .map(|row| {
             let export = exports
                 .get(&row.0)
-                .map(|value| DataSubjectExportStatusResponse {
-                    id: value.1,
-                    state: value.2.clone(),
-                    ready_at: value.3.map(api_timestamp),
-                    expires_at: api_timestamp(value.4),
-                    consumed_at: value.5.map(api_timestamp),
-                    filename: value.6.clone(),
-                    plaintext_size: value.7,
-                });
-            PrivacyRequestResponse {
+                .map(|value| -> ApiResult<_> {
+                    Ok(DataSubjectExportStatusResponse {
+                        id: value.1,
+                        state: value.2.clone(),
+                        ready_at: value.3.map(api_timestamp).transpose()?,
+                        expires_at: api_timestamp(value.4)?,
+                        consumed_at: value.5.map(api_timestamp).transpose()?,
+                        filename: value.6.clone(),
+                        plaintext_size: value.7,
+                    })
+                })
+                .transpose()?;
+            Ok(PrivacyRequestResponse {
                 id: row.0,
                 subject_user_id: row.1,
                 subject_email: row.2,
                 request_type: row.3,
                 status: row.4,
-                requested_at: api_timestamp(row.5),
-                due_at: api_timestamp(row.6),
-                extended_due_at: row.7.map(api_timestamp),
+                requested_at: api_timestamp(row.5)?,
+                due_at: api_timestamp(row.6)?,
+                extended_due_at: row.7.map(api_timestamp).transpose()?,
                 decision_code: row.8,
                 version: row.9,
-                updated_at: api_timestamp(row.10),
+                updated_at: api_timestamp(row.10)?,
                 export,
-            }
+            })
         })
-        .collect())
+        .collect::<ApiResult<Vec<_>>>()
 }
 
 pub(super) async fn consume_privacy_export(
-    State(state): State<Arc<AppState>>,
+    State(state): State<state::PlatformState>,
     Extension(who): Extension<Principal>,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Response> {
-    let mut tx = state.store.begin().await?;
+    let mut tx = state.store().begin().await?;
     let export_id = sqlx::query_scalar::<_, Uuid>(
         "select e.id from control.data_subject_export_status e
          join control.data_subject_requests r on r.id=e.data_subject_request_id
@@ -778,25 +912,30 @@ pub(super) async fn consume_privacy_export(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(ApiError::Gone("the export is expired, consumed, or unavailable"))?;
-    tx.commit().await?;
-    let ciphertext = match row.4.as_ref() {
-        Some(value) if row.2.starts_with("postgres:aead:") => value.clone(),
-        None if row.2.starts_with("file:") => {
-            crate::privacy_crypto::read_export_artifact(row.0, &row.2).map_err(|_| {
-                ApiError::Internal(anyhow::anyhow!("privacy export artifact is unavailable"))
-            })?
-        }
-        _ => {
-            return Err(ApiError::Internal(anyhow::anyhow!(
+    let plaintext = execute_export_boundaries(
+        || async move {
+            tx.commit().await?;
+            Ok(())
+        },
+        || match row.4.as_ref() {
+            Some(value) if row.2.starts_with("postgres:aead:") => Ok(value.clone()),
+            None if row.2.starts_with("file:") => {
+                crate::privacy_crypto::read_export_artifact(row.0, &row.2).map_err(|_| {
+                    ApiError::Internal(anyhow::anyhow!("privacy export artifact is unavailable"))
+                })
+            }
+            _ => Err(ApiError::Internal(anyhow::anyhow!(
                 "privacy export storage contract is invalid"
-            )));
-        }
-    };
-    let plaintext =
-        crate::privacy_crypto::decrypt_export_with_key_id(row.0, &row.1, &row.3, &ciphertext)
-            .map_err(|_| {
-                ApiError::Internal(anyhow::anyhow!("privacy export authentication failed"))
-            })?;
+            ))),
+        },
+        |ciphertext| {
+            crate::privacy_crypto::decrypt_export_with_key_id(row.0, &row.1, &row.3, ciphertext)
+                .map_err(|_| {
+                    ApiError::Internal(anyhow::anyhow!("privacy export authentication failed"))
+                })
+        },
+    )
+    .await?;
     if i64::try_from(plaintext.len()).ok() != Some(row.8)
         || format!("sha256:{:x}", sha2::Sha256::digest(&plaintext)) != row.5
     {
@@ -837,7 +976,7 @@ pub(super) async fn consume_privacy_export(
 }
 
 pub(super) async fn privacy_request(
-    State(state): State<Arc<AppState>>,
+    State(state): State<state::PlatformState>,
     Extension(who): Extension<Principal>,
     Path(id): Path<Uuid>,
 ) -> ApiResult<(HeaderMap, Json<PrivacyRequestResponse>)> {
@@ -857,7 +996,7 @@ pub(crate) struct PrivacyDecision {
 }
 
 pub(super) async fn platform_privacy_request_decision(
-    State(state): State<Arc<AppState>>,
+    State(state): State<state::PlatformState>,
     headers: HeaderMap,
     Extension(scope): Extension<PlatformScope>,
     Path(id): Path<Uuid>,
@@ -882,7 +1021,7 @@ pub(super) async fn platform_privacy_request_decision(
         let controller_recorded = sqlx::query_scalar::<_, bool>(
             "select controller_ref is not null and btrim(controller_ref)<>'' from control.privacy_platform_state where singleton",
         )
-        .fetch_one(state.store.pool())
+        .fetch_one(state.store().pool())
         .await?;
         if !controller_recorded {
             return Err(ApiError::Conflict(
@@ -895,7 +1034,7 @@ pub(super) async fn platform_privacy_request_decision(
     let key = idempotency(&headers)?.to_owned();
     let semantic = json!({"decision":body.decision,"decision_code":body.decision_code});
     let correlation = Uuid::new_v4();
-    let mut tx = state.store.begin().await?;
+    let mut tx = state.store().begin().await?;
     revalidate_platform_scope(&mut tx, &scope).await?;
     let command_id = match admit_command(
         &mut tx,
@@ -1053,7 +1192,7 @@ pub(crate) struct ProcessorTaskAcknowledgement {
 }
 
 pub(super) async fn platform_privacy_processor_task_acknowledge(
-    State(state): State<Arc<AppState>>,
+    State(state): State<state::PlatformState>,
     headers: HeaderMap,
     Extension(scope): Extension<PlatformScope>,
     Path(id): Path<Uuid>,
@@ -1074,7 +1213,7 @@ pub(super) async fn platform_privacy_processor_task_acknowledge(
     let key = idempotency(&headers)?.to_owned();
     let semantic = json!({"state":body.state,"evidence_ref":body.evidence_ref});
     let correlation = Uuid::new_v4();
-    let mut tx = state.store.begin().await?;
+    let mut tx = state.store().begin().await?;
     revalidate_platform_scope(&mut tx, &scope).await?;
     let command_id = match admit_command(
         &mut tx,
@@ -1158,7 +1297,7 @@ pub(crate) struct CreatePrivacyIncident {
 }
 
 pub(super) async fn platform_privacy_incident_create(
-    State(state): State<Arc<AppState>>,
+    State(state): State<state::PlatformState>,
     headers: HeaderMap,
     Extension(scope): Extension<PlatformScope>,
     Json(body): Json<CreatePrivacyIncident>,
@@ -1212,7 +1351,7 @@ pub(super) async fn platform_privacy_incident_create(
     let semantic = json!({"discovered_at":body.discovered_at,"affected_categories":body.affected_categories,"affected_workshop_ids":workshops,"estimated_subject_count":body.estimated_subject_count,"containment_state":body.containment_state,"risk_level":body.risk_level});
     let id = Uuid::new_v4();
     let correlation = Uuid::new_v4();
-    let mut tx = state.store.begin().await?;
+    let mut tx = state.store().begin().await?;
     revalidate_platform_scope(&mut tx, &scope).await?;
     let command_id = match admit_command(
         &mut tx,
@@ -1300,7 +1439,7 @@ pub(crate) struct PrivacyIncidentAssessment {
 }
 
 pub(super) async fn platform_privacy_incident_assess(
-    State(state): State<Arc<AppState>>,
+    State(state): State<state::PlatformState>,
     headers: HeaderMap,
     Extension(scope): Extension<PlatformScope>,
     Path(id): Path<Uuid>,
@@ -1346,7 +1485,7 @@ pub(super) async fn platform_privacy_incident_assess(
     let key = idempotency(&headers)?.to_owned();
     let semantic = json!({"controller_awareness_at":body.controller_awareness_at,"containment_state":body.containment_state,"risk_level":body.risk_level,"notification_required":body.notification_required,"decision_ref":body.decision_ref,"authority_notification_ref":body.authority_notification_ref,"subject_notification_ref":body.subject_notification_ref});
     let correlation = Uuid::new_v4();
-    let mut tx = state.store.begin().await?;
+    let mut tx = state.store().begin().await?;
     revalidate_platform_scope(&mut tx, &scope).await?;
     let command_id = match admit_command(
         &mut tx,
@@ -1421,7 +1560,7 @@ pub(crate) struct CreateLegalHold {
 }
 
 pub(super) async fn platform_privacy_legal_hold_create(
-    State(state): State<Arc<AppState>>,
+    State(state): State<state::PlatformState>,
     headers: HeaderMap,
     Extension(scope): Extension<PlatformScope>,
     Json(body): Json<CreateLegalHold>,
@@ -1480,7 +1619,7 @@ pub(super) async fn platform_privacy_legal_hold_create(
     let id = Uuid::new_v4();
     let correlation = Uuid::new_v4();
     let semantic = json!({"scope":hold_scope,"reason_code":body.reason_code,"approval_ref":body.approval_ref,"expires_at":body.expires_at});
-    let mut tx = state.store.begin().await?;
+    let mut tx = state.store().begin().await?;
     revalidate_platform_scope(&mut tx, &scope).await?;
     let command_id = match admit_command(
         &mut tx,
@@ -1571,7 +1710,7 @@ pub(crate) struct ReleaseLegalHold {
 }
 
 pub(super) async fn platform_privacy_legal_hold_release(
-    State(state): State<Arc<AppState>>,
+    State(state): State<state::PlatformState>,
     headers: HeaderMap,
     Extension(scope): Extension<PlatformScope>,
     Path(id): Path<Uuid>,
@@ -1587,7 +1726,7 @@ pub(super) async fn platform_privacy_legal_hold_release(
     let key = idempotency(&headers)?.to_owned();
     let semantic = json!({"reason_code":body.reason_code});
     let correlation = Uuid::new_v4();
-    let mut tx = state.store.begin().await?;
+    let mut tx = state.store().begin().await?;
     revalidate_platform_scope(&mut tx, &scope).await?;
     let command_id = match admit_command(
         &mut tx,

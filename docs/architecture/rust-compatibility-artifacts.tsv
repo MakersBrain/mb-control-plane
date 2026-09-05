@@ -1,0 +1,7 @@
+# Existing independent compatibility artifacts. Unsupported rows are deliberate R0 residuals.
+family	status	path	sha256	producer	reason
+openapi-typescript	tracked	web/src/lib/generated/control-api.ts	6c2f0af931275e454e6852b68655428a5928a7e91e5dd247789f58b3a7c28d5e	control-openapi-typescript	-
+extraction-v1-json	unsupported	-	-	-	only inline Rust literals exist; no independent file-backed golden fixture is checked in
+startup-generation-digest	unsupported	-	-	-	startup tests compare computed values but contain no independent fixed digest artifact
+route-set-generation-digest	unsupported	-	-	-	the fixed digest exists only inside the implementation's Rust unit tests
+release-generation-digest	unsupported	-	-	-	the fixed digest exists only inside the implementation's Rust unit tests

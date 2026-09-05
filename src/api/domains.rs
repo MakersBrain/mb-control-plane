@@ -169,8 +169,8 @@ fn edge_verification_records(value: Value) -> Vec<EdgeVerificationRecordResponse
         .collect()
 }
 
-fn response(row: DomainRow, can_manage: bool) -> WebshopDomainResponse {
-    WebshopDomainResponse {
+fn response(row: DomainRow, can_manage: bool) -> ApiResult<WebshopDomainResponse> {
+    Ok(WebshopDomainResponse {
         id: Some(row.id),
         hostname: row.hostname.clone(),
         kind: "custom_domain".into(),
@@ -182,8 +182,8 @@ fn response(row: DomainRow, can_manage: bool) -> WebshopDomainResponse {
         verification_value: Some(row.verification_value),
         routing_name: Some(row.hostname),
         routing_target: Some(row.routing_target),
-        ownership_verified_at: row.ownership_verified_at.map(api_timestamp),
-        last_health_checked_at: row.last_health_checked_at.map(api_timestamp),
+        ownership_verified_at: row.ownership_verified_at.map(api_timestamp).transpose()?,
+        last_health_checked_at: row.last_health_checked_at.map(api_timestamp).transpose()?,
         last_error_class: row.last_error_class,
         canonical: row.canonical,
         redirect_target: row.redirect_target,
@@ -191,7 +191,7 @@ fn response(row: DomainRow, can_manage: bool) -> WebshopDomainResponse {
         operation_id: row.operation_id,
         version: row.version,
         can_manage,
-    }
+    })
 }
 
 fn txt_answer_matches(payload: &Value, expected: &str) -> bool {
@@ -289,7 +289,11 @@ pub(super) async fn list(
         version: 1,
         can_manage,
     }];
-    result.extend(rows.into_iter().map(|row| response(row, can_manage)));
+    result.extend(
+        rows.into_iter()
+            .map(|row| response(row, can_manage))
+            .collect::<ApiResult<Vec<_>>>()?,
+    );
     Ok(Json(result))
 }
 
@@ -301,7 +305,7 @@ pub(super) async fn create(
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let workshop = scope.workshop_id;
     require_webshop_enabled(&state, workshop).await?;
-    let hostname = normalize_custom_hostname(&body.hostname, &state.config.tenant_domain)
+    let hostname = normalize_custom_hostname(&body.hostname, &state.tenant_domain)
         .map_err(ApiError::Validation)?;
     let client_key = idempotency(&headers)?;
     let semantic = json!({"hostname":hostname});
@@ -346,7 +350,7 @@ pub(super) async fn create(
     let token = Alphanumeric.sample_string(&mut rand::rng(), 32);
     let verification_name = format!("_mb-challenge.{hostname}");
     let verification_value = format!("mb-verification={token}");
-    let routing_target = format!("shops.{}", state.config.tenant_domain);
+    let routing_target = format!("shops.{}", state.tenant_domain);
     let (outcome, id, version) = sqlx::query_as::<_, (String, Option<Uuid>, Option<i64>)>(
         "select outcome,domain_id,domain_version
            from control.claim_webshop_domain($1,$2,$3,$4,$5,$6,$7)",
@@ -529,7 +533,7 @@ pub(super) async fn verify(
     .bind(workshop)
     .fetch_one(&mut *tx)
     .await?;
-    let public = serde_json::to_value(response(row, true))
+    let public = serde_json::to_value(response(row, true)?)
         .map_err(|error| ApiError::Internal(error.into()))?;
     audit_command(
         &mut tx,
@@ -672,7 +676,7 @@ pub(super) async fn make_canonical(
     .bind(workshop)
     .fetch_one(&mut *tx)
     .await?;
-    let public = serde_json::to_value(response(row, true))
+    let public = serde_json::to_value(response(row, true)?)
         .map_err(|error| ApiError::Internal(error.into()))?;
     audit_command(
         &mut tx,
@@ -828,7 +832,7 @@ pub(super) async fn disconnect(
     .bind(workshop)
     .fetch_one(&mut *tx)
     .await?;
-    let public = serde_json::to_value(response(row, true))
+    let public = serde_json::to_value(response(row, true)?)
         .map_err(|error| ApiError::Internal(error.into()))?;
     audit_command(
         &mut tx,

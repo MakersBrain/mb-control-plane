@@ -1,18 +1,23 @@
-//! Audited descriptor-relative primitives for immutable route generations.
+//! Safe descriptor-relative adapters for immutable route generations.
 //!
 //! This module is deliberately neutral with respect to startup and release
 //! publication protocols. Protocol modules own their identities and state;
-//! this module owns only their shared filesystem safety boundary.
+//! `control-driver-os` owns the raw filesystem boundary, while this module owns
+//! route-specific validation, bounds, digests, and selector semantics.
 #![allow(dead_code)]
 
-use std::ffi::{CStr, CString, OsStr};
+use std::ffi::{CString, OsStr};
 use std::fs::File;
 use std::io::{self, Read as _};
-use std::os::fd::{AsRawFd as _, FromRawFd as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path};
 
+pub(super) use control_driver_os::descriptor::{
+    create_at_file, mkdir_at, open_at_append_file, open_at_directory, open_at_file, open_directory,
+    rename_exchange, symlink_at, unlink_at, validate_directory, validate_regular_file,
+    validate_symlink_at,
+};
 use sha2::{Digest as _, Sha256};
 
 pub(super) const GENERATIONS_DIRECTORY: &str = "generations";
@@ -210,48 +215,6 @@ pub(super) fn digest_bytes(bytes: &[u8]) -> String {
     format!("sha256:{:x}", Sha256::digest(bytes))
 }
 
-fn effective_uid() -> u32 {
-    // SAFETY: `geteuid` has no preconditions.
-    unsafe { libc::geteuid() }
-}
-
-pub(super) fn validate_directory(
-    file: &File,
-    expected_mode: u32,
-    description: &str,
-) -> io::Result<()> {
-    let metadata = file.metadata()?;
-    if !metadata.file_type().is_dir()
-        || metadata.uid() != effective_uid()
-        || metadata.mode() & 0o7777 != expected_mode
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("{description} has unsafe type, ownership, or mode"),
-        ));
-    }
-    Ok(())
-}
-
-pub(super) fn validate_regular_file(
-    file: &File,
-    expected_mode: u32,
-    description: &str,
-) -> io::Result<()> {
-    let metadata = file.metadata()?;
-    if !metadata.file_type().is_file()
-        || metadata.uid() != effective_uid()
-        || metadata.mode() & 0o7777 != expected_mode
-        || metadata.nlink() != 1
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("{description} has unsafe type, ownership, mode, or link count"),
-        ));
-    }
-    Ok(())
-}
-
 pub(super) fn ensure_same_filesystem(parent: &File, child: &File) -> io::Result<()> {
     if parent.metadata()?.dev() != child.metadata()?.dev() {
         return Err(invalid_state(
@@ -265,179 +228,9 @@ pub(super) fn cstring(value: impl AsRef<str>) -> io::Result<CString> {
     CString::new(value.as_ref()).map_err(|_| invalid_input("filesystem name contains a NUL"))
 }
 
-pub(super) fn open_directory(path: &Path) -> io::Result<File> {
-    let path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| invalid_input("route root contains a NUL"))?;
-    // SAFETY: the C string is valid and ownership of a successful descriptor
-    // is transferred exactly once to `File`.
-    let descriptor = unsafe {
-        libc::open(
-            path.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    owned_file(descriptor)
-}
-
-pub(super) fn open_at_directory(parent: &File, name: &CString) -> io::Result<File> {
-    // SAFETY: parent and name remain valid for the call. O_NOFOLLOW rejects a
-    // substituted directory symlink.
-    let descriptor = unsafe {
-        libc::openat(
-            parent.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    owned_file(descriptor)
-}
-
-pub(super) fn open_at_file(parent: &File, name: &CString) -> io::Result<File> {
-    // SAFETY: parent and name remain valid for the call. O_NOFOLLOW rejects a
-    // substituted file symlink.
-    let descriptor = unsafe {
-        libc::openat(
-            parent.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    owned_file(descriptor)
-}
-
-pub(super) fn open_at_append_file(parent: &File, name: &CString) -> io::Result<File> {
-    // SAFETY: parent and name remain valid for the call. O_NOFOLLOW and
-    // O_NONBLOCK reject substituted symlinks and avoid blocking on hostile
-    // special files before the caller validates the descriptor.
-    let descriptor = unsafe {
-        libc::openat(
-            parent.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_WRONLY | libc::O_APPEND | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    owned_file(descriptor)
-}
-
-pub(super) fn create_at_file(parent: &File, name: &CString, mode: u32) -> io::Result<File> {
-    // SAFETY: parent and name remain valid; the new descriptor is uniquely
-    // transferred to File. O_EXCL makes writes immutable within staging.
-    let descriptor = unsafe {
-        libc::openat(
-            parent.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            mode,
-        )
-    };
-    owned_file(descriptor)
-}
-
-fn owned_file(descriptor: libc::c_int) -> io::Result<File> {
-    if descriptor < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: a successful open/openat descriptor is uniquely owned here.
-    Ok(unsafe { File::from_raw_fd(descriptor) })
-}
-
-pub(super) fn mkdir_at(parent: &File, name: &CString, mode: u32) -> io::Result<()> {
-    // SAFETY: parent and name are valid and mkdirat does not retain pointers.
-    if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), mode) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-pub(super) fn symlink_at(target: &CString, parent: &File, name: &CString) -> io::Result<()> {
-    // SAFETY: all descriptors and strings remain live for the call.
-    if unsafe { libc::symlinkat(target.as_ptr(), parent.as_raw_fd(), name.as_ptr()) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-pub(super) fn rename_exchange(parent: &File, left: &CString, right: &CString) -> io::Result<()> {
-    // SAFETY: both paths are direct children of the same validated directory;
-    // RENAME_EXCHANGE atomically preserves the old selector at `left`.
-    let result = unsafe {
-        libc::renameat2(
-            parent.as_raw_fd(),
-            left.as_ptr(),
-            parent.as_raw_fd(),
-            right.as_ptr(),
-            libc::RENAME_EXCHANGE,
-        )
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-pub(super) fn unlink_at(parent: &File, name: &CString, directory: bool) -> io::Result<()> {
-    let flags = if directory { libc::AT_REMOVEDIR } else { 0 };
-    // SAFETY: parent and name remain valid and the direct child was validated.
-    if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), flags) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-fn validate_symlink_at(parent: &File, name: &CString) -> io::Result<()> {
-    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: stat points to writable initialized-size storage and all input
-    // references remain live for the call.
-    let result = unsafe {
-        libc::fstatat(
-            parent.as_raw_fd(),
-            name.as_ptr(),
-            stat.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if result != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: fstatat returned success and initialized the structure.
-    let stat = unsafe { stat.assume_init() };
-    if stat.st_mode & libc::S_IFMT != libc::S_IFLNK
-        || stat.st_uid != effective_uid()
-        || stat.st_nlink != 1
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "route selector has unsafe type, ownership, or link count",
-        ));
-    }
-    Ok(())
-}
-
 pub(super) fn read_link_at(parent: &File, name: &CString) -> io::Result<String> {
-    validate_symlink_at(parent, name)?;
-    let mut buffer = vec![0_u8; MAX_SELECTOR_BYTES + 1];
-    // SAFETY: the buffer is writable for its full length and inputs remain live.
-    let length = unsafe {
-        libc::readlinkat(
-            parent.as_raw_fd(),
-            name.as_ptr(),
-            buffer.as_mut_ptr().cast(),
-            buffer.len(),
-        )
-    };
-    if length < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let length = usize::try_from(length).map_err(io::Error::other)?;
-    if length > MAX_SELECTOR_BYTES {
-        return Err(invalid_state("route selector target exceeds its bound"));
-    }
-    buffer.truncate(length);
-    String::from_utf8(buffer).map_err(|_| invalid_state("route selector target is not UTF-8"))
+    let bytes = control_driver_os::descriptor::read_link_at(parent, name, MAX_SELECTOR_BYTES)?;
+    String::from_utf8(bytes).map_err(|_| invalid_state("route selector target is not UTF-8"))
 }
 
 pub(super) fn read_bounded(file: File, bound: usize) -> io::Result<Vec<u8>> {
@@ -452,60 +245,13 @@ pub(super) fn read_bounded(file: File, bound: usize) -> io::Result<Vec<u8>> {
 
 pub(super) fn visit_generation_entries(
     directory: &File,
-    mut visitor: impl FnMut(&str) -> io::Result<()>,
+    visitor: impl FnMut(&str) -> io::Result<()>,
 ) -> io::Result<()> {
-    // Open `.` relative to the validated descriptor. `dup` is insufficient:
-    // duplicate directory descriptors share an enumeration offset and would
-    // make the result of a second validation depend on the first.
-    let duplicate = unsafe {
-        libc::openat(
-            directory.as_raw_fd(),
-            c".".as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if duplicate < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: duplicate is an owned directory descriptor. closedir below takes
-    // care of it on every path after successful fdopendir.
-    let stream = unsafe { libc::fdopendir(duplicate) };
-    if stream.is_null() {
-        // SAFETY: fdopendir did not consume the descriptor on failure.
-        unsafe { libc::close(duplicate) };
-        return Err(io::Error::last_os_error());
-    }
-    let result = (|| {
-        loop {
-            // POSIX uses a null result for both EOF and failure. Clear errno so
-            // a partial enumeration can never be mistaken for a complete set.
-            unsafe { *libc::__errno_location() = 0 };
-            // SAFETY: stream remains open and is used only by this thread.
-            let entry = unsafe { libc::readdir(stream) };
-            if entry.is_null() {
-                let errno = unsafe { *libc::__errno_location() };
-                if errno != 0 {
-                    return Err(io::Error::from_raw_os_error(errno));
-                }
-                break;
-            }
-            // SAFETY: d_name is NUL terminated for a successful readdir entry.
-            let bytes = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
-            if matches!(bytes, b"." | b"..") {
-                continue;
-            }
-            let name = std::str::from_utf8(bytes)
-                .map_err(|_| invalid_state("startup generation contains a non-UTF-8 name"))?;
-            visitor(name)?;
-        }
-        Ok(())
-    })();
-    // SAFETY: stream was successfully created and has not been closed.
-    let close_result = unsafe { libc::closedir(stream) };
-    if close_result != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    result
+    control_driver_os::descriptor::visit_utf8_entries(
+        directory,
+        "startup generation contains a non-UTF-8 name",
+        visitor,
+    )
 }
 
 pub(super) fn invalid_input(message: impl Into<String>) -> io::Error {

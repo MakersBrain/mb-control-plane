@@ -13,11 +13,37 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 /// Keeps the optional OTLP provider alive and flushes it on orderly shutdown.
 pub struct TelemetryGuard(Option<SdkTracerProvider>);
 
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct W3cTraceContext {
-    pub trace_parent: Option<String>,
-    pub trace_state: Option<String>,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExporterActivation {
+    Disabled,
+    ExplicitlyConfigured,
 }
+
+impl ExporterActivation {
+    fn from_endpoints(traces_endpoint: Option<&str>, shared_endpoint: Option<&str>) -> Self {
+        if [traces_endpoint, shared_endpoint]
+            .into_iter()
+            .flatten()
+            .any(|endpoint| !endpoint.trim().is_empty())
+        {
+            Self::ExplicitlyConfigured
+        } else {
+            Self::Disabled
+        }
+    }
+
+    fn from_environment() -> Self {
+        let traces_endpoint = std::env::var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT").ok();
+        let shared_endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok();
+        Self::from_endpoints(traces_endpoint.as_deref(), shared_endpoint.as_deref())
+    }
+
+    fn is_enabled(self) -> bool {
+        self == Self::ExplicitlyConfigured
+    }
+}
+
+pub(crate) use control_persistence::W3cTraceContext;
 
 /// Serializes the current span into a W3C carrier for durable storage or HTTP propagation.
 pub(crate) fn current_trace_context() -> W3cTraceContext {
@@ -72,13 +98,7 @@ pub fn init(service_name: &'static str) -> anyhow::Result<TelemetryGuard> {
     opentelemetry::global::set_text_map_propagator(
         opentelemetry_sdk::propagation::TraceContextPropagator::new(),
     );
-    let endpoint_configured = [
-        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
-        "OTEL_EXPORTER_OTLP_ENDPOINT",
-    ]
-    .iter()
-    .any(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()));
-    let provider = if endpoint_configured {
+    let provider = if ExporterActivation::from_environment().is_enabled() {
         let exporter = opentelemetry_otlp::SpanExporter::builder()
             .with_http()
             .build()?;
@@ -112,13 +132,7 @@ pub fn init_cli(service_name: &'static str, json: bool) -> anyhow::Result<Teleme
     opentelemetry::global::set_text_map_propagator(
         opentelemetry_sdk::propagation::TraceContextPropagator::new(),
     );
-    let endpoint_configured = [
-        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
-        "OTEL_EXPORTER_OTLP_ENDPOINT",
-    ]
-    .iter()
-    .any(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()));
-    let provider = if endpoint_configured {
+    let provider = if ExporterActivation::from_environment().is_enabled() {
         let exporter = opentelemetry_otlp::SpanExporter::builder()
             .with_http()
             .build()?;
@@ -178,14 +192,31 @@ mod tests {
     use tracing_opentelemetry::OpenTelemetrySpanExt as _;
     use tracing_subscriber::layer::SubscriberExt as _;
 
-    use super::{attach_durable_trace_parent, current_trace_context};
+    use super::{ExporterActivation, attach_durable_trace_parent, current_trace_context};
 
     #[test]
-    fn exporter_is_opt_in_and_never_defaults_to_localhost() {
-        let source = include_str!("telemetry.rs");
-        assert!(source.contains("endpoint_configured"));
-        assert!(source.contains("if endpoint_configured"));
-        assert!(source.contains("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"));
+    fn exporter_activation_requires_a_nonempty_explicit_endpoint() {
+        assert_eq!(
+            ExporterActivation::from_endpoints(None, None),
+            ExporterActivation::Disabled
+        );
+        assert_eq!(
+            ExporterActivation::from_endpoints(Some(" \t"), Some("")),
+            ExporterActivation::Disabled
+        );
+        assert_eq!(
+            ExporterActivation::from_endpoints(Some("https://traces.example.test"), None),
+            ExporterActivation::ExplicitlyConfigured
+        );
+        assert_eq!(
+            ExporterActivation::from_endpoints(None, Some("https://otlp.example.test")),
+            ExporterActivation::ExplicitlyConfigured
+        );
+    }
+
+    #[test]
+    fn missing_endpoint_has_no_exporter_default() {
+        assert!(!ExporterActivation::from_endpoints(None, None).is_enabled());
     }
 
     #[test]

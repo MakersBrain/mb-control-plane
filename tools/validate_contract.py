@@ -596,7 +596,9 @@ def validate() -> list[str]:
             if f'"{process}"' not in source_text:
                 errors.append(f"{source_path} does not bind startup process {process}")
 
-    persistence = (CONTROL / "src/persistence.rs").read_text()
+    # The schema owner moved into the extracted persistence crate; this remains
+    # a deployment-contract audit of the embedded migration identifier.
+    persistence = (CONTROL / "crates/control-persistence/src/lib.rs").read_text()
     embedded = re.search(r'EMBEDDED_SCHEMA_RELEASE:\s*&str\s*=\s*"([^"]+)"', persistence)
     if embedded is None or contract.get("schema_release") != embedded.group(1):
         errors.append("embedded schema release and release contract are inconsistent")

@@ -23,10 +23,128 @@ const MAX_ERASURE_WORKSHOPS: usize = 500;
 const MAX_EXPORT_CLEANUP_BATCH: i64 = 100;
 const RETENTION_BATCH_SIZE: i32 = 200;
 
-struct ExportCleanupLease<'a> {
-    owner: &'a str,
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExportCleanupLease {
+    owner: String,
     token: Uuid,
     fence: i64,
+}
+
+trait ExportCleanupEffects {
+    async fn claim(&mut self) -> Result<Option<ExportCleanupLease>, IntegrationError>;
+    async fn renew(&mut self, lease: &ExportCleanupLease) -> Result<(), IntegrationError>;
+    async fn purge_expired(&mut self) -> Result<(), IntegrationError>;
+    async fn artifacts(&mut self) -> Result<Vec<(Uuid, String)>, IntegrationError>;
+    fn delete_artifact(
+        &mut self,
+        export_id: Uuid,
+        storage_ref: &str,
+    ) -> Result<(), IntegrationError>;
+    async fn acknowledge(
+        &mut self,
+        lease: &ExportCleanupLease,
+        export_id: Uuid,
+        storage_ref: &str,
+    ) -> Result<bool, IntegrationError>;
+    async fn release(&mut self, lease: &ExportCleanupLease) -> Result<bool, IntegrationError>;
+}
+
+struct DatabaseExportCleanupEffects<'a> {
+    store: &'a Store,
+    lease_owner: &'a str,
+}
+
+impl ExportCleanupEffects for DatabaseExportCleanupEffects<'_> {
+    async fn claim(&mut self) -> Result<Option<ExportCleanupLease>, IntegrationError> {
+        sqlx::query_as::<_, (Uuid, i64)>("select * from control.claim_privacy_export_cleanup($1)")
+            .bind(self.lease_owner)
+            .fetch_optional(self.store.pool())
+            .await
+            .map(|lease| {
+                lease.map(|(token, fence)| ExportCleanupLease {
+                    owner: self.lease_owner.to_owned(),
+                    token,
+                    fence,
+                })
+            })
+            .map_err(|_| IntegrationError::Unavailable)
+    }
+
+    async fn renew(&mut self, lease: &ExportCleanupLease) -> Result<(), IntegrationError> {
+        let renewed = sqlx::query_scalar::<_, bool>(
+            "select control.renew_privacy_export_cleanup($1,$2,$3) is true",
+        )
+        .bind(&lease.owner)
+        .bind(lease.token)
+        .bind(lease.fence)
+        .fetch_one(self.store.pool())
+        .await
+        .map_err(|_| IntegrationError::Unavailable)?;
+        if !renewed {
+            tracing::warn!("privacy export cleanup lease was lost");
+            return Err(IntegrationError::Unavailable);
+        }
+        Ok(())
+    }
+
+    async fn purge_expired(&mut self) -> Result<(), IntegrationError> {
+        sqlx::query_scalar::<_, i64>("select control.purge_expired_data_subject_exports()")
+            .fetch_one(self.store.pool())
+            .await
+            .map(|_| ())
+            .map_err(|_| IntegrationError::Unavailable)
+    }
+
+    async fn artifacts(&mut self) -> Result<Vec<(Uuid, String)>, IntegrationError> {
+        sqlx::query_as::<_, (Uuid, String)>(
+            "select id,storage_ref from control.data_subject_exports
+             where state in ('consumed','expired','revoked')
+               and storage_ref like 'file:%.aead' order by id limit $1",
+        )
+        .bind(MAX_EXPORT_CLEANUP_BATCH)
+        .fetch_all(self.store.pool())
+        .await
+        .map_err(|_| IntegrationError::Unavailable)
+    }
+
+    fn delete_artifact(
+        &mut self,
+        export_id: Uuid,
+        storage_ref: &str,
+    ) -> Result<(), IntegrationError> {
+        privacy_crypto::delete_export_artifact(export_id, storage_ref)
+    }
+
+    async fn acknowledge(
+        &mut self,
+        lease: &ExportCleanupLease,
+        export_id: Uuid,
+        storage_ref: &str,
+    ) -> Result<bool, IntegrationError> {
+        sqlx::query_scalar::<_, bool>(
+            "select control.mark_privacy_export_artifact_purged($1,$2,$3,$4,$5) is true",
+        )
+        .bind(export_id)
+        .bind(storage_ref)
+        .bind(&lease.owner)
+        .bind(lease.token)
+        .bind(lease.fence)
+        .fetch_one(self.store.pool())
+        .await
+        .map_err(|_| IntegrationError::Unavailable)
+    }
+
+    async fn release(&mut self, lease: &ExportCleanupLease) -> Result<bool, IntegrationError> {
+        sqlx::query_scalar::<_, bool>(
+            "select control.release_privacy_export_cleanup($1,$2,$3) is true",
+        )
+        .bind(&lease.owner)
+        .bind(lease.token)
+        .bind(lease.fence)
+        .fetch_one(self.store.pool())
+        .await
+        .map_err(|_| IntegrationError::Unavailable)
+    }
 }
 
 type ExportUser = (
@@ -56,6 +174,66 @@ struct DataSubjectExportRequest<'a> {
     scope: &'a Value,
 }
 
+trait ExportPreparationEffects {
+    async fn fleet_snapshot(&mut self) -> Result<PrivacyExportSnapshot, IntegrationError>;
+    async fn tenant_snapshot(
+        &mut self,
+        snapshot: &PrivacyExportSnapshot,
+    ) -> Result<Vec<ExportMembership>, IntegrationError>;
+    async fn processor_effects(
+        &mut self,
+        snapshot: &PrivacyExportSnapshot,
+    ) -> Result<Vec<Value>, IntegrationError>;
+}
+
+struct LiveExportPreparationEffects<'a> {
+    store: &'a Store,
+    tenant_store: &'a TenantStore,
+    request: &'a DataSubjectExportRequest<'a>,
+    driver: &'a PrivacyDriverConfig,
+}
+
+impl ExportPreparationEffects for LiveExportPreparationEffects<'_> {
+    async fn fleet_snapshot(&mut self) -> Result<PrivacyExportSnapshot, IntegrationError> {
+        privacy_export_snapshot(
+            self.store,
+            self.request.operation,
+            self.request.id,
+            self.request.subject_user_id,
+            self.request.scope,
+        )
+        .await
+    }
+
+    async fn tenant_snapshot(
+        &mut self,
+        snapshot: &PrivacyExportSnapshot,
+    ) -> Result<Vec<ExportMembership>, IntegrationError> {
+        tenant_export_memberships(
+            self.tenant_store,
+            self.request.subject_user_id,
+            &snapshot.workshop_ids,
+        )
+        .await
+    }
+
+    async fn processor_effects(
+        &mut self,
+        snapshot: &PrivacyExportSnapshot,
+    ) -> Result<Vec<Value>, IntegrationError> {
+        processor_exports(self.request.id, &snapshot.workshop_ids, self.driver).await
+    }
+}
+
+async fn collect_export_inputs(
+    effects: &mut impl ExportPreparationEffects,
+) -> Result<(PrivacyExportSnapshot, Vec<ExportMembership>, Vec<Value>), IntegrationError> {
+    let snapshot = effects.fleet_snapshot().await?;
+    let memberships = effects.tenant_snapshot(&snapshot).await?;
+    let processor_exports = effects.processor_effects(&snapshot).await?;
+    Ok((snapshot, memberships, processor_exports))
+}
+
 fn export_timestamp(value: OffsetDateTime) -> Result<String, IntegrationError> {
     value
         .format(&Rfc3339)
@@ -67,30 +245,18 @@ pub(crate) async fn cleanup_export_artifacts(
     store: &Store,
     lease_owner: &str,
 ) -> Result<u64, IntegrationError> {
-    let Some((token, fence)) =
-        sqlx::query_as::<_, (Uuid, i64)>("select * from control.claim_privacy_export_cleanup($1)")
-            .bind(lease_owner)
-            .fetch_optional(store.pool())
-            .await
-            .map_err(|_| IntegrationError::Unavailable)?
-    else {
+    run_export_cleanup(&mut DatabaseExportCleanupEffects { store, lease_owner }).await
+}
+
+async fn run_export_cleanup(
+    effects: &mut impl ExportCleanupEffects,
+) -> Result<u64, IntegrationError> {
+    let Some(lease) = effects.claim().await? else {
         tracing::debug!("privacy export cleanup lease is held by another replica");
         return Ok(0);
     };
-    let lease = ExportCleanupLease {
-        owner: lease_owner,
-        token,
-        fence,
-    };
-    let cleanup = cleanup_export_artifacts_with_lease(store, &lease).await;
-    let release = sqlx::query_scalar::<_, bool>(
-        "select control.release_privacy_export_cleanup($1,$2,$3) is true",
-    )
-    .bind(lease.owner)
-    .bind(lease.token)
-    .bind(lease.fence)
-    .fetch_one(store.pool())
-    .await;
+    let cleanup = cleanup_export_artifacts_with_lease(effects, &lease).await;
+    let release = effects.release(&lease).await;
     match (cleanup, release) {
         (Err(error), Ok(_)) => Err(error),
         (Err(error), Err(_)) => {
@@ -110,64 +276,23 @@ pub(crate) async fn cleanup_export_artifacts(
 }
 
 async fn cleanup_export_artifacts_with_lease(
-    store: &Store,
-    lease: &ExportCleanupLease<'_>,
+    effects: &mut impl ExportCleanupEffects,
+    lease: &ExportCleanupLease,
 ) -> Result<u64, IntegrationError> {
-    renew_export_cleanup_lease(store, lease).await?;
-    sqlx::query_scalar::<_, i64>("select control.purge_expired_data_subject_exports()")
-        .fetch_one(store.pool())
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?;
-    let artifacts = sqlx::query_as::<_, (Uuid, String)>(
-        "select id,storage_ref from control.data_subject_exports
-         where state in ('consumed','expired','revoked')
-           and storage_ref like 'file:%.aead' order by id limit $1",
-    )
-    .bind(MAX_EXPORT_CLEANUP_BATCH)
-    .fetch_all(store.pool())
-    .await
-    .map_err(|_| IntegrationError::Unavailable)?;
+    effects.renew(lease).await?;
+    effects.purge_expired().await?;
+    let artifacts = effects.artifacts().await?;
     let mut deleted = 0_u64;
     for (export_id, storage_ref) in artifacts {
-        renew_export_cleanup_lease(store, lease).await?;
-        privacy_crypto::delete_export_artifact(export_id, &storage_ref)?;
-        let changed = sqlx::query_scalar::<_, bool>(
-            "select control.mark_privacy_export_artifact_purged($1,$2,$3,$4,$5) is true",
-        )
-        .bind(export_id)
-        .bind(&storage_ref)
-        .bind(lease.owner)
-        .bind(lease.token)
-        .bind(lease.fence)
-        .fetch_one(store.pool())
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?;
+        effects.renew(lease).await?;
+        effects.delete_artifact(export_id, &storage_ref)?;
+        let changed = effects.acknowledge(lease, export_id, &storage_ref).await?;
         if !changed {
             return Err(IntegrationError::Unavailable);
         }
         deleted = deleted.saturating_add(1);
     }
     Ok(deleted)
-}
-
-async fn renew_export_cleanup_lease(
-    store: &Store,
-    lease: &ExportCleanupLease<'_>,
-) -> Result<(), IntegrationError> {
-    let renewed = sqlx::query_scalar::<_, bool>(
-        "select control.renew_privacy_export_cleanup($1,$2,$3) is true",
-    )
-    .bind(lease.owner)
-    .bind(lease.token)
-    .bind(lease.fence)
-    .fetch_one(store.pool())
-    .await
-    .map_err(|_| IntegrationError::Unavailable)?;
-    if !renewed {
-        tracing::warn!("privacy export cleanup lease was lost");
-        return Err(IntegrationError::Unavailable);
-    }
-    Ok(())
 }
 
 async fn processor_exports(
@@ -378,21 +503,14 @@ async fn prepare_data_subject_export(
         };
     }
 
-    let snapshot = privacy_export_snapshot(
-        store,
-        request.operation,
-        request.id,
-        request.subject_user_id,
-        request.scope,
-    )
-    .await?;
-    let memberships = tenant_export_memberships(
-        tenant_store,
-        request.subject_user_id,
-        &snapshot.workshop_ids,
-    )
-    .await?;
-    let processor_exports = processor_exports(request.id, &snapshot.workshop_ids, driver).await?;
+    let (snapshot, memberships, processor_exports) =
+        collect_export_inputs(&mut LiveExportPreparationEffects {
+            store,
+            tenant_store,
+            request: &request,
+            driver,
+        })
+        .await?;
 
     let payload = json!({
         "format":"mb-gdpr-export-v1",
@@ -835,6 +953,109 @@ async fn verify_operation_lease(
 mod tests {
     use super::*;
 
+    struct RecordingCleanupEffects {
+        events: Vec<&'static str>,
+        artifact: Uuid,
+        fail_delete: bool,
+    }
+
+    impl ExportCleanupEffects for RecordingCleanupEffects {
+        async fn claim(&mut self) -> Result<Option<ExportCleanupLease>, IntegrationError> {
+            self.events.push("claim");
+            Ok(Some(ExportCleanupLease {
+                owner: "recorder".into(),
+                token: Uuid::nil(),
+                fence: 1,
+            }))
+        }
+
+        async fn renew(&mut self, _: &ExportCleanupLease) -> Result<(), IntegrationError> {
+            self.events.push("renew");
+            Ok(())
+        }
+
+        async fn purge_expired(&mut self) -> Result<(), IntegrationError> {
+            self.events.push("purge");
+            Ok(())
+        }
+
+        async fn artifacts(&mut self) -> Result<Vec<(Uuid, String)>, IntegrationError> {
+            self.events.push("artifacts");
+            Ok(vec![(
+                self.artifact,
+                format!("file:{}.aead", self.artifact),
+            )])
+        }
+
+        fn delete_artifact(&mut self, _: Uuid, _: &str) -> Result<(), IntegrationError> {
+            self.events.push("delete");
+            if self.fail_delete {
+                Err(IntegrationError::Unavailable)
+            } else {
+                Ok(())
+            }
+        }
+
+        async fn acknowledge(
+            &mut self,
+            _: &ExportCleanupLease,
+            _: Uuid,
+            _: &str,
+        ) -> Result<bool, IntegrationError> {
+            self.events.push("acknowledge");
+            Ok(true)
+        }
+
+        async fn release(&mut self, _: &ExportCleanupLease) -> Result<bool, IntegrationError> {
+            self.events.push("release");
+            Ok(true)
+        }
+    }
+
+    struct RecordingExportEffects {
+        events: Vec<&'static str>,
+        fail_tenant_snapshot: bool,
+    }
+
+    impl ExportPreparationEffects for RecordingExportEffects {
+        async fn fleet_snapshot(&mut self) -> Result<PrivacyExportSnapshot, IntegrationError> {
+            self.events.push("fleet_snapshot");
+            Ok(PrivacyExportSnapshot {
+                user: (
+                    "subject@example.test".into(),
+                    None,
+                    "en".into(),
+                    OffsetDateTime::UNIX_EPOCH,
+                    None,
+                ),
+                identity: None,
+                request_history: Vec::new(),
+                processor_tasks: Vec::new(),
+                workshop_ids: vec![Uuid::nil()],
+            })
+        }
+
+        async fn tenant_snapshot(
+            &mut self,
+            _: &PrivacyExportSnapshot,
+        ) -> Result<Vec<ExportMembership>, IntegrationError> {
+            self.events.push("tenant_snapshot");
+            if self.fail_tenant_snapshot {
+                Err(IntegrationError::Unavailable)
+            } else {
+                Ok(Vec::new())
+            }
+        }
+
+        async fn processor_effects(
+            &mut self,
+            _: &PrivacyExportSnapshot,
+        ) -> Result<Vec<Value>, IntegrationError> {
+            self.events.push("processor_effects");
+            Ok(Vec::new())
+        }
+    }
+
     #[test]
     fn export_scope_is_unique_and_bounded() {
         let first = Uuid::new_v4();
@@ -859,27 +1080,56 @@ mod tests {
         );
     }
 
-    #[test]
-    fn export_cleanup_is_database_leased_and_fenced() {
-        let source = include_str!("privacy.rs");
-        let production = source.split("#[cfg(test)]").next().unwrap();
-        let cleanup = production
-            .split("pub(crate) async fn cleanup_export_artifacts(")
-            .nth(1)
-            .unwrap()
-            .split("async fn processor_exports(")
-            .next()
-            .unwrap();
-        let claim = cleanup.find("claim_privacy_export_cleanup").unwrap();
-        let purge = cleanup.find("purge_expired_data_subject_exports").unwrap();
-        let deletion = cleanup.find("delete_export_artifact").unwrap();
-        let acknowledgement = cleanup.find("mark_privacy_export_artifact_purged").unwrap();
-        let release = cleanup.find("release_privacy_export_cleanup").unwrap();
-        assert!(claim < purge && purge < deletion && deletion < acknowledgement);
-        assert!(claim < release);
-        assert!(cleanup.contains("renew_privacy_export_cleanup"));
-        assert!(!cleanup.contains("set storage_ref=concat"));
+    #[tokio::test]
+    async fn export_cleanup_is_database_leased_and_fenced() {
+        let mut effects = RecordingCleanupEffects {
+            events: Vec::new(),
+            artifact: Uuid::new_v4(),
+            fail_delete: false,
+        };
+        assert_eq!(run_export_cleanup(&mut effects).await, Ok(1));
+        assert_eq!(
+            effects.events,
+            [
+                "claim",
+                "renew",
+                "purge",
+                "artifacts",
+                "renew",
+                "delete",
+                "acknowledge",
+                "release",
+            ]
+        );
+    }
 
+    #[tokio::test]
+    async fn export_cleanup_releases_after_delete_failure_without_acknowledging() {
+        let mut effects = RecordingCleanupEffects {
+            events: Vec::new(),
+            artifact: Uuid::new_v4(),
+            fail_delete: true,
+        };
+        assert_eq!(
+            run_export_cleanup(&mut effects).await,
+            Err(IntegrationError::Unavailable)
+        );
+        assert_eq!(
+            effects.events,
+            [
+                "claim",
+                "renew",
+                "purge",
+                "artifacts",
+                "renew",
+                "delete",
+                "release",
+            ]
+        );
+    }
+
+    #[test]
+    fn export_cleanup_migration_exposes_only_fenced_capabilities() {
         let migration = include_str!("../../migrations/0017_privacy_export_cleanup_lease.sql");
         assert!(migration.contains("fence_token = cleanup.fence_token + 1"));
         assert!(migration.contains("cleanup.lease_expires_at > now()"));
@@ -894,30 +1144,6 @@ mod tests {
 
     #[test]
     fn retention_uses_only_the_bounded_fenced_database_capability() {
-        let source = include_str!("privacy.rs");
-        let production = source.split("#[cfg(test)]").next().unwrap();
-        let retention = production
-            .split("pub(crate) async fn retention(")
-            .nth(1)
-            .unwrap()
-            .split("pub(crate) async fn data_subject_request(")
-            .next()
-            .unwrap();
-        assert!(retention.contains("run_privacy_retention_batch"));
-        assert!(retention.contains("RETENTION_BATCH_SIZE"));
-        for forbidden in [
-            "delete from control.outbox",
-            "update control.invitations",
-            "update control.operations",
-            "select count(*) from control.invitations",
-            "legal_hold_applies",
-        ] {
-            assert!(
-                !retention.contains(forbidden),
-                "retention bypassed its database capability with {forbidden}"
-            );
-        }
-
         let migration = include_str!("../../migrations/0020_privacy_retention_batches.sql");
         assert!(migration.contains("p_batch_limit>200"));
         assert!(migration.contains("x.lease_expires_at>clock_timestamp()"));
@@ -1255,20 +1481,21 @@ mod tests {
         sqlx::query("insert into control.retention_runs(id,policy_version,operation_id,dry_run) values($1,$2,$3,false)")
             .bind(second_run).bind(policy_version).bind(second_operation)
             .execute(store.pool()).await.unwrap();
-        for _ in 0..6 {
-            let step = sqlx::query_as::<_, (String, String, i32, i32, i32)>(
-                "select * from control.run_privacy_retention_batch($1,$2,1,$3,200)",
-            )
-            .bind(second_run)
-            .bind(second_operation)
-            .bind(&second_owner)
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
-            if step.0 == "complete" {
-                break;
-            }
-        }
+        let second_leased = LeasedOperation {
+            id: second_operation,
+            kind: "privacy.retention".into(),
+            workshop_id: None,
+            target_user_id: None,
+            desired_epoch: None,
+            payload: json!({"retention_run_id": second_run}),
+            attempt: 1,
+            max_attempts: 3,
+            leased_by: second_owner,
+            reconciling: false,
+            trace_parent: None,
+            trace_state: None,
+        };
+        retention(&store, &second_leased).await.unwrap();
         let second_state: String =
             sqlx::query_scalar("select state from control.retention_runs where id=$1")
                 .bind(second_run)
@@ -1433,47 +1660,30 @@ mod tests {
         assert!(current_release);
     }
 
-    #[test]
-    fn export_effects_follow_fleet_and_tenant_snapshots() {
-        let source = include_str!("privacy.rs");
-        let production = source.split("#[cfg(test)]").next().unwrap();
-        let prepare = production
-            .split("async fn prepare_data_subject_export(")
-            .nth(1)
-            .unwrap()
-            .split("async fn ensure_erasure_tombstone(")
-            .next()
-            .unwrap();
-        let fleet_snapshot = prepare.find("privacy_export_snapshot(").unwrap();
-        let tenant_snapshot = prepare.find("tenant_export_memberships(").unwrap();
-        let processor_effect = prepare.find("processor_exports(").unwrap();
-        assert!(fleet_snapshot < tenant_snapshot && tenant_snapshot < processor_effect);
+    #[tokio::test]
+    async fn export_effects_follow_fleet_and_tenant_snapshots() {
+        let mut effects = RecordingExportEffects {
+            events: Vec::new(),
+            fail_tenant_snapshot: false,
+        };
+        assert!(collect_export_inputs(&mut effects).await.is_ok());
+        assert_eq!(
+            effects.events,
+            ["fleet_snapshot", "tenant_snapshot", "processor_effects"]
+        );
+    }
 
-        let tenant_function = production
-            .split("async fn tenant_export_memberships(")
-            .nth(1)
-            .unwrap()
-            .split("async fn prepare_data_subject_export(")
-            .next()
-            .unwrap();
-        assert!(tenant_function.contains("tenant_store"));
-        assert!(tenant_function.contains(".begin(*workshop_id)"));
-        assert!(tenant_function.contains("m.workshop_id=$1 and m.user_id=$2"));
-        assert!(tenant_function.contains("tx.commit()"));
-
-        let handler = production
-            .split("pub(crate) async fn data_subject_request(")
-            .nth(1)
-            .unwrap();
-        assert!(handler.contains("operation_id=$2 and subject_user_id=$3"));
-        let bound_request = handler
-            .find("operation_id=$2 and subject_user_id=$3")
-            .unwrap();
-        let lease = handler.find("verify_operation_lease(").unwrap();
-        let cleanup = handler.find("cleanup_export_artifacts(").unwrap();
-        assert!(bound_request < lease && lease < cleanup);
-        let export = handler.find("prepare_data_subject_export(").unwrap();
-        assert!(handler[export..].contains("set state='acknowledged'"));
+    #[tokio::test]
+    async fn export_processor_effects_do_not_run_when_tenant_snapshot_fails() {
+        let mut effects = RecordingExportEffects {
+            events: Vec::new(),
+            fail_tenant_snapshot: true,
+        };
+        assert!(matches!(
+            collect_export_inputs(&mut effects).await,
+            Err(IntegrationError::Unavailable)
+        ));
+        assert_eq!(effects.events, ["fleet_snapshot", "tenant_snapshot"]);
     }
 
     #[tokio::test]

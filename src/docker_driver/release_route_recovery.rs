@@ -14,8 +14,8 @@ use super::gateway::{
 };
 use super::host_guard::SharedOdooHostGuard;
 use super::release_generation_fs::{
-    ReleaseGenerationDirectory, ReleaseGenerationIntent, ReleaseGenerationName,
-    ReleasePostStartInspection, ReleaseSelectorExchange, dispose_exact_unpublished,
+    PublicationStarted, ReleaseGenerationDirectory, ReleaseGenerationIntent, ReleaseGenerationName,
+    ReleasePostStartInspection, ReleaseSelectorExchange, Sealed, dispose_exact_unpublished,
     inspect_post_start_release_publication, observe_candidate_selector,
     observe_generation_identity, recover_exchange_artifact,
 };
@@ -243,7 +243,7 @@ pub(super) fn restore_release_prior_authorized(
     if current != *request.overlay_selector {
         return Err(invalid("unknown selector blocks release prior restoration"));
     }
-    let mut generation = ReleaseGenerationDirectory::open_existing_published(
+    let mut generation = ReleaseGenerationDirectory::<PublicationStarted>::open_existing_published(
         route_root,
         request.intent,
         &request.overlay_identity.route_set_digest,
@@ -302,14 +302,16 @@ fn publish_release_candidate_forward(
             Ok(ReleaseMutationOutcome::Applied)
         }
         ReleasePostStartInspection::SealedBeforeMarker => {
-            let mut generation = ReleaseGenerationDirectory::open_existing_sealed(
+            let generation = ReleaseGenerationDirectory::<Sealed>::open_existing_sealed(
                 route_root,
                 request.intent,
                 &request.overlay_identity.route_set_digest,
                 request.route_count,
             )?;
             authorize_before_effect()?;
-            generation.publish(request.prior_selector)?;
+            generation
+                .publish(request.prior_selector)
+                .map_err(|failure| failure.error)?;
             Ok(ReleaseMutationOutcome::Applied)
         }
         ReleasePostStartInspection::MarkerBeforeExchange
@@ -326,12 +328,13 @@ fn publish_release_candidate_forward(
                     ReleaseSelectorExchange::Publish,
                 )?;
             }
-            let mut generation = ReleaseGenerationDirectory::open_existing_published(
-                route_root,
-                request.intent,
-                &request.overlay_identity.route_set_digest,
-                request.route_count,
-            )?;
+            let generation =
+                ReleaseGenerationDirectory::<PublicationStarted>::open_existing_published(
+                    route_root,
+                    request.intent,
+                    &request.overlay_identity.route_set_digest,
+                    request.route_count,
+                )?;
             authorize_before_effect()?;
             generation.resume_published_from_prior(request.prior_selector)?;
             Ok(ReleaseMutationOutcome::Applied)
@@ -436,7 +439,7 @@ mod tests {
     fn seal(
         root: &Root,
         intent: ReleaseGenerationIntent,
-    ) -> (ReleaseGenerationDirectory, SealedReleaseGeneration) {
+    ) -> (ReleaseGenerationDirectory<Sealed>, SealedReleaseGeneration) {
         let mut generation = ReleaseGenerationDirectory::create_or_open(&root.0, intent).unwrap();
         let workshop = Uuid::parse_str("10000000-0000-4000-8000-000000000001").unwrap();
         let mut sealer = generation.begin_seal().unwrap();
@@ -449,7 +452,9 @@ mod tests {
                 b"server { return 204; }\n",
             )
             .unwrap();
-        let sealed = sealer.finish().unwrap().clone();
+        let plan = sealer.finish().unwrap();
+        let generation = generation.seal(plan).unwrap();
+        let sealed = generation.sealed_evidence().clone();
         (generation, sealed)
     }
 
@@ -502,9 +507,9 @@ mod tests {
                 Uuid::new_v4(),
                 ReleaseOverlayKind::Candidate,
             );
-            let (mut generation, sealed) = seal(&root, candidate_intent.clone());
+            let (generation, sealed) = seal(&root, candidate_intent.clone());
+            let generation = generation.test_install_publication_marker().unwrap();
             if shape == "marker" {
-                generation.test_install_publication_marker().unwrap();
             } else {
                 generation.test_prepare_publish_exchange().unwrap();
             }
@@ -545,7 +550,8 @@ mod tests {
             Uuid::new_v4(),
             ReleaseOverlayKind::Candidate,
         );
-        let (mut generation, sealed) = seal(&root, candidate_intent.clone());
+        let (generation, sealed) = seal(&root, candidate_intent.clone());
+        let generation = generation.test_install_publication_marker().unwrap();
         assert!(
             generation
                 .test_crash_after_publish_exchange(&prior)

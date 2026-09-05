@@ -123,6 +123,29 @@ pub(super) async fn rehearse(
     Ok(json!({"action":"rehearse","recovery_point_id":recovery,"status":"succeeded"}))
 }
 
+struct LifecycleAuthority {
+    duplicate_target: Option<String>,
+}
+
+async fn resolve_lifecycle_authority<Resolve, ResolveFuture>(
+    action: Option<&str>,
+    payload: &Value,
+    resolve_duplicate: Resolve,
+) -> Result<LifecycleAuthority, DriverError>
+where
+    Resolve: FnOnce(Uuid, Uuid) -> ResolveFuture,
+    ResolveFuture: Future<Output = Result<String, DriverError>>,
+{
+    let duplicate_target = if action == Some("duplicate") {
+        let source = payload_uuid(payload, "database_id")?;
+        let target = payload_uuid(payload, "target_database_id")?;
+        Some(resolve_duplicate(source, target).await?)
+    } else {
+        None
+    };
+    Ok(LifecycleAuthority { duplicate_target })
+}
+
 pub(super) async fn lifecycle(
     state: &DriverState,
     workshop: Uuid,
@@ -130,16 +153,11 @@ pub(super) async fn lifecycle(
 ) -> Result<Value, DriverError> {
     let action = payload.get("action").and_then(Value::as_str);
     let deleting = action == Some("delete");
-    let duplicate_target = if action == Some("duplicate") {
-        let source = payload_uuid(payload, "database_id")?;
-        let target = payload_uuid(payload, "target_database_id")?;
-        Some(
-            duplicate_target_ref(WorkshopRecoveryLedger::new(state, workshop), source, target)
-                .await?,
-        )
-    } else {
-        None
-    };
+    let authority = resolve_lifecycle_authority(action, payload, |source, target| {
+        duplicate_target_ref(WorkshopRecoveryLedger::new(state, workshop), source, target)
+    })
+    .await?;
+    let duplicate_target = authority.duplicate_target;
     let paperless_container = state
         .config
         .docker_resource(format!("paperless-{}", tenant_key(workshop)));
@@ -2737,20 +2755,40 @@ mod tests {
         );
     }
 
-    #[test]
-    fn duplicate_target_is_resolved_before_any_recovery_side_effect() {
-        let source = include_str!("recovery.rs");
-        let lifecycle = source
-            .split("pub(super) async fn lifecycle(")
-            .nth(1)
-            .unwrap();
-        let resolve = lifecycle.find("duplicate_target_ref(").unwrap();
-        let first_effect = lifecycle.find("let paperless_container").unwrap();
-        assert!(
-            resolve < first_effect,
-            "ledger ownership must be resolved before maintenance, Docker, or PostgreSQL effects"
+    #[tokio::test]
+    async fn duplicate_authority_is_resolved_before_recovery_effects() {
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let resolve_events = events.clone();
+        let source = Uuid::new_v4();
+        let target = Uuid::new_v4();
+        let payload = json!({
+            "action": "duplicate",
+            "database_id": source,
+            "target_database_id": target,
+        });
+        let authority = resolve_lifecycle_authority(
+            Some("duplicate"),
+            &payload,
+            move |seen_source, seen_target| {
+                let events = resolve_events.clone();
+                async move {
+                    assert_eq!((seen_source, seen_target), (source, target));
+                    events.lock().unwrap().push("authority_resolved");
+                    Ok("tenant-database-ref".to_owned())
+                }
+            },
+        )
+        .await
+        .unwrap();
+        events.lock().unwrap().push("first_recovery_effect");
+        assert_eq!(
+            authority.duplicate_target.as_deref(),
+            Some("tenant-database-ref")
         );
-        assert!(!lifecycle[..first_effect].contains("target_database_ref"));
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["authority_resolved", "first_recovery_effect"]
+        );
     }
 
     #[test]

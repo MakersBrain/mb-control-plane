@@ -10,6 +10,12 @@ fn startup_failure(error_class: &'static str) -> ExitCode {
     ExitCode::FAILURE
 }
 
+fn shutdown_signal_failed(
+    result: &Result<mb_control_plane::ShutdownReason, mb_control_plane::ShutdownSignalError>,
+) -> bool {
+    result.is_err()
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     if mb_control_plane::startup_config::validate_process("backup_scheduler").is_err() {
@@ -43,7 +49,9 @@ async fn main() -> ExitCode {
     if !config.enabled() {
         tracing::info!("nightly workshop backup scheduling is disabled");
     }
-    loop {
+    let shutdown = mb_control_plane::shutdown_signal();
+    tokio::pin!(shutdown);
+    let shutdown_result = loop {
         if config.enabled()
             && let Err(error) = scheduler.schedule_due_backups().await
         {
@@ -68,8 +76,27 @@ async fn main() -> ExitCode {
         }
         tokio::select! {
             _ = tokio::time::sleep(config.interval()) => {},
-            _ = mb_control_plane::shutdown_signal() => break,
+            result = &mut shutdown => break result,
         }
+    };
+    if shutdown_signal_failed(&shutdown_result) {
+        tracing::error!(
+            error_class = "shutdown_signal_failed",
+            "backup scheduler shutdown failed"
+        );
+        return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signal_registration_failure_is_a_scheduler_failure() {
+        assert!(shutdown_signal_failed(&Err(
+            mb_control_plane::ShutdownSignalError
+        )));
+    }
 }

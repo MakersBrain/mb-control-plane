@@ -6,17 +6,20 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::domain::IntegrationError;
+use crate::integrations::extraction::ExtractionBrokerClient;
 use crate::integrations::odoo::OdooClient;
 use crate::integrations::paperless::PaperlessClient;
-use crate::persistence::{LeasedOperation, Store};
-use crate::worker::{extraction_broker, secret, service};
+use crate::persistence::{LeasedOperation, Store, service_instances};
 use crate::worker_config::{InventoryExtractionConfig, InvoiceExtractionConfig};
+
+use super::{OperationExecutionError, resolve_service_secret};
 
 pub(crate) async fn invoice(
     store: &Store,
     operation: &LeasedOperation,
     tenant_domain: &str,
     config: &InvoiceExtractionConfig,
+    extraction_broker: &ExtractionBrokerClient,
 ) -> Result<(), IntegrationError> {
     let workshop = operation
         .workshop_id
@@ -36,10 +39,13 @@ pub(crate) async fn invoice(
         .get("document_id")
         .and_then(Value::as_i64)
         .ok_or(IntegrationError::ContractDrift)?;
-    let (paperless_url, paperless_ref, _) = service(store, workshop, "paperless").await?;
+    let paperless_endpoint = service_instances::find(store, workshop, "paperless")
+        .await
+        .map_err(|_| IntegrationError::Unavailable)?
+        .ok_or(IntegrationError::NotFound)?;
     let paperless = PaperlessClient::new(
-        &paperless_url,
-        &secret(&paperless_ref)?,
+        &paperless_endpoint.base_url,
+        &resolve_service_secret(&paperless_endpoint.secret_reference)?,
         Duration::from_secs(30),
     )
     .map_err(|_| IntegrationError::ContractDrift)?;
@@ -75,9 +81,7 @@ pub(crate) async fn invoice(
         )
         .await?;
         throttle_azure_submission(store, config.azure_min_interval()).await?;
-        let result = extraction_broker(Duration::from_secs(120))?
-            .invoice(&source, &mimetype)
-            .await?;
+        let result = extraction_broker.invoice(&source, &mimetype).await?;
         let invoice = result
             .get("invoice")
             .cloned()
@@ -93,11 +97,14 @@ pub(crate) async fn invoice(
         ("azure", invoice, confidence, pages)
     };
     let requires_review = crate::invoice::requires_review(&invoice, &confidence);
-    let (odoo_url, odoo_ref, database_ref) = service(store, workshop, "odoo").await?;
+    let odoo_endpoint = service_instances::find(store, workshop, "odoo")
+        .await
+        .map_err(|_| IntegrationError::Unavailable)?
+        .ok_or(IntegrationError::NotFound)?;
     let odoo = OdooClient::new(
-        &odoo_url,
-        &secret(&odoo_ref)?,
-        database_ref.as_deref(),
+        &odoo_endpoint.base_url,
+        &resolve_service_secret(&odoo_endpoint.secret_reference)?,
+        odoo_endpoint.database_reference.as_deref(),
         Duration::from_secs(45),
     )
     .map_err(|_| IntegrationError::ContractDrift)?;
@@ -118,7 +125,8 @@ pub(crate) async fn inventory_capture(
     store: &Store,
     operation: &LeasedOperation,
     config: &InventoryExtractionConfig,
-) -> Result<(), IntegrationError> {
+    extraction_broker: &ExtractionBrokerClient,
+) -> Result<(), OperationExecutionError> {
     let workshop = operation
         .workshop_id
         .ok_or(IntegrationError::ContractDrift)?;
@@ -134,20 +142,21 @@ pub(crate) async fn inventory_capture(
         .and_then(Value::as_array)
         .filter(|assets| !assets.is_empty() && assets.len() <= 2)
         .ok_or(IntegrationError::ContractDrift)?;
-    let (odoo_url, odoo_ref, database_ref) = service(store, workshop, "odoo").await?;
+    let odoo_endpoint = service_instances::find(store, workshop, "odoo")
+        .await
+        .map_err(|_| IntegrationError::Unavailable)?
+        .ok_or(IntegrationError::NotFound)?;
     let odoo = OdooClient::new(
-        &odoo_url,
-        &secret(&odoo_ref)?,
-        database_ref.as_deref(),
+        &odoo_endpoint.base_url,
+        &resolve_service_secret(&odoo_endpoint.secret_reference)?,
+        odoo_endpoint.database_reference.as_deref(),
         Duration::from_secs(45),
     )
     .map_err(|_| IntegrationError::ContractDrift)?;
-    if let Some(checkpoint) = store
-        .operation_checkpoint(operation.id)
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?
-    {
-        return deliver_inventory_checkpoint(&odoo, &checkpoint).await;
+    if let Some(checkpoint) = store.operation_checkpoint(operation.id).await? {
+        return deliver_inventory_checkpoint(&odoo, &checkpoint)
+            .await
+            .map_err(OperationExecutionError::from);
     }
     let mut assets = Vec::with_capacity(descriptors.len());
     let mut input_digests = Vec::with_capacity(descriptors.len());
@@ -165,7 +174,7 @@ pub(crate) async fn inventory_capture(
         let asset = odoo.inventory_asset(capture_id, asset_id).await?;
         let actual = format!("{:x}", Sha256::digest(&asset.content));
         if asset.sha256 != expected || actual != expected {
-            return Err(IntegrationError::ContractDrift);
+            return Err(IntegrationError::ContractDrift.into());
         }
         input_digests.push(expected);
         assets.push((asset_id, asset));
@@ -190,9 +199,10 @@ pub(crate) async fn inventory_capture(
         })]});
         store
             .save_operation_checkpoint(operation, &checkpoint)
+            .await?;
+        return deliver_inventory_checkpoint(&odoo, &checkpoint)
             .await
-            .map_err(|_| IntegrationError::Unavailable)?;
-        return deliver_inventory_checkpoint(&odoo, &checkpoint).await;
+            .map_err(OperationExecutionError::from);
     }
     reserve_azure_inventory(
         store,
@@ -202,13 +212,12 @@ pub(crate) async fn inventory_capture(
         config.azure_monthly_image_limit(),
     )
     .await?;
-    let broker = extraction_broker(Duration::from_secs(120))?;
     let mut tokens = Vec::new();
     let mut codes = Vec::new();
     let mut candidates = Vec::new();
     for (asset_id, asset) in &assets {
         throttle_azure_submission(store, config.azure_min_interval()).await?;
-        let result = broker
+        let result = extraction_broker
             .inventory_label(&asset.content, &asset.mimetype, &asset_id.to_string())
             .await?;
         let normalized = result
@@ -262,18 +271,18 @@ pub(crate) async fn inventory_capture(
         && tenant_allows_ai
         && module_enabled(store, workshop, "inventory-ai-fallback").await?
     {
-        let vision_inputs = assets
+        let vision_input_count = assets
             .iter()
             .zip(descriptors.iter())
             .filter(|(_, descriptor)| {
                 descriptor.get("role").and_then(Value::as_str) != Some("ocr_variant")
             })
-            .collect::<Vec<_>>();
+            .count();
         reserve_inventory_ai(
             store,
             operation.id,
             workshop,
-            vision_inputs.len() as i64,
+            vision_input_count as i64,
             config.ai_monthly_image_limit(),
         )
         .await?;
@@ -311,7 +320,7 @@ pub(crate) async fn inventory_capture(
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let vision = broker
+        let vision = extraction_broker
             .inventory_vision(&vision_assets, &ocr_tokens, &provider_order)
             .await?;
         let normalized = vision
@@ -339,9 +348,10 @@ pub(crate) async fn inventory_capture(
     let checkpoint = json!({"callbacks": callbacks});
     store
         .save_operation_checkpoint(operation, &checkpoint)
+        .await?;
+    deliver_inventory_checkpoint(&odoo, &checkpoint)
         .await
-        .map_err(|_| IntegrationError::Unavailable)?;
-    deliver_inventory_checkpoint(&odoo, &checkpoint).await
+        .map_err(OperationExecutionError::from)
 }
 
 async fn deliver_inventory_checkpoint(

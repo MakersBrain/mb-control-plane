@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,25 +13,30 @@ use crate::integrations::paperless::PaperlessClient;
 
 use super::{DriverError, DriverState, payload_uuid};
 
-#[tracing::instrument(
-    name = "driver.privacy.export",
-    skip_all,
-    fields(scope.kind = "tenant")
-)]
-pub(super) async fn export(
-    State(state): State<Arc<DriverState>>,
-    Path(workshop): Path<Uuid>,
-    headers: HeaderMap,
-    Json(payload): Json<Value>,
-) -> Result<Json<Value>, DriverError> {
-    if headers
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        != Some(&format!("Bearer {}", state.config.privacy_token))
-    {
-        return Err(DriverError(StatusCode::UNAUTHORIZED, "unauthorized".into()));
-    }
-    let request_id = payload_uuid(&payload, "request_id")?;
+type ProcessorService = (String, String, String, Option<String>);
+
+struct PrivacyExportSnapshot {
+    subject: (Uuid, String),
+    services: Vec<ProcessorService>,
+}
+
+async fn snapshot_then_effects<S, T, Snapshot, Effects, EffectsFuture>(
+    snapshot: Snapshot,
+    effects: Effects,
+) -> Result<T, DriverError>
+where
+    Snapshot: Future<Output = Result<S, DriverError>>,
+    Effects: FnOnce(S) -> EffectsFuture,
+    EffectsFuture: Future<Output = Result<T, DriverError>>,
+{
+    effects(snapshot.await?).await
+}
+
+async fn load_export_snapshot(
+    state: &DriverState,
+    workshop: Uuid,
+    request_id: Uuid,
+) -> Result<PrivacyExportSnapshot, DriverError> {
     let subject = sqlx::query_as::<_, (Uuid, String)>(
         "select r.subject_user_id,i.subject
            from control.data_subject_requests r
@@ -72,7 +78,7 @@ pub(super) async fn export(
             "privacy export is not authorized".into(),
         ));
     }
-    let services = sqlx::query_as::<_, (String, String, String, Option<String>)>(
+    let services = sqlx::query_as::<_, ProcessorService>(
         "select si.service,si.base_url,si.secret_ref,
                 case when si.service='odoo' then od.database_ref else null end
            from control.service_instances si
@@ -86,6 +92,16 @@ pub(super) async fn export(
     .await
     .map_err(DriverError::internal)?;
     tx.commit().await.map_err(DriverError::internal)?;
+    Ok(PrivacyExportSnapshot { subject, services })
+}
+
+async fn export_snapshot(
+    state: &DriverState,
+    workshop: Uuid,
+    request_id: Uuid,
+    snapshot: PrivacyExportSnapshot,
+) -> Result<Json<Value>, DriverError> {
+    let PrivacyExportSnapshot { subject, services } = snapshot;
     let mut odoo = None;
     let mut paperless = None;
     for (service, base_url, secret_ref, database_ref) in services {
@@ -166,26 +182,74 @@ pub(super) async fn export(
     Ok(Json(result))
 }
 
+#[tracing::instrument(
+    name = "driver.privacy.export",
+    skip_all,
+    fields(scope.kind = "tenant")
+)]
+pub(super) async fn export(
+    State(state): State<Arc<DriverState>>,
+    Path(workshop): Path<Uuid>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, DriverError> {
+    if headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        != Some(&format!("Bearer {}", state.config.privacy_token))
+    {
+        return Err(DriverError(StatusCode::UNAUTHORIZED, "unauthorized".into()));
+    }
+    let request_id = payload_uuid(&payload, "request_id")?;
+    snapshot_then_effects(
+        load_export_snapshot(&state, workshop, request_id),
+        |snapshot| export_snapshot(&state, workshop, request_id, snapshot),
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn tenant_snapshot_commits_before_privacy_processor_effects() {
-        let source = include_str!("privacy.rs");
-        let production = source.split("#[cfg(test)]").next().unwrap();
-        let global_authority = production
-            .find("from control.data_subject_requests")
-            .unwrap();
-        let tenant_capability = production.find(".tenant_ledger").unwrap();
-        let membership = production.find("from control.memberships").unwrap();
-        let services = production.find("from control.service_instances").unwrap();
-        let commit = production.find("tx.commit()").unwrap();
-        let secret_read = production.find("std::fs::read_to_string").unwrap();
-        let processor_call = production.find("export_personal_data").unwrap();
+    use std::sync::{Arc, Mutex};
 
-        assert!(global_authority < tenant_capability);
-        assert!(tenant_capability < membership && membership < services);
-        assert!(services < commit && commit < secret_read && secret_read < processor_call);
-        assert_eq!(production.matches("&state.ledger").count(), 1);
-        assert!(production.contains("paperless_client_secret_root"));
+    use super::*;
+
+    #[tokio::test]
+    async fn snapshot_completion_precedes_processor_effects() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let snapshot_events = events.clone();
+        let effect_events = events.clone();
+        snapshot_then_effects(
+            async move {
+                snapshot_events.lock().unwrap().push("snapshot_committed");
+                Ok(41)
+            },
+            move |value| async move {
+                effect_events.lock().unwrap().push("processor_effect");
+                Ok(value + 1)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["snapshot_committed", "processor_effect"]
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_failure_prevents_processor_effects() {
+        let effects = Arc::new(Mutex::new(Vec::new()));
+        let recorded = effects.clone();
+        let result = snapshot_then_effects(
+            async { Err::<(), _>(DriverError::internal("snapshot failed")) },
+            move |()| async move {
+                recorded.lock().unwrap().push("processor_effect");
+                Ok(())
+            },
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(effects.lock().unwrap().is_empty());
     }
 }

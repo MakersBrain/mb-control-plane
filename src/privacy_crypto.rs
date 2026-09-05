@@ -317,24 +317,20 @@ fn decrypt_with_key(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, OnceLock};
+    use control_driver_os::test_fixture::ProcessEnvironment;
 
     struct TestSecrets {
         root: PathBuf,
-        names: Vec<&'static str>,
+        environment: ProcessEnvironment,
     }
 
     impl TestSecrets {
         fn new(entries: &[(&'static str, String)]) -> Self {
             let root = std::env::temp_dir().join(format!("mb-mounted-secrets-{}", Uuid::new_v4()));
             fs::create_dir(&root).unwrap();
-            // SAFETY: privacy-crypto tests serialize access to these process
-            // variables with environment_lock and this fixture removes them.
-            unsafe { std::env::set_var("MAKERSBRAIN_TEST_SECRET_ROOT", &root) };
-            let fixture = Self {
-                root,
-                names: entries.iter().map(|(name, _)| *name).collect(),
-            };
+            let environment = ProcessEnvironment::lock();
+            environment.set("MAKERSBRAIN_TEST_SECRET_ROOT", &root);
+            let fixture = Self { root, environment };
             for (name, value) in entries {
                 fixture.replace(name, value);
             }
@@ -344,33 +340,22 @@ mod tests {
         fn replace(&self, name: &'static str, value: &str) {
             let leaf = name.to_ascii_lowercase();
             fs::write(self.root.join(&leaf), value).unwrap();
-            // SAFETY: see TestSecrets::new; the referenced path shape remains
-            // the production @/run/secrets/<leaf> contract.
-            unsafe { std::env::set_var(name, format!("@/run/secrets/{leaf}")) };
+            self.environment.set(name, format!("@/run/secrets/{leaf}"));
+        }
+
+        fn set_configuration(&self, name: &'static str, value: impl AsRef<std::ffi::OsStr>) {
+            self.environment.set(name, value);
         }
     }
 
     impl Drop for TestSecrets {
         fn drop(&mut self) {
-            for name in &self.names {
-                // SAFETY: see TestSecrets::new.
-                unsafe { std::env::remove_var(name) };
-            }
-            unsafe { std::env::remove_var("MAKERSBRAIN_TEST_SECRET_ROOT") };
             let _ = fs::remove_dir_all(&self.root);
         }
     }
 
-    fn environment_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
     #[test]
     fn encrypted_lookup_is_bound_to_its_tombstone() {
-        let _guard = environment_lock();
         let _secrets = TestSecrets::new(&[(
             "CONTROL_PRIVACY_LOOKUP_KEY",
             base64::engine::general_purpose::STANDARD.encode([7_u8; 32]),
@@ -387,8 +372,7 @@ mod tests {
 
     #[test]
     fn export_ciphertext_uses_its_own_key_and_context() {
-        let _guard = environment_lock();
-        let _secrets = TestSecrets::new(&[
+        let secrets = TestSecrets::new(&[
             (
                 "CONTROL_PRIVACY_EXPORT_KEY",
                 base64::engine::general_purpose::STANDARD.encode([9_u8; 32]),
@@ -398,9 +382,7 @@ mod tests {
                 base64::engine::general_purpose::STANDARD.encode([7_u8; 32]),
             ),
         ]);
-        unsafe {
-            std::env::set_var("CONTROL_PRIVACY_EXPORT_KEY_ID", "current-export-key");
-        }
+        secrets.set_configuration("CONTROL_PRIVACY_EXPORT_KEY_ID", "current-export-key");
         let export = Uuid::new_v4();
         let (nonce, ciphertext) = encrypt_export(export, br#"{"subject":"example"}"#).unwrap();
         assert_eq!(
@@ -409,23 +391,17 @@ mod tests {
         );
         assert!(decrypt_export(Uuid::new_v4(), &nonce, &ciphertext).is_err());
         assert!(decrypt(export, &nonce, &ciphertext).is_err());
-        unsafe {
-            std::env::remove_var("CONTROL_PRIVACY_EXPORT_KEY_ID");
-        }
     }
 
     #[test]
     fn export_artifacts_are_private_exactly_scoped_and_deletable() {
-        let _guard = environment_lock();
         let root = std::env::temp_dir().join(format!("mb-export-test-{}", Uuid::new_v4()));
-        let _secrets = TestSecrets::new(&[(
+        let secrets = TestSecrets::new(&[(
             "CONTROL_PRIVACY_EXPORT_KEY",
             base64::engine::general_purpose::STANDARD.encode([9_u8; 32]),
         )]);
-        unsafe {
-            std::env::set_var("CONTROL_PRIVACY_EXPORT_ROOT", &root);
-            std::env::set_var("CONTROL_PRIVACY_EXPORT_KEY_ID", "current-export-key");
-        }
+        secrets.set_configuration("CONTROL_PRIVACY_EXPORT_ROOT", &root);
+        secrets.set_configuration("CONTROL_PRIVACY_EXPORT_KEY_ID", "current-export-key");
         let export = Uuid::new_v4();
         let plaintext = br#"{"processor":"paperless","document":"content"}"#;
         let (nonce, ciphertext) = encrypt_export(export, plaintext).unwrap();
@@ -461,21 +437,14 @@ mod tests {
         delete_export_artifact(export, &storage_ref).unwrap();
         assert!(!root.join(format!("{export}.aead")).exists());
         fs::remove_dir(&root).unwrap();
-        unsafe {
-            std::env::remove_var("CONTROL_PRIVACY_EXPORT_ROOT");
-            std::env::remove_var("CONTROL_PRIVACY_EXPORT_KEY_ID");
-        }
     }
 
     #[test]
     fn planned_rotation_can_decrypt_a_bounded_retained_export_key() {
-        let _guard = environment_lock();
         let key_file = std::env::temp_dir().join(format!("mb-export-keys-{}.json", Uuid::new_v4()));
         let old_key = base64::engine::general_purpose::STANDARD.encode([4_u8; 32]);
         let secrets = TestSecrets::new(&[("CONTROL_PRIVACY_EXPORT_KEY", old_key.clone())]);
-        unsafe {
-            std::env::set_var("CONTROL_PRIVACY_EXPORT_KEY_ID", "old-export-key");
-        }
+        secrets.set_configuration("CONTROL_PRIVACY_EXPORT_KEY_ID", "old-export-key");
         let export = Uuid::new_v4();
         let (nonce, ciphertext) = encrypt_export(export, b"planned rotation").unwrap();
         fs::write(
@@ -487,25 +456,19 @@ mod tests {
             "CONTROL_PRIVACY_EXPORT_KEY",
             &base64::engine::general_purpose::STANDARD.encode([5_u8; 32]),
         );
-        unsafe {
-            std::env::set_var("CONTROL_PRIVACY_EXPORT_KEY_ID", "new-export-key");
-            std::env::set_var("CONTROL_PRIVACY_EXPORT_DECRYPTION_KEYS_FILE", &key_file);
-        }
+        secrets.set_configuration("CONTROL_PRIVACY_EXPORT_KEY_ID", "new-export-key");
+        secrets.set_configuration("CONTROL_PRIVACY_EXPORT_DECRYPTION_KEYS_FILE", &key_file);
         assert_eq!(
             decrypt_export_with_key_id(export, "old-export-key", &nonce, &ciphertext).unwrap(),
             b"planned rotation"
         );
         assert!(decrypt_export_with_key_id(export, "unknown-key", &nonce, &ciphertext).is_err());
         fs::remove_file(key_file).unwrap();
-        unsafe {
-            std::env::remove_var("CONTROL_PRIVACY_EXPORT_KEY_ID");
-            std::env::remove_var("CONTROL_PRIVACY_EXPORT_DECRYPTION_KEYS_FILE");
-        }
     }
 
     #[test]
     fn retained_export_ring_cannot_duplicate_the_active_key() {
-        let _guard = environment_lock();
+        let environment = ProcessEnvironment::lock();
         let key_file = std::env::temp_dir().join(format!("mb-export-keys-{}.json", Uuid::new_v4()));
         let current_key = base64::engine::general_purpose::STANDARD.encode([6_u8; 32]);
         fs::write(
@@ -513,18 +476,12 @@ mod tests {
             serde_json::to_vec(&serde_json::json!({"current-export-key":current_key})).unwrap(),
         )
         .unwrap();
-        unsafe {
-            std::env::set_var("CONTROL_PRIVACY_EXPORT_KEY_ID", "current-export-key");
-            std::env::set_var("CONTROL_PRIVACY_EXPORT_DECRYPTION_KEYS_FILE", &key_file);
-        }
+        environment.set("CONTROL_PRIVACY_EXPORT_KEY_ID", "current-export-key");
+        environment.set("CONTROL_PRIVACY_EXPORT_DECRYPTION_KEYS_FILE", &key_file);
         assert!(matches!(
             retained_export_keys(),
             Err(IntegrationError::ContractDrift)
         ));
         fs::remove_file(key_file).unwrap();
-        unsafe {
-            std::env::remove_var("CONTROL_PRIVACY_EXPORT_KEY_ID");
-            std::env::remove_var("CONTROL_PRIVACY_EXPORT_DECRYPTION_KEYS_FILE");
-        }
     }
 }

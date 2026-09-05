@@ -305,7 +305,7 @@
       "tenant_key": { "kind": "direct", "columns": ["workshop_id"] },
       "application_touch_paths": {
         "api": ["src/api/domains.rs", "src/api/webshop.rs"],
-        "workers": ["src/worker.rs", "src/workers/domains.rs", "src/workers/routes.rs"],
+        "workers": ["src/worker.rs", "src/workers/domains.rs", "crates/control-persistence/src/periodic_admission.rs"],
         "schedulers": [],
         "drivers": []
       },
@@ -557,7 +557,7 @@
       "tenant_key": { "kind": "direct", "columns": ["workshop_id"] },
       "application_touch_paths": {
         "api": ["src/api.rs", "src/api/domains.rs", "src/api/internal.rs", "src/api/platform.rs", "src/api/recovery.rs", "src/api/webshop.rs", "src/api/workshops.rs"],
-        "workers": ["src/persistence.rs", "src/worker.rs", "src/workers/extraction.rs", "src/workers/lifecycle.rs", "src/workers/release.rs", "src/workers/routes.rs"],
+        "workers": ["crates/control-persistence/src/lib.rs", "src/worker.rs", "src/workers/extraction.rs", "src/workers/lifecycle.rs", "src/workers/release.rs", "src/workers/routes.rs"],
         "schedulers": ["src/backup_scheduler.rs"],
         "drivers": ["src/docker_driver.rs", "src/docker_driver/privacy.rs", "src/docker_driver/recovery.rs", "src/docker_driver/startup.rs"]
       },

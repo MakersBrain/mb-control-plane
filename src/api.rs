@@ -27,12 +27,12 @@ use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::Config;
 use crate::api_error::ApiError;
 use crate::auth::{Authenticator, PlatformScope, Principal, VerifiedToken, WorkshopScope};
 use crate::command::{
     CommandAdmission, CommandError, CommandResult, NewCommand, admit_command, complete_command,
 };
+use crate::config::ApiStateConfig;
 use crate::domain::{OperationKind, WorkshopRole, normalize_email, opaque_database_ref};
 use crate::integrations::extraction::ExtractionBrokerClient;
 use crate::invitation::InvitationVerifier;
@@ -88,6 +88,7 @@ pub(crate) mod internal;
 use internal::valid_gtin14;
 pub(crate) mod platform;
 pub(crate) mod routes;
+pub mod state;
 pub(crate) use platform::{AdoptReleaseBody, DeleteWorkshopBody};
 pub(crate) mod workshops;
 pub(crate) use workshops::{
@@ -127,23 +128,37 @@ async fn record_http_metric(request: Request<Body>, next: Next) -> Response {
     response
 }
 
-fn api_timestamp(value: OffsetDateTime) -> String {
+fn api_timestamp(value: OffsetDateTime) -> ApiResult<String> {
     value
         .format(&Rfc3339)
-        .expect("database timestamp is representable as RFC 3339")
+        .map_err(|_| ApiError::Internal(anyhow::anyhow!("timestamp is outside RFC 3339 range")))
 }
 
 #[derive(Clone)]
 pub struct AppState {
     /// Fleet/platform/internal pool. Tenant handlers must not use this after
     /// their `WorkshopScope` has been authorized.
-    pub store: Store,
+    store: Store,
     /// Human workshop pool. SQL is available only through a transaction-local
     /// workshop scope, never as a bare pooled connection.
-    pub tenant_store: TenantStore,
-    pub config: Config,
-    pub auth: Arc<Authenticator>,
-    pub invitation_verifier: Arc<InvitationVerifier>,
+    tenant_store: TenantStore,
+    auth: Arc<Authenticator>,
+    invitation_verifier: Arc<InvitationVerifier>,
+    public_origin: url::Url,
+    cors_origin: url::Url,
+    tenant_domain: String,
+    tenant_public_port: Option<u16>,
+    internal_credential: BearerCredential,
+    metrics_credential: BearerCredential,
+    mail_event_credential: BearerCredential,
+    release_publish_credential: BearerCredential,
+    operator_emails: std::collections::HashSet<String>,
+    allow_self_signup: bool,
+    request_timeout: Duration,
+    synthetic_data_only: bool,
+    invitation_signing_key_id: String,
+    deployment_driver_url: url::Url,
+    deployment_driver_authorization: HeaderValue,
     dns_client: reqwest::Client,
     deployment_driver_client: reqwest::Client,
     extraction_broker: ExtractionBrokerClient,
@@ -155,7 +170,9 @@ impl AppState {
         let store = Store::connect(database_url).await?;
         store.migrate().await?;
         let tenant_store = TenantStore::connect(database_url).await?;
-        let config = Config::for_api_route_test(database_url.to_owned());
+        let config = crate::Config::for_api_route_test(database_url.to_owned())
+            .into_api_bootstrap_parts()
+            .state;
         let auth = Arc::new(Authenticator::new(
             config.oidc_issuer.clone(),
             config.oidc_audience.clone(),
@@ -168,33 +185,74 @@ impl AppState {
     pub fn new(
         store: Store,
         tenant_store: TenantStore,
-        config: Config,
+        config: ApiStateConfig,
         auth: Arc<Authenticator>,
         invitation_verifier: Arc<InvitationVerifier>,
     ) -> anyhow::Result<Self> {
         let dns_client = crate::outbound_http::external_api_builder("mb-control-api-dns")
             .timeout(Duration::from_secs(10))
             .build()?;
-        let deployment_driver_client = crate::deployment_driver_transport::client(
+        let deployment_driver_client = crate::integrations::deployment_driver::client(
             config.request_timeout,
             config.deployment_driver_socket.as_deref(),
         )?;
+        let extraction_broker_token = config.extraction_broker_token.expose_for_construction();
         let extraction_broker = ExtractionBrokerClient::new(
             config.extraction_broker_url.as_str(),
-            &config.extraction_broker_token,
+            &extraction_broker_token,
             Duration::from_secs(12),
         )?;
+        let deployment_driver_authorization =
+            sensitive_bearer_header(config.deployment_driver_token.expose_for_construction())?;
         Ok(Self {
             store,
             tenant_store,
-            config,
             auth,
             invitation_verifier,
+            public_origin: config.public_origin,
+            cors_origin: config.cors_origin,
+            tenant_domain: config.tenant_domain,
+            tenant_public_port: config.tenant_public_port,
+            internal_credential: BearerCredential::new(config.internal_token),
+            metrics_credential: BearerCredential::new(config.metrics_token),
+            mail_event_credential: BearerCredential::new(config.mail_event_token),
+            release_publish_credential: BearerCredential::new(config.release_publish_token),
+            operator_emails: config.operator_emails,
+            allow_self_signup: config.allow_self_signup,
+            request_timeout: config.request_timeout,
+            synthetic_data_only: config.synthetic_data_only,
+            invitation_signing_key_id: config.invitation_signing_key_id,
+            deployment_driver_url: config.deployment_driver_url,
+            deployment_driver_authorization,
             dns_client,
             deployment_driver_client,
             extraction_broker,
         })
     }
+}
+
+#[derive(Clone)]
+struct BearerCredential(Box<[u8]>);
+
+impl BearerCredential {
+    fn new(secret: crate::runtime_secret::SecretString) -> Self {
+        Self(
+            secret
+                .expose_for_construction()
+                .into_bytes()
+                .into_boxed_slice(),
+        )
+    }
+
+    fn authorizes(&self, headers: &HeaderMap) -> bool {
+        exact_bearer_bytes(headers, &self.0)
+    }
+}
+
+fn sensitive_bearer_header(secret: String) -> anyhow::Result<HeaderValue> {
+    let mut value = HeaderValue::from_str(&format!("Bearer {secret}"))?;
+    value.set_sensitive(true);
+    Ok(value)
 }
 
 pub fn app(state: AppState) -> Router {
@@ -207,7 +265,6 @@ fn app_with_route_lookup(
     route_lookup: Arc<dyn routes::RouteAuthorizationLookup>,
 ) -> Router {
     let origin: HeaderValue = state
-        .config
         .cors_origin
         .as_str()
         .trim_end_matches('/')
@@ -236,7 +293,7 @@ fn app_with_route_lookup(
         .layer(RequestBodyLimitLayer::new(16 * 1024 * 1024))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::GATEWAY_TIMEOUT,
-            state.config.request_timeout,
+            state.request_timeout,
         ))
         .layer(CatchPanicLayer::new())
         .layer(axum::middleware::from_fn_with_state(
@@ -315,7 +372,7 @@ async fn enforce_privacy_production_gate(
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    if state.config.synthetic_data_only {
+    if state.synthetic_data_only {
         return next.run(request).await;
     }
     let path = request.uri().path();
@@ -483,7 +540,12 @@ fn etag(resource_prefix: &str, version: i64) -> ApiResult<HeaderMap> {
     Ok(headers)
 }
 
+#[cfg(test)]
 fn exact_bearer(headers: &HeaderMap, expected: &str) -> bool {
+    exact_bearer_bytes(headers, expected.as_bytes())
+}
+
+fn exact_bearer_bytes(headers: &HeaderMap, expected: &[u8]) -> bool {
     let Some(supplied) = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -492,7 +554,6 @@ fn exact_bearer(headers: &HeaderMap, expected: &str) -> bool {
         return false;
     };
     let supplied = supplied.as_bytes();
-    let expected = expected.as_bytes();
     let mut difference = supplied.len() ^ expected.len();
     for index in 0..supplied.len().max(expected.len()) {
         difference |= usize::from(
@@ -504,28 +565,28 @@ fn exact_bearer(headers: &HeaderMap, expected: &str) -> bool {
 }
 
 fn internal(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
-    if !exact_bearer(headers, &state.config.internal_token) {
+    if !state.internal_credential.authorizes(headers) {
         return Err(ApiError::Unauthenticated);
     }
     Ok(())
 }
 
 fn metrics_reader(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
-    if !exact_bearer(headers, &state.config.metrics_token) {
+    if !state.metrics_credential.authorizes(headers) {
         return Err(ApiError::Unauthenticated);
     }
     Ok(())
 }
 
 fn mail_event_gateway(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
-    if !exact_bearer(headers, &state.config.mail_event_token) {
+    if !state.mail_event_credential.authorizes(headers) {
         return Err(ApiError::Unauthenticated);
     }
     Ok(())
 }
 
 fn release_publisher(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
-    if !exact_bearer(headers, &state.config.release_publish_token) {
+    if !state.release_publish_credential.authorizes(headers) {
         return Err(ApiError::Unauthenticated);
     }
     Ok(())
@@ -545,7 +606,9 @@ async fn tenant_bridge(state: &AppState, headers: &HeaderMap, workshop: Uuid) ->
     .fetch_optional(state.store.pool())
     .await?
     .ok_or(ApiError::Unauthenticated)?;
-    let expected = crate::worker::secret(&reference).map_err(|_| ApiError::Unauthenticated)?;
+    let expected = crate::runtime_secret::SecretReferenceResolver
+        .resolve(&reference)
+        .map_err(|_| ApiError::Unauthenticated)?;
     let supplied = supplied.as_bytes();
     let expected = expected.as_bytes();
     let mut difference = supplied.len() ^ expected.len();
@@ -565,8 +628,8 @@ async fn live() -> impl IntoResponse {
     Json(json!({"status": "live"}))
 }
 
-async fn ready(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    if state.store.ready().await && state.auth.ready().await {
+async fn ready(State(state): State<state::PlatformState>) -> impl IntoResponse {
+    if state.store().ready().await && state.authenticator().ready().await {
         (StatusCode::OK, Json(json!({"status": "ready"})))
     } else {
         (
@@ -716,7 +779,7 @@ async fn platform_roles(state: &AppState, who: &Principal) -> ApiResult<Vec<Stri
     .bind(who.user_id)
     .fetch_all(state.store.pool())
     .await?;
-    if !roles.is_empty() || !state.config.operator_emails.contains(&who.email) {
+    if !roles.is_empty() || !state.operator_emails.contains(&who.email) {
         return Ok(roles);
     }
 
@@ -802,7 +865,7 @@ async fn link_identity(
         .await?
         {
             Some(user_id) => user_id,
-            None if state.config.allow_self_signup => {
+            None if state.allow_self_signup => {
                 let user_id = Uuid::new_v4();
                 sqlx::query("insert into control.users(id,email) values($1,$2)")
                     .bind(user_id)
@@ -920,7 +983,7 @@ async fn integrations(
         rows.into_iter()
             .map(|row| {
                 let external_url =
-                    service_external_url(&state.config, &row.0, &route.0, route.1.as_deref());
+                    service_external_url(state.as_ref(), &row.0, &route.0, route.1.as_deref());
                 IntegrationResponse {
                     service: row.0,
                     url: row.1,
@@ -936,17 +999,24 @@ async fn integrations(
 }
 
 fn service_external_url(
-    config: &Config,
+    state: &AppState,
     service: &str,
     workshop_slug: &str,
     primary_hostname: Option<&str>,
 ) -> Option<String> {
     let hostname = match service {
         "odoo" => primary_hostname?.to_owned(),
-        "paperless" => format!("docs-{workshop_slug}.{}", config.tenant_domain),
+        "paperless" => format!("docs-{workshop_slug}.{}", state.tenant_domain),
         _ => return None,
     };
-    Some(config.tenant_origin(&hostname))
+    let port = (state.tenant_domain == "localhost")
+        .then_some(state.tenant_public_port)
+        .flatten();
+    let mut origin = format!("{}://{hostname}", state.public_origin.scheme());
+    if let Some(port) = port {
+        origin.push_str(&format!(":{port}"));
+    }
+    Some(origin)
 }
 
 async fn modules(
@@ -1322,12 +1392,12 @@ async fn operation(
         attempt: row.3,
         max_attempts: row.4,
         failure_class: row.5,
-        created_at: api_timestamp(row.6),
-        finished_at: row.7.map(api_timestamp),
+        created_at: api_timestamp(row.6)?,
+        finished_at: row.7.map(api_timestamp).transpose()?,
         progress_percent: row.8,
         progress_phase: row.9,
         progress_message: row.10,
-        progress_updated_at: row.11.map(api_timestamp),
+        progress_updated_at: row.11.map(api_timestamp).transpose()?,
     }))
 }
 
@@ -1516,6 +1586,7 @@ mod tests {
     use axum::Router;
     use axum::body::Body;
     use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
+    use axum::response::IntoResponse as _;
     use axum::routing::get;
     use opentelemetry::trace::TraceContextExt as _;
     use tower::ServiceExt as _;
@@ -1648,9 +1719,16 @@ mod tests {
     #[test]
     fn api_timestamps_are_rfc3339_for_browser_parsers() {
         assert_eq!(
-            api_timestamp(time::OffsetDateTime::UNIX_EPOCH),
+            api_timestamp(time::OffsetDateTime::UNIX_EPOCH).unwrap(),
             "1970-01-01T00:00:00Z"
         );
+    }
+
+    #[test]
+    fn extreme_api_timestamp_returns_bounded_internal_error() {
+        let extreme = time::Date::MIN.midnight().assume_utc();
+        let response = api_timestamp(extreme).unwrap_err().into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[test]

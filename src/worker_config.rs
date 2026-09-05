@@ -3,22 +3,19 @@ use std::time::Duration;
 
 use url::Url;
 
+use control_worker::queue_policy::{
+    requires_custom_hostname_provider, requires_deployment_driver, requires_email_delivery,
+    requires_extraction_broker, requires_inventory_extraction, requires_invoice_extraction,
+    requires_privacy_driver, requires_tenant_domain,
+};
+
 use crate::config::ConfigError;
 use crate::integrations::cloudflare::CloudflareCustomHostnameClient;
+use crate::integrations::extraction::ExtractionBrokerClient;
 use crate::invitation::InvitationSigner;
 use crate::outbound_http::internal_service_builder;
 
-const TENANT_DOMAIN_QUEUES: [&str; 3] = [
-    "tenant-provisioning",
-    "invoice-capture",
-    "tenant-reconciliation",
-];
-const DEPLOYMENT_DRIVER_QUEUES: [&str; 4] = [
-    "tenant-provisioning",
-    "tenant-reconciliation",
-    "tenant-lifecycle",
-    "release-adoption",
-];
+pub use control_worker::deployment_driver::DeploymentDriverConfig;
 
 /// Immutable process configuration shared by the durable worker loop.
 ///
@@ -31,6 +28,7 @@ pub struct WorkerConfig {
     tenant_domain: Option<String>,
     invoice_extraction: Option<InvoiceExtractionConfig>,
     inventory_extraction: Option<InventoryExtractionConfig>,
+    extraction_broker: Option<ExtractionBrokerClient>,
     email_delivery: Option<EmailDeliveryConfig>,
     deployment_driver: Option<DeploymentDriverConfig>,
     privacy_driver: Option<PrivacyDriverConfig>,
@@ -72,17 +70,6 @@ pub struct PrivacyDriverConfig {
     client: reqwest::Client,
 }
 
-/// Queue-owned deployment-driver endpoint and process-scoped transport.
-///
-/// Authentication remains request-local so a reusable transport never carries
-/// a credential in its default header map.
-pub struct DeploymentDriverConfig {
-    url: Url,
-    authorization: reqwest::header::HeaderValue,
-    socket: Option<PathBuf>,
-    client: reqwest::Client,
-}
-
 impl WorkerConfig {
     pub fn from_env(queue: &str) -> Result<Self, ConfigError> {
         Self::from_lookup(
@@ -107,7 +94,7 @@ impl WorkerConfig {
         crate::config::validate_database_url("CONTROL_DATABASE_URL", &database_url)?;
         let release_id = required(configuration, "CONTROL_RELEASE_ID")?;
         validate_release_id(&release_id)?;
-        let tenant_domain = if TENANT_DOMAIN_QUEUES.contains(&queue) {
+        let tenant_domain = if requires_tenant_domain(queue) {
             Some(crate::config::parse_tenant_domain(required(
                 configuration,
                 "CONTROL_TENANT_DOMAIN",
@@ -115,23 +102,34 @@ impl WorkerConfig {
         } else {
             None
         };
-        let invoice_extraction = (queue == "invoice-capture")
+        let invoice_extraction = requires_invoice_extraction(queue)
             .then(|| InvoiceExtractionConfig::load(configuration))
             .transpose()?;
-        let inventory_extraction = (queue == "inventory-capture")
+        let inventory_extraction = requires_inventory_extraction(queue)
             .then(|| InventoryExtractionConfig::load(configuration))
             .transpose()?;
-        let email_delivery = (queue == "email-delivery")
+        let extraction_broker = requires_extraction_broker(queue)
+            .then(|| {
+                let url = required(configuration, "CONTROL_EXTRACTION_BROKER_URL")?;
+                let token = required(secret, "CONTROL_EXTRACTION_BROKER_TOKEN")?;
+                ExtractionBrokerClient::new(&url, &token, Duration::from_secs(120)).map_err(|_| {
+                    ConfigError::Invalid {
+                        name: "CONTROL_EXTRACTION_BROKER_URL",
+                        reason: "could not initialize the extraction broker capability".into(),
+                    }
+                })
+            })
+            .transpose()?;
+        let email_delivery = requires_email_delivery(queue)
             .then(|| EmailDeliveryConfig::load(configuration, secret))
             .transpose()?;
-        let deployment_driver = DEPLOYMENT_DRIVER_QUEUES
-            .contains(&queue)
-            .then(|| DeploymentDriverConfig::load(configuration, secret))
+        let deployment_driver = requires_deployment_driver(queue)
+            .then(|| deployment_driver_config(configuration, secret))
             .transpose()?;
-        let privacy_driver = (queue == "privacy-operations")
+        let privacy_driver = requires_privacy_driver(queue)
             .then(|| PrivacyDriverConfig::load(configuration, secret))
             .transpose()?;
-        let custom_hostname_provider = (queue == "tenant-reconciliation")
+        let custom_hostname_provider = requires_custom_hostname_provider(queue)
             .then(|| {
                 CloudflareCustomHostnameClient::new(
                     required(secret, "CONTROL_CLOUDFLARE_API_TOKEN")?,
@@ -150,6 +148,7 @@ impl WorkerConfig {
             tenant_domain,
             invoice_extraction,
             inventory_extraction,
+            extraction_broker,
             email_delivery,
             deployment_driver,
             privacy_driver,
@@ -177,6 +176,10 @@ impl WorkerConfig {
 
     pub fn inventory_extraction(&self) -> Option<&InventoryExtractionConfig> {
         self.inventory_extraction.as_ref()
+    }
+
+    pub fn extraction_broker(&self) -> Option<&ExtractionBrokerClient> {
+        self.extraction_broker.as_ref()
     }
 
     pub fn email_delivery(&self) -> Option<&EmailDeliveryConfig> {
@@ -377,12 +380,14 @@ impl PrivacyDriverConfig {
                 reason: "must be an absolute path".into(),
             });
         }
-        let client =
-            crate::deployment_driver_transport::client(Duration::from_secs(300), socket.as_deref())
-                .map_err(|error| ConfigError::Invalid {
-                    name: "CONTROL_PRIVACY_DRIVER_URL",
-                    reason: format!("could not initialize the privacy driver transport: {error}"),
-                })?;
+        let client = crate::integrations::deployment_driver::client(
+            Duration::from_secs(300),
+            socket.as_deref(),
+        )
+        .map_err(|error| ConfigError::Invalid {
+            name: "CONTROL_PRIVACY_DRIVER_URL",
+            reason: format!("could not initialize the privacy driver transport: {error}"),
+        })?;
         Ok(Self {
             url,
             authorization,
@@ -408,71 +413,37 @@ impl PrivacyDriverConfig {
     }
 }
 
-impl DeploymentDriverConfig {
-    fn load(
-        configuration: &dyn Fn(&'static str) -> Result<Option<String>, ConfigError>,
-        secret: &dyn Fn(&'static str) -> Result<Option<String>, ConfigError>,
-    ) -> Result<Self, ConfigError> {
-        let url = absolute_http_url(
-            "CONTROL_DEPLOYMENT_DRIVER_URL",
-            &required(configuration, "CONTROL_DEPLOYMENT_DRIVER_URL")?,
-        )?;
-        let authorization = sensitive_bearer(
-            "CONTROL_DEPLOYMENT_DRIVER_TOKEN",
-            required(secret, "CONTROL_DEPLOYMENT_DRIVER_TOKEN")?,
-        )?;
-        let socket =
-            optional(configuration, "CONTROL_DEPLOYMENT_DRIVER_SOCKET")?.map(PathBuf::from);
-        if socket.as_ref().is_some_and(|path| !path.is_absolute()) {
-            return Err(ConfigError::Invalid {
-                name: "CONTROL_DEPLOYMENT_DRIVER_SOCKET",
-                reason: "must be an absolute path".into(),
-            });
-        }
-        let client =
-            crate::deployment_driver_transport::client(Duration::from_secs(900), socket.as_deref())
-                .map_err(|error| ConfigError::Invalid {
-                    name: "CONTROL_DEPLOYMENT_DRIVER_URL",
-                    reason: format!(
-                        "could not initialize the deployment driver transport: {error}"
-                    ),
-                })?;
-        Ok(Self {
-            url,
-            authorization,
-            socket,
-            client,
-        })
+fn deployment_driver_config(
+    configuration: &dyn Fn(&'static str) -> Result<Option<String>, ConfigError>,
+    secret: &dyn Fn(&'static str) -> Result<Option<String>, ConfigError>,
+) -> Result<DeploymentDriverConfig, ConfigError> {
+    let url = absolute_http_url(
+        "CONTROL_DEPLOYMENT_DRIVER_URL",
+        &required(configuration, "CONTROL_DEPLOYMENT_DRIVER_URL")?,
+    )?;
+    let authorization = sensitive_bearer(
+        "CONTROL_DEPLOYMENT_DRIVER_TOKEN",
+        required(secret, "CONTROL_DEPLOYMENT_DRIVER_TOKEN")?,
+    )?;
+    let socket = optional(configuration, "CONTROL_DEPLOYMENT_DRIVER_SOCKET")?.map(PathBuf::from);
+    if socket.as_ref().is_some_and(|path| !path.is_absolute()) {
+        return Err(ConfigError::Invalid {
+            name: "CONTROL_DEPLOYMENT_DRIVER_SOCKET",
+            reason: "must be an absolute path".into(),
+        });
     }
-
-    pub fn url(&self) -> &Url {
-        &self.url
-    }
-
-    pub fn authorization(&self) -> &reqwest::header::HeaderValue {
-        &self.authorization
-    }
-
-    pub fn socket(&self) -> Option<&Path> {
-        self.socket.as_deref()
-    }
-
-    pub fn client(&self) -> &reqwest::Client {
-        &self.client
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_test(url: &str) -> Self {
-        let mut authorization = reqwest::header::HeaderValue::from_static("Bearer test-driver");
-        authorization.set_sensitive(true);
-        Self {
-            url: Url::parse(url).expect("test deployment-driver URL"),
-            authorization,
-            socket: None,
-            client: crate::deployment_driver_transport::client(Duration::from_secs(5), None)
-                .expect("test deployment-driver client"),
-        }
-    }
+    let client =
+        crate::integrations::deployment_driver::client(Duration::from_secs(900), socket.as_deref())
+            .map_err(|error| ConfigError::Invalid {
+                name: "CONTROL_DEPLOYMENT_DRIVER_URL",
+                reason: format!("could not initialize the deployment driver transport: {error}"),
+            })?;
+    Ok(DeploymentDriverConfig::from_validated_parts(
+        url,
+        authorization,
+        socket,
+        client,
+    ))
 }
 
 fn sensitive_bearer(
@@ -660,7 +631,7 @@ mod tests {
         values
             .entry("CONTROL_DATABASE_URL")
             .or_insert("postgresql://worker:secret@db/control");
-        if DEPLOYMENT_DRIVER_QUEUES.contains(&queue) {
+        if requires_deployment_driver(queue) {
             values
                 .entry("CONTROL_DEPLOYMENT_DRIVER_URL")
                 .or_insert("http://deployment-driver:8080");
@@ -668,13 +639,24 @@ mod tests {
                 .entry("CONTROL_DEPLOYMENT_DRIVER_TOKEN")
                 .or_insert("private-driver-token");
         }
-        if queue == "tenant-reconciliation" {
+        if requires_custom_hostname_provider(queue) {
             values
                 .entry("CONTROL_CLOUDFLARE_API_TOKEN")
                 .or_insert("cloudflare-provider-token");
             values
                 .entry("CONTROL_CLOUDFLARE_ZONE_ID")
                 .or_insert("cloudflare-zone-identity");
+        }
+        if matches!(
+            queue,
+            "invoice-capture" | "inventory-capture" | "tenant-reconciliation"
+        ) {
+            values
+                .entry("CONTROL_EXTRACTION_BROKER_URL")
+                .or_insert("http://extraction-broker:8080");
+            values
+                .entry("CONTROL_EXTRACTION_BROKER_TOKEN")
+                .or_insert("private-extraction-token");
         }
         WorkerConfig::from_lookup(
             queue,
@@ -754,7 +736,7 @@ mod tests {
 
     #[test]
     fn hostname_building_workers_require_a_valid_tenant_domain() {
-        for queue in TENANT_DOMAIN_QUEUES {
+        for queue in control_worker::queue_policy::TENANT_DOMAIN_QUEUES {
             assert!(load(queue, &[("CONTROL_RELEASE_ID", "release-1")]).is_err());
             assert!(
                 load(
@@ -796,6 +778,7 @@ mod tests {
         assert_eq!(config.tenant_domain(), None);
         assert!(config.invoice_extraction().is_none());
         assert!(config.inventory_extraction().is_none());
+        assert!(config.extraction_broker().is_none());
         assert!(config.email_delivery().is_none());
         assert!(config.deployment_driver().is_none());
         assert!(config.privacy_driver().is_none());
@@ -1047,6 +1030,7 @@ mod tests {
         assert_eq!(extraction.captured_tag_ids(), Some([3, 7].as_slice()));
         assert_eq!(extraction.monthly_page_limit(), 2_500);
         assert_eq!(extraction.azure_min_interval(), Duration::from_millis(900));
+        assert!(config.extraction_broker().is_some());
         assert!(config.inventory_extraction().is_none());
 
         for (name, value) in [
@@ -1073,10 +1057,14 @@ mod tests {
     #[test]
     fn inventory_extraction_defaults_and_limits_are_queue_owned() {
         let defaults = load("inventory-capture", &[("CONTROL_RELEASE_ID", "release-1")]).unwrap();
-        let defaults = defaults.inventory_extraction().unwrap();
-        assert_eq!(defaults.azure_monthly_image_limit(), 500);
-        assert_eq!(defaults.ai_monthly_image_limit(), 500);
-        assert_eq!(defaults.azure_min_interval(), Duration::from_millis(1_100));
+        assert!(defaults.extraction_broker().is_some());
+        let defaults_extraction = defaults.inventory_extraction().unwrap();
+        assert_eq!(defaults_extraction.azure_monthly_image_limit(), 500);
+        assert_eq!(defaults_extraction.ai_monthly_image_limit(), 500);
+        assert_eq!(
+            defaults_extraction.azure_min_interval(),
+            Duration::from_millis(1_100)
+        );
 
         let configured = load(
             "inventory-capture",
@@ -1189,7 +1177,7 @@ mod tests {
                 .iter()
                 .any(|name| name == "CONTROL_TENANT_DOMAIN");
             assert_eq!(
-                TENANT_DOMAIN_QUEUES.contains(&queue),
+                requires_tenant_domain(queue),
                 contract_requires_domain,
                 "typed worker configuration and {process} startup contract disagree"
             );

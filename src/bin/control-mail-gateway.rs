@@ -36,14 +36,29 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if axum::serve(listener, app(state))
-        .with_graceful_shutdown(mb_control_plane::shutdown_signal())
-        .await
-        .is_err()
-    {
+    let (cancel, cancelled) = tokio::sync::oneshot::channel();
+    let server = axum::serve(listener, app(state)).with_graceful_shutdown(async move {
+        let _ = cancelled.await;
+    });
+    let outcome = mb_control_plane::supervise_shutdown(
+        mb_control_plane::shutdown_signal(),
+        async move { server.await },
+        move || {
+            let _ = cancel.send(());
+        },
+    )
+    .await;
+    if outcome.service.is_err() {
         tracing::error!(
             error_class = "server_failed",
             "mail gateway stopped unexpectedly"
+        );
+        return ExitCode::FAILURE;
+    }
+    if outcome.signal_failed() {
+        tracing::error!(
+            error_class = "shutdown_signal_failed",
+            "mail gateway shutdown failed"
         );
         return ExitCode::FAILURE;
     }

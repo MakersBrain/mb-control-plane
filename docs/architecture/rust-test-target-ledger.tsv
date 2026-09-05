@@ -1,0 +1,8 @@
+# Exact integration-test targets and their post-extraction package owner.
+target	destination	tranche	kind	source_inspection
+tests/bridge_compatibility.rs	control-worker	R1	behavioral	no
+tests/postgres.rs	control-persistence	R1-R3	postgres	no
+tests/schema_epoch.rs	control-persistence	R1	postgres	no
+tests/startup_publication.rs	control-driver	R3	postgres-filesystem	no
+tests/tenant_isolation.rs	control-persistence	R1-R3	postgres-source-ratchet	yes
+tests/worker_route_authority.rs	control-worker	R1	behavioral-source-ratchet	yes

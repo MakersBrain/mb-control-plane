@@ -5,20 +5,24 @@ use serde_json::{Value, json};
 use tracing::Instrument as _;
 use uuid::Uuid;
 
+use control_worker::operation_policy::{OperationDisposition, operation_disposition};
+
 use crate::domain::{IntegrationError, OperationExecutionScope, OperationKind};
+use crate::integrations::deployment_driver::driver_request;
 use crate::integrations::extraction::ExtractionBrokerClient;
 use crate::integrations::odoo::{
     EntitlementCommand, MembershipCommand, ModuleEnableCommand, ModuleRestrictCommand, OdooClient,
 };
 use crate::integrations::paperless::PaperlessClient;
 use crate::integrations::rauthy::RauthyClient;
-use crate::outbound_http::TraceRequestBuilderExt as _;
 use crate::persistence::{
-    LeasedOperation, OperationOutcome, Store, TenantStore, WorkshopTransaction,
-    lock_current_operation_lease,
+    LeaseRenewal, LeasedOperation, OperationStoreError, Store, TenantStore, WorkshopTransaction,
+    lock_current_operation_lease, route_projection,
+    service_instances::{self, ServiceEndpoint},
 };
 use crate::privacy_crypto;
 use crate::worker_config::{DeploymentDriverConfig, WorkerConfig};
+use crate::workers::{OperationExecutionError, resolve_service_secret};
 
 const QUEUES: [&str; 9] = [
     "tenant-provisioning",
@@ -34,10 +38,33 @@ const QUEUES: [&str; 9] = [
 const TENANT_RECONCILIATION_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const WEBSHOP_DOMAIN_RECONCILIATION_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const WEBSHOP_EMAIL_DOMAIN_RECONCILIATION_INTERVAL: Duration = Duration::from_secs(5 * 60);
-const PERIODIC_ADMISSION_PAGE_SIZE: i32 = 500;
-const MAX_ADMISSION_PAGES_PER_TICK: usize = 8;
 const OPERATION_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
 const OPERATION_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug)]
+enum LeaseHeartbeatError {
+    Database,
+}
+
+struct WorkerShutdown<E> {
+    signal: Result<crate::ShutdownReason, crate::ShutdownSignalError>,
+    unregistration: Result<(), E>,
+}
+
+async fn complete_worker_shutdown<U, F, E>(
+    signal: Result<crate::ShutdownReason, crate::ShutdownSignalError>,
+    unregister: U,
+) -> WorkerShutdown<E>
+where
+    U: FnOnce() -> F,
+    F: Future<Output = Result<(), E>>,
+{
+    let unregistration = unregister().await;
+    WorkerShutdown {
+        signal,
+        unregistration,
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum GuardedOperation<T> {
@@ -107,21 +134,6 @@ fn validate_operation<'a>(
     }
 }
 
-pub(crate) async fn routable_custom_hostnames(
-    tx: &mut WorkshopTransaction<'_>,
-) -> Result<Value, sqlx::Error> {
-    let workshop = tx.workshop_id();
-    sqlx::query_scalar::<_, Value>(
-        "select coalesce(jsonb_agg(jsonb_build_object(
-                    'hostname',hostname,'canonical',canonical) order by hostname),'[]'::jsonb)
-           from control.webshop_domains
-          where workshop_id=$1 and state in ('testing','active') and desired_state='active'",
-    )
-    .bind(workshop)
-    .fetch_one(&mut **tx)
-    .await
-}
-
 pub async fn run(store: Store, queue: &str, config: WorkerConfig) -> anyhow::Result<()> {
     if !QUEUES.contains(&queue) {
         anyhow::bail!("unknown worker queue {queue}")
@@ -156,20 +168,20 @@ pub async fn run(store: Store, queue: &str, config: WorkerConfig) -> anyhow::Res
                 if queue == "tenant-reconciliation" {
                     admit_capability_restriction(&store).await?;
                     if Instant::now() >= next_webshop_domain_reconciliation {
-                        let admitted = admit_webshop_domain_reconciliation(&store).await?;
+                        let admitted = store.periodic_admission().webshop_domains().await?;
                         tracing::info!(admitted,"admitted webshop domain reconciliation operations");
                         next_webshop_domain_reconciliation = Instant::now() + WEBSHOP_DOMAIN_RECONCILIATION_INTERVAL;
                     }
                     if Instant::now() >= next_webshop_email_domain_reconciliation {
-                        let admitted = admit_webshop_email_domain_reconciliation(&store).await?;
+                        let admitted = store.periodic_admission().webshop_email_domains().await?;
                         tracing::info!(admitted,"admitted webshop email domain reconciliation operations");
                         next_webshop_email_domain_reconciliation = Instant::now() + WEBSHOP_EMAIL_DOMAIN_RECONCILIATION_INTERVAL;
                     }
                     if Instant::now() >= next_tenant_reconciliation {
-                        let admitted = admit_periodic_tenant_reconciliation(
-                            &store,
-                            tenant_domain(&config)?,
-                        ).await?;
+                        let admitted = store
+                            .periodic_admission()
+                            .tenants(tenant_domain(&config)?)
+                            .await?;
                         tracing::info!(admitted,"admitted periodic tenant reconciliation operations");
                         next_tenant_reconciliation = Instant::now() + TENANT_RECONCILIATION_INTERVAL;
                     }
@@ -211,11 +223,16 @@ pub async fn run(store: Store, queue: &str, config: WorkerConfig) -> anyhow::Res
                     let operation_work = async {
                         let mut result = match &validated {
                             Ok(operation) => handle(&store, &tenant_store, operation, &config).await,
-                            Err(error) => Err(*error),
+                            Err(error) => Err((*error).into()),
                         };
                         let mut terminal_cleanup_error = None;
                         if contract_valid && operation.kind == "tenant.lifecycle"
-                                && result.as_ref().is_err_and(|error| !error.retryable() || operation.attempt >= operation.max_attempts)
+                                && result.as_ref().is_err_and(|error| {
+                                    error.integration().is_some_and(|error| {
+                                        !error.retryable()
+                                            || operation.attempt >= operation.max_attempts
+                                    })
+                                })
                                 && let Some(workshop) = operation.workshop_id
                         {
                             terminal_cleanup_error = crate::workers::lifecycle::failed(
@@ -228,11 +245,13 @@ pub async fn run(store: Store, queue: &str, config: WorkerConfig) -> anyhow::Res
                         }
                         if contract_valid && operation.kind == "odoo.release.adopt"
                                 && result.as_ref().is_err_and(|error| {
-                                    release_failure_is_terminal(
-                                        *error,
-                                        operation.attempt,
-                                        operation.max_attempts,
-                                    )
+                                    error.integration().is_some_and(|error| {
+                                        release_failure_is_terminal(
+                                            error,
+                                            operation.attempt,
+                                            operation.max_attempts,
+                                        )
+                                    })
                                 })
                         {
                             terminal_cleanup_error = crate::workers::release::failed(
@@ -243,7 +262,12 @@ pub async fn run(store: Store, queue: &str, config: WorkerConfig) -> anyhow::Res
                             .err();
                         }
                         if contract_valid && operation.kind == "webshop-onboarding.reconcile"
-                                && result.as_ref().is_err_and(|error| !error.retryable() || operation.attempt >= operation.max_attempts)
+                                && result.as_ref().is_err_and(|error| {
+                                    error.integration().is_some_and(|error| {
+                                        !error.retryable()
+                                            || operation.attempt >= operation.max_attempts
+                                    })
+                                })
                         {
                             terminal_cleanup_error = crate::workers::onboarding::failed(
                                 &store,
@@ -254,11 +278,13 @@ pub async fn run(store: Store, queue: &str, config: WorkerConfig) -> anyhow::Res
                         }
                         if contract_valid && operation.kind == "webshop-domain.reconcile"
                                 && result.as_ref().is_err_and(|error| {
-                                    domain_failure_is_terminal(
-                                        *error,
-                                        operation.attempt,
-                                        operation.max_attempts,
-                                    )
+                                    error.integration().is_some_and(|error| {
+                                        domain_failure_is_terminal(
+                                            error,
+                                            operation.attempt,
+                                            operation.max_attempts,
+                                        )
+                                    })
                                 })
                                 && let Some(workshop) = operation.workshop_id
                         {
@@ -271,7 +297,12 @@ pub async fn run(store: Store, queue: &str, config: WorkerConfig) -> anyhow::Res
                             .err();
                         }
                         if contract_valid && operation.kind == "webshop-email-domain.reconcile"
-                                && result.as_ref().is_err_and(|error| !error.retryable() || operation.attempt >= operation.max_attempts)
+                                && result.as_ref().is_err_and(|error| {
+                                    error.integration().is_some_and(|error| {
+                                        !error.retryable()
+                                            || operation.attempt >= operation.max_attempts
+                                    })
+                                })
                         {
                             terminal_cleanup_error = crate::workers::email_domains::failed(
                                 &tenant_store,
@@ -281,7 +312,12 @@ pub async fn run(store: Store, queue: &str, config: WorkerConfig) -> anyhow::Res
                             .err();
                         }
                         if contract_valid && operation.kind == "module.enable"
-                                && result.as_ref().is_err_and(|error| !error.retryable() || operation.attempt >= operation.max_attempts)
+                                && result.as_ref().is_err_and(|error| {
+                                    error.integration().is_some_and(|error| {
+                                        !error.retryable()
+                                            || operation.attempt >= operation.max_attempts
+                                    })
+                                })
                                 && let (Some(workshop),Some(module_key))=(operation.workshop_id,operation.payload.get("module_key").and_then(Value::as_str))
                                 && let Err(error)=mark_module_activation_failed(
                                     &store,
@@ -302,7 +338,8 @@ pub async fn run(store: Store, queue: &str, config: WorkerConfig) -> anyhow::Res
                                 IntegrationError::ContractDrift
                             } else {
                                 IntegrationError::UnknownOutcome
-                            });
+                            }
+                            .into());
                         }
                         result
                     };
@@ -318,34 +355,45 @@ pub async fn run(store: Store, queue: &str, config: WorkerConfig) -> anyhow::Res
                             let heartbeat_worker = heartbeat_worker.clone();
                             async move {
                                 tokio::time::timeout(OPERATION_HEARTBEAT_TIMEOUT, async {
-                                    if !heartbeat_store
+                                    match heartbeat_store
                                         .renew_lease(
                                             heartbeat_operation_id,
                                             &heartbeat_worker,
                                             heartbeat_attempt,
                                         )
-                                        .await?
+                                        .await
                                     {
-                                        return Ok(false);
+                                        Ok(LeaseRenewal::Renewed) => {}
+                                        Ok(LeaseRenewal::Lost)
+                                        | Err(OperationStoreError::LeaseLost) => return Ok(false),
+                                        Err(OperationStoreError::Database(_)) => {
+                                            return Err(LeaseHeartbeatError::Database);
+                                        }
                                     }
-                                    Ok::<bool, anyhow::Error>(
-                                        heartbeat_store
+                                    heartbeat_store
                                             .heartbeat_worker(
                                                 &heartbeat_worker,
                                                 Some(heartbeat_operation_id),
                                             )
-                                            .await?,
-                                    )
+                                            .await
+                                            .map_err(|_| LeaseHeartbeatError::Database)
                                 })
                                 .await
-                                .map_err(|_| anyhow::anyhow!("operation lease heartbeat timed out"))?
+                                .map_err(|_| LeaseHeartbeatError::Database)?
                             }
                         },
                     )
                     .await;
-                    let result = match guarded {
-                        Ok(GuardedOperation::Completed(result)) => result,
-                        Ok(GuardedOperation::LeaseLost) => {
+                    let disposition = match guarded {
+                        Ok(GuardedOperation::Completed(result)) => {
+                            log_operation_result(&operation, &result);
+                            operation_disposition(result)
+                        }
+                        Ok(GuardedOperation::LeaseLost) => OperationDisposition::LeaseLost,
+                        Err(LeaseHeartbeatError::Database) => OperationDisposition::Database,
+                    };
+                    match disposition {
+                        OperationDisposition::LeaseLost => {
                             tracing::warn!(
                                 operation = %operation.id,
                                 operation_kind = operation_kind_class(&operation.kind),
@@ -358,101 +406,57 @@ pub async fn run(store: Store, queue: &str, config: WorkerConfig) -> anyhow::Res
                             }
                             continue;
                         }
-                        Err(error) => {
-                            let (error_classes, error_chain_truncated) =
-                                crate::error_reporting::safe_anyhow_chain(&error);
+                        OperationDisposition::Database => {
                             tracing::warn!(
                                 operation = %operation.id,
                                 operation_kind = operation_kind_class(&operation.kind),
                                 attempt = operation.attempt,
-                                ?error_classes,
-                                error_chain_truncated,
-                                outcome = "heartbeat_unavailable",
-                                "durable operation cancelled after heartbeat failure"
+                                outcome = "database_unavailable",
+                                "durable operation cancelled after database failure"
                             );
                             let _ = store.shutdown_worker(&worker_id).await;
-                            return Err(anyhow::anyhow!("operation lease heartbeat failed"));
+                            return Err(anyhow::anyhow!("durable operation database request failed"));
                         }
-                    };
-                    log_operation_result(&operation, &result);
-                    let outcome=match result{
-                        Ok(())=>OperationOutcome::Succeeded,
-                        Err(IntegrationError::UnknownOutcome)=>OperationOutcome::Unknown,
-                        Err(error) if error.retryable()=>OperationOutcome::Retry(error),
-                        Err(error)=>OperationOutcome::Failed(error),
-                    };
-                    store.finish(&operation,outcome).await?;
+                        OperationDisposition::Finish(outcome) => match store.finish(&operation, outcome).await {
+                            Ok(()) => {}
+                            Err(OperationStoreError::LeaseLost) => {
+                                tracing::warn!(
+                                    operation = %operation.id,
+                                    operation_kind = operation_kind_class(&operation.kind),
+                                    attempt = operation.attempt,
+                                    outcome = "lease_lost",
+                                    "durable operation finalization skipped after lease loss"
+                                );
+                                if !store.heartbeat_worker(&worker_id, None).await? {
+                                    anyhow::bail!("worker heartbeat registration disappeared")
+                                }
+                                continue;
+                            }
+                            Err(OperationStoreError::Database(_)) => {
+                                let _ = store.shutdown_worker(&worker_id).await;
+                                return Err(anyhow::anyhow!("durable operation database request failed"));
+                            }
+                        },
+                    }
                     store.heartbeat_worker(&worker_id,None).await?;
                 }
             }
-            _=crate::shutdown_signal()=>{
-                store.shutdown_worker(&worker_id).await?;
-                break
+            signal=crate::shutdown_signal()=>{
+                let shutdown = complete_worker_shutdown(signal, || store.shutdown_worker(&worker_id)).await;
+                match shutdown.signal {
+                    Ok(_) => {
+                        shutdown.unregistration?;
+                        break
+                    }
+                    Err(error) => {
+                        let _ = shutdown.unregistration;
+                        return Err(error.into());
+                    }
+                }
             },
         }
     }
     Ok(())
-}
-
-async fn admit_webshop_email_domain_reconciliation(store: &Store) -> anyhow::Result<usize> {
-    let trace = crate::telemetry::current_trace_context();
-    let mut admitted = 0;
-    // A zero-row page can consist entirely of same-window idempotency
-    // conflicts. Always advance a fixed number of durable-cursor pages rather
-    // than treating an empty result as end-of-scan.
-    for _ in 0..MAX_ADMISSION_PAGES_PER_TICK {
-        let rows = sqlx::query_as::<_, (Uuid, Uuid, Uuid)>(
-            "select operation_id,workshop_id,email_domain_id
-               from control.admit_due_webshop_email_domain_reconciliations($1,$2,$3)",
-        )
-        .bind(PERIODIC_ADMISSION_PAGE_SIZE)
-        .bind(trace.trace_parent.clone())
-        .bind(trace.trace_state.clone())
-        .fetch_all(store.pool())
-        .await?;
-        admitted += rows.len();
-    }
-    Ok(admitted)
-}
-
-async fn admit_webshop_domain_reconciliation(store: &Store) -> anyhow::Result<usize> {
-    let trace = crate::telemetry::current_trace_context();
-    let mut admitted = 0;
-    for _ in 0..MAX_ADMISSION_PAGES_PER_TICK {
-        let rows = sqlx::query_as::<_, (Uuid, Uuid, Uuid)>(
-            "select operation_id,workshop_id,domain_id
-             from control.admit_due_webshop_domain_reconciliations($1,$2,$3)",
-        )
-        .bind(PERIODIC_ADMISSION_PAGE_SIZE)
-        .bind(trace.trace_parent.clone())
-        .bind(trace.trace_state.clone())
-        .fetch_all(store.pool())
-        .await?;
-        admitted += rows.len();
-    }
-    Ok(admitted)
-}
-
-async fn admit_periodic_tenant_reconciliation(
-    store: &Store,
-    domain: &str,
-) -> anyhow::Result<usize> {
-    let trace = crate::telemetry::current_trace_context();
-    let mut admitted = 0;
-    for _ in 0..MAX_ADMISSION_PAGES_PER_TICK {
-        let rows = sqlx::query_as::<_, (Uuid, Uuid)>(
-            "select operation_id,workshop_id
-               from control.admit_due_tenant_reconciliations($1,$2,$3,$4)",
-        )
-        .bind(PERIODIC_ADMISSION_PAGE_SIZE)
-        .bind(domain)
-        .bind(trace.trace_parent.clone())
-        .bind(trace.trace_state.clone())
-        .fetch_all(store.pool())
-        .await?;
-        admitted += rows.len();
-    }
-    Ok(admitted)
 }
 
 async fn handle(
@@ -460,7 +464,7 @@ async fn handle(
     tenant_store: &TenantStore,
     validated: &ValidatedOperation<'_>,
     config: &WorkerConfig,
-) -> Result<(), IntegrationError> {
+) -> Result<(), OperationExecutionError> {
     let operation = match validated {
         ValidatedOperation::Workshop { operation, .. }
         | ValidatedOperation::Fleet { operation, .. } => *operation,
@@ -472,7 +476,7 @@ async fn handle(
         reconciling=operation.reconciling,
         "handling operation"
     );
-    match validated {
+    let result = match validated {
         ValidatedOperation::Workshop {
             kind,
             workshop_id,
@@ -485,25 +489,28 @@ async fn handle(
                 entitlement(tenant_store, *workshop_id, operation).await
             }
             OperationKind::InvoiceCapture => {
-                crate::workers::extraction::invoice(
+                return crate::workers::extraction::invoice(
                     store,
                     operation,
                     tenant_domain(config)?,
                     config
                         .invoice_extraction()
                         .ok_or(IntegrationError::ContractDrift)?,
+                    extraction_broker(config)?,
                 )
                 .await
+                .map_err(OperationExecutionError::from);
             }
             OperationKind::InventoryCaptureExtract => {
-                crate::workers::extraction::inventory_capture(
+                return crate::workers::extraction::inventory_capture(
                     store,
                     operation,
                     config
                         .inventory_extraction()
                         .ok_or(IntegrationError::ContractDrift)?,
+                    extraction_broker(config)?,
                 )
-                .await
+                .await;
             }
             OperationKind::TenantProvision => driver(
                 tenant_store,
@@ -550,6 +557,7 @@ async fn handle(
                     operation,
                     tenant_domain(config)?,
                     deployment_driver(config)?,
+                    extraction_broker(config)?,
                 )
                 .await
             }
@@ -588,7 +596,12 @@ async fn handle(
         },
         ValidatedOperation::Fleet { kind, operation } => match kind {
             OperationKind::OdooReleaseAdopt => {
-                crate::workers::release::adopt(store, operation, deployment_driver(config)?).await
+                return crate::workers::release::adopt(
+                    store,
+                    operation,
+                    deployment_driver(config)?,
+                )
+                .await;
             }
             OperationKind::PrivacyRetention => {
                 crate::workers::privacy::retention(store, operation).await
@@ -618,7 +631,8 @@ async fn handle(
             | OperationKind::WebshopEmailDomainReconcile
             | OperationKind::WebshopOnboardingReconcile => Err(IntegrationError::ContractDrift),
         },
-    }
+    };
+    result.map_err(OperationExecutionError::from)
 }
 
 async fn enable_module(
@@ -627,6 +641,7 @@ async fn enable_module(
     operation: &LeasedOperation,
     tenant_domain: &str,
     deployment_driver: &DeploymentDriverConfig,
+    extraction_broker: &ExtractionBrokerClient,
 ) -> Result<(), IntegrationError> {
     let workshop = operation
         .workshop_id
@@ -751,17 +766,18 @@ async fn enable_module(
         module_key,
         "azure-invoice-extraction" | "azure-label-extraction"
     ) {
-        extraction_broker(Duration::from_secs(5))?.ready().await?;
+        extraction_broker.ready().await?;
     } else if module_key == "inventory-ai-fallback" {
-        extraction_broker(Duration::from_secs(5))?
-            .vision_ready()
-            .await?;
+        extraction_broker.vision_ready().await?;
     } else if !bundle.odoo_modules.is_empty() {
-        let (odoo_url, odoo_ref, database_ref) = service(store, workshop, "odoo").await?;
+        let odoo = service_instances::find(store, workshop, "odoo")
+            .await
+            .map_err(|_| IntegrationError::Unavailable)?
+            .ok_or(IntegrationError::NotFound)?;
         let odoo = OdooClient::new(
-            &odoo_url,
-            &secret(&odoo_ref)?,
-            database_ref.as_deref(),
+            &odoo.base_url,
+            &resolve_service_secret(&odoo.secret_reference)?,
+            odoo.database_reference.as_deref(),
             Duration::from_secs(120),
         )
         .map_err(|_| IntegrationError::ContractDrift)?;
@@ -1042,11 +1058,14 @@ async fn restrict_module(
                 .ok_or(IntegrationError::ContractDrift)?
         })
     } else if !bundle.odoo_modules.is_empty() {
-        let (url, secret_ref, database_ref) = service(store, workshop, "odoo").await?;
+        let endpoint = service_instances::find(store, workshop, "odoo")
+            .await
+            .map_err(|_| IntegrationError::Unavailable)?
+            .ok_or(IntegrationError::NotFound)?;
         OdooClient::new(
-            &url,
-            &secret(&secret_ref)?,
-            database_ref.as_deref(),
+            &endpoint.base_url,
+            &resolve_service_secret(&endpoint.secret_reference)?,
+            endpoint.database_reference.as_deref(),
             Duration::from_secs(120),
         )
         .map_err(|_| IntegrationError::ContractDrift)?
@@ -1124,7 +1143,7 @@ async fn enable_paperless(
     .await
     .map_err(|_| IntegrationError::Unavailable)?
     .ok_or(IntegrationError::NotFound)?;
-    let custom_hostnames = routable_custom_hostnames(&mut snapshot_tx)
+    let custom_hostnames = route_projection::routable_custom_hostnames(&mut snapshot_tx)
         .await
         .map_err(|_| IntegrationError::Unavailable)?;
     snapshot_tx
@@ -1268,116 +1287,14 @@ fn tenant_domain(config: &WorkerConfig) -> Result<&str, IntegrationError> {
         .ok_or(IntegrationError::ContractDrift)
 }
 
-pub(crate) fn extraction_broker(
-    timeout: Duration,
-) -> Result<ExtractionBrokerClient, IntegrationError> {
-    ExtractionBrokerClient::new(
-        &crate::runtime_secret::required_configuration("CONTROL_EXTRACTION_BROKER_URL")
-            .map_err(|_| IntegrationError::Unauthorized)?,
-        &env("CONTROL_EXTRACTION_BROKER_TOKEN")?,
-        timeout,
-    )
-    .map_err(|_| IntegrationError::ContractDrift)
-}
-pub(crate) fn secret(reference: &str) -> Result<String, IntegrationError> {
-    if reference.is_empty() || reference.len() > 180 {
-        return Err(IntegrationError::ContractDrift);
-    }
-    let valid_reference = reference.split('/').all(|segment| {
-        !segment.is_empty()
-            && segment.len() <= 64
-            && segment
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    });
-    if !valid_reference {
-        return Err(IntegrationError::ContractDrift);
-    }
-    let root_variable = secret_root_variable(reference);
-    let configured_root = crate::runtime_secret::configuration(root_variable)
-        .map_err(|_| IntegrationError::Unauthorized)?;
-    if let Some(root) = configured_root {
-        if root.trim().is_empty() {
-            return Err(IntegrationError::Unauthorized);
-        }
-        let root = std::fs::canonicalize(root).map_err(|_| IntegrationError::Unauthorized)?;
-        let candidate = root.join(reference);
-        let resolved =
-            std::fs::canonicalize(&candidate).map_err(|_| IntegrationError::Unauthorized)?;
-        if !resolved.starts_with(&root) {
-            return Err(IntegrationError::ContractDrift);
-        }
-        let value = std::fs::read_to_string(resolved)
-            .map_err(|_| IntegrationError::Unauthorized)?
-            .trim_end_matches(['\r', '\n'])
-            .to_owned();
-        if value.is_empty() {
-            return Err(IntegrationError::Unauthorized);
-        }
-        return Ok(value);
-    }
-    let name = format!(
-        "CONTROL_SECRET__{}",
-        reference
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() {
-                c.to_ascii_uppercase()
-            } else {
-                '_'
-            })
-            .collect::<String>()
-    );
-    env(&name)
-}
-
-fn secret_root_variable(reference: &str) -> &'static str {
-    if reference.ends_with("/paperless") {
-        "CONTROL_PAPERLESS_SECRET_ROOT"
-    } else {
-        "CONTROL_SECRET_ROOT"
-    }
-}
-
-pub(crate) async fn service(
-    store: &Store,
-    workshop: Uuid,
-    name: &str,
-) -> Result<(String, String, Option<String>), IntegrationError> {
-    sqlx::query_as::<_, (String, String, Option<String>)>(
-        "select si.base_url,si.secret_ref,od.database_ref
-        from control.service_instances si
-        left join control.odoo_databases od on od.workshop_id=si.workshop_id
-            and od.kind='primary' and od.deleted_at is null and si.service='odoo'
-        where si.workshop_id=$1 and si.service=$2",
-    )
-    .bind(workshop)
-    .bind(name)
-    .fetch_optional(store.pool())
-    .await
-    .map_err(|_| IntegrationError::Unavailable)?
-    .ok_or(IntegrationError::NotFound)
-}
-
-type ServiceConnection = (String, String, Option<String>);
-
 async fn scoped_service(
     tx: &mut WorkshopTransaction<'_>,
     name: &str,
-) -> Result<ServiceConnection, IntegrationError> {
-    let workshop = tx.workshop_id();
-    sqlx::query_as::<_, ServiceConnection>(
-        "select si.base_url,si.secret_ref,od.database_ref
-        from control.service_instances si
-        left join control.odoo_databases od on od.workshop_id=si.workshop_id
-            and od.kind='primary' and od.deleted_at is null and si.service='odoo'
-        where si.workshop_id=$1 and si.service=$2",
-    )
-    .bind(workshop)
-    .bind(name)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(|_| IntegrationError::Unavailable)?
-    .ok_or(IntegrationError::NotFound)
+) -> Result<ServiceEndpoint, IntegrationError> {
+    service_instances::find_scoped(tx, name)
+        .await
+        .map_err(|_| IntegrationError::Unavailable)?
+        .ok_or(IntegrationError::NotFound)
 }
 
 async fn membership(
@@ -1455,11 +1372,10 @@ async fn membership(
     )
     .await?;
     let odoo_result = async {
-        let (url, reference, database_ref) = &odoo_service;
         let client = OdooClient::new(
-            url,
-            &secret(reference)?,
-            database_ref.as_deref(),
+            &odoo_service.base_url,
+            &resolve_service_secret(&odoo_service.secret_reference)?,
+            odoo_service.database_reference.as_deref(),
             Duration::from_secs(20),
         )
         .map_err(|_| IntegrationError::ContractDrift)?;
@@ -1489,10 +1405,14 @@ async fn membership(
         if active { "ready" } else { "disabled" },
     )
     .await?;
-    let paperless_result = if let Some((url, reference, _)) = paperless_service {
+    let paperless_result = if let Some(endpoint) = paperless_service {
         let result = async {
-            let client = PaperlessClient::new(&url, &secret(&reference)?, Duration::from_secs(20))
-                .map_err(|_| IntegrationError::ContractDrift)?;
+            let client = PaperlessClient::new(
+                &endpoint.base_url,
+                &resolve_service_secret(&endpoint.secret_reference)?,
+                Duration::from_secs(20),
+            )
+            .map_err(|_| IntegrationError::ContractDrift)?;
             let groups = client.ensure_groups(paperless_group_names(&row.3)?).await?;
             client
                 .reconcile_user(&row.2, &row.0, active, &groups, row.3 == "owner")
@@ -1566,14 +1486,14 @@ async fn entitlement(
         .await
         .map_err(|_| IntegrationError::Unavailable)?;
     let row=sqlx::query_as::<_,(i64,String,String,Value,Option<time::OffsetDateTime>,String)>("select version,plan,status,limits,expires_at,signature from control.entitlements where workshop_id=$1").bind(workshop).fetch_optional(&mut *tx).await.map_err(|_|IntegrationError::Unavailable)?.ok_or(IntegrationError::NotFound)?;
-    let (url, reference, database_ref) = scoped_service(&mut tx, "odoo").await?;
+    let endpoint = scoped_service(&mut tx, "odoo").await?;
     tx.commit()
         .await
         .map_err(|_| IntegrationError::Unavailable)?;
     let client = OdooClient::new(
-        &url,
-        &secret(&reference)?,
-        database_ref.as_deref(),
+        &endpoint.base_url,
+        &resolve_service_secret(&endpoint.secret_reference)?,
+        endpoint.database_reference.as_deref(),
         Duration::from_secs(20),
     )
     .map_err(|_| IntegrationError::ContractDrift)?;
@@ -1757,133 +1677,6 @@ pub(crate) async fn driver(
     Ok(value)
 }
 
-async fn driver_request(
-    operation: &LeasedOperation,
-    workshop: Uuid,
-    action: &str,
-    payload: &Value,
-    deployment_driver: &DeploymentDriverConfig,
-) -> Result<Value, IntegrationError> {
-    driver_request_with_key(
-        operation,
-        workshop,
-        action,
-        &operation.id.to_string(),
-        payload,
-        deployment_driver,
-    )
-    .await
-}
-
-pub(crate) async fn driver_request_with_key(
-    operation: &LeasedOperation,
-    workshop: Uuid,
-    action: &str,
-    idempotency_key: &str,
-    payload: &Value,
-    deployment_driver: &DeploymentDriverConfig,
-) -> Result<Value, IntegrationError> {
-    send_driver_request(
-        operation.id,
-        Some(operation),
-        workshop,
-        action,
-        idempotency_key,
-        payload,
-        deployment_driver,
-    )
-    .await
-}
-
-pub(crate) async fn release_driver_request_with_key(
-    operation: &LeasedOperation,
-    idempotency_key: &str,
-    payload: &Value,
-    deployment_driver: &DeploymentDriverConfig,
-) -> Result<Value, IntegrationError> {
-    send_driver_request(
-        operation.id,
-        Some(operation),
-        Uuid::nil(),
-        "release",
-        idempotency_key,
-        payload,
-        deployment_driver,
-    )
-    .await
-}
-
-async fn send_driver_request(
-    operation_id: Uuid,
-    operation_lease: Option<&LeasedOperation>,
-    workshop: Uuid,
-    action: &str,
-    idempotency_key: &str,
-    payload: &Value,
-    deployment_driver: &DeploymentDriverConfig,
-) -> Result<Value, IntegrationError> {
-    let mut request = deployment_driver
-        .client()
-        .post(
-            deployment_driver
-                .url()
-                .join(&format!("/v1/tenants/{workshop}/{action}"))
-                .map_err(|_| IntegrationError::ContractDrift)?,
-        )
-        .header(
-            reqwest::header::AUTHORIZATION,
-            deployment_driver.authorization().clone(),
-        )
-        .header("idempotency-key", idempotency_key)
-        .header("x-control-operation-id", operation_id.to_string());
-    if let Some(operation) = operation_lease {
-        request = request
-            .header("x-control-operation-attempt", operation.attempt)
-            .header(
-                "x-control-operation-lease-owner",
-                reqwest::header::HeaderValue::try_from(operation.leased_by.as_str())
-                    .map_err(|_| IntegrationError::ContractDrift)?,
-            );
-    }
-    let response = request
-        .json(payload)
-        .with_current_trace_context()
-        .send()
-        .await
-        .map_err(|error| {
-            if error.is_timeout() {
-                IntegrationError::UnknownOutcome
-            } else {
-                IntegrationError::Unavailable
-            }
-        })?;
-    let status = response.status();
-    let value: Value = response
-        .json()
-        .await
-        .map_err(|_| IntegrationError::ContractDrift)?;
-    if !status.is_success() {
-        return Err(classify_driver_response(action, status, &value));
-    }
-    Ok(value)
-}
-
-fn classify_driver_response(
-    action: &str,
-    status: reqwest::StatusCode,
-    body: &Value,
-) -> IntegrationError {
-    if action == "release"
-        && status == reqwest::StatusCode::SERVICE_UNAVAILABLE
-        && body.get("error_code").and_then(Value::as_str)
-            == Some("release_reconciliation_inconclusive")
-    {
-        IntegrationError::UnknownOutcome
-    } else {
-        super_classify(status)
-    }
-}
-
 async fn upsert_service_in_tx(
     tx: &mut WorkshopTransaction<'_>,
     workshop: Uuid,
@@ -1901,14 +1694,6 @@ async fn upsert_service_in_tx(
         .ok_or(IntegrationError::ContractDrift)?;
     sqlx::query_scalar::<_, Uuid>("insert into control.service_instances(id,workshop_id,service,base_url,secret_ref,release_id,health,applied_epoch) values($1,$2,$3,$4,$5,$6,'ready',1) on conflict(workshop_id,service) do update set base_url=excluded.base_url,secret_ref=excluded.secret_ref,release_id=excluded.release_id,health='ready',last_observed_at=now() returning id")
         .bind(Uuid::new_v4()).bind(workshop).bind(service_name).bind(base).bind(secret_ref).bind(response.get("release_id").and_then(Value::as_str)).fetch_one(&mut **tx).await.map_err(|_|IntegrationError::Unavailable)
-}
-
-pub(crate) fn payload_uuid(payload: &Value, key: &str) -> Result<Uuid, IntegrationError> {
-    payload
-        .get(key)
-        .and_then(Value::as_str)
-        .and_then(|value| Uuid::parse_str(value).ok())
-        .ok_or(IntegrationError::ContractDrift)
 }
 
 async fn seed_membership_targets(
@@ -1932,6 +1717,12 @@ async fn seed_membership_targets(
 fn deployment_driver(config: &WorkerConfig) -> Result<&DeploymentDriverConfig, IntegrationError> {
     config
         .deployment_driver()
+        .ok_or(IntegrationError::ContractDrift)
+}
+
+fn extraction_broker(config: &WorkerConfig) -> Result<&ExtractionBrokerClient, IntegrationError> {
+    config
+        .extraction_broker()
         .ok_or(IntegrationError::ContractDrift)
 }
 
@@ -2025,7 +1816,7 @@ async fn mark_module_activation_failed(
     tx.commit().await.map_err(|_| IntegrationError::Unavailable)
 }
 
-fn log_operation_result(operation: &LeasedOperation, result: &Result<(), IntegrationError>) {
+fn log_operation_result(operation: &LeasedOperation, result: &Result<(), OperationExecutionError>) {
     match result {
         Ok(()) => {
             tracing::info!(
@@ -2034,7 +1825,7 @@ fn log_operation_result(operation: &LeasedOperation, result: &Result<(), Integra
                 "durable operation completed"
             );
         }
-        Err(error) => {
+        Err(OperationExecutionError::Integration(error)) => {
             tracing::warn!(
                 operation=%operation.id,
                 outcome=if matches!(error, IntegrationError::UnknownOutcome) {
@@ -2051,21 +1842,20 @@ fn log_operation_result(operation: &LeasedOperation, result: &Result<(), Integra
                 "durable operation completed"
             );
         }
+        Err(OperationExecutionError::CheckpointConflict) => {
+            tracing::warn!(
+                operation=%operation.id,
+                outcome="failed",
+                failure_class="checkpoint_conflict",
+                retryable=false,
+                attempt=operation.attempt,
+                max_attempts=operation.max_attempts,
+                "durable operation completed"
+            );
+        }
+        Err(OperationExecutionError::Database | OperationExecutionError::LeaseLost) => {}
     }
 }
-fn super_classify(status: reqwest::StatusCode) -> IntegrationError {
-    match status.as_u16() {
-        400 | 409 | 422 => IntegrationError::Rejected,
-        401 | 403 => IntegrationError::Unauthorized,
-        404 => IntegrationError::NotFound,
-        429 => IntegrationError::RateLimited {
-            retry_after_seconds: None,
-        },
-        500..=599 => IntegrationError::Unavailable,
-        _ => IntegrationError::ContractDrift,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::future::pending;
@@ -2079,7 +1869,31 @@ mod tests {
     use wiremock::matchers::{body_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    use crate::integrations::deployment_driver::{
+        classify_driver_response, driver_request_with_key,
+    };
+    use crate::persistence::{CheckpointSaveError, OperationOutcome};
+
     use super::*;
+
+    #[tokio::test]
+    async fn signal_registration_failure_still_unregisters_worker() {
+        let unregistered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = unregistered.clone();
+
+        let outcome =
+            complete_worker_shutdown(Err(crate::ShutdownSignalError), move || async move {
+                observed.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok::<_, ()>(())
+            })
+            .await;
+
+        assert!(
+            unregistered.load(std::sync::atomic::Ordering::SeqCst)
+                && matches!(outcome.signal, Err(crate::ShutdownSignalError))
+                && outcome.unregistration.is_ok()
+        );
+    }
 
     #[test]
     fn exact_release_reconciliation_code_preserves_unknown_outcome() {
@@ -2200,6 +2014,41 @@ mod tests {
         dropped_rx.await.expect("handler future must be dropped");
     }
 
+    #[test]
+    fn every_persistence_error_preserves_its_dispatcher_class() {
+        for error in [
+            OperationStoreError::Database(sqlx::Error::RowNotFound),
+            OperationStoreError::LeaseLost,
+        ] {
+            let expected_database = matches!(&error, OperationStoreError::Database(_));
+            assert!(match OperationExecutionError::from(error) {
+                OperationExecutionError::Database => expected_database,
+                OperationExecutionError::LeaseLost => !expected_database,
+                OperationExecutionError::Integration(_)
+                | OperationExecutionError::CheckpointConflict => false,
+            });
+        }
+
+        assert!(matches!(
+            operation_disposition(Err(OperationExecutionError::from(
+                CheckpointSaveError::Database(sqlx::Error::RowNotFound)
+            ))),
+            OperationDisposition::Database
+        ));
+        assert!(matches!(
+            operation_disposition(Err(OperationExecutionError::from(
+                CheckpointSaveError::LeaseLost
+            ))),
+            OperationDisposition::LeaseLost
+        ));
+        assert!(matches!(
+            operation_disposition(Err(OperationExecutionError::from(
+                CheckpointSaveError::Conflict
+            ))),
+            OperationDisposition::Finish(OperationOutcome::CheckpointConflict)
+        ));
+    }
+
     #[tokio::test]
     async fn non_release_driver_requests_carry_the_exact_worker_lease_tuple() {
         let server = MockServer::start().await;
@@ -2253,55 +2102,6 @@ mod tests {
     }
 
     #[test]
-    fn worker_driver_call_sites_cannot_bypass_the_leased_operation_transport() {
-        let worker = include_str!("worker.rs");
-        let production = worker.split("#[cfg(test)]").next().unwrap();
-        assert!(production.contains(
-            "pub(crate) async fn driver_request_with_key(\n    operation: &LeasedOperation,"
-        ));
-        assert!(production.contains("async fn driver_request(\n    operation: &LeasedOperation,"));
-        assert_eq!(
-            production.matches("send_driver_request(").count(),
-            3,
-            "only the two LeasedOperation wrappers may call the private transport"
-        );
-        assert_eq!(
-            production.matches("/v1/tenants/").count(),
-            1,
-            "worker deployment-driver HTTP must remain centralized"
-        );
-        for source in [
-            include_str!("workers/domains.rs"),
-            include_str!("workers/lifecycle.rs"),
-            include_str!("workers/release.rs"),
-        ] {
-            let production = source.split("#[cfg(test)]").next().unwrap();
-            assert!(
-                !production.contains("/v1/tenants/"),
-                "feature workers must use the typed deployment-driver transport"
-            );
-        }
-    }
-
-    #[test]
-    fn periodic_fleet_admission_stays_behind_bounded_database_capabilities() {
-        let worker = include_str!("worker.rs");
-        let production = worker.split("#[cfg(test)]").next().unwrap();
-        for function in [
-            "admit_due_webshop_domain_reconciliations($1,$2,$3)",
-            "admit_due_webshop_email_domain_reconciliations($1,$2,$3)",
-            "admit_due_tenant_reconciliations($1,$2,$3,$4)",
-        ] {
-            assert!(
-                production.contains(function),
-                "periodic admission must use {function}"
-            );
-        }
-        assert!(!production.contains("select id,workshop_id from control.webshop_email_domains"));
-        assert!(!production.contains("select w.id,d.id,w.slug,d.database_ref"));
-    }
-
-    #[test]
     fn durable_outcome_logs_exclude_operation_payload_and_worker_metadata() {
         const TOKEN: &str = "Bearer worker-log-canary";
         const EMAIL: &str = "private-subject@example.test";
@@ -2333,7 +2133,12 @@ mod tests {
         let subscriber = tracing_subscriber::registry().with(recorded.clone());
 
         tracing::subscriber::with_default(subscriber, || {
-            log_operation_result(&operation, &Err(IntegrationError::Unauthorized));
+            log_operation_result(
+                &operation,
+                &Err(OperationExecutionError::Integration(
+                    IntegrationError::Unauthorized,
+                )),
+            );
         });
 
         let rendered = recorded.0.lock().expect("recorded event lock").join("\n");
@@ -2520,19 +2325,20 @@ mod tests {
             trace_state: None,
         };
 
-        assert!(!store.renew_lease(operation, &owner, 3).await.unwrap());
-        assert!(
+        assert_eq!(
+            store.renew_lease(operation, &owner, 3).await.unwrap(),
+            LeaseRenewal::Lost
+        );
+        assert!(matches!(
             store
                 .save_operation_checkpoint(&stale, &json!({"phase":"stale"}))
-                .await
-                .is_err()
-        );
-        assert!(
-            store
-                .finish(&stale, OperationOutcome::Succeeded)
-                .await
-                .is_err()
-        );
+                .await,
+            Err(CheckpointSaveError::LeaseLost)
+        ));
+        assert!(matches!(
+            store.finish(&stale, OperationOutcome::Succeeded).await,
+            Err(OperationStoreError::LeaseLost)
+        ));
         let after = sqlx::query_scalar::<_, time::OffsetDateTime>(
             "select lease_expires_at from control.operations where id=$1",
         )
@@ -2560,22 +2366,92 @@ mod tests {
         .execute(store.pool())
         .await
         .unwrap();
-        assert!(
-            store
-                .finish(&stale, OperationOutcome::Succeeded)
-                .await
-                .is_err()
-        );
+        assert!(matches!(
+            store.finish(&stale, OperationOutcome::Succeeded).await,
+            Err(OperationStoreError::LeaseLost)
+        ));
         let current = LeasedOperation {
             attempt: 4,
             leased_by: new_owner,
             reconciling: true,
-            ..stale
+            ..stale.clone()
         };
+        let checkpoint = json!({"phase":"current"});
+        store
+            .save_operation_checkpoint(&current, &checkpoint)
+            .await
+            .unwrap();
+        store
+            .save_operation_checkpoint(&current, &checkpoint)
+            .await
+            .expect("an exact checkpoint replay must be idempotent");
+        assert!(matches!(
+            store
+                .save_operation_checkpoint(&current, &json!({"phase":"different"}))
+                .await,
+            Err(CheckpointSaveError::Conflict)
+        ));
+        assert!(matches!(
+            store
+                .save_operation_checkpoint(&stale, &json!({"phase":"different"}))
+                .await,
+            Err(CheckpointSaveError::LeaseLost)
+        ));
         store
             .finish(&current, OperationOutcome::Succeeded)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable CONTROL_TEST_DATABASE_URL"]
+    async fn concurrent_checkpoint_writers_are_idempotent_or_conflicting() {
+        let url = std::env::var("CONTROL_TEST_DATABASE_URL")
+            .expect("CONTROL_TEST_DATABASE_URL for disposable PostgreSQL");
+        let store = Store::connect(&url).await.expect("connect test PostgreSQL");
+        store.migrate().await.expect("migrate test PostgreSQL");
+        let operation_id = Uuid::new_v4();
+        let owner = format!("checkpoint-race-owner-{}", Uuid::new_v4());
+        sqlx::query(
+            "insert into control.operations(
+                id,kind,queue,payload,correlation_id,idempotency_key,state,
+                attempt,leased_by,lease_expires_at
+             ) values($1,'inventory.capture.extract','inventory-capture','{}',$2,$3,
+                'in_flight',1,$4,now()+interval '60 seconds')",
+        )
+        .bind(operation_id)
+        .bind(Uuid::new_v4())
+        .bind(format!("checkpoint-race:{operation_id}"))
+        .bind(&owner)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let operation = LeasedOperation {
+            id: operation_id,
+            kind: "inventory.capture.extract".into(),
+            workshop_id: None,
+            target_user_id: None,
+            desired_epoch: None,
+            payload: json!({}),
+            attempt: 1,
+            max_attempts: 5,
+            leased_by: owner,
+            reconciling: false,
+            trace_parent: None,
+            trace_state: None,
+        };
+        let first = json!({"callbacks":[{"operation_key":"first"}]});
+        let second = json!({"callbacks":[{"operation_key":"second"}]});
+
+        let (first_result, second_result) = tokio::join!(
+            store.save_operation_checkpoint(&operation, &first),
+            store.save_operation_checkpoint(&operation, &second),
+        );
+        assert!(matches!(
+            (&first_result, &second_result),
+            (Ok(()), Err(CheckpointSaveError::Conflict))
+                | (Err(CheckpointSaveError::Conflict), Ok(()))
+        ));
     }
 
     #[tokio::test]
@@ -2714,7 +2590,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            admit_webshop_domain_reconciliation(&store).await.unwrap(),
+            store.periodic_admission().webshop_domains().await.unwrap(),
             1
         );
         let admitted = sqlx::query_as::<_, (String, String, Value)>(
@@ -2770,7 +2646,9 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            admit_webshop_email_domain_reconciliation(&store)
+            store
+                .periodic_admission()
+                .webshop_email_domains()
                 .await
                 .unwrap(),
             1
@@ -2789,34 +2667,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn secret_names_cannot_escape_environment_namespace() {
-        assert_eq!(
-            "CONTROL_SECRET__TENANTS_DEMO_ODOO",
-            format!(
-                "CONTROL_SECRET__{}",
-                "tenants/demo/odoo"
-                    .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() {
-                        c.to_ascii_uppercase()
-                    } else {
-                        '_'
-                    })
-                    .collect::<String>()
-            )
-        );
-    }
-    #[test]
-    fn paperless_credentials_use_the_dedicated_client_root() {
-        assert_eq!(
-            secret_root_variable("docker/00000000-0000-0000-0000-000000000000/paperless"),
-            "CONTROL_PAPERLESS_SECRET_ROOT"
-        );
-        assert_eq!(
-            secret_root_variable("docker/00000000-0000-0000-0000-000000000000/odoo"),
-            "CONTROL_SECRET_ROOT"
-        );
-    }
     #[test]
     fn pdf_page_estimate_is_bounded_below() {
         assert_eq!(

@@ -7,6 +7,17 @@ use uuid::Uuid;
 
 use crate::domain::WorkshopRole;
 
+#[derive(ToSchema)]
+#[schema(as = WorkshopRole, rename_all = "snake_case")]
+#[expect(dead_code, reason = "OpenAPI-only mirror of the domain wire enum")]
+pub(crate) enum WorkshopRoleSchema {
+    Viewer,
+    Artisan,
+    Accountant,
+    StudioManager,
+    Owner,
+}
+
 #[derive(Serialize, ToSchema)]
 pub(crate) struct MeResponse {
     pub id: Uuid,
@@ -25,6 +36,7 @@ pub(crate) struct WorkshopSummaryResponse {
     pub status: String,
     pub plan: String,
     pub version: i64,
+    #[schema(value_type = WorkshopRoleSchema)]
     pub role: WorkshopRole,
     pub authority_epoch: i32,
 }
@@ -43,6 +55,7 @@ pub(crate) struct MemberResponse {
     pub id: Uuid,
     pub email: String,
     pub display_name: Option<String>,
+    #[schema(value_type = WorkshopRoleSchema)]
     pub role: WorkshopRole,
     pub status: String,
     pub authority_epoch: i32,
@@ -58,6 +71,7 @@ pub(crate) struct MemberDetailResponse {
     pub id: Uuid,
     pub email: String,
     pub display_name: Option<String>,
+    #[schema(value_type = WorkshopRoleSchema)]
     pub role: WorkshopRole,
     pub status: String,
     pub authority_epoch: i32,
@@ -79,6 +93,7 @@ pub(crate) struct IntegrationResponse {
 pub(crate) struct InvitationResponse {
     pub id: Uuid,
     pub email: String,
+    #[schema(value_type = WorkshopRoleSchema)]
     pub role: WorkshopRole,
     pub locale: String,
     pub expires_at: String,
@@ -594,6 +609,7 @@ pub(crate) struct PlatformMemberResponse {
     pub id: Uuid,
     pub email: String,
     pub display_name: Option<String>,
+    #[schema(value_type = WorkshopRoleSchema)]
     pub role: WorkshopRole,
     pub status: String,
 }

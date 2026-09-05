@@ -1,12 +1,18 @@
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::future::Future;
+use std::ops::Deref;
 use uuid::Uuid;
 
 use crate::domain::IntegrationError;
-use crate::persistence::{LeasedOperation, WorkshopTransaction};
+use crate::integrations::deployment_driver::driver_request_with_key;
+use crate::persistence::{
+    LeasedOperation, WorkshopTransaction, route_projection,
+    service_instances::{self, ServiceEndpoint},
+};
 use crate::worker_config::DeploymentDriverConfig;
 
-pub(crate) type ServiceConnection = (String, String, Option<String>);
+pub(crate) type ServiceConnection = ServiceEndpoint;
 
 pub(crate) struct RouteProjection {
     pub(crate) payload: Value,
@@ -14,6 +20,23 @@ pub(crate) struct RouteProjection {
     pub(crate) projection_digest: String,
     pub(crate) disposition: &'static str,
     pub(crate) odoo: Option<ServiceConnection>,
+}
+
+pub(crate) struct ConfirmedRouteApplication(Value);
+
+impl Deref for ConfirmedRouteApplication {
+    type Target = Value;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl ConfirmedRouteApplication {
+    pub(super) fn for_test() -> Self {
+        Self(json!({"outcome": "applied"}))
+    }
 }
 
 pub(crate) async fn lock_current_operation(
@@ -70,21 +93,10 @@ async fn scoped_service(
     tx: &mut WorkshopTransaction<'_>,
     name: &str,
 ) -> Result<ServiceConnection, IntegrationError> {
-    sqlx::query_as::<_, ServiceConnection>(
-        "select service.base_url,service.secret_ref,database.database_ref
-         from control.service_instances service
-         left join control.odoo_databases database
-           on database.workshop_id=service.workshop_id
-          and database.kind='primary' and database.deleted_at is null
-          and service.service='odoo'
-         where service.workshop_id=$1 and service.service=$2",
-    )
-    .bind(tx.workshop_id())
-    .bind(name)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(|_| IntegrationError::Unavailable)?
-    .ok_or(IntegrationError::NotFound)
+    service_instances::find_scoped(tx, name)
+        .await
+        .map_err(|_| IntegrationError::Unavailable)?
+        .ok_or(IntegrationError::NotFound)
 }
 
 pub(crate) async fn materialize(
@@ -116,16 +128,9 @@ pub(crate) async fn materialize(
     .await
     .map_err(|_| IntegrationError::Unavailable)?
     .ok_or(IntegrationError::NotFound)?;
-    let custom_hostnames = sqlx::query_scalar::<_, Value>(
-        "select coalesce(jsonb_agg(jsonb_build_object(
-                    'hostname',hostname,'canonical',canonical) order by hostname),'[]'::jsonb)
-         from control.webshop_domains
-         where workshop_id=$1 and state in ('testing','active') and desired_state='active'",
-    )
-    .bind(workshop)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(|_| IntegrationError::Unavailable)?;
+    let custom_hostnames = route_projection::routable_custom_hostnames(tx)
+        .await
+        .map_err(|_| IntegrationError::Unavailable)?;
     let odoo = if project_to_odoo {
         Some(scoped_service(tx, "odoo").await?)
     } else {
@@ -279,36 +284,51 @@ pub(crate) fn confirm_application(
     Ok(())
 }
 
+async fn confirm_after_request<Request>(
+    workshop: Uuid,
+    route: &RouteProjection,
+    request: Request,
+) -> Result<ConfirmedRouteApplication, IntegrationError>
+where
+    Request: Future<Output = Result<Value, IntegrationError>>,
+{
+    let response = request.await?;
+    confirm_application(&response, workshop, route)?;
+    Ok(ConfirmedRouteApplication(response))
+}
+
 pub(crate) async fn apply(
     operation: &LeasedOperation,
     workshop: Uuid,
     key_prefix: &str,
     route: &RouteProjection,
     deployment_driver: &DeploymentDriverConfig,
-) -> Result<Value, IntegrationError> {
-    let response = crate::worker::driver_request_with_key(
-        operation,
+) -> Result<ConfirmedRouteApplication, IntegrationError> {
+    confirm_after_request(
         workshop,
-        "route-project",
-        &format!(
-            "{key_prefix}:{}:{}",
-            route.generation, route.projection_digest
+        route,
+        driver_request_with_key(
+            operation,
+            workshop,
+            "route-project",
+            &format!(
+                "{key_prefix}:{}:{}",
+                route.generation, route.projection_digest
+            ),
+            &route.payload,
+            deployment_driver,
         ),
-        &route.payload,
-        deployment_driver,
     )
-    .await?;
-    confirm_application(&response, workshop, route)?;
-    Ok(response)
+    .await
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use super::*;
 
-    #[test]
-    fn route_confirmation_is_bound_to_workshop_generation_and_digest() {
-        let workshop = Uuid::new_v4();
+    fn route(workshop: Uuid) -> (RouteProjection, Value) {
         let route = RouteProjection {
             payload: json!({}),
             generation: 4,
@@ -325,6 +345,13 @@ mod tests {
                 "disposition":"present",
             }
         });
+        (route, response)
+    }
+
+    #[test]
+    fn route_confirmation_is_bound_to_workshop_generation_and_digest() {
+        let workshop = Uuid::new_v4();
+        let (route, response) = route(workshop);
         assert!(confirm_application(&response, workshop, &route).is_ok());
         let mut stale = response.clone();
         stale["route_evidence"]["route_generation"] = json!(3);
@@ -338,5 +365,37 @@ mod tests {
             confirm_application(&wrong_disposition, workshop, &route),
             Err(IntegrationError::UnknownOutcome)
         ));
+    }
+
+    #[tokio::test]
+    async fn confirmed_application_is_returned_only_after_matching_driver_evidence() {
+        let workshop = Uuid::new_v4();
+        let (route, response) = route(workshop);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let driver_events = events.clone();
+        let confirmed = confirm_after_request(workshop, &route, async move {
+            driver_events.lock().unwrap().push("driver_response");
+            Ok(response)
+        })
+        .await
+        .unwrap();
+        events.lock().unwrap().push("producer_finalization");
+        assert_eq!(confirmed["outcome"], "applied");
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["driver_response", "producer_finalization"]
+        );
+    }
+
+    #[tokio::test]
+    async fn mismatched_driver_evidence_cannot_authorize_producer_finalization() {
+        let workshop = Uuid::new_v4();
+        let (route, mut response) = route(workshop);
+        response["route_evidence"]["route_generation"] = json!(3);
+        assert!(
+            confirm_after_request(workshop, &route, async { Ok(response) })
+                .await
+                .is_err()
+        );
     }
 }
