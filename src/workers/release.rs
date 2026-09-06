@@ -9,9 +9,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::domain::IntegrationError;
 use crate::persistence::{LeasedOperation, Store};
 use crate::worker_config::DeploymentDriverConfig;
+use control_domain::IntegrationError;
 
 use super::OperationExecutionError;
 

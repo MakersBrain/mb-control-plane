@@ -31,10 +31,10 @@ use crate::command::{
     CommandAdmission, CommandError, CommandResult, CommandTransaction, NewCommand,
 };
 use crate::config::ApiStateConfig;
-use crate::domain::{OperationKind, WorkshopRole, normalize_email, opaque_database_ref};
 use crate::integrations::extraction::ExtractionBrokerClient;
 use crate::invitation::InvitationVerifier;
 use crate::persistence::{NewOperation, Store, TenantStore};
+use control_domain::{OperationKind, WorkshopRole, normalize_email, opaque_database_ref};
 
 use control_api::request_id::{REQUEST_ID_HEADER, RequestId as HttpRequestId, ensure_request_id};
 use control_api::trace_context::remote_trace_context;
@@ -1436,7 +1436,7 @@ mod tests {
         workshop_scope_is_current,
     };
     use crate::auth::{PlatformPermission, PlatformScope, Principal, WorkshopScope};
-    use crate::domain::WorkshopPermission;
+    use control_domain::WorkshopPermission;
 
     #[test]
     fn mutation_scope_requires_the_same_role_epoch_and_permission() {

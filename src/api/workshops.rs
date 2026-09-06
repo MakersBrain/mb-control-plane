@@ -24,7 +24,7 @@ fn workshop_state(state: &AppState) -> control_api::workshops::WorkshopState {
 async fn workshop_authority(
     state: &AppState,
     scope: WorkshopScope,
-    permission: crate::domain::WorkshopPermission,
+    permission: control_domain::WorkshopPermission,
 ) -> ApiResult<control_api::workshops::WorkshopAuthority> {
     workshop_state(state)
         .authorize(
@@ -97,7 +97,7 @@ pub(super) async fn workshop(
     let authority = workshop_authority(
         &state,
         scope,
-        crate::domain::WorkshopPermission::ViewWorkshop,
+        control_domain::WorkshopPermission::ViewWorkshop,
     )
     .await?;
     let row = control_api::workshops::workshop(&workshop_state(&state), authority)
@@ -113,7 +113,7 @@ pub(super) async fn members(
     let authority = workshop_authority(
         &state,
         scope,
-        crate::domain::WorkshopPermission::ViewWorkshop,
+        control_domain::WorkshopPermission::ViewWorkshop,
     )
     .await?;
     control_api::workshops::members(&workshop_state(&state), authority)
@@ -129,7 +129,7 @@ pub(super) async fn invitations(
     let authority = workshop_authority(
         &state,
         scope,
-        crate::domain::WorkshopPermission::ManageMembers,
+        control_domain::WorkshopPermission::ManageMembers,
     )
     .await?;
     control_api::workshops::invitations(&workshop_state(&state), authority)
@@ -150,7 +150,7 @@ pub(super) async fn invite(
         workshop_authority(
             &state,
             scope,
-            crate::domain::WorkshopPermission::ManageMembers,
+            control_domain::WorkshopPermission::ManageMembers,
         )
         .await?,
         key,
@@ -267,7 +267,7 @@ pub(super) async fn member(
     let authority = workshop_authority(
         &state,
         scope,
-        crate::domain::WorkshopPermission::ViewWorkshop,
+        control_domain::WorkshopPermission::ViewWorkshop,
     )
     .await?;
     let row = control_api::workshops::member(&workshop_state(&state), authority, user_id)
@@ -293,7 +293,7 @@ pub(super) async fn update_member(
         workshop_authority(
             &state,
             scope,
-            crate::domain::WorkshopPermission::ManageMembers,
+            control_domain::WorkshopPermission::ManageMembers,
         )
         .await?,
         user_id,
@@ -321,7 +321,7 @@ pub(super) async fn remove_member(
         workshop_authority(
             &state,
             scope,
-            crate::domain::WorkshopPermission::ManageMembers,
+            control_domain::WorkshopPermission::ManageMembers,
         )
         .await?,
         user_id,
@@ -340,7 +340,7 @@ pub(super) async fn ownership_transfers(
     let authority = workshop_authority(
         &state,
         scope,
-        crate::domain::WorkshopPermission::ViewWorkshop,
+        control_domain::WorkshopPermission::ViewWorkshop,
     )
     .await?;
     control_api::workshops::ownership_transfers(&workshop_state(&state), authority)
@@ -363,7 +363,7 @@ pub(super) async fn create_ownership_transfer(
         workshop_authority(
             &state,
             scope,
-            crate::domain::WorkshopPermission::TransferOwnership,
+            control_domain::WorkshopPermission::TransferOwnership,
         )
         .await?,
         body.to_user_id,

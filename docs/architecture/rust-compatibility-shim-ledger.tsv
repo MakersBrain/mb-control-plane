@@ -8,12 +8,8 @@ mb_control_plane::app	control_api::app	control-api composition	internal	R4
 mb_control_plane::Config	control_api startup input	control-api composition	internal	R4
 mb_control_plane::worker	control_worker	src/bin/control-worker.rs and API compatibility callers	internal	R4
 mb_control_plane::worker_config	control_worker::config	src/bin/control-worker.rs and worker tests	internal	R4
-mb_control_plane::operation::payload_uuid	control_worker::payload_uuid	worker handler modules	internal	R4
 mb_control_plane::docker_driver	control_driver	src/bin/control-docker-driver.rs,src/bin/control-container-driver.rs,tests	internal	R4
-mb_control_plane::domain	control_domain	root modules and integration tests	internal	R4
 mb_control_plane::persistence	control_persistence	root modules,binaries,integration tests	internal	R4
-mb_control_plane::deployment_driver_transport	control_worker::deployment_driver plus worker-binary-composition transport/trace adapter	root worker compatibility callers	internal	R4
-mb_control_plane::extraction_contract	control_contracts::extraction	broker and worker client	internal	R4
 mb_control_plane::runtime_secret	control_runtime_secrets	root modules and binary composition	internal	R4
 mb_control_plane::ShutdownReason	owning application shutdown result	root binaries and application runners	internal	R4
 mb_control_plane::ShutdownSignalError	owning binary composition error	root binaries and application runners	internal	R4

@@ -220,8 +220,8 @@ impl InvoiceExtractionProvider for OpenAiDocumentClient {
     }
 }
 
-fn map_error(error: crate::domain::IntegrationError) -> InvoiceProviderError {
-    use crate::domain::IntegrationError as E;
+fn map_error(error: control_domain::IntegrationError) -> InvoiceProviderError {
+    use control_domain::IntegrationError as E;
     match error {
         E::Unauthorized => InvoiceProviderError::Unauthorized,
         E::RateLimited {

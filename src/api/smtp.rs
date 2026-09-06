@@ -42,8 +42,8 @@ fn application_error(error: SmtpError) -> ApiError {
     }
 }
 
-fn provider_error(error: crate::domain::IntegrationError, message: &'static str) -> ApiError {
-    if error == crate::domain::IntegrationError::UnknownOutcome {
+fn provider_error(error: control_domain::IntegrationError, message: &'static str) -> ApiError {
+    if error == control_domain::IntegrationError::UnknownOutcome {
         application_error(SmtpError::UnknownOutcome)
     } else {
         ApiError::Conflict(message)
@@ -354,7 +354,7 @@ mod tests {
         fn result(&self, message: &'static str) -> ApiResult<WebshopSmtpResponse> {
             if self.unknown {
                 Err(provider_error(
-                    crate::domain::IntegrationError::UnknownOutcome,
+                    control_domain::IntegrationError::UnknownOutcome,
                     message,
                 ))
             } else {

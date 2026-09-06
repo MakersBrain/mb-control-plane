@@ -8,12 +8,12 @@ use control_worker::lifecycle::{ErasureSubject, LifecycleEffects};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::domain::IntegrationError;
 use crate::integrations::deployment_driver::{
     driver_request_with_key, enter_route_maintenance, exit_route_maintenance,
 };
 use crate::persistence::{LeasedOperation, TenantStore};
 use crate::worker_config::DeploymentDriverConfig;
+use control_domain::IntegrationError;
 
 struct ProductionLifecycleEffects<'a> {
     driver: &'a DeploymentDriverConfig,

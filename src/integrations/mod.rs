@@ -13,7 +13,7 @@ pub mod scaleway_tem;
 use futures_util::StreamExt as _;
 use reqwest::StatusCode;
 
-use crate::domain::IntegrationError;
+use control_domain::IntegrationError;
 
 pub(crate) fn classify_status(status: StatusCode) -> IntegrationError {
     match status.as_u16() {

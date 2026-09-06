@@ -11,12 +11,12 @@ use sha2::{Digest, Sha256};
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
-use crate::domain::IntegrationError;
 use crate::integrations::extraction::ExtractionBrokerClient;
 use crate::integrations::odoo::OdooClient;
 use crate::integrations::paperless::PaperlessClient;
 use crate::persistence::{LeasedOperation, Store, service_instances};
 use crate::worker_config::{InventoryExtractionConfig, InvoiceExtractionConfig};
+use control_domain::IntegrationError;
 
 use super::{OperationExecutionError, resolve_service_secret};
 

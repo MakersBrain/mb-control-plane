@@ -11,7 +11,6 @@ use sha2::{Digest, Sha256};
 use tracing::field;
 use uuid::Uuid;
 
-use crate::domain::IntegrationError;
 use crate::integrations::cloudflare::{
     CloudflareCustomHostnameClient, CustomHostnameDeletionObservation as CloudflareDeletion,
     CustomHostnameObservation as CloudflareObservation,
@@ -19,6 +18,7 @@ use crate::integrations::cloudflare::{
 use crate::integrations::odoo::{OdooClient, WebshopDomainCommand};
 use crate::persistence::{LeasedOperation, TenantStore};
 use crate::worker_config::DeploymentDriverConfig;
+use control_domain::IntegrationError;
 
 fn observation(value: CloudflareObservation) -> CustomHostnameObservation {
     CustomHostnameObservation {

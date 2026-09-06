@@ -3,8 +3,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::domain::IntegrationError;
 use crate::outbound_http::TraceRequestBuilderExt as _;
+use control_domain::IntegrationError;
 
 use super::{bounded_body, classify_status};
 

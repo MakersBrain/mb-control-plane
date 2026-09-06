@@ -5,9 +5,9 @@ use reqwest::{StatusCode, Url};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::domain::IntegrationError;
 use crate::integrations::{bounded_body, classify_status};
 use crate::outbound_http::TraceRequestBuilderExt as _;
+use control_domain::IntegrationError;
 
 const ROOT: &str = "https://api.scaleway.com/transactional-email/v1alpha1/regions/fr-par/domains";
 const WEBHOOK_ROOT: &str =

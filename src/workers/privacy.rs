@@ -7,11 +7,11 @@ use control_worker::privacy::PrivacyArtifacts;
 use control_worker::privacy_client::PrivacyProcessorClient;
 use uuid::Uuid;
 
-use crate::domain::IntegrationError;
 use crate::outbound_http::TraceRequestBuilderExt as _;
 use crate::persistence::{LeasedOperation, Store, TenantStore};
 use crate::privacy_crypto;
 use crate::worker_config::PrivacyDriverConfig;
+use control_domain::IntegrationError;
 
 struct RootPrivacyArtifacts<'a>(&'a privacy_crypto::PrivacyCrypto);
 

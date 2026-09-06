@@ -10,10 +10,10 @@ use std::time::Duration;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::domain::IntegrationError;
 use crate::outbound_http::TraceRequestBuilderExt as _;
 use crate::persistence::LeasedOperation;
 use crate::worker_config::DeploymentDriverConfig;
+use control_domain::IntegrationError;
 
 pub(crate) use control_worker::deployment_driver::TenantDriverAction;
 

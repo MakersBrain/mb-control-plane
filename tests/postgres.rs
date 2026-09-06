@@ -1,10 +1,10 @@
+use control_domain::OperationKind;
 use control_persistence::driver_fleet_reconciliation::{
     InitialReconciliationAdmission, admit_initial,
 };
 use mb_control_plane::command::{
     CommandAdmission, CommandError, CommandResult, CommandTransaction, NewCommand,
 };
-use mb_control_plane::domain::OperationKind;
 use mb_control_plane::modules::{CATALOG, REGISTRY_VERSION};
 use mb_control_plane::persistence::{NewOperation, Store};
 use opentelemetry::trace::TracerProvider as _;

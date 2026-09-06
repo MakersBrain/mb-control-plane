@@ -3,9 +3,9 @@ use std::time::Duration;
 use control_runtime_secrets::SecretString;
 use control_worker::onboarding::{OnboardingObservation, OnboardingReadinessProbe};
 
-use crate::domain::IntegrationError;
 use crate::integrations::odoo::{OdooClient, WebshopStatusCommand};
 use crate::persistence::{LeasedOperation, Store, service_instances::ServiceEndpoint};
+use control_domain::IntegrationError;
 
 struct OdooReadinessProbe;
 

@@ -1,6 +1,6 @@
 use super::{bounded_body, classify_status};
-use crate::domain::IntegrationError;
 use crate::outbound_http::TraceRequestBuilderExt as _;
+use control_domain::IntegrationError;
 use serde_json::Value;
 use std::sync::OnceLock;
 use std::time::Duration;

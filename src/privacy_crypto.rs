@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use uuid::Uuid;
 
-use crate::domain::IntegrationError;
+use control_domain::IntegrationError;
 use control_worker::config::PrivacyCryptoInputs;
 
 const NONCE_BYTES: usize = 12;

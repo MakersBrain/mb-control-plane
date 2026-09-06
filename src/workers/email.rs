@@ -3,10 +3,10 @@ use control_worker::email_delivery::{DeliverySubmission, EmailDeliveryPort};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::domain::IntegrationError;
 use crate::outbound_http::TraceRequestBuilderExt as _;
 use crate::persistence::{LeasedOperation, TenantStore};
 use crate::worker_config::EmailDeliveryConfig;
+use control_domain::IntegrationError;
 
 struct MailGateway<'a>(&'a EmailDeliveryConfig);
 

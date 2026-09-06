@@ -4,7 +4,7 @@
 use regex::Regex;
 use serde_json::{Value, json};
 
-use crate::domain::IntegrationError;
+use control_domain::IntegrationError;
 
 pub fn normalize_vision(result: &Value, ocr_tokens: &Value) -> Result<Value, IntegrationError> {
     if !matches!(

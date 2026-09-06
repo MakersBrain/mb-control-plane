@@ -3,10 +3,10 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::domain::IntegrationError;
 use crate::outbound_http::TraceRequestBuilderExt as _;
+use control_domain::IntegrationError;
 
-pub use crate::extraction_contract::{
+pub use control_contracts::{
     InvoiceCapabilities, InvoiceJobError, InvoiceJobFailureStage, InvoiceJobLimits,
     InvoiceJobState, InvoiceJobStatusEnvelope, InvoiceJobTask, InvoiceProviderCapability,
 };

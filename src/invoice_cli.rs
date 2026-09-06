@@ -9,14 +9,14 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
-use crate::extraction_contract::{
-    INVOICE_JOB_SCHEMA_VERSION, InvoiceCapabilities, InvoiceJobFailureStage, InvoiceJobState,
-    InvoiceJobStatusEnvelope, InvoiceJobTask,
-};
 use crate::integrations::extraction::{ExtractionBrokerClient, InvoiceJobClientError};
 use crate::invoice_input::{
     InspectedInput, LogicalGroup, LogicalSource, MediaType, groups_for_file_mode,
     groups_for_page_mode, inspect_inputs_best_effort, inspect_manifest,
+};
+use control_contracts::{
+    INVOICE_JOB_SCHEMA_VERSION, InvoiceCapabilities, InvoiceJobFailureStage, InvoiceJobState,
+    InvoiceJobStatusEnvelope, InvoiceJobTask,
 };
 
 #[derive(Debug, Parser)]

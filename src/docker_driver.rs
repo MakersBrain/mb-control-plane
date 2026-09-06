@@ -22,10 +22,10 @@ use tokio::sync::{Mutex, RwLock};
 use url::Url;
 use uuid::Uuid;
 
-use crate::domain::IntegrationError;
 use crate::integrations::odoo::{ErasureReplayCommand, OdooClient, TenantBootstrapCommand};
 use crate::integrations::paperless::PaperlessClient;
 use crate::persistence::{Store, TenantStore};
+use control_domain::IntegrationError;
 use control_driver::runtime::RuntimeBackendKind as DriverBackendKind;
 
 mod docker_client;

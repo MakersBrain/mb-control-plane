@@ -4,7 +4,6 @@ application	root_import	destination	prerequisite	scope	class
 control-worker	ShutdownReason	worker-binary-composition	R1	temporary	process-composition
 control-worker	ShutdownSignalError	worker-binary-composition	R1	temporary	process-composition
 control-worker	config	control-worker	R1	production	startup-validation
-control-worker	domain	control-domain	R1	production	foundational-policy
 control-worker	error_reporting	control-worker	R1	production	application-integration-adapter
 control-worker	integrations	control-worker	R1	production	application-integration-adapter
 control-worker	invitation	control-contracts	R1	production	wire-contract
@@ -24,7 +23,6 @@ control-api	api_error	control-api	R2	production	process-composition
 control-api	auth	control-api	R2	production	application-integration-adapter
 control-api	command	control-api	R2	production	process-composition
 control-api	config	control-api	R2	production	startup-validation
-control-api	domain	control-domain	R2	production	foundational-policy
 control-api	error_reporting	control-api	R2	production	application-integration-adapter
 control-api	integrations	control-api	R2	production	application-integration-adapter
 control-api	invitation	control-contracts	R2	production	wire-contract
@@ -37,7 +35,6 @@ control-api	runtime_secret	control-runtime-secrets	R2	production	foundational-ca
 control-api	telemetry	control-api	R2	production	application-integration-adapter
 control-api	test_tracing	control-api	R2	development-only	test-infrastructure
 control-driver	docker_driver	control-driver	R3	production	process-composition
-control-driver	domain	control-domain	R3	production	foundational-policy
 control-driver	error_reporting	control-driver	R3	production	application-integration-adapter
 control-driver	integrations	control-driver	R3	production	application-integration-adapter
 control-driver	outbound_http	control-driver	R3	production	application-integration-adapter

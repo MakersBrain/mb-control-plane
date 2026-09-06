@@ -4,9 +4,9 @@ use std::time::Duration;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
-use crate::domain::IntegrationError;
 use crate::integrations::{bounded_body, classify_status};
 use crate::outbound_http::TraceRequestBuilderExt as _;
+use control_domain::IntegrationError;
 
 const MAXIMUM_RESPONSE: usize = 256 * 1024;
 

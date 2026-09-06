@@ -2843,7 +2843,7 @@ mod tests {
         let second_source = Uuid::new_v4();
         for (workshop, source) in [(first, first_source), (second, second_source)] {
             sqlx::query("insert into control.odoo_databases(id,workshop_id,kind,database_ref,public_hostname,label,state,routable) values($1,$2,'primary',$3,$4,'Primary','ready',true)")
-                .bind(source).bind(workshop).bind(crate::domain::opaque_database_ref(source))
+                .bind(source).bind(workshop).bind(control_domain::opaque_database_ref(source))
                 .bind(format!("{}.example.test",source.simple())).execute(store.pool()).await.unwrap();
         }
         let first_target = Uuid::new_v4();
@@ -2853,7 +2853,7 @@ mod tests {
             (second, second_source, second_target),
         ] {
             sqlx::query("insert into control.odoo_databases(id,workshop_id,kind,database_ref,label,state,source_database_id,routable) values($1,$2,'duplicate',$3,'Duplicate','duplicating',$4,false)")
-                .bind(target).bind(workshop).bind(crate::domain::opaque_database_ref(target))
+                .bind(target).bind(workshop).bind(control_domain::opaque_database_ref(target))
                 .bind(source).execute(store.pool()).await.unwrap();
         }
 
@@ -2867,7 +2867,7 @@ mod tests {
             )
             .await
             .unwrap(),
-            crate::domain::opaque_database_ref(second_target)
+            control_domain::opaque_database_ref(second_target)
         );
         let crossed = duplicate_target_ref(
             WorkshopRecoveryLedger::from_store(&tenant_store, second),
@@ -2907,7 +2907,7 @@ mod tests {
         let second_database = Uuid::new_v4();
         for (workshop, database) in [(first, first_database), (second, second_database)] {
             sqlx::query("insert into control.odoo_databases(id,workshop_id,kind,database_ref,public_hostname,label,state,routable) values($1,$2,'primary',$3,$4,'Primary','ready',true)")
-                .bind(database).bind(workshop).bind(crate::domain::opaque_database_ref(database))
+                .bind(database).bind(workshop).bind(control_domain::opaque_database_ref(database))
                 .bind(format!("{}.example.test",database.simple())).execute(store.pool()).await.unwrap();
         }
         let tenant_store = store.worker_tenant_scope();
@@ -2915,7 +2915,7 @@ mod tests {
 
         assert_eq!(
             database_ref(scoped, second_database).await.unwrap(),
-            crate::domain::opaque_database_ref(second_database)
+            control_domain::opaque_database_ref(second_database)
         );
         let crossed = database_ref(scoped, first_database).await.unwrap_err();
         assert_eq!(crossed.0, StatusCode::NOT_FOUND);

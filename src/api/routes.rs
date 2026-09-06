@@ -9,7 +9,7 @@ use control_api::router::{PublicRouteSpec, RouteAccess};
 use crate::auth::{
     PlatformPermission, PlatformScope, Principal, VerifiedToken, WorkshopAuthority, WorkshopScope,
 };
-use crate::domain::WorkshopPermission;
+use control_domain::WorkshopPermission;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum InternalRouteAccess {
@@ -1685,7 +1685,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[ignore = "requires a disposable CONTROL_TEST_DATABASE_URL"]
     async fn actual_metrics_expose_bounded_operation_lifecycle_values() {
-        use crate::domain::OperationKind;
+        use control_domain::OperationKind;
 
         let database_url = std::env::var("CONTROL_TEST_DATABASE_URL")
             .expect("CONTROL_TEST_DATABASE_URL for metrics contract test");

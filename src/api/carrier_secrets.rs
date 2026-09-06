@@ -52,7 +52,7 @@ fn application_error(error: CarrierSecretsError) -> ApiError {
     }
 }
 
-fn provider_error(error: crate::domain::IntegrationError, message: &'static str) -> ApiError {
+fn provider_error(error: control_domain::IntegrationError, message: &'static str) -> ApiError {
     let _ = error;
     ApiError::Conflict(message)
 }
@@ -162,12 +162,12 @@ trait CarrierEffects: Sync {
         &self,
         endpoint: &ServiceEndpoint,
         binding: &crate::integrations::odoo::CarrierSecretBindingCommand,
-    ) -> Result<(), crate::domain::IntegrationError>;
+    ) -> Result<(), control_domain::IntegrationError>;
     async fn unbind(
         &self,
         endpoint: &ServiceEndpoint,
         binding: &crate::integrations::odoo::CarrierSecretBindingCommand,
-    ) -> Result<(), crate::domain::IntegrationError>;
+    ) -> Result<(), control_domain::IntegrationError>;
 }
 
 struct LiveCarrierEffects<'a>(&'a AppState);
@@ -203,9 +203,9 @@ impl CarrierEffects for LiveCarrierEffects<'_> {
         &self,
         endpoint: &ServiceEndpoint,
         binding: &crate::integrations::odoo::CarrierSecretBindingCommand,
-    ) -> Result<(), crate::domain::IntegrationError> {
+    ) -> Result<(), control_domain::IntegrationError> {
         odoo(endpoint, self.0.request_timeout)
-            .map_err(|_| crate::domain::IntegrationError::Unavailable)?
+            .map_err(|_| control_domain::IntegrationError::Unavailable)?
             .bind_carrier_secret(binding)
             .await
             .map(|_| ())
@@ -214,9 +214,9 @@ impl CarrierEffects for LiveCarrierEffects<'_> {
         &self,
         endpoint: &ServiceEndpoint,
         binding: &crate::integrations::odoo::CarrierSecretBindingCommand,
-    ) -> Result<(), crate::domain::IntegrationError> {
+    ) -> Result<(), control_domain::IntegrationError> {
         odoo(endpoint, self.0.request_timeout)
-            .map_err(|_| crate::domain::IntegrationError::Unavailable)?
+            .map_err(|_| control_domain::IntegrationError::Unavailable)?
             .unbind_carrier_secret(binding)
             .await
             .map(|_| ())
@@ -546,7 +546,7 @@ mod tests {
 
     struct RecordingEffects {
         events: Mutex<Vec<String>>,
-        bind_error: Option<crate::domain::IntegrationError>,
+        bind_error: Option<control_domain::IntegrationError>,
         delete_error: bool,
     }
 
@@ -581,7 +581,7 @@ mod tests {
             &self,
             _: &ServiceEndpoint,
             _: &crate::integrations::odoo::CarrierSecretBindingCommand,
-        ) -> Result<(), crate::domain::IntegrationError> {
+        ) -> Result<(), control_domain::IntegrationError> {
             self.events.lock().expect("events").push("bind".into());
             self.bind_error.map_or(Ok(()), Err)
         }
@@ -589,7 +589,7 @@ mod tests {
             &self,
             _: &ServiceEndpoint,
             _: &crate::integrations::odoo::CarrierSecretBindingCommand,
-        ) -> Result<(), crate::domain::IntegrationError> {
+        ) -> Result<(), control_domain::IntegrationError> {
             self.events.lock().expect("events").push("unbind".into());
             Ok(())
         }
@@ -655,7 +655,7 @@ mod tests {
     async fn unknown_odoo_outcome_keeps_head_conflict_and_stable_cleanup_key() {
         let effects = RecordingEffects {
             events: Mutex::new(Vec::new()),
-            bind_error: Some(crate::domain::IntegrationError::UnknownOutcome),
+            bind_error: Some(control_domain::IntegrationError::UnknownOutcome),
             delete_error: false,
         };
         let endpoint = endpoint();

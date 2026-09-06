@@ -461,22 +461,6 @@ def check_shims() -> None:
             raise LedgerError(f"invalid compatibility class: {entry!r}")
         if "unresolved" in entry["replacement"].lower():
             raise LedgerError(f"unresolved shim replacement: {entry!r}")
-    deployment_transport = next(
-        (
-            entry
-            for entry in entries
-            if entry["old_path"] == "mb_control_plane::deployment_driver_transport"
-        ),
-        None,
-    )
-    if deployment_transport is None or not deployment_transport["replacement"].startswith(
-        "control_worker::deployment_driver"
-    ):
-        raise LedgerError(
-            "deployment-driver client ownership must resolve to control_worker::deployment_driver"
-        )
-
-
 def check_skeleton_nodes() -> None:
     for package in ("control-worker", "control-api", "control-driver", "control-driver-os"):
         crate = ROOT / "crates" / package

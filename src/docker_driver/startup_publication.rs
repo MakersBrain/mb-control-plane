@@ -1801,7 +1801,7 @@ mod tests {
 
     fn present_route() -> StagedStartupRoute {
         let database_id = Uuid::new_v4();
-        let database_ref = crate::domain::opaque_database_ref(database_id);
+        let database_ref = control_domain::opaque_database_ref(database_id);
         let projection = json!({
             "database_id": database_id,
             "database_ref": database_ref,

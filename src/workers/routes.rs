@@ -1,10 +1,10 @@
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::domain::IntegrationError;
 use crate::integrations::deployment_driver::project_route;
 use crate::persistence::LeasedOperation;
 use crate::worker_config::DeploymentDriverConfig;
+use control_domain::IntegrationError;
 
 use control_persistence::route_projection::CommittedRouteProjection;
 #[cfg(test)]

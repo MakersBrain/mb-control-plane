@@ -3,9 +3,9 @@ use std::time::Duration;
 use control_worker::email_domains::{EmailDomainObservation, EmailDomainProvider};
 use uuid::Uuid;
 
-use crate::domain::IntegrationError;
 use crate::integrations::scaleway_tem::ScalewayTemDomainClient;
 use crate::persistence::{LeasedOperation, Store, TenantStore};
+use control_domain::IntegrationError;
 
 pub(crate) struct ScalewayEmailDomains {
     client: ScalewayTemDomainClient,

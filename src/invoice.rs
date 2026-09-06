@@ -5,7 +5,7 @@ mod provider;
 pub use grouping::*;
 pub use provider::*;
 
-use crate::domain::IntegrationError;
+use control_domain::IntegrationError;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

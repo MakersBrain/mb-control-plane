@@ -22,21 +22,21 @@ use tower_http::trace::TraceLayer;
 use tracing::Instrument as _;
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
-use crate::extraction_contract::INVOICE_JOB_SCHEMA_VERSION;
-pub use crate::extraction_contract::{
-    InvoiceCapabilities, InvoiceJobCreateRequest, InvoiceJobError, InvoiceJobFailureStage,
-    InvoiceJobLimits, InvoiceJobState, InvoiceJobTask, InvoiceProviderCapability,
-};
 use crate::integrations::azure::AzureInvoiceClient;
 use crate::integrations::inventory_vision::{InventoryVisionClient, VisionProviderKind};
 use crate::integrations::openai_document::OpenAiDocumentClient;
 use crate::integrations::product_lookup::UpcItemDbClient;
+use control_contracts::INVOICE_JOB_SCHEMA_VERSION;
+pub use control_contracts::{
+    InvoiceCapabilities, InvoiceJobCreateRequest, InvoiceJobError, InvoiceJobFailureStage,
+    InvoiceJobLimits, InvoiceJobState, InvoiceJobTask, InvoiceProviderCapability,
+};
 
 /// Compatibility name retained for existing broker consumers.
-pub use crate::extraction_contract::InvoiceProviderCapability as InvoiceProviderDescriptor;
+pub use control_contracts::InvoiceProviderCapability as InvoiceProviderDescriptor;
 /// The broker specializes the wire-neutral envelope to its typed provider result.
 pub type InvoiceJobStatusEnvelope =
-    crate::extraction_contract::InvoiceJobStatusEnvelope<crate::invoice::ProviderInvoiceResult>;
+    control_contracts::InvoiceJobStatusEnvelope<crate::invoice::ProviderInvoiceResult>;
 
 const MAX_SOURCE_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_AZURE_API_VERSION: &str = "2024-11-30";
@@ -974,7 +974,7 @@ async fn delete_invoice_job(
 fn record_provider_failure(
     provider: &'static str,
     operation: &'static str,
-    error: &crate::domain::IntegrationError,
+    error: &control_domain::IntegrationError,
 ) {
     tracing::warn!(
         provider,
@@ -1608,7 +1608,7 @@ async fn inventory_vision(
         }
         let analysis = match result {
             Ok(result) => result,
-            Err(error @ crate::domain::IntegrationError::TooLarge) => {
+            Err(error @ control_domain::IntegrationError::TooLarge) => {
                 last_status = StatusCode::PAYLOAD_TOO_LARGE;
                 if vision_failover_allowed(error) {
                     continue;
@@ -1673,8 +1673,8 @@ async fn product_lookup(
         record_provider_failure("upcitemdb", "product-lookup", error);
     }
     let candidates = result.map_err(|error| match error {
-        crate::domain::IntegrationError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
-        crate::domain::IntegrationError::Unauthorized => StatusCode::BAD_GATEWAY,
+        control_domain::IntegrationError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
+        control_domain::IntegrationError::Unauthorized => StatusCode::BAD_GATEWAY,
         _ => StatusCode::BAD_GATEWAY,
     })?;
     Ok(Json(json!({
@@ -1713,12 +1713,12 @@ fn vision_provider_order(
     Ok(providers)
 }
 
-fn vision_failover_allowed(error: crate::domain::IntegrationError) -> bool {
+fn vision_failover_allowed(error: control_domain::IntegrationError) -> bool {
     error.retryable()
         || matches!(
             error,
-            crate::domain::IntegrationError::ContractDrift
-                | crate::domain::IntegrationError::TooLarge
+            control_domain::IntegrationError::ContractDrift
+                | control_domain::IntegrationError::TooLarge
         )
 }
 
@@ -2008,7 +2008,7 @@ mod tests {
 
     #[test]
     fn failover_does_not_hide_authentication_or_rejected_requests() {
-        use crate::domain::IntegrationError;
+        use control_domain::IntegrationError;
         assert!(vision_failover_allowed(IntegrationError::Unavailable));
         assert!(vision_failover_allowed(IntegrationError::ContractDrift));
         assert!(vision_failover_allowed(IntegrationError::TooLarge));

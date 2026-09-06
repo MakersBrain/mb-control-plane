@@ -10,11 +10,6 @@ use uuid::Uuid;
 #[cfg(test)]
 use control_worker::operation_policy::{OperationDisposition, operation_disposition};
 
-use crate::domain::IntegrationError;
-#[cfg(test)]
-use crate::domain::OperationExecutionScope;
-#[cfg(test)]
-use crate::domain::OperationKind;
 use crate::integrations::deployment_driver::{TenantDriverAction, driver_request};
 use crate::integrations::extraction::ExtractionBrokerClient;
 use crate::integrations::paperless::PaperlessClient;
@@ -23,6 +18,11 @@ use crate::persistence::lock_current_operation_lease;
 use crate::persistence::{LeaseRenewal, LeasedOperation, OperationStoreError, Store, TenantStore};
 use crate::worker_config::{DeploymentDriverConfig, WorkerConfig};
 use crate::workers::OperationExecutionError;
+use control_domain::IntegrationError;
+#[cfg(test)]
+use control_domain::OperationExecutionScope;
+#[cfg(test)]
+use control_domain::OperationKind;
 use control_worker::odoo::{
     EntitlementCommand, MembershipCommand, ModuleEnableCommand, ModuleRestrictCommand, OdooClient,
 };

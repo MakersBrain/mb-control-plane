@@ -375,7 +375,7 @@ mod tests {
     fn present(database_id: Uuid, hostname: &str, paperless: bool) -> Value {
         json!({
             "database_id":database_id,
-            "database_ref":crate::domain::opaque_database_ref(database_id),
+            "database_ref":control_domain::opaque_database_ref(database_id),
             "public_hostname":hostname,
             "paperless_mode":if paperless { "read_only" } else { "absent" },
             "paperless_hostname":if paperless { json!(format!("docs.{hostname}")) } else { Value::Null },

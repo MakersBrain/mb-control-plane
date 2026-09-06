@@ -9,7 +9,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::backup_scheduler_config::BackupSchedulerConfig;
-use crate::domain::IntegrationError;
+use control_domain::IntegrationError;
 
 /// Root composition adapter for the package-owned backup scheduler.
 pub struct BackupScheduler {

@@ -5,7 +5,6 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use url::Url;
 
-use crate::domain::IntegrationError;
 use crate::invoice::{
     InvoiceExtractionProvider, InvoiceMediaType, InvoiceProviderDescriptor, InvoiceProviderError,
     InvoiceProviderId, InvoiceTask, ProviderExtractResult, ProviderInvoiceRequest,
@@ -13,6 +12,7 @@ use crate::invoice::{
     normalize_azure_page_probe,
 };
 use crate::outbound_http::TraceRequestBuilderExt as _;
+use control_domain::IntegrationError;
 
 use super::{bounded_body, classify_status};
 
