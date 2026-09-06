@@ -1,11 +1,12 @@
 use control_api::authentication::{PlatformPermission, Principal};
 use control_api::platform::{
     AdoptReleaseBody, DeleteWorkshopBody, PlatformAuditQuery, PlatformError,
-    PlatformOperationQuery, PlatformServiceOrigins, ReleaseAdoptionCommand,
-    ReleasePreflightCommand, ReleasePublicationCommand, WorkshopDeletionCommand, adopt_release,
-    audit_events, authorize, confirm_release_adoption, confirm_workshop_deletion, email_deliveries,
-    operations, overview, preflight_release, publish_release, reconcile_workshop, release,
-    release_tenants, releases, retry_failed_release, schedule_workshop_deletion, status, users,
+    PlatformOperationQuery, PlatformRoleGrant, PlatformRoleGrantCommand, PlatformServiceOrigins,
+    ReleaseAdoptionCommand, ReleasePreflightCommand, ReleasePublicationCommand,
+    WorkshopDeletionCommand, adopt_release, audit_events, authorize, confirm_release_adoption,
+    confirm_workshop_deletion, email_deliveries, grant_platform_role, operations, overview,
+    preflight_release, publish_release, reconcile_workshop, release, release_tenants, releases,
+    retry_failed_release, schedule_workshop_deletion, status, users, validate_platform_role_grant,
     workshop_detail, workshops,
 };
 use control_persistence::Store;
@@ -299,6 +300,209 @@ async fn release_publication_is_atomic_replayable_and_rejects_substitution() {
         ))
     ));
     assert_eq!(counts().await, accepted_counts);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn platform_role_grant_is_validated_atomic_replayable_and_exactly_authorized() {
+    let fixture = fixture().await;
+    let admin = Principal {
+        user_id: Uuid::new_v4(),
+        issuer: "https://identity.example.test".into(),
+        subject: "role-admin".into(),
+        email: "role-admin@example.test".into(),
+        recent_strong_authentication: true,
+    };
+    let target = Uuid::new_v4();
+    sqlx::query("insert into control.users(id,email) values($1,$2),($3,$4)")
+        .bind(admin.user_id)
+        .bind(&admin.email)
+        .bind(target)
+        .bind("role-target@example.test")
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert role actors");
+    sqlx::query("insert into control.platform_role_assignments(id,user_id,role,granted_by,grant_reason_code) values($1,$2,'technical_admin',$2,'test')")
+        .bind(Uuid::new_v4()).bind(admin.user_id).execute(fixture.store.pool()).await
+        .expect("insert technical administrator");
+    assert!(matches!(
+        validate_platform_role_grant(
+            &Principal {
+                recent_strong_authentication: false,
+                ..admin.clone()
+            },
+            PlatformRoleGrant {
+                user_id: target,
+                role: "release_operator".into(),
+                reason_code: "operations".into(),
+            },
+        ),
+        Err(PlatformError::Precondition(_))
+    ));
+    assert!(matches!(
+        validate_platform_role_grant(
+            &admin,
+            PlatformRoleGrant {
+                user_id: target,
+                role: "owner".into(),
+                reason_code: "operations".into(),
+            },
+        ),
+        Err(PlatformError::Validation("unknown platform role"))
+    ));
+    let overview_store = PlatformOverviewStore::new(fixture.store.clone());
+    let mutations = control_persistence::api_platform::PlatformMutationStore::new(
+        fixture.store.clone(),
+        fixture.tenant_store.clone(),
+    );
+    let authority = authorize(
+        &overview_store,
+        &admin,
+        PlatformPermission::AdministerPlatform,
+    )
+    .await
+    .expect("mint platform administration authority");
+    let key = format!("grant-{target}");
+    let assignment_id = Uuid::new_v4();
+    let validated = validate_platform_role_grant(
+        &admin,
+        PlatformRoleGrant {
+            user_id: target,
+            role: "release_operator".into(),
+            reason_code: "operations".into(),
+        },
+    )
+    .expect("validate role grant");
+    let first = grant_platform_role(
+        &mutations,
+        &authority,
+        validated,
+        PlatformRoleGrantCommand {
+            idempotency_key: key.clone(),
+            assignment_id,
+            correlation_id: Uuid::new_v4(),
+        },
+    )
+    .await
+    .expect("grant platform role");
+    assert_eq!(first.status, 201);
+    assert_eq!(first.body["id"], assignment_id.to_string());
+    assert_eq!(first.body["user_id"], target.to_string());
+    let replay_grant = validate_platform_role_grant(
+        &admin,
+        PlatformRoleGrant {
+            user_id: target,
+            role: "release_operator".into(),
+            reason_code: "operations".into(),
+        },
+    )
+    .expect("validate replay");
+    let replay = grant_platform_role(
+        &mutations,
+        &authority,
+        replay_grant,
+        PlatformRoleGrantCommand {
+            idempotency_key: key.clone(),
+            assignment_id: Uuid::new_v4(),
+            correlation_id: Uuid::new_v4(),
+        },
+    )
+    .await
+    .expect("replay role grant");
+    assert_eq!(replay.status, first.status);
+    assert_eq!(replay.body, first.body);
+    let counts = || async {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "select (select count(*) from control.platform_role_assignments where user_id=$1 and role='release_operator'),
+                    (select count(*) from control.commands where command_kind='platform.role.grant'),
+                    (select count(*) from control.audit_events where action='platform.role.grant')",
+        )
+        .bind(target)
+        .fetch_one(fixture.store.pool())
+        .await
+        .expect("read role-grant counts")
+    };
+    assert_eq!(counts().await, (1, 1, 1));
+    let substituted = validate_platform_role_grant(
+        &admin,
+        PlatformRoleGrant {
+            user_id: target,
+            role: "auditor".into(),
+            reason_code: "audit".into(),
+        },
+    )
+    .expect("validate substituted grant");
+    assert!(matches!(
+        grant_platform_role(
+            &mutations,
+            &authority,
+            substituted,
+            PlatformRoleGrantCommand {
+                idempotency_key: key,
+                assignment_id: Uuid::new_v4(),
+                correlation_id: Uuid::new_v4(),
+            },
+        )
+        .await,
+        Err(PlatformError::Conflict(
+            "Idempotency-Key was already used for another request"
+        ))
+    ));
+    assert_eq!(counts().await, (1, 1, 1));
+    let duplicate = validate_platform_role_grant(
+        &admin,
+        PlatformRoleGrant {
+            user_id: target,
+            role: "release_operator".into(),
+            reason_code: "operations".into(),
+        },
+    )
+    .expect("validate duplicate");
+    assert!(matches!(
+        grant_platform_role(
+            &mutations,
+            &authority,
+            duplicate,
+            PlatformRoleGrantCommand {
+                idempotency_key: "duplicate-role-grant".into(),
+                assignment_id: Uuid::new_v4(),
+                correlation_id: Uuid::new_v4(),
+            },
+        )
+        .await,
+        Err(PlatformError::Conflict(
+            "this active role is already assigned"
+        ))
+    ));
+    assert_eq!(counts().await, (1, 1, 1));
+    let view = authorize(&overview_store, &admin, PlatformPermission::ViewPlatform)
+        .await
+        .expect("mint view authority");
+    let substituted_authority = validate_platform_role_grant(
+        &admin,
+        PlatformRoleGrant {
+            user_id: target,
+            role: "auditor".into(),
+            reason_code: "audit".into(),
+        },
+    )
+    .expect("validate authority substitution");
+    assert!(matches!(
+        grant_platform_role(
+            &mutations,
+            &view,
+            substituted_authority,
+            PlatformRoleGrantCommand {
+                idempotency_key: "wrong-role-authority".into(),
+                assignment_id: Uuid::new_v4(),
+                correlation_id: Uuid::new_v4(),
+            },
+        )
+        .await,
+        Err(PlatformError::Forbidden)
+    ));
+    assert_eq!(counts().await, (1, 1, 1));
     fixture.cleanup().await;
 }
 

@@ -30,12 +30,7 @@ pub(super) async fn platform_roles_list(
     ))
 }
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub(crate) struct PlatformRoleGrant {
-    user_id: Uuid,
-    role: String,
-    reason_code: String,
-}
+pub(crate) use control_api::platform::PlatformRoleGrant;
 
 pub(super) async fn platform_role_grant(
     State(state): State<state::PlatformState>,
@@ -44,101 +39,32 @@ pub(super) async fn platform_role_grant(
     Json(body): Json<PlatformRoleGrant>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let who = scope.principal();
-    require_step_up(who)?;
-    if !matches!(
-        body.role.as_str(),
-        "technical_admin"
-            | "release_operator"
-            | "privacy_reviewer"
-            | "security_responder"
-            | "auditor"
-    ) {
-        return Err(ApiError::Validation("unknown platform role"));
-    }
-    if body.reason_code.trim().is_empty() || body.reason_code.len() > 100 {
-        return Err(ApiError::Validation("a bounded reason_code is required"));
-    }
+    let grant = control_api::platform::validate_platform_role_grant(who, body)
+        .map_err(super::platform::platform_error)?;
     let key = idempotency(&headers)?.to_owned();
-    let semantic = json!({"user_id":body.user_id,"role":body.role,"reason_code":body.reason_code});
-    let correlation = Uuid::new_v4();
-    let assignment_id = Uuid::new_v4();
-    let mut tx = state.store().begin().await?;
-    revalidate_platform_scope(&mut tx, &scope).await?;
-    let command_id = match tx
-        .admit_command(NewCommand {
-            actor_user_id: who.user_id,
-            scope: "platform:roles",
-            command_kind: "platform.role.grant",
-            idempotency_key: &key,
-            semantic_request: &semantic,
-            expected_version: None,
-        })
-        .await
-        .map_err(command_error)?
-    {
-        CommandAdmission::New { command_id } => command_id,
-        CommandAdmission::Replay {
-            response_status,
-            response_body,
-            ..
-        } => {
-            tx.commit().await?;
-            return Ok((
-                StatusCode::from_u16(response_status).unwrap_or(StatusCode::CREATED),
-                Json(response_body.unwrap_or_else(|| json!({"replayed":true}))),
-            ));
-        }
-        CommandAdmission::InProgress { command_id, .. } => {
-            tx.commit().await?;
-            return Ok((
-                StatusCode::ACCEPTED,
-                Json(json!({"command_id":command_id,"in_progress":true})),
-            ));
-        }
-    };
-    let exists = sqlx::query_scalar::<_, bool>(
-        "select exists(select 1 from control.platform_role_assignments where user_id=$1 and role=$2 and revoked_at is null)",
+    let authority = control_api::platform::authorize(
+        &state.store().platform_overview(),
+        who,
+        control_api::authentication::PlatformPermission::AdministerPlatform,
     )
-    .bind(body.user_id)
-    .bind(&body.role)
-    .fetch_one(&mut *tx)
-    .await?;
-    if exists {
-        return Err(ApiError::Conflict("this active role is already assigned"));
-    }
-    sqlx::query("insert into control.platform_role_assignments(id,user_id,role,granted_by,grant_reason_code) values($1,$2,$3,$4,$5)")
-        .bind(assignment_id)
-        .bind(body.user_id)
-        .bind(&body.role)
-        .bind(who.user_id)
-        .bind(&body.reason_code)
-        .execute(&mut *tx)
-        .await?;
-    audit_command(
-        &mut tx,
-        (Some(who.user_id), None),
-        "platform.role.grant",
-        "platform_role_assignment",
-        assignment_id.to_string(),
-        correlation,
-        command_id,
-    )
-    .await?;
-    let response = json!({"id":assignment_id,"user_id":body.user_id,"role":body.role,"version":1});
-    let result_ref = assignment_id.to_string();
-    tx.complete_command(
-        command_id,
-        CommandResult {
-            operation_id: None,
-            response_status: StatusCode::CREATED.as_u16(),
-            response_body: Some(&response),
-            result_ref: Some(&result_ref),
+    .await
+    .map_err(super::platform::platform_error)?;
+    let outcome = control_api::platform::grant_platform_role(
+        &state.store().platform_mutations(state.tenant_store()),
+        &authority,
+        grant,
+        control_api::platform::PlatformRoleGrantCommand {
+            idempotency_key: key,
+            assignment_id: Uuid::new_v4(),
+            correlation_id: Uuid::new_v4(),
         },
     )
     .await
-    .map_err(command_error)?;
-    tx.commit().await?;
-    Ok((StatusCode::CREATED, Json(response)))
+    .map_err(super::platform::platform_error)?;
+    Ok((
+        StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::CREATED),
+        Json(outcome.body),
+    ))
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]

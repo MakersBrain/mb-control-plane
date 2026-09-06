@@ -677,6 +677,24 @@ pub struct ReleaseAdoptionCommand<'a> {
     pub trace_context: W3cTraceContext,
 }
 
+/// Trusted inputs for one atomic platform-role grant.
+pub struct PlatformRoleGrantCommand<'a> {
+    /// Current technical administrator granting the role.
+    pub actor: Uuid,
+    /// User receiving the role.
+    pub user_id: Uuid,
+    /// Validated platform role name.
+    pub role: &'a str,
+    /// Validated bounded grant reason.
+    pub reason_code: &'a str,
+    /// Validated command idempotency key.
+    pub idempotency_key: &'a str,
+    /// Identity allocated for a newly created assignment.
+    pub assignment_id: Uuid,
+    /// Request correlation identity.
+    pub correlation_id: Uuid,
+}
+
 /// Failure from an atomic platform mutation workflow.
 #[derive(Debug, Error)]
 pub enum PlatformMutationError {
@@ -817,6 +835,100 @@ impl PlatformMutationStore {
             version: stored[0].2,
             body,
         })
+    }
+
+    /// Atomically admits, creates, audits, and completes a platform-role grant.
+    pub async fn grant_platform_role(
+        &self,
+        command: PlatformRoleGrantCommand<'_>,
+    ) -> Result<PlatformMutationOutcome, PlatformMutationError> {
+        let semantic = json!({
+            "user_id": command.user_id,
+            "role": command.role,
+            "reason_code": command.reason_code,
+        });
+        let mut tx = self.store.begin().await?;
+        let roles = sqlx::query_scalar::<_, String>(
+            "select role from control.platform_role_assignments where user_id=$1 and revoked_at is null order by role for share",
+        )
+        .bind(command.actor)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?;
+        if !roles.iter().any(|role| role == "technical_admin") {
+            return Err(PlatformMutationError::Forbidden);
+        }
+        let command_id = match tx
+            .admit_command(NewCommand {
+                actor_user_id: command.actor,
+                scope: "platform:roles",
+                command_kind: "platform.role.grant",
+                idempotency_key: command.idempotency_key,
+                semantic_request: &semantic,
+                expected_version: None,
+            })
+            .await?
+        {
+            CommandAdmission::New { command_id } => command_id,
+            CommandAdmission::Replay {
+                response_status,
+                response_body,
+                ..
+            } => {
+                tx.commit()
+                    .await
+                    .map_err(|_| PersistenceError::AmbiguousCommit)?;
+                return Ok(PlatformMutationOutcome {
+                    status: response_status,
+                    body: response_body.unwrap_or_else(|| json!({"replayed":true})),
+                });
+            }
+            CommandAdmission::InProgress { command_id, .. } => {
+                tx.commit()
+                    .await
+                    .map_err(|_| PersistenceError::AmbiguousCommit)?;
+                return Ok(PlatformMutationOutcome {
+                    status: 202,
+                    body: json!({"command_id":command_id,"in_progress":true}),
+                });
+            }
+        };
+        let exists = sqlx::query_scalar::<_, bool>(
+            "select exists(select 1 from control.platform_role_assignments where user_id=$1 and role=$2 and revoked_at is null)",
+        )
+        .bind(command.user_id)
+        .bind(command.role)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?;
+        if exists {
+            return Err(PlatformMutationError::Conflict(
+                "this active role is already assigned",
+            ));
+        }
+        sqlx::query("insert into control.platform_role_assignments(id,user_id,role,granted_by,grant_reason_code) values($1,$2,$3,$4,$5)")
+            .bind(command.assignment_id).bind(command.user_id).bind(command.role)
+            .bind(command.actor).bind(command.reason_code).execute(&mut *tx).await
+            .map_err(PersistenceError::from)?;
+        sqlx::query("insert into control.audit_events(id,actor_audit_subject_id,workshop_id,action,target_type,target_id,correlation_id,outcome,detail) select $1,(select audit_subject_id from control.users where id=$2),null,'platform.role.grant','platform_role_assignment',$3,$4,'accepted',jsonb_build_object('command_id',$5,'request_digest',encode(c.request_digest,'hex'),'result_class','accepted') from control.commands c where c.id=$5")
+            .bind(Uuid::new_v4()).bind(command.actor).bind(command.assignment_id.to_string())
+            .bind(command.correlation_id).bind(command_id).execute(&mut *tx).await
+            .map_err(PersistenceError::from)?;
+        let body = json!({"id":command.assignment_id,"user_id":command.user_id,"role":command.role,"version":1});
+        tx.complete_command(
+            command_id,
+            CommandResult {
+                operation_id: None,
+                response_status: 201,
+                response_body: Some(&body),
+                result_ref: None,
+            },
+        )
+        .await?;
+        tx.commit()
+            .await
+            .map_err(|_| PersistenceError::AmbiguousCommit)?;
+        Ok(PlatformMutationOutcome { status: 201, body })
     }
 
     /// Atomically admits and prepares an application release for fleet adoption.

@@ -142,6 +142,34 @@ pub struct ReleaseAdoptionCommand {
     pub trace_context: control_persistence::W3cTraceContext,
 }
 
+/// Request body for granting one durable platform role.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct PlatformRoleGrant {
+    /// User receiving the role.
+    pub user_id: Uuid,
+    /// Exact supported platform role name.
+    pub role: String,
+    /// Bounded governance reason code.
+    pub reason_code: String,
+}
+
+/// Opaque proof that step-up and role-grant validation preceded headers.
+pub struct ValidatedPlatformRoleGrant {
+    user_id: Uuid,
+    role: String,
+    reason_code: String,
+}
+
+/// Trusted metadata supplied by the platform-role HTTP boundary.
+pub struct PlatformRoleGrantCommand {
+    /// Validated command idempotency key.
+    pub idempotency_key: String,
+    /// Assignment identity allocated for a new command.
+    pub assignment_id: Uuid,
+    /// Request correlation identity.
+    pub correlation_id: Uuid,
+}
+
 /// Optional filters for the platform operation listing.
 #[derive(Debug, Deserialize)]
 pub struct PlatformOperationQuery {
@@ -619,6 +647,62 @@ pub async fn publish_release(
     };
     store
         .publish_release(release)
+        .await
+        .map_err(map_mutation_error)
+}
+
+/// Checks step-up evidence and role-grant semantics before header validation.
+pub fn validate_platform_role_grant(
+    principal: &Principal,
+    body: PlatformRoleGrant,
+) -> Result<ValidatedPlatformRoleGrant, PlatformError> {
+    if !principal.recent_strong_authentication {
+        return Err(PlatformError::Precondition(
+            "recent multi-factor or phishing-resistant authentication is required",
+        ));
+    }
+    if !matches!(
+        body.role.as_str(),
+        "technical_admin"
+            | "release_operator"
+            | "privacy_reviewer"
+            | "security_responder"
+            | "auditor"
+    ) {
+        return Err(PlatformError::Validation("unknown platform role"));
+    }
+    if body.reason_code.trim().is_empty() || body.reason_code.len() > 100 {
+        return Err(PlatformError::Validation(
+            "a bounded reason_code is required",
+        ));
+    }
+    Ok(ValidatedPlatformRoleGrant {
+        user_id: body.user_id,
+        role: body.role,
+        reason_code: body.reason_code,
+    })
+}
+
+/// Grants a validated role through the persistence-owned atomic workflow.
+pub async fn grant_platform_role(
+    store: &control_persistence::api_platform::PlatformMutationStore,
+    scope: &PlatformAuthority,
+    grant: ValidatedPlatformRoleGrant,
+    command: PlatformRoleGrantCommand,
+) -> Result<control_persistence::api_platform::PlatformMutationOutcome, PlatformError> {
+    require_permission(scope, PlatformPermission::AdministerPlatform)?;
+    store
+        .grant_platform_role(
+            control_persistence::api_platform::PlatformRoleGrantCommand {
+                actor: scope.principal().user_id,
+                user_id: grant.user_id,
+                role: &grant.role,
+                reason_code: &grant.reason_code,
+                idempotency_key: &command.idempotency_key,
+                assignment_id: command.assignment_id,
+                correlation_id: command.correlation_id,
+            },
+        )
         .await
         .map_err(map_mutation_error)
 }

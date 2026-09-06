@@ -16,7 +16,7 @@ async fn application_authority(
     })
 }
 
-fn platform_error(error: control_api::platform::PlatformError) -> ApiError {
+pub(super) fn platform_error(error: control_api::platform::PlatformError) -> ApiError {
     match error {
         control_api::platform::PlatformError::Forbidden => ApiError::Forbidden,
         control_api::platform::PlatformError::Validation(message) => ApiError::Validation(message),
