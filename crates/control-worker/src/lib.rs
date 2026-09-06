@@ -6,6 +6,10 @@ use control_domain::IntegrationError;
 use serde_json::Value;
 use uuid::Uuid;
 
+/// Supervised periodic backup-scheduler runtime.
+pub mod backup_scheduler;
+/// Secret-consuming worker startup configuration.
+pub mod config;
 /// Authenticated deployment-driver request capability.
 pub mod deployment_driver;
 /// Webshop custom-domain reconciliation application workflow.
@@ -20,8 +24,15 @@ pub mod email_domains;
 pub mod extraction;
 /// Versioned extraction broker client and wire validation.
 pub mod extraction_client;
+/// Membership and entitlement application orchestration.
+pub mod legacy_application;
+/// Module activation, restriction, and tenant convergence orchestration.
+pub mod legacy_modules;
 /// Durable lifecycle command and route-maintenance authority policy.
 pub mod lifecycle;
+/// Authenticated Odoo control-bridge transport.
+#[allow(missing_docs)]
+pub mod odoo;
 /// Webshop-onboarding reconciliation application workflow.
 pub mod onboarding;
 /// Durable-operation execution errors and dispatcher policy.
@@ -36,6 +47,8 @@ pub mod queue_policy;
 pub mod release;
 /// Committed route-projection application and evidence validation.
 pub mod routes;
+/// Supervised durable-operation worker runtime.
+pub mod runner;
 /// Worker-owned service-secret resolution and bounded error classification.
 pub mod service_secret;
 

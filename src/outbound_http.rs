@@ -5,6 +5,7 @@ use reqwest::header::HeaderValue;
 
 const EXTERNAL_API_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[allow(dead_code)]
 static TENANT_SERVICE_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
 static PAPERLESS_SERVICE_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
 
@@ -51,6 +52,7 @@ pub(crate) fn internal_service_builder(user_agent: &'static str) -> reqwest::Cli
 /// defaults. Those values are tenant- and operation-specific, so adapters add
 /// them to every request. Cloning `reqwest::Client` retains the same connection
 /// pool rather than constructing a new transport.
+#[allow(dead_code)]
 pub(crate) fn tenant_service_client() -> anyhow::Result<reqwest::Client> {
     let client = TENANT_SERVICE_CLIENT.get_or_init(|| {
         #[cfg(test)]

@@ -1,0 +1,1887 @@
+//! PostgreSQL workflows used by workshop and membership API routes.
+
+use control_domain::{WorkshopPermission, WorkshopRole};
+use serde_json::Value;
+use sqlx::PgConnection;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::api_commands::{
+    CommandAdmission, CommandError, CommandResult, CommandTransaction, NewCommand,
+};
+use crate::{
+    NewOperation, PersistenceError, Store, TenantStore, W3cTraceContext, WorkshopTransaction,
+};
+
+/// Persistence capability for workshop API routes.
+#[derive(Clone)]
+pub struct WorkshopPersistence {
+    store: Store,
+    tenant_store: TenantStore,
+}
+
+/// Durable authority observation that every named workflow revalidates under lock.
+#[derive(Clone, Copy)]
+pub struct AuthorityClaim {
+    /// Workshop identifier.
+    workshop_id: Uuid,
+    /// Authenticated principal.
+    principal_id: Uuid,
+    /// Role observed by route authorization.
+    role: WorkshopRole,
+    /// Epoch observed by route authorization.
+    authority_epoch: i32,
+}
+
+impl AuthorityClaim {
+    /// Exact workshop bound into this durable authority observation.
+    #[must_use]
+    pub fn workshop_id(&self) -> Uuid {
+        self.workshop_id
+    }
+    /// Exact principal bound into this durable authority observation.
+    #[must_use]
+    pub fn principal_id(&self) -> Uuid {
+        self.principal_id
+    }
+    /// Exact role bound into this durable authority observation.
+    #[must_use]
+    pub fn role(&self) -> WorkshopRole {
+        self.role
+    }
+    /// Exact epoch bound into this durable authority observation.
+    #[must_use]
+    pub fn authority_epoch(&self) -> i32 {
+        self.authority_epoch
+    }
+}
+
+/// Exact replayable persistence outcome.
+pub struct WorkflowOutcome {
+    /// Stored HTTP status.
+    pub status: u16,
+    /// Stored HTTP response body.
+    pub body: Option<Value>,
+}
+
+/// Validated workshop-creation inputs prepared by the application layer.
+pub struct CreateWorkshopInput<'a> {
+    /// Authenticated creator.
+    pub actor: Uuid,
+    /// Validated tenant slug.
+    pub slug: &'a str,
+    /// Validated display name.
+    pub display_name: &'a str,
+    /// Optional ISO country code.
+    pub country_code: &'a Option<String>,
+    /// IANA time zone.
+    pub time_zone: &'a str,
+    /// Derived primary public hostname.
+    pub public_hostname: &'a str,
+    /// Derived document-service hostname.
+    pub paperless_hostname: &'a str,
+    /// Stable request identity.
+    pub idempotency_key: &'a str,
+    /// Propagated trace context.
+    pub trace: W3cTraceContext,
+}
+
+/// Verified invitation identity and capability inputs.
+pub struct AcceptInvitationInput<'a> {
+    /// Verified invitation identifier.
+    pub invitation_id: Uuid,
+    /// Verified token generation.
+    pub generation: i32,
+    /// Verified identity issuer.
+    pub issuer: &'a str,
+    /// Verified identity subject.
+    pub subject: &'a str,
+    /// Verified normalized email.
+    pub email: &'a str,
+    /// Stable request identity.
+    pub idempotency_key: &'a str,
+    /// Propagated trace context.
+    pub trace: W3cTraceContext,
+}
+
+/// Closed failures from complete workshop transactions.
+#[derive(Debug, thiserror::Error)]
+pub enum WorkshopWorkflowError {
+    /// Resource was not found.
+    #[error("workshop resource was not found")]
+    NotFound,
+    /// Durable authority is stale or insufficient.
+    #[error("workshop authority is stale")]
+    Forbidden,
+    /// Stored role violates the domain contract.
+    #[error("stored workshop role is invalid")]
+    ContractDrift,
+    /// Durable state conflicts with the request.
+    #[error("workshop workflow conflicts")]
+    Conflict(&'static str),
+    /// Optimistic version is stale.
+    #[error("workshop version is stale")]
+    PreconditionFailed,
+    /// Command admission failed.
+    #[error(transparent)]
+    Command(#[from] CommandError),
+    /// PostgreSQL failed.
+    #[error(transparent)]
+    Persistence(#[from] PersistenceError),
+}
+
+fn stored_outcome(admission: CommandAdmission, fallback: u16) -> WorkflowOutcome {
+    match admission {
+        CommandAdmission::Replay {
+            response_status,
+            response_body,
+            ..
+        } => WorkflowOutcome {
+            status: response_status,
+            body: response_body,
+        },
+        CommandAdmission::InProgress {
+            command_id,
+            operation_id,
+        } => WorkflowOutcome {
+            status: fallback,
+            body: Some(
+                serde_json::json!({"command_id":command_id,"operation_id":operation_id,"in_progress":true}),
+            ),
+        },
+        CommandAdmission::New { .. } => WorkflowOutcome {
+            status: 500,
+            body: None,
+        },
+    }
+}
+
+impl WorkshopPersistence {
+    /// Constructs the capability from platform and tenant stores.
+    #[must_use]
+    pub fn new(store: Store, tenant_store: TenantStore) -> Self {
+        Self {
+            store,
+            tenant_store,
+        }
+    }
+
+    async fn begin_platform(
+        &self,
+    ) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, PersistenceError> {
+        self.store.begin().await
+    }
+
+    async fn commit_platform(
+        transaction: sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> Result<(), PersistenceError> {
+        transaction.commit().await.map_err(PersistenceError::from)
+    }
+
+    async fn begin_workshop(
+        &self,
+        workshop: Uuid,
+    ) -> Result<WorkshopTransaction<'_>, PersistenceError> {
+        self.tenant_store.begin(workshop).await
+    }
+
+    /// Validates an exact middleware observation and returns an opaque durable claim.
+    pub async fn authorize(
+        &self,
+        workshop_id: Uuid,
+        principal_id: Uuid,
+        expected_role: WorkshopRole,
+        expected_epoch: i32,
+        permission: WorkshopPermission,
+    ) -> Result<AuthorityClaim, WorkshopWorkflowError> {
+        let mut tx = self.begin_workshop(workshop_id).await?;
+        let authority = authority_matches(
+            &mut tx,
+            workshop_id,
+            principal_id,
+            expected_role,
+            expected_epoch,
+            permission,
+        )
+        .await?;
+        tx.commit().await?;
+        match authority {
+            AuthorityMatch::Missing => return Err(WorkshopWorkflowError::NotFound),
+            AuthorityMatch::InvalidRole => return Err(WorkshopWorkflowError::ContractDrift),
+            AuthorityMatch::Stale => return Err(WorkshopWorkflowError::Forbidden),
+            AuthorityMatch::Current => {}
+        }
+        Ok(AuthorityClaim {
+            workshop_id,
+            principal_id,
+            role: expected_role,
+            authority_epoch: expected_epoch,
+        })
+    }
+
+    /// Preserves the fleet gate that precedes workshop body validation.
+    pub async fn ensure_creation_available(&self) -> Result<(), WorkshopWorkflowError> {
+        if self.creation_is_fenced().await? {
+            Err(WorkshopWorkflowError::Conflict(
+                "new workshops are held until the active fleet release finishes",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Atomically creates or replays one workshop and provisioning operation.
+    pub async fn create_workshop(
+        &self,
+        input: CreateWorkshopInput<'_>,
+    ) -> Result<WorkflowOutcome, WorkshopWorkflowError> {
+        let workshop_id = Uuid::new_v4();
+        let database_id = Uuid::new_v4();
+        let database_ref = control_domain::opaque_database_ref(database_id);
+        let operation_id = Uuid::new_v4();
+        let correlation_id = Uuid::new_v4();
+        let semantic = serde_json::json!({"slug":input.slug,"display_name":input.display_name,"country_code":input.country_code,"time_zone":input.time_zone});
+        let mut tx = self.begin_platform().await?;
+        let command_id = match tx
+            .admit_command(NewCommand {
+                actor_user_id: input.actor,
+                scope: "platform:workshops",
+                command_kind: "workshop.create",
+                idempotency_key: input.idempotency_key,
+                semantic_request: &semantic,
+                expected_version: None,
+            })
+            .await?
+        {
+            CommandAdmission::New { command_id } => command_id,
+            replay => {
+                Self::commit_platform(tx).await?;
+                return Ok(stored_outcome(replay, 202));
+            }
+        };
+        if insert_workshop(
+            &mut tx,
+            workshop_id,
+            input.slug,
+            input.display_name,
+            input.country_code,
+            input.time_zone,
+        )
+        .await?
+        .is_none()
+        {
+            return Err(WorkshopWorkflowError::Conflict(
+                "workshop slug already exists",
+            ));
+        }
+        if insert_initial_owner(&mut tx, command_id, workshop_id, input.actor).await? != 1 {
+            return Err(WorkshopWorkflowError::ContractDrift);
+        }
+        insert_primary_database(
+            &mut tx,
+            database_id,
+            workshop_id,
+            &database_ref,
+            input.public_hostname,
+        )
+        .await?;
+        insert_provision_operation(&mut tx, operation_id, workshop_id, input.actor,
+            &serde_json::json!({"generation":1,"database_id":database_id,"database_ref":database_ref,"public_hostname":input.public_hostname,"paperless_hostname":input.paperless_hostname,"paperless_enabled":false}),
+            correlation_id, &format!("command:{command_id}"), input.trace.trace_parent, input.trace.trace_state).await?;
+        audit_command(
+            &mut tx,
+            Some(input.actor),
+            Some(workshop_id),
+            "workshop.create",
+            "workshop",
+            &workshop_id.to_string(),
+            correlation_id,
+            command_id,
+        )
+        .await?;
+        let response = serde_json::json!({"id":workshop_id,"operation_id":operation_id});
+        tx.complete_command(
+            command_id,
+            CommandResult {
+                operation_id: Some(operation_id),
+                response_status: 202,
+                response_body: Some(&response),
+                result_ref: None,
+            },
+        )
+        .await?;
+        Self::commit_platform(tx).await?;
+        Ok(WorkflowOutcome {
+            status: 202,
+            body: Some(response),
+        })
+    }
+
+    /// Atomically updates or replays one non-owner membership role.
+    pub async fn update_member(
+        &self,
+        claim: AuthorityClaim,
+        user_id: Uuid,
+        role: WorkshopRole,
+        expected_version: i64,
+        idempotency_key: &str,
+        trace: W3cTraceContext,
+    ) -> Result<WorkflowOutcome, WorkshopWorkflowError> {
+        let correlation_id = Uuid::new_v4();
+        let mut tx = self.begin_workshop(claim.workshop_id).await?;
+        require_claim(&mut tx, claim, WorkshopPermission::ManageMembers).await?;
+        let semantic =
+            serde_json::json!({"workshop_id":claim.workshop_id,"user_id":user_id,"role":role});
+        let scope = format!("workshop:{}:member:{user_id}", claim.workshop_id);
+        let command_id = match tx
+            .admit_command(NewCommand {
+                actor_user_id: claim.principal_id,
+                scope: &scope,
+                command_kind: "member.role.update",
+                idempotency_key,
+                semantic_request: &semantic,
+                expected_version: Some(expected_version),
+            })
+            .await?
+        {
+            CommandAdmission::New { command_id } => command_id,
+            replay => {
+                tx.commit().await?;
+                return Ok(stored_outcome(replay, 202));
+            }
+        };
+        let Some((epoch, version)) = update_member_role(
+            &mut tx,
+            claim.workshop_id,
+            user_id,
+            role.as_str(),
+            expected_version,
+        )
+        .await?
+        else {
+            return match active_member_role_version(&mut tx, claim.workshop_id, user_id).await? {
+                None => Err(WorkshopWorkflowError::NotFound),
+                Some((role, _)) if role == "owner" => Err(WorkshopWorkflowError::Forbidden),
+                Some(_) => Err(WorkshopWorkflowError::PreconditionFailed),
+            };
+        };
+        seed_targets(&mut tx, claim.workshop_id, user_id, epoch).await?;
+        let operation_id = Store::enqueue(
+            &mut tx,
+            NewOperation {
+                kind: control_domain::OperationKind::MembershipReconcile,
+                workshop_id: Some(claim.workshop_id),
+                target_user_id: Some(user_id),
+                desired_epoch: Some(epoch),
+                payload: &serde_json::json!({"active":true,"role":role}),
+                requested_by: Some(claim.principal_id),
+                correlation_id,
+                idempotency_key: &format!("command:{command_id}"),
+            },
+            trace,
+        )
+        .await?;
+        audit_command(
+            &mut tx,
+            Some(claim.principal_id),
+            Some(claim.workshop_id),
+            "member.role.update",
+            "membership",
+            &user_id.to_string(),
+            correlation_id,
+            command_id,
+        )
+        .await?;
+        let response = serde_json::json!({"user_id":user_id,"role":role,"authority_epoch":epoch,"version":version,"operation_id":operation_id});
+        tx.complete_command(
+            command_id,
+            CommandResult {
+                operation_id: Some(operation_id),
+                response_status: 202,
+                response_body: Some(&response),
+                result_ref: None,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(WorkflowOutcome {
+            status: 200,
+            body: Some(response),
+        })
+    }
+
+    /// Atomically removes or replays one non-owner membership.
+    pub async fn remove_member(
+        &self,
+        claim: AuthorityClaim,
+        user_id: Uuid,
+        expected_version: i64,
+        idempotency_key: &str,
+        trace: W3cTraceContext,
+    ) -> Result<WorkflowOutcome, WorkshopWorkflowError> {
+        let correlation_id = Uuid::new_v4();
+        let mut tx = self.begin_workshop(claim.workshop_id).await?;
+        require_claim(&mut tx, claim, WorkshopPermission::ManageMembers).await?;
+        let semantic =
+            serde_json::json!({"workshop_id":claim.workshop_id,"user_id":user_id,"active":false});
+        let scope = format!("workshop:{}:member:{user_id}", claim.workshop_id);
+        let command_id = match tx
+            .admit_command(NewCommand {
+                actor_user_id: claim.principal_id,
+                scope: &scope,
+                command_kind: "member.remove",
+                idempotency_key,
+                semantic_request: &semantic,
+                expected_version: Some(expected_version),
+            })
+            .await?
+        {
+            CommandAdmission::New { command_id } => command_id,
+            replay => {
+                tx.commit().await?;
+                return Ok(stored_outcome(replay, 202));
+            }
+        };
+        let Some((epoch, version)) =
+            remove_member(&mut tx, claim.workshop_id, user_id, expected_version).await?
+        else {
+            return match active_member_role_version(&mut tx, claim.workshop_id, user_id).await? {
+                None => Err(WorkshopWorkflowError::NotFound),
+                Some((role, _)) if role == "owner" => Err(WorkshopWorkflowError::Conflict(
+                    "owner must be transferred before removal",
+                )),
+                Some(_) => Err(WorkshopWorkflowError::PreconditionFailed),
+            };
+        };
+        seed_targets(&mut tx, claim.workshop_id, user_id, epoch).await?;
+        let operation_id = Store::enqueue(
+            &mut tx,
+            NewOperation {
+                kind: control_domain::OperationKind::MembershipReconcile,
+                workshop_id: Some(claim.workshop_id),
+                target_user_id: Some(user_id),
+                desired_epoch: Some(epoch),
+                payload: &serde_json::json!({"active":false}),
+                requested_by: Some(claim.principal_id),
+                correlation_id,
+                idempotency_key: &format!("command:{command_id}"),
+            },
+            trace,
+        )
+        .await?;
+        audit_command(
+            &mut tx,
+            Some(claim.principal_id),
+            Some(claim.workshop_id),
+            "member.remove",
+            "membership",
+            &user_id.to_string(),
+            correlation_id,
+            command_id,
+        )
+        .await?;
+        let response = serde_json::json!({"operation_id":operation_id,"version":version});
+        tx.complete_command(
+            command_id,
+            CommandResult {
+                operation_id: Some(operation_id),
+                response_status: 202,
+                response_body: Some(&response),
+                result_ref: None,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(WorkflowOutcome {
+            status: 202,
+            body: Some(response),
+        })
+    }
+
+    /// Atomically creates or replays one invitation and delivery operation.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "complete invitation identity is explicit"
+    )]
+    pub async fn invite(
+        &self,
+        claim: AuthorityClaim,
+        email: &str,
+        role: WorkshopRole,
+        locale: &str,
+        signing_key_id: &str,
+        idempotency_key: &str,
+        trace: W3cTraceContext,
+    ) -> Result<WorkflowOutcome, WorkshopWorkflowError> {
+        let invitation_id = Uuid::new_v4();
+        let outbox_id = Uuid::new_v4();
+        let correlation_id = Uuid::new_v4();
+        let issued_at = OffsetDateTime::now_utc()
+            .replace_nanosecond(0)
+            .map_err(|_| WorkshopWorkflowError::ContractDrift)?;
+        let expires_at = issued_at + time::Duration::days(7);
+        let mut tx = self.begin_workshop(claim.workshop_id).await?;
+        require_claim(&mut tx, claim, WorkshopPermission::ManageMembers).await?;
+        let semantic = serde_json::json!({"workshop_id":claim.workshop_id,"email":email,"role":role,"locale":locale});
+        let scope = format!("workshop:{}", claim.workshop_id);
+        let command_id = match tx
+            .admit_command(NewCommand {
+                actor_user_id: claim.principal_id,
+                scope: &scope,
+                command_kind: "invitation.create",
+                idempotency_key,
+                semantic_request: &semantic,
+                expected_version: None,
+            })
+            .await?
+        {
+            CommandAdmission::New { command_id } => command_id,
+            replay => {
+                tx.commit().await?;
+                return Ok(stored_outcome(replay, 202));
+            }
+        };
+        if pending_invitation(&mut tx, claim.workshop_id, email)
+            .await?
+            .is_some()
+        {
+            return Err(WorkshopWorkflowError::Conflict(
+                "a pending invitation already exists",
+            ));
+        }
+        insert_invitation(
+            &mut tx,
+            invitation_id,
+            claim.workshop_id,
+            email,
+            role.as_str(),
+            locale,
+            claim.principal_id,
+            idempotency_key,
+            expires_at,
+        )
+        .await?;
+        insert_invitation_outbox(&mut tx, outbox_id, email,
+            &serde_json::json!({"invitation_id":invitation_id,"workshop_id":claim.workshop_id,"role":role,"locale":locale,"idempotency_key":idempotency_key}),
+            invitation_id, 1, issued_at, expires_at, signing_key_id, claim.workshop_id).await?;
+        let operation_id = Store::enqueue(
+            &mut tx,
+            NewOperation {
+                kind: control_domain::OperationKind::EmailDelivery,
+                workshop_id: Some(claim.workshop_id),
+                target_user_id: None,
+                desired_epoch: None,
+                payload: &serde_json::json!({"outbox_id":outbox_id}),
+                requested_by: Some(claim.principal_id),
+                correlation_id,
+                idempotency_key: &format!("command:{command_id}"),
+            },
+            trace,
+        )
+        .await?;
+        audit_command(
+            &mut tx,
+            Some(claim.principal_id),
+            Some(claim.workshop_id),
+            "invitation.create",
+            "invitation",
+            &invitation_id.to_string(),
+            correlation_id,
+            command_id,
+        )
+        .await?;
+        let response = serde_json::json!({"id":invitation_id,"email":email,"role":role,"expires_at":expires_at});
+        tx.complete_command(
+            command_id,
+            CommandResult {
+                operation_id: Some(operation_id),
+                response_status: 202,
+                response_body: Some(&response),
+                result_ref: None,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(WorkflowOutcome {
+            status: 202,
+            body: Some(response),
+        })
+    }
+
+    /// Atomically resends or replays an invitation after opaque-ID authorization.
+    pub async fn resend_invitation(
+        &self,
+        actor: Uuid,
+        invitation_id: Uuid,
+        signing_key_id: &str,
+        idempotency_key: &str,
+        trace: W3cTraceContext,
+    ) -> Result<WorkflowOutcome, WorkshopWorkflowError> {
+        let invitation = self
+            .managed_invitation(invitation_id, actor)
+            .await?
+            .ok_or(WorkshopWorkflowError::NotFound)?;
+        let issued_at = OffsetDateTime::now_utc()
+            .replace_nanosecond(0)
+            .map_err(|_| WorkshopWorkflowError::ContractDrift)?;
+        let expires_at = issued_at + time::Duration::days(7);
+        let outbox_id = Uuid::new_v4();
+        let correlation_id = Uuid::new_v4();
+        let mut tx = self.begin_workshop(invitation.workshop_id).await?;
+        let claim = current_claim(
+            &mut tx,
+            invitation.workshop_id,
+            actor,
+            WorkshopPermission::ManageMembers,
+        )
+        .await?;
+        let semantic = serde_json::json!({"invitation_id":invitation_id});
+        let scope = format!("workshop:{}", claim.workshop_id);
+        let command_id = match tx
+            .admit_command(NewCommand {
+                actor_user_id: actor,
+                scope: &scope,
+                command_kind: "invitation.resend",
+                idempotency_key,
+                semantic_request: &semantic,
+                expected_version: None,
+            })
+            .await?
+        {
+            CommandAdmission::New { command_id } => command_id,
+            replay => {
+                tx.commit().await?;
+                return Ok(stored_outcome(replay, 202));
+            }
+        };
+        let generation = advance_invitation(
+            &mut tx,
+            invitation_id,
+            issued_at,
+            expires_at,
+            claim.workshop_id,
+        )
+        .await?
+        .ok_or(WorkshopWorkflowError::NotFound)?;
+        insert_invitation_outbox(&mut tx, outbox_id, &invitation.email, &serde_json::json!({"invitation_id":invitation_id,"workshop_id":claim.workshop_id,"role":invitation.role,"locale":invitation.locale}), invitation_id, generation, issued_at, expires_at, signing_key_id, claim.workshop_id).await?;
+        let operation_id = Store::enqueue(
+            &mut tx,
+            NewOperation {
+                kind: control_domain::OperationKind::EmailDelivery,
+                workshop_id: Some(claim.workshop_id),
+                target_user_id: None,
+                desired_epoch: None,
+                payload: &serde_json::json!({"outbox_id":outbox_id}),
+                requested_by: Some(actor),
+                correlation_id,
+                idempotency_key: &format!("command:{command_id}"),
+            },
+            trace,
+        )
+        .await?;
+        audit_command(
+            &mut tx,
+            Some(actor),
+            Some(claim.workshop_id),
+            "invitation.resend",
+            "invitation",
+            &invitation_id.to_string(),
+            correlation_id,
+            command_id,
+        )
+        .await?;
+        let response =
+            serde_json::json!({"id":invitation_id,"resent":true,"generation":generation});
+        tx.complete_command(
+            command_id,
+            CommandResult {
+                operation_id: Some(operation_id),
+                response_status: 202,
+                response_body: Some(&response),
+                result_ref: None,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(WorkflowOutcome {
+            status: 202,
+            body: Some(response),
+        })
+    }
+
+    /// Atomically revokes or replays an invitation after opaque-ID authorization.
+    pub async fn revoke_invitation(
+        &self,
+        actor: Uuid,
+        invitation_id: Uuid,
+        idempotency_key: &str,
+    ) -> Result<WorkflowOutcome, WorkshopWorkflowError> {
+        let workshop = self
+            .managed_invitation_workshop(invitation_id, actor)
+            .await?
+            .ok_or(WorkshopWorkflowError::NotFound)?;
+        let mut tx = self.begin_workshop(workshop).await?;
+        current_claim(&mut tx, workshop, actor, WorkshopPermission::ManageMembers).await?;
+        let semantic = serde_json::json!({"invitation_id":invitation_id});
+        let scope = format!("workshop:{workshop}");
+        let command_id = match tx
+            .admit_command(NewCommand {
+                actor_user_id: actor,
+                scope: &scope,
+                command_kind: "invitation.revoke",
+                idempotency_key,
+                semantic_request: &semantic,
+                expected_version: None,
+            })
+            .await?
+        {
+            CommandAdmission::New { command_id } => command_id,
+            CommandAdmission::Replay {
+                response_status, ..
+            } => {
+                tx.commit().await?;
+                return Ok(WorkflowOutcome {
+                    status: response_status,
+                    body: None,
+                });
+            }
+            CommandAdmission::InProgress { .. } => {
+                tx.commit().await?;
+                return Ok(WorkflowOutcome {
+                    status: 202,
+                    body: None,
+                });
+            }
+        };
+        if revoke_invitation(&mut tx, invitation_id, workshop).await? != 1 {
+            return Err(WorkshopWorkflowError::NotFound);
+        }
+        let correlation_id = Uuid::new_v4();
+        audit_command(
+            &mut tx,
+            Some(actor),
+            Some(workshop),
+            "invitation.revoke",
+            "invitation",
+            &invitation_id.to_string(),
+            correlation_id,
+            command_id,
+        )
+        .await?;
+        tx.complete_command(
+            command_id,
+            CommandResult {
+                operation_id: None,
+                response_status: 204,
+                response_body: None,
+                result_ref: Some("invitation:revoked"),
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(WorkflowOutcome {
+            status: 204,
+            body: None,
+        })
+    }
+
+    /// Atomically accepts or replays one verified invitation capability.
+    pub async fn accept_invitation(
+        &self,
+        input: AcceptInvitationInput<'_>,
+    ) -> Result<WorkflowOutcome, WorkshopWorkflowError> {
+        let correlation_id = Uuid::new_v4();
+        let mut tx = self.begin_platform().await?;
+        let invitation = lock_live_invitation(&mut tx, input.invitation_id, input.generation)
+            .await?
+            .ok_or(WorkshopWorkflowError::NotFound)?;
+        if invitation.2 != input.email {
+            return Err(WorkshopWorkflowError::Forbidden);
+        }
+        let user_id = match linked_user(&mut tx, input.issuer, input.subject).await? {
+            Some(user) => user,
+            None => create_linked_user(&mut tx, input.email, input.issuer, input.subject).await?,
+        };
+        let semantic = serde_json::json!({"invitation_id":invitation.0,"generation":input.generation,"issuer":input.issuer,"subject":input.subject});
+        let scope = format!("workshop:{}", invitation.1);
+        let command_id = match tx
+            .admit_command(NewCommand {
+                actor_user_id: user_id,
+                scope: &scope,
+                command_kind: "invitation.accept",
+                idempotency_key: input.idempotency_key,
+                semantic_request: &semantic,
+                expected_version: None,
+            })
+            .await?
+        {
+            CommandAdmission::New { command_id } => command_id,
+            replay => {
+                Self::commit_platform(tx).await?;
+                return Ok(stored_outcome(replay, 202));
+            }
+        };
+        let accepted =
+            accept_invitation(&mut tx, invitation.0, input.generation, user_id, command_id).await?;
+        if accepted.0 != invitation.1 {
+            return Err(WorkshopWorkflowError::ContractDrift);
+        }
+        seed_targets(&mut tx, invitation.1, user_id, accepted.1).await?;
+        let operation_id = Store::enqueue(
+            &mut tx,
+            NewOperation {
+                kind: control_domain::OperationKind::MembershipReconcile,
+                workshop_id: Some(invitation.1),
+                target_user_id: Some(user_id),
+                desired_epoch: Some(accepted.1),
+                payload: &serde_json::json!({"active":true}),
+                requested_by: Some(user_id),
+                correlation_id,
+                idempotency_key: &format!("command:{command_id}"),
+            },
+            input.trace,
+        )
+        .await?;
+        audit_command(
+            &mut tx,
+            Some(user_id),
+            Some(invitation.1),
+            "invitation.accept",
+            "invitation",
+            &invitation.0.to_string(),
+            correlation_id,
+            command_id,
+        )
+        .await?;
+        let response = serde_json::json!({"workshop_id":invitation.1,"user_id":user_id,"operation_id":operation_id});
+        tx.complete_command(
+            command_id,
+            CommandResult {
+                operation_id: Some(operation_id),
+                response_status: 202,
+                response_body: Some(&response),
+                result_ref: None,
+            },
+        )
+        .await?;
+        Self::commit_platform(tx).await?;
+        Ok(WorkflowOutcome {
+            status: 202,
+            body: Some(response),
+        })
+    }
+
+    /// Atomically creates or replays one version-fenced ownership transfer.
+    pub async fn create_ownership_transfer(
+        &self,
+        claim: AuthorityClaim,
+        to_user_id: Uuid,
+        expected_version: i64,
+        idempotency_key: &str,
+    ) -> Result<WorkflowOutcome, WorkshopWorkflowError> {
+        let transfer_id = Uuid::new_v4();
+        let mut tx = self.begin_workshop(claim.workshop_id).await?;
+        require_claim(&mut tx, claim, WorkshopPermission::TransferOwnership).await?;
+        lock_transfer_recipient(&mut tx, claim.workshop_id, to_user_id)
+            .await?
+            .ok_or(WorkshopWorkflowError::NotFound)?;
+        let semantic = serde_json::json!({"workshop_id":claim.workshop_id,"to_user_id":to_user_id});
+        let scope = format!("workshop:{}:ownership", claim.workshop_id);
+        let command_id = match tx
+            .admit_command(NewCommand {
+                actor_user_id: claim.principal_id,
+                scope: &scope,
+                command_kind: "ownership.transfer.create",
+                idempotency_key,
+                semantic_request: &semantic,
+                expected_version: Some(expected_version),
+            })
+            .await?
+        {
+            CommandAdmission::New { command_id } => command_id,
+            CommandAdmission::Replay {
+                response_status,
+                response_body,
+                ..
+            } => {
+                tx.commit().await?;
+                return Ok(WorkflowOutcome {
+                    status: response_status,
+                    body: response_body,
+                });
+            }
+            CommandAdmission::InProgress { .. } => {
+                tx.commit().await?;
+                return Ok(WorkflowOutcome {
+                    status: 202,
+                    body: Some(serde_json::json!({"in_progress":true})),
+                });
+            }
+        };
+        if advance_workshop_version(&mut tx, claim.workshop_id, expected_version).await? != 1 {
+            return Err(WorkshopWorkflowError::PreconditionFailed);
+        }
+        insert_ownership_transfer(
+            &mut tx,
+            transfer_id,
+            claim.workshop_id,
+            claim.principal_id,
+            to_user_id,
+            &format!("command:{command_id}"),
+        )
+        .await?;
+        let correlation_id = Uuid::new_v4();
+        audit_command(
+            &mut tx,
+            Some(claim.principal_id),
+            Some(claim.workshop_id),
+            "ownership.transfer.create",
+            "ownership_transfer",
+            &transfer_id.to_string(),
+            correlation_id,
+            command_id,
+        )
+        .await?;
+        let response = serde_json::json!({"id":transfer_id,"expires_in_seconds":172800,"version":expected_version+1});
+        tx.complete_command(
+            command_id,
+            CommandResult {
+                operation_id: None,
+                response_status: 202,
+                response_body: Some(&response),
+                result_ref: None,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(WorkflowOutcome {
+            status: 202,
+            body: Some(response),
+        })
+    }
+
+    /// Discovers the immutable workshop and recipient for an opaque transfer.
+    pub async fn prepare_ownership_acceptance(
+        &self,
+        actor: Uuid,
+        transfer_id: Uuid,
+    ) -> Result<Uuid, WorkshopWorkflowError> {
+        let (workshop, recipient) = self
+            .ownership_transfer_recipient(transfer_id)
+            .await?
+            .ok_or(WorkshopWorkflowError::NotFound)?;
+        if recipient != actor {
+            return Err(WorkshopWorkflowError::Forbidden);
+        }
+        Ok(workshop)
+    }
+
+    /// Atomically accepts or replays an exact previously discovered ownership transfer.
+    pub async fn accept_ownership_transfer(
+        &self,
+        actor: Uuid,
+        transfer_id: Uuid,
+        discovered_workshop: Uuid,
+        expected_version: i64,
+        idempotency_key: &str,
+        trace: W3cTraceContext,
+    ) -> Result<WorkflowOutcome, WorkshopWorkflowError> {
+        let correlation_id = Uuid::new_v4();
+        let mut tx = self.begin_workshop(discovered_workshop).await?;
+        let row = lock_ownership_transfer(&mut tx, transfer_id, discovered_workshop)
+            .await?
+            .ok_or(WorkshopWorkflowError::NotFound)?;
+        if row.2 != actor || row.0 != discovered_workshop {
+            return Err(WorkshopWorkflowError::Forbidden);
+        }
+        let semantic = serde_json::json!({"ownership_transfer_id":transfer_id,"workshop_id":row.0});
+        let scope = format!("workshop:{}:ownership", row.0);
+        let command_id = match tx
+            .admit_command(NewCommand {
+                actor_user_id: actor,
+                scope: &scope,
+                command_kind: "ownership.transfer.accept",
+                idempotency_key,
+                semantic_request: &semantic,
+                expected_version: Some(expected_version),
+            })
+            .await?
+        {
+            CommandAdmission::New { command_id } => command_id,
+            replay => {
+                tx.commit().await?;
+                return Ok(stored_outcome(replay, 202));
+            }
+        };
+        if row.3.is_some() || row.4.is_some() || row.5 <= OffsetDateTime::now_utc() {
+            return Err(WorkshopWorkflowError::NotFound);
+        }
+        if advance_workshop_version(&mut tx, row.0, expected_version).await? != 1 {
+            return Err(WorkshopWorkflowError::PreconditionFailed);
+        }
+        if transfer_membership_roles(&mut tx, row.0, row.1, row.2).await? != 2 {
+            return Err(WorkshopWorkflowError::Conflict(
+                "ownership transfer members are not both active",
+            ));
+        }
+        mark_transfer_accepted(&mut tx, transfer_id, row.0).await?;
+        let mut operation_ids = Vec::with_capacity(2);
+        for user in [row.1, row.2] {
+            let epoch = membership_epoch(&mut tx, row.0, user).await?;
+            seed_targets(&mut tx, row.0, user, epoch).await?;
+            operation_ids.push(
+                Store::enqueue(
+                    &mut tx,
+                    NewOperation {
+                        kind: control_domain::OperationKind::MembershipReconcile,
+                        workshop_id: Some(row.0),
+                        target_user_id: Some(user),
+                        desired_epoch: Some(epoch),
+                        payload: &serde_json::json!({"active":true}),
+                        requested_by: Some(actor),
+                        correlation_id,
+                        idempotency_key: &format!("command:{command_id}:{user}"),
+                    },
+                    trace.clone(),
+                )
+                .await?,
+            );
+        }
+        audit_command(
+            &mut tx,
+            Some(actor),
+            Some(row.0),
+            "ownership.transfer.accept",
+            "ownership_transfer",
+            &transfer_id.to_string(),
+            correlation_id,
+            command_id,
+        )
+        .await?;
+        let response = serde_json::json!({"id":transfer_id,"accepted":true,"version":expected_version+1,"operation_ids":operation_ids});
+        tx.complete_command(
+            command_id,
+            CommandResult {
+                operation_id: operation_ids.first().copied(),
+                response_status: 200,
+                response_body: Some(&response),
+                result_ref: None,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(WorkflowOutcome {
+            status: 200,
+            body: Some(response),
+        })
+    }
+
+    /// Returns workshops visible to one authenticated user.
+    pub async fn workshops(&self, user: Uuid) -> Result<Vec<WorkshopSummaryRow>, PersistenceError> {
+        sqlx::query_as::<_, WorkshopSummaryRow>(
+            "select w.id,w.slug,w.display_name,w.status,w.plan,w.version,m.role,m.authority_epoch
+             from control.workshops w join control.memberships m on m.workshop_id=w.id
+             where m.user_id=$1 and m.status='active' and w.status<>'deleted'
+             order by w.display_name,w.id",
+        )
+        .bind(user)
+        .fetch_all(self.store.pool())
+        .await
+        .map_err(Into::into)
+    }
+
+    /// Returns whether fleet activation currently fences workshop creation.
+    async fn creation_is_fenced(&self) -> Result<bool, PersistenceError> {
+        sqlx::query_scalar(
+            "select exists(select 1 from control.release_fleet_runs
+             where state in ('preflighting','preparing','paused','activating'))",
+        )
+        .fetch_one(self.store.pool())
+        .await
+        .map_err(Into::into)
+    }
+
+    /// Loads one tenant-scoped workshop summary.
+    pub async fn workshop(
+        &self,
+        claim: AuthorityClaim,
+    ) -> Result<WorkshopRow, WorkshopWorkflowError> {
+        let id = claim.workshop_id;
+        let mut tx = self.tenant_store.begin(id).await?;
+        require_claim(&mut tx, claim, WorkshopPermission::ViewWorkshop).await?;
+        let row = sqlx::query_as(
+            "select slug,display_name,status,plan,version from control.workshops where id=$1",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    /// Loads tenant-scoped workshop members and their reconciliation projection.
+    pub async fn members(
+        &self,
+        claim: AuthorityClaim,
+    ) -> Result<Vec<MemberRow>, WorkshopWorkflowError> {
+        let id = claim.workshop_id;
+        let mut tx = self.tenant_store.begin(id).await?;
+        require_claim(&mut tx, claim, WorkshopPermission::ViewWorkshop).await?;
+        let rows = sqlx::query_as::<_, MemberRow>(
+            "select u.id,u.email,u.display_name,m.role,m.status,m.authority_epoch,m.version,
+               coalesce(jsonb_object_agg(t.target,jsonb_build_object('state',t.state,'desired_epoch',t.desired_epoch,'applied_epoch',t.applied_epoch,'error',t.safe_error_class,'observed_at',t.observed_at)) filter(where t.target is not null),'{}'),
+               latest.id,latest.state
+             from control.memberships m join control.users u on u.id=m.user_id
+             left join control.membership_targets t on t.workshop_id=m.workshop_id and t.user_id=m.user_id
+             left join lateral (select id,state from control.operations where workshop_id=m.workshop_id and target_user_id=m.user_id and kind='membership.reconcile' order by created_at desc,id desc limit 1) latest on true
+             where m.workshop_id=$1 group by u.id,u.email,u.display_name,m.role,m.status,m.authority_epoch,m.version,latest.id,latest.state order by u.email",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?;
+        tx.commit().await?;
+        Ok(rows)
+    }
+
+    /// Loads live invitations in one tenant.
+    pub async fn invitations(
+        &self,
+        claim: AuthorityClaim,
+    ) -> Result<Vec<InvitationRow>, WorkshopWorkflowError> {
+        let id = claim.workshop_id;
+        let mut tx = self.tenant_store.begin(id).await?;
+        require_claim(&mut tx, claim, WorkshopPermission::ManageMembers).await?;
+        let rows = sqlx::query_as(
+            "select id,email,role,locale,expires_at,sent_count,last_sent_at
+             from control.invitations where workshop_id=$1 and accepted_at is null
+             and revoked_at is null order by created_at desc",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?;
+        tx.commit().await?;
+        Ok(rows)
+    }
+
+    /// Discovers a live invitation manageable by an authenticated user.
+    async fn managed_invitation(
+        &self,
+        invitation: Uuid,
+        user: Uuid,
+    ) -> Result<Option<ManagedInvitationRow>, PersistenceError> {
+        sqlx::query_as(
+            "select workshop_id,email,role,locale
+             from control.read_managed_invitation($1,$2) where expires_at>now()",
+        )
+        .bind(invitation)
+        .bind(user)
+        .fetch_optional(self.store.pool())
+        .await
+        .map_err(Into::into)
+    }
+
+    /// Discovers the workshop of an invitation manageable by a user.
+    async fn managed_invitation_workshop(
+        &self,
+        invitation: Uuid,
+        user: Uuid,
+    ) -> Result<Option<Uuid>, PersistenceError> {
+        sqlx::query_scalar("select workshop_id from control.read_managed_invitation($1,$2)")
+            .bind(invitation)
+            .bind(user)
+            .fetch_optional(self.store.pool())
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Loads public projection of an exact live invitation capability.
+    pub async fn live_invitation_projection(
+        &self,
+        invitation: Uuid,
+        generation: i32,
+    ) -> Result<Option<LiveInvitationProjection>, PersistenceError> {
+        sqlx::query_as(
+            "select email,role,locale,workshop_display_name
+             from control.lock_live_invitation($1,$2)",
+        )
+        .bind(invitation)
+        .bind(generation)
+        .fetch_optional(self.store.pool())
+        .await
+        .map_err(Into::into)
+    }
+
+    /// Loads one tenant-scoped member.
+    pub async fn member(
+        &self,
+        claim: AuthorityClaim,
+        user: Uuid,
+    ) -> Result<Option<MemberDetailRow>, WorkshopWorkflowError> {
+        let workshop = claim.workshop_id;
+        let mut tx = self.tenant_store.begin(workshop).await?;
+        require_claim(&mut tx, claim, WorkshopPermission::ViewWorkshop).await?;
+        let row = sqlx::query_as(
+            "select u.email,u.display_name,m.role,m.status,m.authority_epoch,m.version
+             from control.memberships m join control.users u on u.id=m.user_id
+             where m.workshop_id=$1 and m.user_id=$2",
+        )
+        .bind(workshop)
+        .bind(user)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    /// Lists live ownership transfers visible to an actor.
+    pub async fn ownership_transfers(
+        &self,
+        claim: AuthorityClaim,
+    ) -> Result<Vec<OwnershipTransferRow>, WorkshopWorkflowError> {
+        let workshop = claim.workshop_id;
+        let actor = claim.principal_id;
+        let mut tx = self.tenant_store.begin(workshop).await?;
+        require_claim(&mut tx, claim, WorkshopPermission::ViewWorkshop).await?;
+        let rows = sqlx::query_as(
+            "select t.id,t.from_user_id,t.to_user_id,t.expires_at,w.version
+             from control.ownership_transfers t join control.workshops w on w.id=t.workshop_id
+             where t.workshop_id=$1 and t.accepted_at is null and t.revoked_at is null
+             and t.expires_at>now() and (t.from_user_id=$2 or t.to_user_id=$2)
+             order by t.created_at desc",
+        )
+        .bind(workshop)
+        .bind(actor)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?;
+        tx.commit().await?;
+        Ok(rows)
+    }
+
+    /// Discovers immutable tenant and recipient identity for an opaque transfer.
+    async fn ownership_transfer_recipient(
+        &self,
+        transfer: Uuid,
+    ) -> Result<Option<(Uuid, Uuid)>, PersistenceError> {
+        sqlx::query_as("select workshop_id,to_user_id from control.ownership_transfers where id=$1")
+            .bind(transfer)
+            .fetch_optional(self.store.pool())
+            .await
+            .map_err(Into::into)
+    }
+}
+
+/// Locks and returns the current membership authority for mutation revalidation.
+async fn lock_authority(
+    tx: &mut PgConnection,
+    workshop: Uuid,
+    user: Uuid,
+) -> Result<Option<(String, i32)>, PersistenceError> {
+    sqlx::query_as("select role,authority_epoch from control.memberships where workshop_id=$1 and user_id=$2 and status='active' for share")
+        .bind(workshop).bind(user).fetch_optional(tx).await.map_err(Into::into)
+}
+
+/// Locks membership authority and checks the exact middleware observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthorityMatch {
+    /// Exact role, epoch, and permission remain current.
+    Current,
+    /// Active membership disappeared.
+    Missing,
+    /// Stored role violates the domain contract.
+    InvalidRole,
+    /// Role, epoch, or permission no longer matches.
+    Stale,
+}
+
+/// Locks membership authority and classifies the exact middleware observation.
+async fn authority_matches(
+    tx: &mut PgConnection,
+    workshop: Uuid,
+    user: Uuid,
+    expected_role: WorkshopRole,
+    expected_epoch: i32,
+    permission: WorkshopPermission,
+) -> Result<AuthorityMatch, PersistenceError> {
+    let Some((stored_role, stored_epoch)) = lock_authority(tx, workshop, user).await? else {
+        return Ok(AuthorityMatch::Missing);
+    };
+    let Ok(stored_role) = stored_role.parse::<WorkshopRole>() else {
+        return Ok(AuthorityMatch::InvalidRole);
+    };
+    if stored_epoch == expected_epoch
+        && stored_role == expected_role
+        && stored_role.allows(permission)
+    {
+        Ok(AuthorityMatch::Current)
+    } else {
+        Ok(AuthorityMatch::Stale)
+    }
+}
+
+async fn require_claim(
+    tx: &mut PgConnection,
+    claim: AuthorityClaim,
+    permission: WorkshopPermission,
+) -> Result<(), WorkshopWorkflowError> {
+    match authority_matches(
+        tx,
+        claim.workshop_id,
+        claim.principal_id,
+        claim.role,
+        claim.authority_epoch,
+        permission,
+    )
+    .await?
+    {
+        AuthorityMatch::Current => Ok(()),
+        AuthorityMatch::Missing => Err(WorkshopWorkflowError::NotFound),
+        AuthorityMatch::InvalidRole => Err(WorkshopWorkflowError::ContractDrift),
+        AuthorityMatch::Stale => Err(WorkshopWorkflowError::Forbidden),
+    }
+}
+
+async fn current_claim(
+    tx: &mut PgConnection,
+    workshop_id: Uuid,
+    principal_id: Uuid,
+    permission: WorkshopPermission,
+) -> Result<AuthorityClaim, WorkshopWorkflowError> {
+    let Some((stored_role, authority_epoch)) =
+        lock_authority(tx, workshop_id, principal_id).await?
+    else {
+        return Err(WorkshopWorkflowError::NotFound);
+    };
+    let role = stored_role
+        .parse::<WorkshopRole>()
+        .map_err(|_| WorkshopWorkflowError::ContractDrift)?;
+    if !role.allows(permission) {
+        return Err(WorkshopWorkflowError::Forbidden);
+    }
+    Ok(AuthorityClaim {
+        workshop_id,
+        principal_id,
+        role,
+        authority_epoch,
+    })
+}
+
+/// Seeds every required membership reconciliation target at an exact epoch.
+async fn seed_targets(
+    tx: &mut PgConnection,
+    workshop: Uuid,
+    user: Uuid,
+    epoch: i32,
+) -> Result<(), PersistenceError> {
+    sqlx::query("insert into control.membership_targets(workshop_id,user_id,target,desired_epoch)
+        select $1,$2,target,$3 from unnest(array['rauthy','odoo']) target
+        union all select $1,$2,'paperless',$3 where exists (
+            select 1 from control.workshop_modules where workshop_id=$1 and module_key='documents' and state='enabled'
+        ) on conflict(workshop_id,user_id,target) do update set desired_epoch=excluded.desired_epoch,state='pending',safe_error_class=null")
+        .bind(workshop).bind(user).bind(epoch).execute(tx).await?;
+    Ok(())
+}
+
+/// Records accepted-command audit evidence atomically with its mutation.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the audit identity tuple is intentionally explicit"
+)]
+async fn audit_command(
+    tx: &mut PgConnection,
+    actor: Option<Uuid>,
+    workshop: Option<Uuid>,
+    action: &str,
+    target_type: &str,
+    target_id: &str,
+    correlation: Uuid,
+    command: Uuid,
+) -> Result<(), PersistenceError> {
+    sqlx::query("insert into control.audit_events(id,actor_audit_subject_id,workshop_id,action,target_type,target_id,correlation_id,outcome,detail)
+        select $1,(select audit_subject_id from control.users where id=$2),$3,$4,$5,$6,$7,'accepted',jsonb_build_object('command_id',$8,'request_digest',encode(c.request_digest,'hex'),'result_class','accepted')
+        from control.commands c where c.id=$8")
+        .bind(Uuid::new_v4()).bind(actor).bind(workshop).bind(action).bind(target_type).bind(target_id).bind(correlation).bind(command).execute(tx).await?;
+    Ok(())
+}
+
+/// One workshop visible to a user.
+#[derive(sqlx::FromRow)]
+pub struct WorkshopSummaryRow {
+    /// Workshop identifier.
+    pub id: Uuid,
+    /// Stable slug.
+    pub slug: String,
+    /// Display name.
+    pub display_name: String,
+    /// Lifecycle state.
+    pub status: String,
+    /// Billing plan.
+    pub plan: String,
+    /// Optimistic version.
+    pub version: i64,
+    /// Current membership role.
+    pub role: String,
+    /// Current authority epoch.
+    pub authority_epoch: i32,
+}
+
+/// Tenant-scoped workshop row.
+#[derive(sqlx::FromRow)]
+pub struct WorkshopRow {
+    /// Stable slug.
+    pub slug: String,
+    /// Display name.
+    pub display_name: String,
+    /// Lifecycle state.
+    pub status: String,
+    /// Billing plan.
+    pub plan: String,
+    /// Optimistic version.
+    pub version: i64,
+}
+
+/// Tenant-scoped member projection.
+#[derive(sqlx::FromRow)]
+pub struct MemberRow {
+    /// User identifier.
+    pub id: Uuid,
+    /// Normalized email.
+    pub email: String,
+    /// Optional display name.
+    pub display_name: Option<String>,
+    /// Membership role.
+    pub role: String,
+    /// Membership state.
+    pub status: String,
+    /// Authority epoch.
+    pub authority_epoch: i32,
+    /// Optimistic version.
+    pub version: i64,
+    /// Target reconciliation JSON.
+    pub targets: Value,
+    /// Latest operation identifier.
+    pub operation_id: Option<Uuid>,
+    /// Latest operation state.
+    pub operation_state: Option<String>,
+}
+
+/// Live invitation row.
+#[derive(sqlx::FromRow)]
+pub struct InvitationRow {
+    /// Invitation identifier.
+    pub id: Uuid,
+    /// Recipient email.
+    pub email: String,
+    /// Invited role.
+    pub role: String,
+    /// Email locale.
+    pub locale: String,
+    /// Capability expiry.
+    pub expires_at: OffsetDateTime,
+    /// Send count.
+    pub sent_count: i32,
+    /// Last send time.
+    pub last_sent_at: OffsetDateTime,
+}
+
+/// Managed invitation discovery row.
+#[derive(sqlx::FromRow)]
+pub struct ManagedInvitationRow {
+    /// Owning workshop.
+    pub workshop_id: Uuid,
+    /// Recipient email.
+    pub email: String,
+    /// Invited role.
+    pub role: String,
+    /// Email locale.
+    pub locale: String,
+}
+
+/// Public live-invitation projection.
+#[derive(sqlx::FromRow)]
+pub struct LiveInvitationProjection {
+    /// Recipient email.
+    pub email: String,
+    /// Invited role.
+    pub role: String,
+    /// Email locale.
+    pub locale: String,
+    /// Workshop display name.
+    pub workshop_display_name: String,
+}
+
+/// Tenant-scoped member detail.
+#[derive(sqlx::FromRow)]
+pub struct MemberDetailRow {
+    /// Normalized email.
+    pub email: String,
+    /// Optional display name.
+    pub display_name: Option<String>,
+    /// Membership role.
+    pub role: String,
+    /// Membership state.
+    pub status: String,
+    /// Authority epoch.
+    pub authority_epoch: i32,
+    /// Optimistic version.
+    pub version: i64,
+}
+
+/// Visible ownership transfer.
+#[derive(sqlx::FromRow)]
+pub struct OwnershipTransferRow {
+    /// Transfer identifier.
+    pub id: Uuid,
+    /// Current owner.
+    pub from_user_id: Uuid,
+    /// Intended owner.
+    pub to_user_id: Uuid,
+    /// Acceptance expiry.
+    pub expires_at: OffsetDateTime,
+    /// Workshop version.
+    pub version: i64,
+}
+
+/// Inserts the base workshop row within the caller's platform transaction.
+async fn insert_workshop(
+    tx: &mut PgConnection,
+    id: Uuid,
+    slug: &str,
+    display_name: &str,
+    country_code: &Option<String>,
+    time_zone: &str,
+) -> Result<Option<Uuid>, PersistenceError> {
+    sqlx::query_scalar(
+        "insert into control.workshops(id,slug,display_name,country_code,time_zone)
+         values($1,$2,$3,$4,$5) on conflict(slug) do nothing returning id",
+    )
+    .bind(id)
+    .bind(slug)
+    .bind(display_name)
+    .bind(country_code)
+    .bind(time_zone)
+    .fetch_optional(tx)
+    .await
+    .map_err(Into::into)
+}
+
+/// Inserts the initial owner and returns its authority epoch.
+async fn insert_initial_owner(
+    tx: &mut PgConnection,
+    command: Uuid,
+    workshop: Uuid,
+    user: Uuid,
+) -> Result<i32, PersistenceError> {
+    sqlx::query_scalar("select control.insert_initial_workshop_owner($1,$2,$3)")
+        .bind(command)
+        .bind(workshop)
+        .bind(user)
+        .fetch_one(tx)
+        .await
+        .map_err(Into::into)
+}
+
+/// Inserts the primary database projection.
+async fn insert_primary_database(
+    tx: &mut PgConnection,
+    database: Uuid,
+    workshop: Uuid,
+    database_ref: &str,
+    hostname: &str,
+) -> Result<(), PersistenceError> {
+    sqlx::query("insert into control.odoo_databases(id,workshop_id,kind,database_ref,public_hostname,label,routable) values($1,$2,'primary',$3,$4,'Primary database',true)")
+        .bind(database).bind(workshop).bind(database_ref).bind(hostname).execute(tx).await?;
+    Ok(())
+}
+
+/// Inserts the exact tenant-provision operation used by workshop creation.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the durable operation schema is intentionally explicit"
+)]
+async fn insert_provision_operation(
+    tx: &mut PgConnection,
+    operation: Uuid,
+    workshop: Uuid,
+    user: Uuid,
+    payload: &Value,
+    correlation: Uuid,
+    key: &str,
+    trace_parent: Option<String>,
+    trace_state: Option<String>,
+) -> Result<(), PersistenceError> {
+    sqlx::query("insert into control.operations(id,kind,queue,workshop_id,target_user_id,desired_epoch,payload,requested_by,correlation_id,idempotency_key,trace_parent,trace_state) values($1,'tenant.provision','tenant-provisioning',$2,$3,1,$4,$3,$5,$6,$7,$8)")
+        .bind(operation).bind(workshop).bind(user).bind(payload).bind(correlation).bind(key).bind(trace_parent).bind(trace_state).execute(tx).await?;
+    Ok(())
+}
+
+/// Tests for a pending invitation with the same normalized recipient.
+async fn pending_invitation(
+    tx: &mut PgConnection,
+    workshop: Uuid,
+    email: &str,
+) -> Result<Option<Uuid>, PersistenceError> {
+    sqlx::query_scalar("select id from control.invitations where workshop_id=$1 and email=$2 and accepted_at is null and revoked_at is null")
+        .bind(workshop).bind(email).fetch_optional(tx).await.map_err(Into::into)
+}
+
+/// Inserts a new invitation.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the invitation capability fields are explicit"
+)]
+async fn insert_invitation(
+    tx: &mut PgConnection,
+    invitation: Uuid,
+    workshop: Uuid,
+    email: &str,
+    role: &str,
+    locale: &str,
+    actor: Uuid,
+    key: &str,
+    expires_at: OffsetDateTime,
+) -> Result<(), PersistenceError> {
+    sqlx::query("insert into control.invitations(id,workshop_id,email,role,locale,invited_by,idempotency_key,expires_at) values($1,$2,$3,$4,$5,$6,$7,$8)")
+        .bind(invitation).bind(workshop).bind(email).bind(role).bind(locale).bind(actor).bind(key).bind(expires_at).execute(tx).await?;
+    Ok(())
+}
+
+/// Inserts one invitation delivery into the transactional outbox.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the signed invitation capability fields are explicit"
+)]
+async fn insert_invitation_outbox(
+    tx: &mut PgConnection,
+    outbox: Uuid,
+    email: &str,
+    payload: &Value,
+    invitation: Uuid,
+    generation: i32,
+    issued_at: OffsetDateTime,
+    expires_at: OffsetDateTime,
+    signing_key_id: &str,
+    workshop: Uuid,
+) -> Result<(), PersistenceError> {
+    sqlx::query("insert into control.outbox(id,kind,recipient,template,payload,invitation_id,token_generation,capability_issued_at,capability_expires_at,signing_key_id,workshop_id) values($1,'invitation',$2,'workshop-invitation',$3,$4,$5,$6,$7,$8,$9)")
+        .bind(outbox).bind(email).bind(payload).bind(invitation).bind(generation).bind(issued_at).bind(expires_at).bind(signing_key_id).bind(workshop).execute(tx).await?;
+    Ok(())
+}
+
+/// Advances an exact live invitation generation.
+async fn advance_invitation(
+    tx: &mut PgConnection,
+    invitation: Uuid,
+    issued_at: OffsetDateTime,
+    expires_at: OffsetDateTime,
+    workshop: Uuid,
+) -> Result<Option<i32>, PersistenceError> {
+    sqlx::query_scalar("update control.invitations set token_generation=token_generation+1,sent_count=sent_count+1,last_sent_at=$2,expires_at=$3 where id=$1 and workshop_id=$4 and accepted_at is null and revoked_at is null and expires_at>now() returning token_generation")
+        .bind(invitation).bind(issued_at).bind(expires_at).bind(workshop).fetch_optional(tx).await.map_err(Into::into)
+}
+
+/// Revokes one exact pending invitation.
+async fn revoke_invitation(
+    tx: &mut PgConnection,
+    invitation: Uuid,
+    workshop: Uuid,
+) -> Result<u64, PersistenceError> {
+    Ok(sqlx::query("update control.invitations set revoked_at=now() where id=$1 and workshop_id=$2 and accepted_at is null and revoked_at is null")
+        .bind(invitation).bind(workshop).execute(tx).await?.rows_affected())
+}
+
+/// Loads and locks a live invitation during acceptance.
+async fn lock_live_invitation(
+    tx: &mut PgConnection,
+    invitation: Uuid,
+    generation: i32,
+) -> Result<Option<(Uuid, Uuid, String)>, PersistenceError> {
+    sqlx::query_as(
+        "select invitation_id,workshop_id,email from control.lock_live_invitation($1,$2)",
+    )
+    .bind(invitation)
+    .bind(generation)
+    .fetch_optional(tx)
+    .await
+    .map_err(Into::into)
+}
+
+/// Finds a live externally linked user.
+async fn linked_user(
+    tx: &mut PgConnection,
+    issuer: &str,
+    subject: &str,
+) -> Result<Option<Uuid>, PersistenceError> {
+    sqlx::query_scalar("select user_id from control.external_identities where issuer=$1 and subject=$2 and disabled_at is null")
+        .bind(issuer).bind(subject).fetch_optional(tx).await.map_err(Into::into)
+}
+
+/// Upserts the invitation recipient user and links its external identity.
+async fn create_linked_user(
+    tx: &mut PgConnection,
+    email: &str,
+    issuer: &str,
+    subject: &str,
+) -> Result<Uuid, PersistenceError> {
+    let id = sqlx::query_scalar("insert into control.users(id,email) values($1,$2) on conflict(email) do update set email=excluded.email returning id")
+        .bind(Uuid::new_v4()).bind(email).fetch_one(&mut *tx).await?;
+    sqlx::query("insert into control.external_identities(id,user_id,issuer,subject,email_at_link) values($1,$2,$3,$4,$5)")
+        .bind(Uuid::new_v4()).bind(id).bind(issuer).bind(subject).bind(email).execute(tx).await?;
+    Ok(id)
+}
+
+/// Accepts an invitation through the canonical database function.
+async fn accept_invitation(
+    tx: &mut PgConnection,
+    invitation: Uuid,
+    generation: i32,
+    user: Uuid,
+    command: Uuid,
+) -> Result<(Uuid, i32), PersistenceError> {
+    sqlx::query_as(
+        "select workshop_id,authority_epoch from control.accept_invitation_membership($1,$2,$3,$4)",
+    )
+    .bind(invitation)
+    .bind(generation)
+    .bind(user)
+    .bind(command)
+    .fetch_one(tx)
+    .await
+    .map_err(Into::into)
+}
+
+/// Updates a non-owner member role with optimistic concurrency.
+async fn update_member_role(
+    tx: &mut PgConnection,
+    workshop: Uuid,
+    user: Uuid,
+    role: &str,
+    expected: i64,
+) -> Result<Option<(i32, i64)>, PersistenceError> {
+    sqlx::query_as("update control.memberships set role=$3,authority_epoch=authority_epoch+1,version=version+1 where workshop_id=$1 and user_id=$2 and status='active' and role<>'owner' and version=$4 returning authority_epoch,version")
+        .bind(workshop).bind(user).bind(role).bind(expected).fetch_optional(tx).await.map_err(Into::into)
+}
+
+/// Revokes a non-owner member with optimistic concurrency.
+async fn remove_member(
+    tx: &mut PgConnection,
+    workshop: Uuid,
+    user: Uuid,
+    expected: i64,
+) -> Result<Option<(i32, i64)>, PersistenceError> {
+    sqlx::query_as("update control.memberships set status='revoked',revoked_at=now(),authority_epoch=authority_epoch+1,version=version+1 where workshop_id=$1 and user_id=$2 and status='active' and role<>'owner' and version=$3 returning authority_epoch,version")
+        .bind(workshop).bind(user).bind(expected).fetch_optional(tx).await.map_err(Into::into)
+}
+
+/// Loads active membership role and version after a failed mutation CAS.
+async fn active_member_role_version(
+    tx: &mut PgConnection,
+    workshop: Uuid,
+    user: Uuid,
+) -> Result<Option<(String, i64)>, PersistenceError> {
+    sqlx::query_as("select role,version from control.memberships where workshop_id=$1 and user_id=$2 and status='active'")
+        .bind(workshop).bind(user).fetch_optional(tx).await.map_err(Into::into)
+}
+
+/// Locks a prospective ownership-transfer recipient membership.
+async fn lock_transfer_recipient(
+    tx: &mut PgConnection,
+    workshop: Uuid,
+    user: Uuid,
+) -> Result<Option<i32>, PersistenceError> {
+    sqlx::query_scalar("select authority_epoch from control.memberships where workshop_id=$1 and user_id=$2 and status='active' for share")
+        .bind(workshop).bind(user).fetch_optional(tx).await.map_err(Into::into)
+}
+
+/// Advances workshop version with optimistic concurrency.
+async fn advance_workshop_version(
+    tx: &mut PgConnection,
+    workshop: Uuid,
+    expected: i64,
+) -> Result<u64, PersistenceError> {
+    Ok(
+        sqlx::query("update control.workshops set version=version+1 where id=$1 and version=$2")
+            .bind(workshop)
+            .bind(expected)
+            .execute(tx)
+            .await?
+            .rows_affected(),
+    )
+}
+
+/// Inserts a pending ownership transfer.
+async fn insert_ownership_transfer(
+    tx: &mut PgConnection,
+    transfer: Uuid,
+    workshop: Uuid,
+    from_user: Uuid,
+    to_user: Uuid,
+    key: &str,
+) -> Result<(), PersistenceError> {
+    sqlx::query("insert into control.ownership_transfers(id,workshop_id,from_user_id,to_user_id,idempotency_key,expires_at) values($1,$2,$3,$4,$5,now()+interval '48 hours')")
+        .bind(transfer).bind(workshop).bind(from_user).bind(to_user).bind(key).execute(tx).await?;
+    Ok(())
+}
+
+/// Locks one exact transfer within its previously discovered tenant.
+async fn lock_ownership_transfer(
+    tx: &mut PgConnection,
+    transfer: Uuid,
+    workshop: Uuid,
+) -> Result<
+    Option<(
+        Uuid,
+        Uuid,
+        Uuid,
+        Option<OffsetDateTime>,
+        Option<OffsetDateTime>,
+        OffsetDateTime,
+        i64,
+    )>,
+    PersistenceError,
+> {
+    sqlx::query_as("select t.workshop_id,t.from_user_id,t.to_user_id,t.accepted_at,t.revoked_at,t.expires_at,w.version from control.ownership_transfers t join control.workshops w on w.id=t.workshop_id where t.id=$1 and t.workshop_id=$2 for update of t")
+        .bind(transfer).bind(workshop).fetch_optional(tx).await.map_err(Into::into)
+}
+
+/// Atomically changes the two active ownership roles.
+async fn transfer_membership_roles(
+    tx: &mut PgConnection,
+    workshop: Uuid,
+    from_user: Uuid,
+    to_user: Uuid,
+) -> Result<u64, PersistenceError> {
+    Ok(sqlx::query("update control.memberships set role=case when user_id=$2 then 'studio_manager' else 'owner' end,authority_epoch=authority_epoch+1,version=version+1 where workshop_id=$1 and user_id in($2,$3) and status='active'")
+        .bind(workshop).bind(from_user).bind(to_user).execute(tx).await?.rows_affected())
+}
+
+/// Marks an exact transfer accepted.
+async fn mark_transfer_accepted(
+    tx: &mut PgConnection,
+    transfer: Uuid,
+    workshop: Uuid,
+) -> Result<(), PersistenceError> {
+    sqlx::query("update control.ownership_transfers set accepted_at=now() where id=$1 and workshop_id=$2 and accepted_at is null and revoked_at is null")
+        .bind(transfer).bind(workshop).execute(tx).await?;
+    Ok(())
+}
+
+/// Loads the current authority epoch for a membership.
+async fn membership_epoch(
+    tx: &mut PgConnection,
+    workshop: Uuid,
+    user: Uuid,
+) -> Result<i32, PersistenceError> {
+    sqlx::query_scalar(
+        "select authority_epoch from control.memberships where workshop_id=$1 and user_id=$2",
+    )
+    .bind(workshop)
+    .bind(user)
+    .fetch_one(tx)
+    .await
+    .map_err(Into::into)
+}

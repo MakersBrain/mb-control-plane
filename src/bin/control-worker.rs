@@ -1,7 +1,38 @@
 use std::process::ExitCode;
 
-use mb_control_plane::persistence::Store;
+use control_runtime_secrets::SecretString;
+use control_worker::config::{
+    WorkerApplication, WorkerApplicationFactory, WorkerConfigError, WorkerRuntimeInputs,
+    WorkerStartupInputs,
+};
 use mb_control_plane::worker_config::WorkerConfig;
+
+struct RootApplicationFactory {
+    service_name: &'static str,
+}
+
+#[async_trait::async_trait]
+impl WorkerApplicationFactory for RootApplicationFactory {
+    type Store = mb_control_plane::persistence::Store;
+    type Runtime = (WorkerConfig, mb_control_plane::telemetry::TelemetryGuard);
+
+    async fn construct(
+        self,
+        database_url: SecretString,
+        release_id: String,
+        runtime: WorkerRuntimeInputs,
+    ) -> Result<(Self::Store, Self::Runtime), WorkerConfigError> {
+        let config = WorkerConfig::from_startup_inputs(runtime, release_id)
+            .map_err(|_| WorkerConfigError::RuntimeAdapter)?;
+        let telemetry = mb_control_plane::telemetry::init(self.service_name)
+            .map_err(|_| WorkerConfigError::Telemetry)?;
+        let store =
+            mb_control_plane::persistence::Store::connect(&database_url.expose_for_construction())
+                .await
+                .map_err(|_| WorkerConfigError::DatabaseAdapter)?;
+        Ok((store, (config, telemetry)))
+    }
+}
 
 fn startup_failure(service: &'static str, error_class: &'static str) -> ExitCode {
     eprintln!(
@@ -30,28 +61,33 @@ async fn main() -> ExitCode {
     if mb_control_plane::startup_config::validate_process(process).is_err() {
         return startup_failure(service_name, "startup_contract_invalid");
     }
-    let config = match WorkerConfig::from_env(&queue) {
-        Ok(config) => config,
+    let startup_inputs = match WorkerStartupInputs::from_environment(&queue) {
+        Ok(inputs) => inputs,
         Err(_) => return startup_failure(service_name, "configuration_invalid"),
     };
-    let _telemetry = match mb_control_plane::telemetry::init(service_name) {
-        Ok(telemetry) => telemetry,
-        Err(_) => return startup_failure(service_name, "telemetry_initialization_failed"),
-    };
-    let store = match Store::connect(config.database_url()).await {
-        Ok(store) => store,
+    let application = match WorkerApplication::from_startup_inputs(
+        startup_inputs,
+        RootApplicationFactory { service_name },
+    )
+    .await
+    {
+        Ok(application) => application,
+        Err(WorkerConfigError::RuntimeAdapter) => {
+            return startup_failure(service_name, "configuration_invalid");
+        }
+        Err(WorkerConfigError::Telemetry) => {
+            return startup_failure(service_name, "telemetry_initialization_failed");
+        }
         Err(error) => {
-            let (error_classes, error_chain_truncated) =
-                mb_control_plane::error_reporting::safe_anyhow_chain(&error);
             tracing::error!(
-                ?error_classes,
-                error_chain_truncated,
+                error_class = mb_control_plane::error_reporting::safe_error_class(&error),
                 "worker database connection failed"
             );
             return ExitCode::FAILURE;
         }
     };
-    if let Err(error) = mb_control_plane::worker::run(store, &queue, config).await {
+    let (store, (config, _telemetry), validated_queue) = application.into_parts();
+    if let Err(error) = mb_control_plane::worker::run(store, &validated_queue, config).await {
         let (error_classes, error_chain_truncated) =
             mb_control_plane::error_reporting::safe_anyhow_chain(&error);
         tracing::error!(

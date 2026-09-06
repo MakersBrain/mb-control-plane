@@ -89,7 +89,7 @@ pub struct WebshopState {
 /// Capabilities required by custom-domain routes.
 #[derive(Clone)]
 pub struct DomainsState {
-    tenant_store: TenantStore,
+    application: control_api::domains::DomainsState,
     tenant_domain: String,
     dns_client: reqwest::Client,
 }
@@ -114,8 +114,8 @@ impl FromRef<Arc<AppState>> for EmailDomainsAdapterState {
 }
 
 impl DomainsState {
-    pub(crate) fn tenant_store(&self) -> &TenantStore {
-        &self.tenant_store
+    pub(crate) fn application(&self) -> &control_api::domains::DomainsState {
+        &self.application
     }
 
     pub(crate) fn tenant_domain(&self) -> &str {
@@ -130,7 +130,12 @@ impl DomainsState {
 impl FromRef<Arc<AppState>> for DomainsState {
     fn from_ref(state: &Arc<AppState>) -> Self {
         Self {
-            tenant_store: state.tenant_store.clone(),
+            application: control_api::domains::DomainsState::new(
+                control_persistence::api_domains::DomainPersistence::new(
+                    state.tenant_store.clone(),
+                ),
+                state.tenant_domain.clone(),
+            ),
             tenant_domain: state.tenant_domain.clone(),
             dns_client: state.dns_client.clone(),
         }

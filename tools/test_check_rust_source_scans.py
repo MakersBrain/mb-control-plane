@@ -64,6 +64,44 @@ class RustSourceScanDiscoveryTests(unittest.TestCase):
         )
         self.assertFalse(observed)
 
+    def test_declared_package_sources_are_observed_with_package_qualified_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "src").mkdir()
+            package = root / "crates" / "example"
+            (package / "src").mkdir(parents=True)
+            (root / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["crates/example"]\n', encoding="utf-8"
+            )
+            (package / "src" / "inspection.rs").write_text(
+                '#[test]\nfn pins_source() {\n let _ = include_str!("policy.rs");\n}\n',
+                encoding="utf-8",
+            )
+            (package / "src" / "lib.rs").write_text(
+                "mod inspection;\n", encoding="utf-8"
+            )
+            observed = rust_source_scans.observed_scans(root)
+            self.assertEqual(
+                list(observed),
+                [("crates/example/src/inspection.rs", "pins_source", ("policy.rs",))],
+            )
+
+    def test_undeclared_package_drafts_are_not_added_to_the_registry(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "src").mkdir()
+            package = root / "crates" / "example"
+            (package / "src" / "parked").mkdir(parents=True)
+            (root / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["crates/example"]\n', encoding="utf-8"
+            )
+            (package / "src" / "lib.rs").write_text("", encoding="utf-8")
+            (package / "src" / "parked" / "draft.rs").write_text(
+                '#[test]\nfn lexical_draft() { let _ = include_str!("old.rs"); }\n',
+                encoding="utf-8",
+            )
+            self.assertFalse(rust_source_scans.observed_scans(root))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -71,15 +71,11 @@ invert API/driver ownership.
 
 ## Source-scan retirement gates
 
-Two worker-related rows remain in `tests/worker_route_authority.rs`:
-
-- `shared_worker_materializer_owns_modes_and_commits_before_route_io` may retire
-  only after the persistence projection method returns an opaque committed
-  witness required by the driver port, with recording and PostgreSQL tests;
-- `recovery_maintenance_is_worker_orchestrated_and_never_restores_backup_bytes`
-  may retire only after lifecycle recording/fault tests prove maintenance entry
-  → restore finalize → erasure replay → maintenance exit, and driver filesystem
-  tests prove no backup-byte restoration path.
+The former `tests/worker_route_authority.rs` rows are retired. Persistence now
+mints an opaque committed projection, worker route application additionally
+requires a selected-root witness, and restore maintenance uses a non-forgeable
+session consumed into exit authority. Compile-fail doctests and recording tests
+replace the former source assertions.
 
 Neither row can be removed merely because its inventory description says the
 intended replacement. The semantic tests and authority types must land in the

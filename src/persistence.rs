@@ -12,16 +12,8 @@ pub use control_persistence::{
 };
 pub const EMBEDDED_SCHEMA_RELEASE: &str = control_persistence::EMBEDDED_SCHEMA_RELEASE;
 
-pub(crate) mod route_projection {
-    pub(crate) use control_persistence::route_projection::*;
-}
-
 pub(crate) mod api_webshop {
     pub(crate) use control_persistence::api_webshop::*;
-}
-
-pub(crate) mod api_domains {
-    pub(crate) use control_persistence::api_domains::*;
 }
 
 pub(crate) mod service_instances {
@@ -76,6 +68,22 @@ impl Store {
 
     pub(crate) fn periodic_admission(&self) -> PeriodicAdmission<'_> {
         PeriodicAdmission(self.0.periodic_admission())
+    }
+
+    pub(crate) fn platform_overview(
+        &self,
+    ) -> control_persistence::api_platform::PlatformOverviewStore {
+        control_persistence::api_platform::PlatformOverviewStore::new(self.0.clone())
+    }
+
+    pub(crate) fn platform_mutations(
+        &self,
+        tenant_store: &TenantStore,
+    ) -> control_persistence::api_platform::PlatformMutationStore {
+        control_persistence::api_platform::PlatformMutationStore::new(
+            self.0.clone(),
+            tenant_store.clone(),
+        )
     }
 }
 

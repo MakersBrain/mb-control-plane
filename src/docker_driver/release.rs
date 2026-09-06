@@ -531,7 +531,12 @@ async fn prepare_initial_release(
     payload: &Value,
     lease: &ReleaseDriverLease,
 ) -> Result<Value, DriverError> {
-    if !lease.reserved_workshops.is_empty() {
+    if control_driver::release_orchestration::validate_target_snapshot(
+        control_driver::release_orchestration::ReleaseTarget::Initial,
+        lease.reserved_workshops.is_empty(),
+    )
+    .is_err()
+    {
         return Err(DriverError::internal(
             "initial release unexpectedly owns workshop route reservations",
         ));

@@ -22,7 +22,6 @@ const RELEASE_OVERLAY_GENERATION_ENDPOINT: &str =
 #[allow(dead_code)] // consumed when immutable normal route publication is wired
 const ROUTE_SET_GENERATION_ENDPOINT: &str = "http://127.0.0.1:8084/_mb/route-generation";
 const ROUTE_WORKER_IDENTITY_ENDPOINT: &str = "http://127.0.0.1:8085/_mb/route-worker-identity";
-const IDENTITY_SERVER_END: &[u8] = b"';\n  }\n  location / { return 404; }\n}\n";
 pub(super) const RELEASE_GATEWAY_GENERATION_FILE: &str = "mb-release-generation.conf";
 const RELEASE_GATEWAY_IDENTITY_PROTOCOL_VERSION: u8 = 1;
 const SELECTED_ROUTE_LINK: &str = "current";
@@ -96,46 +95,20 @@ pub(super) fn selected_route_root(route_root: &Path) -> Result<PathBuf, DriverEr
 pub(super) fn gateway_generation_config(
     identity: &GatewayGenerationIdentity,
 ) -> Result<String, DriverError> {
-    identity.validate()?;
-    let body = serde_json::to_string(identity).map_err(DriverError::internal)?;
-    let universal = running_route_worker_identity_config(&RunningRouteWorkerIdentity::Startup(
-        identity.clone(),
-    ))?;
-    Ok(format!(
-        "server {{\n  listen 127.0.0.1:8081;\n  server_name _;\n  location = /_mb/generation {{\n    default_type application/json;\n    add_header Cache-Control 'no-store' always;\n    return 200 '{body}';\n  }}\n  location / {{ return 404; }}\n}}\n{universal}"
-    ))
+    control_driver::route_generation_fs::gateway_generation_config(identity)
+        .map_err(DriverError::from)
 }
 
 fn parse_gateway_generation(bytes: &[u8]) -> Result<GatewayGenerationIdentity, DriverError> {
-    if bytes.len() > 1024 {
-        return Err(DriverError::internal(
-            "gateway generation observation exceeded its bound",
-        ));
-    }
-    let identity: GatewayGenerationIdentity = serde_json::from_slice(bytes)
-        .map_err(|_| DriverError::internal("invalid gateway generation observation"))?;
-    identity.validate()?;
-    Ok(identity)
+    control_driver::route_generation_fs::parse_gateway_generation(bytes).map_err(DriverError::from)
 }
 
 /// Parse the exact canonical Nginx snippet stored by a startup generation.
 pub(super) fn parse_gateway_generation_config(
     bytes: &[u8],
 ) -> Result<GatewayGenerationIdentity, DriverError> {
-    if bytes.len() > 65_536 {
-        return Err(DriverError::internal(
-            "gateway generation configuration exceeded its bound",
-        ));
-    }
-    let prefix = b"server {\n  listen 127.0.0.1:8081;\n  server_name _;\n  location = /_mb/generation {\n    default_type application/json;\n    add_header Cache-Control 'no-store' always;\n    return 200 '";
-    let body = primary_identity_body(bytes, prefix, "gateway generation identity")?;
-    let identity = parse_gateway_generation(body)?;
-    if gateway_generation_config(&identity)?.as_bytes() != bytes {
-        return Err(DriverError::internal(
-            "gateway generation identity is not canonical",
-        ));
-    }
-    Ok(identity)
+    control_driver::route_generation_fs::parse_gateway_generation_config(bytes)
+        .map_err(DriverError::from)
 }
 
 /// Observe the generation from the running Nginx worker through a loopback-only
@@ -210,55 +183,26 @@ pub(super) struct ReleaseGatewayGenerationIdentity {
     pub target_slot: ReleaseTargetSlot,
 }
 
+#[cfg(test)]
 pub(super) fn release_overlay_generation_config(
     identity: &ReleaseOverlayGenerationIdentity,
 ) -> Result<String, DriverError> {
-    identity.validate()?;
-    let body = serde_json::to_string(identity).map_err(DriverError::internal)?;
-    if body.len() > 1024 {
-        return Err(DriverError::internal(
-            "release overlay generation identity exceeded its bound",
-        ));
-    }
-    let universal = running_route_worker_identity_config(
-        &RunningRouteWorkerIdentity::ReleaseOverlay(identity.clone()),
-    )?;
-    Ok(format!(
-        "server {{\n  listen 127.0.0.1:8083;\n  server_name _;\n  location = /_mb/release-overlay-generation {{\n    default_type application/json;\n    add_header Cache-Control 'no-store' always;\n    return 200 '{body}';\n  }}\n  location / {{ return 404; }}\n}}\n{universal}"
-    ))
+    control_driver::route_generation_fs::release_overlay_generation_config(identity)
+        .map_err(DriverError::from)
 }
 
 pub(super) fn parse_release_overlay_generation_config(
     bytes: &[u8],
 ) -> Result<ReleaseOverlayGenerationIdentity, DriverError> {
-    if bytes.len() > 65_536 {
-        return Err(DriverError::internal(
-            "release overlay generation configuration exceeded its bound",
-        ));
-    }
-    let prefix = b"server {\n  listen 127.0.0.1:8083;\n  server_name _;\n  location = /_mb/release-overlay-generation {\n    default_type application/json;\n    add_header Cache-Control 'no-store' always;\n    return 200 '";
-    let body = primary_identity_body(bytes, prefix, "release overlay identity")?;
-    let identity = parse_release_overlay_generation(body)?;
-    if release_overlay_generation_config(&identity)?.as_bytes() != bytes {
-        return Err(DriverError::internal(
-            "release overlay identity is not canonical",
-        ));
-    }
-    Ok(identity)
+    control_driver::route_generation_fs::parse_release_overlay_generation_config(bytes)
+        .map_err(DriverError::from)
 }
 
 fn parse_release_overlay_generation(
     bytes: &[u8],
 ) -> Result<ReleaseOverlayGenerationIdentity, DriverError> {
-    if bytes.len() > 1024 {
-        return Err(DriverError::internal(
-            "release overlay generation observation exceeded its bound",
-        ));
-    }
-    let identity: ReleaseOverlayGenerationIdentity = serde_json::from_slice(bytes)
-        .map_err(|_| DriverError::internal("invalid release overlay generation observation"))?;
-    identity.validate()?;
-    Ok(identity)
+    control_driver::route_generation_fs::parse_release_overlay_generation(bytes)
+        .map_err(DriverError::from)
 }
 
 fn release_overlay_observation_matches(
@@ -324,51 +268,21 @@ pub(super) async fn observe_running_release_overlay_generation(
 pub(super) fn route_set_generation_config(
     identity: &RouteSetGenerationIdentity,
 ) -> Result<String, DriverError> {
-    identity.validate()?;
-    let body = serde_json::to_string(identity).map_err(DriverError::internal)?;
-    if body.len() > 1024 {
-        return Err(DriverError::internal(
-            "route-set generation identity exceeded its bound",
-        ));
-    }
-    let universal = running_route_worker_identity_config(&RunningRouteWorkerIdentity::RouteSet(
-        identity.clone(),
-    ))?;
-    Ok(format!(
-        "server {{\n  listen 127.0.0.1:8084;\n  server_name _;\n  location = /_mb/route-generation {{\n    default_type application/json;\n    add_header Cache-Control 'no-store' always;\n    return 200 '{body}';\n  }}\n  location / {{ return 404; }}\n}}\n{universal}"
-    ))
+    control_driver::route_generation_fs::route_set_generation_config(identity)
+        .map_err(DriverError::from)
 }
 
 #[allow(dead_code)] // consumed when immutable normal route publication is wired
 pub(super) fn parse_route_set_generation_config(
     bytes: &[u8],
 ) -> Result<RouteSetGenerationIdentity, DriverError> {
-    if bytes.len() > 65_536 {
-        return Err(DriverError::internal(
-            "route-set generation configuration exceeded its bound",
-        ));
-    }
-    let prefix = b"server {\n  listen 127.0.0.1:8084;\n  server_name _;\n  location = /_mb/route-generation {\n    default_type application/json;\n    add_header Cache-Control 'no-store' always;\n    return 200 '";
-    let body = primary_identity_body(bytes, prefix, "route-set generation identity")?;
-    let identity = parse_route_set_generation(body)?;
-    if route_set_generation_config(&identity)?.as_bytes() != bytes {
-        return Err(DriverError::internal(
-            "route-set generation identity is not canonical",
-        ));
-    }
-    Ok(identity)
+    control_driver::route_generation_fs::parse_route_set_generation_config(bytes)
+        .map_err(DriverError::from)
 }
 
 fn parse_route_set_generation(bytes: &[u8]) -> Result<RouteSetGenerationIdentity, DriverError> {
-    if bytes.len() > 1024 {
-        return Err(DriverError::internal(
-            "route-set generation observation exceeded its bound",
-        ));
-    }
-    let identity: RouteSetGenerationIdentity = serde_json::from_slice(bytes)
-        .map_err(|_| DriverError::internal("invalid route-set generation observation"))?;
-    identity.validate()?;
-    Ok(identity)
+    control_driver::route_generation_fs::parse_route_set_generation(bytes)
+        .map_err(DriverError::from)
 }
 
 fn route_set_observation_matches(bytes: &[u8], expected: &RouteSetGenerationIdentity) -> bool {
@@ -428,74 +342,19 @@ pub(super) async fn observe_running_route_set_generation(
     ))
 }
 
+#[cfg(test)]
 fn running_route_worker_identity_config(
     identity: &RunningRouteWorkerIdentity,
 ) -> Result<String, DriverError> {
-    validate_running_route_worker_identity(identity)?;
-    let body = serde_json::to_string(identity).map_err(DriverError::internal)?;
-    if body.len() > 2048 {
-        return Err(DriverError::internal(
-            "route worker identity exceeded its bound",
-        ));
-    }
-    Ok(format!(
-        "server {{\n  listen 127.0.0.1:8085;\n  server_name _;\n  location = /_mb/route-worker-identity {{\n    default_type application/json;\n    add_header Cache-Control 'no-store' always;\n    return 200 '{body}';\n  }}\n  location / {{ return 404; }}\n}}\n"
-    ))
-}
-
-fn validate_running_route_worker_identity(
-    identity: &RunningRouteWorkerIdentity,
-) -> Result<(), DriverError> {
-    match identity {
-        RunningRouteWorkerIdentity::Startup(identity) => identity.validate(),
-        RunningRouteWorkerIdentity::ReleaseOverlay(identity) => identity.validate(),
-        RunningRouteWorkerIdentity::RouteSet(identity) => identity.validate(),
-    }?;
-    Ok(())
+    control_driver::route_generation_fs::running_route_worker_identity_config(identity)
+        .map_err(DriverError::from)
 }
 
 fn parse_running_route_worker_identity(
     bytes: &[u8],
 ) -> Result<RunningRouteWorkerIdentity, DriverError> {
-    if bytes.len() > 2048 {
-        return Err(DriverError::internal(
-            "route worker identity observation exceeded its bound",
-        ));
-    }
-    let value: serde_json::Value = serde_json::from_slice(bytes)
-        .map_err(|_| DriverError::internal("invalid route worker identity observation"))?;
-    let object = value
-        .as_object()
-        .ok_or_else(|| DriverError::internal("invalid route worker identity observation"))?;
-    if object.len() != 2 || !object.contains_key("kind") || !object.contains_key("identity") {
-        return Err(DriverError::internal(
-            "invalid route worker identity observation",
-        ));
-    }
-    let identity: RunningRouteWorkerIdentity = serde_json::from_value(value)
-        .map_err(|_| DriverError::internal("invalid route worker identity observation"))?;
-    validate_running_route_worker_identity(&identity)?;
-    if serde_json::to_vec(&identity).map_err(DriverError::internal)? != bytes {
-        return Err(DriverError::internal(
-            "route worker identity observation is not canonical",
-        ));
-    }
-    Ok(identity)
-}
-
-fn primary_identity_body<'a>(
-    bytes: &'a [u8],
-    prefix: &[u8],
-    description: &str,
-) -> Result<&'a [u8], DriverError> {
-    let rest = bytes
-        .strip_prefix(prefix)
-        .ok_or_else(|| DriverError::internal(format!("invalid {description} configuration")))?;
-    let end = rest
-        .windows(IDENTITY_SERVER_END.len())
-        .position(|window| window == IDENTITY_SERVER_END)
-        .ok_or_else(|| DriverError::internal(format!("invalid {description} configuration")))?;
-    Ok(&rest[..end])
+    control_driver::route_generation_fs::parse_running_route_worker_identity(bytes)
+        .map_err(DriverError::from)
 }
 
 /// Observe the single strict tagged identity endpoint from the running route
@@ -994,6 +853,22 @@ mod tests {
         );
         assert!(parse_running_route_worker_identity(br#"{"kind":"startup"}"#).is_err());
         assert!(parse_running_route_worker_identity(b"not-json").is_err());
+    }
+
+    #[test]
+    fn package_identity_failures_preserve_the_legacy_opaque_driver_classification() {
+        for error in [
+            parse_gateway_generation(b"not-json").unwrap_err(),
+            parse_gateway_generation_config(b"not-config").unwrap_err(),
+            parse_release_overlay_generation(b"not-json").unwrap_err(),
+            parse_release_overlay_generation_config(b"not-config").unwrap_err(),
+            parse_route_set_generation(b"not-json").unwrap_err(),
+            parse_route_set_generation_config(b"not-config").unwrap_err(),
+            parse_running_route_worker_identity(b"not-json").unwrap_err(),
+        ] {
+            assert_eq!(error.0, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(error.1, "deployment backend unavailable");
+        }
     }
 
     struct RouteRootGuard(PathBuf);

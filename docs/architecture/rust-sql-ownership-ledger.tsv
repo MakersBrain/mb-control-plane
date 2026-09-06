@@ -6,9 +6,6 @@ src/api/governance.rs	control-persistence	governance	R2	mixed
 src/api/platform.rs	control-persistence	platform	R2	mixed
 src/api/recovery.rs	control-persistence	recovery-api	R2	mixed
 src/api/routes.rs	control-persistence	api-route-fixtures	R2	mixed
-src/api/workshops.rs	control-persistence	workshops	R2	mixed
-src/auth.rs	control-persistence	authentication	R2	mixed
-src/backup_scheduler.rs	control-persistence	backup-scheduler	R1	mixed
 src/docker_driver.rs	control-persistence	driver-core	R3	mixed
 src/docker_driver/postgres.rs	control-persistence	tenant-postgres	R3	mixed
 src/docker_driver/privacy.rs	control-persistence	driver-privacy	R3	mixed

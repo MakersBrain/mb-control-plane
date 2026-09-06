@@ -1,0 +1,212 @@
+//! Driver application construction and listener ownership.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use async_trait::async_trait;
+use control_persistence::{PersistenceError, Store};
+use control_runtime_secrets::SecretString;
+use thiserror::Error;
+use tokio::net::{TcpListener, UnixListener};
+
+use crate::task_supervision::{DriverTaskSupervisor, TaskAdmissionError};
+
+/// Process-selected listener transport preserving both driver-server modes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DriverListen {
+    /// Explicit TCP address used by `control-docker-driver`.
+    Tcp(SocketAddr),
+    /// Systemd-activated Unix socket used by `control-container-driver`.
+    SystemdUnix(PathBuf),
+}
+
+/// Owned asynchronous listener; inherited raw descriptors never cross this boundary.
+pub enum DriverListener {
+    /// Bound development TCP listener.
+    Tcp(TcpListener),
+    /// Safely adopted systemd Unix listener.
+    Unix(UnixListener),
+}
+
+/// Private-field startup inputs created by binary composition.
+pub struct DriverStartupInputs {
+    database_url: SecretString,
+    runtime_credential: SecretString,
+    listen: DriverListen,
+    task_capacity: usize,
+}
+
+impl DriverStartupInputs {
+    /// Creates startup inputs whose secrets can only be consumed by application construction.
+    #[must_use]
+    pub fn new(
+        database_url: SecretString,
+        runtime_credential: SecretString,
+        listen: DriverListen,
+        task_capacity: usize,
+    ) -> Self {
+        Self {
+            database_url,
+            runtime_credential,
+            listen,
+            task_capacity,
+        }
+    }
+}
+
+/// Constructs the concrete runtime capability while consuming its credential.
+#[async_trait]
+pub trait RuntimeFactory {
+    /// Secret-free runtime state retained by the application.
+    type Runtime: Send + Sync;
+    /// Consumes the credential and returns runtime state that contains no secret.
+    async fn construct(
+        &self,
+        credential: SecretString,
+    ) -> Result<Self::Runtime, RuntimeConstructionError>;
+}
+
+/// Constructed secret-free application capabilities.
+pub struct DriverApplication<R> {
+    store: Store,
+    runtime: R,
+    listener: DriverListener,
+    supervisor: DriverTaskSupervisor,
+}
+
+impl<R> DriverApplication<R> {
+    /// Borrows the persistence capability; no raw pool or URL is exposed.
+    #[must_use]
+    pub const fn store(&self) -> &Store {
+        &self.store
+    }
+
+    /// Borrows the constructed secret-free runtime capability.
+    #[must_use]
+    pub const fn runtime(&self) -> &R {
+        &self.runtime
+    }
+
+    /// Borrows the owned listener.
+    #[must_use]
+    pub const fn listener(&self) -> &DriverListener {
+        &self.listener
+    }
+
+    /// Clones the lifecycle supervisor used by both driver servers.
+    #[must_use]
+    pub fn supervisor(&self) -> DriverTaskSupervisor {
+        self.supervisor.clone()
+    }
+}
+
+/// Bounded startup failure whose formatting never contains startup inputs.
+#[derive(Debug, Error)]
+pub enum DriverStartupError {
+    /// Persistence capability construction failed.
+    #[error("driver persistence startup failed")]
+    Persistence(#[source] PersistenceError),
+    /// Runtime capability construction failed.
+    #[error("driver runtime startup failed")]
+    Runtime(#[source] RuntimeConstructionError),
+    /// Listener bind/adoption failed.
+    #[error("driver listener startup failed")]
+    Listener(#[source] std::io::Error),
+    /// Task-supervisor configuration was invalid.
+    #[error("driver task supervision startup failed")]
+    Supervision(#[source] TaskAdmissionError),
+}
+
+/// Privacy-safe runtime construction failure.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+pub enum RuntimeConstructionError {
+    /// Runtime authentication was rejected.
+    #[error("runtime authentication failed")]
+    Authentication,
+    /// Runtime endpoint could not be reached.
+    #[error("runtime endpoint is unavailable")]
+    Unavailable,
+    /// Runtime configuration violated the backend contract.
+    #[error("runtime configuration is invalid")]
+    InvalidConfiguration,
+}
+
+impl<R> DriverApplication<R> {
+    /// Consumes all startup secrets before returning supervised application state.
+    ///
+    /// # Errors
+    ///
+    /// Returns a bounded persistence, runtime, listener, or supervision error.
+    pub async fn from_startup_inputs<F>(
+        inputs: DriverStartupInputs,
+        runtime_factory: &F,
+    ) -> Result<Self, DriverStartupError>
+    where
+        F: RuntimeFactory<Runtime = R> + Sync,
+    {
+        let DriverStartupInputs {
+            database_url,
+            runtime_credential,
+            listen,
+            task_capacity,
+        } = inputs;
+        let database_url = database_url.expose_for_construction();
+        let store = Store::connect(&database_url)
+            .await
+            .map_err(DriverStartupError::Persistence)?;
+        drop(database_url);
+        let runtime = runtime_factory
+            .construct(runtime_credential)
+            .await
+            .map_err(DriverStartupError::Runtime)?;
+        let listener = bind_listener(listen)
+            .await
+            .map_err(DriverStartupError::Listener)?;
+        let supervisor =
+            DriverTaskSupervisor::new(task_capacity).map_err(DriverStartupError::Supervision)?;
+        Ok(Self {
+            store,
+            runtime,
+            listener,
+            supervisor,
+        })
+    }
+}
+
+async fn bind_listener(listen: DriverListen) -> Result<DriverListener, std::io::Error> {
+    match listen {
+        DriverListen::Tcp(address) => TcpListener::bind(address).await.map(DriverListener::Tcp),
+        DriverListen::SystemdUnix(path) => {
+            let listener = control_driver_os::adopt_systemd_unix_listener(&path)
+                .map_err(std::io::Error::other)?;
+            UnixListener::from_std(listener).map(DriverListener::Unix)
+        }
+    }
+}
+
+/// ```compile_fail
+/// use control_driver::application::{DriverListen, DriverStartupInputs};
+/// # use control_runtime_secrets::SecretString;
+/// # use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+/// let inputs = DriverStartupInputs::new(
+///     SecretString::from("postgres"),
+///     SecretString::from("runtime"),
+///     DriverListen::Tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+///     8,
+/// );
+/// let _database_url = inputs.database_url;
+/// ```
+pub struct StartupSecretsCannotEscape;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_error_display_is_bounded() {
+        let error = DriverStartupError::Runtime(RuntimeConstructionError::Authentication);
+        let rendered = format!("{error:?} {error}");
+        assert!(!rendered.contains("database_url"));
+        assert!(!rendered.contains("credential"));
+    }
+}

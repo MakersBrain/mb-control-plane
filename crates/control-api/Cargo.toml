@@ -11,17 +11,25 @@ axum = { version = "0.8", features = ["http2", "macros"] }
 base64.workspace = true
 control-domain = { path = "../control-domain" }
 control-persistence = { path = "../control-persistence" }
+jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 opentelemetry = "0.32"
 psl = "2.1"
+rand.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 thiserror.workspace = true
 time = { version = "0.3", features = ["serde-human-readable", "serde-well-known", "macros"] }
+tokio.workspace = true
+tracing.workspace = true
+tracing-opentelemetry = "0.33"
 utoipa = { version = "5", features = ["axum_extras", "uuid", "time", "preserve_order"] }
 url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+aws-lc-rs = "1"
 opentelemetry_sdk = "0.32"
 sqlx.workspace = true
 tokio.workspace = true

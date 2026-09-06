@@ -128,12 +128,38 @@ impl LifecycleCommand {
 }
 
 /// Validated route-maintenance entry outcome.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum MaintenanceEntry {
     /// Maintenance mode is active under this effect-run identifier.
-    Active(Uuid),
+    Active(MaintenanceSession),
     /// A replay observed that maintenance had already been restored.
     AlreadyRestored,
+}
+
+/// Opaque restore-maintenance session minted only from validated driver evidence.
+///
+/// It carries only identities and a fence; it has no API capable of reading or
+/// restoring route bytes.
+///
+/// ```compile_fail
+/// use control_worker::lifecycle::MaintenanceSession;
+/// let forged = MaintenanceSession { effect_run_id: uuid::Uuid::nil() };
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct MaintenanceSession {
+    effect_run_id: Uuid,
+}
+
+struct MaintenanceExit {
+    effect_run_id: Uuid,
+}
+
+impl MaintenanceSession {
+    fn after_erasure_phase(self) -> MaintenanceExit {
+        MaintenanceExit {
+            effect_run_id: self.effect_run_id,
+        }
+    }
 }
 
 fn is_sha256_digest(value: Option<&str>) -> bool {
@@ -196,7 +222,9 @@ pub fn confirm_maintenance_entry(
     {
         return Err(IntegrationError::UnknownOutcome);
     }
-    Ok(MaintenanceEntry::Active(effect_run_id))
+    Ok(MaintenanceEntry::Active(MaintenanceSession {
+        effect_run_id,
+    }))
 }
 
 /// Validates exact route-maintenance exit evidence.
@@ -771,7 +799,7 @@ async fn run_observed(
                 .map_err(reconciliation_error)?,
             workshop,
         )? {
-            MaintenanceEntry::Active(effect) => {
+            MaintenanceEntry::Active(session) => {
                 if lifecycle::restore_is_finalized(
                     store,
                     workshop,
@@ -781,17 +809,18 @@ async fn run_observed(
                 .await
                 .map_err(reconciliation_error)?
                 {
+                    let exit = session.after_erasure_phase();
                     confirm_maintenance_exit(
                         &effects
-                            .exit_maintenance(operation, workshop, effect)
+                            .exit_maintenance(operation, workshop, exit.effect_run_id)
                             .await
                             .map_err(reconciliation_error)?,
                         workshop,
-                        effect,
+                        exit.effect_run_id,
                     )?;
                     return Ok(());
                 }
-                Some(effect)
+                Some(session)
             }
             MaintenanceEntry::AlreadyRestored => return Ok(()),
         }
@@ -827,14 +856,15 @@ async fn run_observed(
         observer
             .reached(LifecycleBoundary::Finalized)
             .map_err(reconciliation_error)?;
-        if let Some(effect) = maintenance {
+        if let Some(session) = maintenance {
+            let exit = session.after_erasure_phase();
             confirm_maintenance_exit(
                 &effects
-                    .exit_maintenance(operation, workshop, effect)
+                    .exit_maintenance(operation, workshop, exit.effect_run_id)
                     .await
                     .map_err(reconciliation_error)?,
                 workshop,
-                effect,
+                exit.effect_run_id,
             )?;
         }
         return Ok(());
@@ -894,14 +924,15 @@ async fn run_observed(
     observer
         .reached(LifecycleBoundary::Finalized)
         .map_err(reconciliation_error)?;
-    if let Some(effect) = maintenance {
+    if let Some(session) = maintenance {
+        let exit = session.after_erasure_phase();
         confirm_maintenance_exit(
             &effects
-                .exit_maintenance(operation, workshop, effect)
+                .exit_maintenance(operation, workshop, exit.effect_run_id)
                 .await
                 .map_err(reconciliation_error)?,
             workshop,
-            effect,
+            exit.effect_run_id,
         )?;
     }
     Ok(())
@@ -1189,15 +1220,34 @@ mod tests {
         let workshop = Uuid::new_v4();
         let effect = Uuid::new_v4();
         let entry = json!({"outcome":"maintenance","effect_run_id":effect,"route_fence_token":7,"route_evidence":{"effect_run_id":effect,"workshop_id":workshop,"generation":3,"projection_digest":format!("sha256:{}", "a".repeat(64)),"disposition":"present","rendered_digest":format!("sha256:{}", "b".repeat(64)),"route_fence_token":7,"mode":"maintenance"}});
-        assert_eq!(
+        assert!(matches!(
             confirm_maintenance_entry(&entry, workshop),
-            Ok(MaintenanceEntry::Active(effect))
-        );
+            Ok(MaintenanceEntry::Active(session)) if session.effect_run_id == effect
+        ));
         let mut stale = entry;
         stale["route_evidence"]["workshop_id"] = json!(Uuid::new_v4());
         assert_eq!(
             confirm_maintenance_entry(&stale, workshop),
             Err(IntegrationError::UnknownOutcome)
         );
+    }
+
+    #[test]
+    fn recovery_authority_progresses_maintenance_then_erasure_then_exit_without_route_bytes() {
+        let workshop = Uuid::new_v4();
+        let effect = Uuid::new_v4();
+        let entry = json!({"outcome":"maintenance","effect_run_id":effect,"route_fence_token":7,"route_evidence":{"effect_run_id":effect,"workshop_id":workshop,"generation":3,"projection_digest":format!("sha256:{}", "a".repeat(64)),"disposition":"present","rendered_digest":format!("sha256:{}", "b".repeat(64)),"route_fence_token":7,"mode":"maintenance"}});
+        let mut events = vec!["maintenance"];
+        let session = match confirm_maintenance_entry(&entry, workshop).unwrap() {
+            MaintenanceEntry::Active(session) => session,
+            MaintenanceEntry::AlreadyRestored => panic!("fresh entry unexpectedly restored"),
+        };
+        events.push("erasure");
+        let exit = session.after_erasure_phase();
+        let response = json!({"outcome":"restored","effect_run_id":effect,"route_evidence":{"effect_run_id":effect,"workshop_id":workshop,"generation":3,"projection_digest":format!("sha256:{}", "a".repeat(64)),"disposition":"present","rendered_digest":format!("sha256:{}", "b".repeat(64)),"route_fence_token":8,"mode":"restored"}});
+        confirm_maintenance_exit(&response, workshop, exit.effect_run_id).unwrap();
+        events.push("exit");
+        assert_eq!(events, ["maintenance", "erasure", "exit"]);
+        assert!(!events.contains(&"restore_bytes"));
     }
 }

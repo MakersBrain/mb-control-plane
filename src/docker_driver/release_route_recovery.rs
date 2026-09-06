@@ -498,51 +498,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn marker_and_prepared_exchange_resume_forward() {
-        for shape in ["marker", "prepared"] {
-            let root = Root::new();
-            let prior = root.install_plain("boot-live");
-            let candidate_intent = intent(
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                ReleaseOverlayKind::Candidate,
-            );
-            let (generation, sealed) = seal(&root, candidate_intent.clone());
-            let generation = generation.test_install_publication_marker().unwrap();
-            if shape == "marker" {
-            } else {
-                generation.test_prepare_publish_exchange().unwrap();
-            }
-            drop(generation);
-            let guard = SharedOdooHostGuard::acquire(&root.0).await.unwrap();
-            let mut authorizations = 0;
-            assert_eq!(
-                publish_release_candidate_forward(
-                    &guard,
-                    &root.0,
-                    ReleasePublicationRecoveryRequest {
-                        phase: ReleaseRecoveryPhase::CandidatePublicationStarted,
-                        intent: candidate_intent,
-                        overlay_identity: &sealed.identity,
-                        route_count: 1,
-                        overlay_selector: &sealed.selector,
-                        prior_selector: &prior,
-                    },
-                    || {
-                        authorizations += 1;
-                        Ok(())
-                    },
-                )
-                .unwrap(),
-                ReleaseMutationOutcome::Applied
-            );
-            assert_eq!(observe_current_selector(&root.0).unwrap(), sealed.selector);
-            assert!(authorizations >= 1);
-        }
-    }
-
-    #[tokio::test]
-    async fn exchanged_artifact_is_authenticated_and_cleaned() {
+    async fn published_candidate_is_reauthenticated_and_idempotently_resumed() {
         let root = Root::new();
         let prior = root.install_plain("boot-live");
         let candidate_intent = intent(
@@ -551,15 +507,11 @@ mod tests {
             ReleaseOverlayKind::Candidate,
         );
         let (generation, sealed) = seal(&root, candidate_intent.clone());
-        let generation = generation.test_install_publication_marker().unwrap();
-        assert!(
-            generation
-                .test_crash_after_publish_exchange(&prior)
-                .is_err()
-        );
-        drop(generation);
+        let (_generation, captured_prior) = generation.publish(&prior).unwrap();
+        assert_eq!(captured_prior, prior);
         assert_eq!(observe_current_selector(&root.0).unwrap(), sealed.selector);
         let guard = SharedOdooHostGuard::acquire(&root.0).await.unwrap();
+        let mut authorizations = 0;
         assert_eq!(
             publish_release_candidate_forward(
                 &guard,
@@ -572,11 +524,15 @@ mod tests {
                     overlay_selector: &sealed.selector,
                     prior_selector: &prior,
                 },
-                || Ok(()),
+                || {
+                    authorizations += 1;
+                    Ok(())
+                },
             )
             .unwrap(),
-            ReleaseMutationOutcome::Applied
+            ReleaseMutationOutcome::AlreadyApplied
         );
+        assert!(authorizations >= 1);
         assert_eq!(observe_current_selector(&root.0).unwrap(), sealed.selector);
         let selected_before = observe_current_selector(&root.0).unwrap();
         assert!(

@@ -7,6 +7,8 @@ pub mod command {
     pub use control_persistence::api_commands::*;
 }
 
+/// Bearer-token verification and enabled-identity resolution.
+pub mod authentication;
 /// Carrier credential route contracts and durable orchestration.
 pub mod carrier_secrets;
 
@@ -18,8 +20,14 @@ pub mod domains;
 
 /// Webshop email-domain wire contracts, validation, and safe projection.
 pub mod email_domains;
+/// Stable bounded HTTP error projection.
+pub mod error;
 /// Internal service contracts and durable workflows.
 pub mod internal;
+/// Signed invitation verification and opaque acceptance authority.
+pub mod invitation;
+/// Platform administration application workflows.
+pub mod platform;
 
 /// Fallible API timestamp conversion.
 pub mod timestamp;
@@ -29,6 +37,9 @@ pub mod trace_context;
 
 /// Webshop dashboard contracts and deterministic application projection.
 pub mod webshop;
+
+/// Workshop, invitation, membership, and ownership-transfer contracts.
+pub mod workshops;
 
 /// Request ID validation and propagation middleware.
 pub mod request_id;

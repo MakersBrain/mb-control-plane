@@ -35,6 +35,7 @@ async-trait = "0.1"
 base64 = "0.22"
 libc = "0.2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "webpki-roots", "json", "http2", "charset", "stream"] }
+rand = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_jcs = "0.2"
@@ -137,7 +138,7 @@ opentelemetry_sdk = "0.32"
 pem = "4.0.0"
 psl = "2.1"
 reqwest.workspace = true
-rand = "0.9"
+rand.workspace = true
 regex = "1"
 rust_decimal = { version = "1", features = ["serde-with-str"] }
 rustls-pki-types = { version = "1.15.1", features = ["std"] }
@@ -161,7 +162,6 @@ utoipa-axum = "0.2"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
-control-driver = { path = "crates/control-driver", features = ["test-seams"] }
 wiremock.workspace = true
 
 [profile.release]

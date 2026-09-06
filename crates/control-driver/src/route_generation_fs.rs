@@ -741,18 +741,23 @@ pub fn parse_gateway_generation_config(
         "/_mb/generation",
         "gateway generation identity",
         "gateway generation configuration exceeded its bound",
-        |body| {
-            let identity: GatewayGenerationIdentity = parse_bounded_json(
-                body,
-                1024,
-                "gateway generation observation exceeded its bound",
-                "invalid gateway generation observation",
-            )?;
-            identity.validate()?;
-            Ok(identity)
-        },
+        parse_gateway_generation,
         gateway_generation_config,
     )
+}
+
+/// Parses a bounded startup identity observed from the running worker.
+pub fn parse_gateway_generation(
+    bytes: &[u8],
+) -> Result<GatewayGenerationIdentity, GenerationIdentityError> {
+    let identity: GatewayGenerationIdentity = parse_bounded_json(
+        bytes,
+        1024,
+        "gateway generation observation exceeded its bound",
+        "invalid gateway generation observation",
+    )?;
+    identity.validate()?;
+    Ok(identity)
 }
 
 /// Renders the canonical release-overlay identity Nginx snippet.
@@ -780,18 +785,23 @@ pub fn parse_release_overlay_generation_config(
         "/_mb/release-overlay-generation",
         "release overlay identity",
         "release overlay generation configuration exceeded its bound",
-        |body| {
-            let identity: ReleaseOverlayGenerationIdentity = parse_bounded_json(
-                body,
-                1024,
-                "release overlay generation observation exceeded its bound",
-                "invalid release overlay generation observation",
-            )?;
-            identity.validate()?;
-            Ok(identity)
-        },
+        parse_release_overlay_generation,
         release_overlay_generation_config,
     )
+}
+
+/// Parses a bounded release-overlay identity observed from the running worker.
+pub fn parse_release_overlay_generation(
+    bytes: &[u8],
+) -> Result<ReleaseOverlayGenerationIdentity, GenerationIdentityError> {
+    let identity: ReleaseOverlayGenerationIdentity = parse_bounded_json(
+        bytes,
+        1024,
+        "release overlay generation observation exceeded its bound",
+        "invalid release overlay generation observation",
+    )?;
+    identity.validate()?;
+    Ok(identity)
 }
 
 /// Renders the canonical full-route-set identity Nginx snippet.
@@ -819,18 +829,23 @@ pub fn parse_route_set_generation_config(
         "/_mb/route-generation",
         "route-set generation identity",
         "route-set generation configuration exceeded its bound",
-        |body| {
-            let identity: RouteSetGenerationIdentity = parse_bounded_json(
-                body,
-                1024,
-                "route-set generation observation exceeded its bound",
-                "invalid route-set generation observation",
-            )?;
-            identity.validate()?;
-            Ok(identity)
-        },
+        parse_route_set_generation,
         route_set_generation_config,
     )
+}
+
+/// Parses a bounded route-set identity observed from the running worker.
+pub fn parse_route_set_generation(
+    bytes: &[u8],
+) -> Result<RouteSetGenerationIdentity, GenerationIdentityError> {
+    let identity: RouteSetGenerationIdentity = parse_bounded_json(
+        bytes,
+        1024,
+        "route-set generation observation exceeded its bound",
+        "invalid route-set generation observation",
+    )?;
+    identity.validate()?;
+    Ok(identity)
 }
 
 fn render_identity_config<T: serde::Serialize>(
@@ -852,7 +867,8 @@ fn render_identity_config<T: serde::Serialize>(
     ))
 }
 
-fn running_route_worker_identity_config(
+/// Renders the canonical universal route-worker identity Nginx snippet.
+pub fn running_route_worker_identity_config(
     identity: &RunningRouteWorkerIdentity,
 ) -> Result<String, GenerationIdentityError> {
     match identity {
@@ -870,6 +886,45 @@ fn running_route_worker_identity_config(
     Ok(format!(
         "server {{\n  listen 127.0.0.1:8085;\n  server_name _;\n  location = /_mb/route-worker-identity {{\n    default_type application/json;\n    add_header Cache-Control 'no-store' always;\n    return 200 '{body}';\n  }}\n  location / {{ return 404; }}\n}}\n"
     ))
+}
+
+/// Parses a bounded, closed and canonical universal route-worker identity.
+pub fn parse_running_route_worker_identity(
+    bytes: &[u8],
+) -> Result<RunningRouteWorkerIdentity, GenerationIdentityError> {
+    if bytes.len() > 2048 {
+        return Err(GenerationIdentityError::internal(
+            "route worker identity observation exceeded its bound",
+        ));
+    }
+    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| {
+        GenerationIdentityError::internal("invalid route worker identity observation")
+    })?;
+    let object = value.as_object().ok_or_else(|| {
+        GenerationIdentityError::internal("invalid route worker identity observation")
+    })?;
+    if object.len() != 2 || !object.contains_key("kind") || !object.contains_key("identity") {
+        return Err(GenerationIdentityError::internal(
+            "invalid route worker identity observation",
+        ));
+    }
+    let identity: RunningRouteWorkerIdentity = serde_json::from_value(value).map_err(|_| {
+        GenerationIdentityError::internal("invalid route worker identity observation")
+    })?;
+    match &identity {
+        RunningRouteWorkerIdentity::Startup(value) => value.validate()?,
+        RunningRouteWorkerIdentity::ReleaseOverlay(value) => value.validate()?,
+        RunningRouteWorkerIdentity::RouteSet(value) => value.validate()?,
+    }
+    if serde_json::to_vec(&identity)
+        .map_err(|error| GenerationIdentityError::internal(error.to_string()))?
+        != bytes
+    {
+        return Err(GenerationIdentityError::internal(
+            "route worker identity observation is not canonical",
+        ));
+    }
+    Ok(identity)
 }
 
 fn parse_identity_config<T>(
@@ -1027,5 +1082,81 @@ mod tests {
         fs::set_permissions(&selected, fs::Permissions::from_mode(STAGING_MODE))
             .expect("substitute staging mode");
         assert!(observe_current_selector(&root.0).is_err());
+    }
+
+    #[test]
+    fn identity_renderers_and_parsers_preserve_canonical_protocol_and_bounds() {
+        let startup = GatewayGenerationIdentity {
+            effect_run_id: uuid::Uuid::new_v4(),
+            sealed_digest: format!("sha256:{}", "a".repeat(64)),
+        };
+        let overlay = ReleaseOverlayGenerationIdentity::new(
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            7,
+            ReleaseOverlayKind::Candidate,
+            format!("sha256:{}", "b".repeat(64)),
+            "green",
+        )
+        .unwrap();
+        let route_set = RouteSetGenerationIdentity::new(
+            uuid::Uuid::new_v4(),
+            RouteSetPublicationKind::Projection,
+            9,
+            uuid::Uuid::new_v4(),
+            11,
+            format!("sha256:{}", "c".repeat(64)),
+        )
+        .unwrap();
+
+        let startup_config = gateway_generation_config(&startup).unwrap();
+        assert_eq!(
+            parse_gateway_generation_config(startup_config.as_bytes()).unwrap(),
+            startup
+        );
+        let overlay_config = release_overlay_generation_config(&overlay).unwrap();
+        assert_eq!(
+            parse_release_overlay_generation_config(overlay_config.as_bytes()).unwrap(),
+            overlay
+        );
+        let route_set_config = route_set_generation_config(&route_set).unwrap();
+        assert_eq!(
+            parse_route_set_generation_config(route_set_config.as_bytes()).unwrap(),
+            route_set
+        );
+
+        for identity in [
+            RunningRouteWorkerIdentity::Startup(startup),
+            RunningRouteWorkerIdentity::ReleaseOverlay(overlay),
+            RunningRouteWorkerIdentity::RouteSet(route_set),
+        ] {
+            let bytes = serde_json::to_vec(&identity).unwrap();
+            assert_eq!(
+                parse_running_route_worker_identity(&bytes).unwrap(),
+                identity
+            );
+            assert!(
+                running_route_worker_identity_config(&identity)
+                    .unwrap()
+                    .contains("listen 127.0.0.1:8085;")
+            );
+        }
+
+        assert!(parse_gateway_generation(&vec![b'x'; 1025]).is_err());
+        assert!(parse_release_overlay_generation(br#"{"unknown":true}"#).is_err());
+        assert!(parse_route_set_generation(b"not-json").is_err());
+        assert!(
+            parse_running_route_worker_identity(
+                br#"{"kind":"startup","identity":{},"extra":true}"#
+            )
+            .is_err()
+        );
+        assert!(parse_gateway_generation_config(&vec![b'x'; MAX_ROUTE_BYTES + 1]).is_err());
+        assert_eq!(
+            parse_gateway_generation_config(format!("{startup_config}\n").as_bytes()),
+            Err(GenerationIdentityError(
+                "deployment backend unavailable".into()
+            ))
+        );
     }
 }

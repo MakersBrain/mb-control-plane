@@ -234,6 +234,65 @@ def ledger_metadata(path: Path) -> dict[str, str]:
     return metadata
 
 
+def rust_without_cfg_test_items(source: str) -> str:
+    """Remove items directly guarded by ``#[cfg(test)]`` from Rust source.
+
+    This intentionally small source check understands balanced Rust item braces
+    and quoted strings. It is sufficient for distinguishing production uses
+    from test helpers without making a compiled artifact part of the ledger
+    check.
+    """
+    attribute = re.compile(r"(?m)^[ \t]*#\[cfg\(test\)\][ \t]*\n")
+    output: list[str] = []
+    cursor = 0
+    while match := attribute.search(source, cursor):
+        output.append(source[cursor:match.start()])
+        item = match.end()
+        while item < len(source) and source[item].isspace():
+            item += 1
+        brace = source.find("{", item)
+        semicolon = source.find(";", item)
+        if semicolon != -1 and (brace == -1 or semicolon < brace):
+            cursor = semicolon + 1
+            continue
+        if brace == -1:
+            raise LedgerError("cfg(test) Rust item has no terminator")
+
+        depth = 1
+        position = brace + 1
+        quoted = False
+        escaped = False
+        while position < len(source) and depth:
+            character = source[position]
+            if quoted:
+                if escaped:
+                    escaped = False
+                elif character == "\\":
+                    escaped = True
+                elif character == '"':
+                    quoted = False
+            elif character == '"':
+                quoted = True
+            elif source.startswith("//", position):
+                newline = source.find("\n", position + 2)
+                position = len(source) if newline == -1 else newline
+            elif source.startswith("/*", position):
+                closing = source.find("*/", position + 2)
+                if closing == -1:
+                    raise LedgerError("unterminated comment in cfg(test) Rust item")
+                position = closing + 1
+            elif character == "{":
+                depth += 1
+            elif character == "}":
+                depth -= 1
+            position += 1
+        if depth:
+            raise LedgerError("unterminated cfg(test) Rust item")
+        cursor = position
+    output.append(source[cursor:])
+    return "".join(output)
+
+
 def check_worker_queues() -> None:
     manifest = ARCH / "rust-worker-queues.tsv"
     entries = rows(
@@ -259,10 +318,6 @@ def check_worker_queues() -> None:
             raise LedgerError(f"invalid tenant-domain marker: {entry!r}")
         if entry["deployment_driver"] not in {"yes", "no"}:
             raise LedgerError(f"invalid deployment-driver marker: {entry!r}")
-
-    worker_source = (ROOT / "src" / "worker.rs").read_text(encoding="utf-8")
-    if queues != rust_string_array(worker_source, "QUEUES"):
-        raise LedgerError("worker dispatcher queue order differs from queue ledger")
 
     binary = (ROOT / "src" / "bin" / "control-worker.rs").read_text(encoding="utf-8")
     binary_rows = re.findall(
@@ -300,12 +355,14 @@ def check_worker_queues() -> None:
     metadata = ledger_metadata(manifest)
     expected_metadata = {
         "canonical_policy": "crates/control-worker/src/queue_policy.rs",
-        "root_consumer": "src/worker_config.rs",
+        "production_consumer": "crates/control-worker/src/config.rs",
     }
     if metadata != expected_metadata:
         raise LedgerError(f"worker queue ownership metadata differs: {metadata!r}")
 
     policy_source = (ROOT / metadata["canonical_policy"]).read_text(encoding="utf-8")
+    if queues != rust_string_array(policy_source, "WORKER_QUEUES"):
+        raise LedgerError("canonical worker queue ownership differs from ledger")
     tenant_domain = {entry["queue"] for entry in entries if entry["tenant_domain"] == "yes"}
     if tenant_domain != set(rust_string_array(policy_source, "TENANT_DOMAIN_QUEUES")):
         raise LedgerError("tenant-domain queue ownership differs from ledger")
@@ -321,29 +378,59 @@ def check_worker_queues() -> None:
     if not re.search(r"(?m)^pub mod queue_policy;\s*$", worker_library):
         raise LedgerError("control-worker does not expose its canonical queue policy")
 
-    consumer_source = (ROOT / metadata["root_consumer"]).read_text(encoding="utf-8")
-    production_consumer = consumer_source.partition("#[cfg(test)]")[0]
-    import_match = re.search(
-        r"use\s+control_worker::queue_policy::\{(.*?)\};",
-        production_consumer,
-        re.DOTALL,
+    production_consumer = rust_without_cfg_test_items(
+        (ROOT / metadata["production_consumer"]).read_text(encoding="utf-8")
     )
-    required_functions = {"requires_tenant_domain", "requires_deployment_driver"}
-    imported = (
-        set()
-        if import_match is None
-        else set(re.findall(r"\brequires_[a-z_]+\b", import_match.group(1)))
+    required_decisions = {
+        "validate_queue",
+        "requires_tenant_domain",
+        "requires_invoice_extraction",
+        "requires_inventory_extraction",
+        "requires_extraction_broker",
+        "requires_rauthy",
+        "requires_email_delivery",
+        "requires_deployment_driver",
+        "requires_privacy_driver",
+        "requires_custom_hostname_provider",
+        "requires_release_provenance",
+        "requires_privacy_lookup_crypto",
+        "requires_privacy_export_crypto",
+        "requires_email_domain_provider",
+    }
+    policy_decisions = {"validate_queue"} | set(
+        re.findall(r"(?m)^pub fn (requires_[a-z_]+)\s*\(", policy_source)
     )
-    if not required_functions <= imported:
-        raise LedgerError("root worker config does not import canonical queue policy")
-    for function in required_functions:
-        if not re.search(rf"\b{function}\s*\(\s*queue\s*\)", production_consumer):
-            raise LedgerError(f"root worker config does not consume {function}")
+    if policy_decisions != required_decisions:
+        raise LedgerError(
+            f"canonical worker queue policy decisions differ: {sorted(policy_decisions)!r}"
+        )
+    for function in sorted(required_decisions):
+        if not re.search(
+            rf"\bqueue_policy::{function}\s*\(\s*queue\s*\)",
+            production_consumer,
+        ):
+            raise LedgerError(
+                f"control-worker config does not consume queue policy decision {function}"
+            )
+
+    root_policy_consumers = []
+    for path in (ROOT / "src").rglob("*.rs"):
+        source = path.read_text(encoding="utf-8")
+        if "control_worker::queue_policy" not in source:
+            continue
+        production_source = rust_without_cfg_test_items(source)
+        if re.search(r"\bcontrol_worker::queue_policy\b", production_source):
+            root_policy_consumers.append(path.relative_to(ROOT).as_posix())
+    if root_policy_consumers:
+        raise LedgerError(
+            "root consumes canonical queue policy in production: "
+            f"{root_policy_consumers!r}"
+        )
 
     root_definitions = []
     for path in (ROOT / "src").rglob("*.rs"):
         source = path.read_text(encoding="utf-8")
-        for name in ("TENANT_DOMAIN_QUEUES", "DEPLOYMENT_DRIVER_QUEUES"):
+        for name in ("QUEUES", "WORKER_QUEUES", "TENANT_DOMAIN_QUEUES", "DEPLOYMENT_DRIVER_QUEUES"):
             if re.search(rf"\bconst\s+{name}\b", source):
                 root_definitions.append(f"{path.relative_to(ROOT)}::{name}")
     if root_definitions:

@@ -2,7 +2,8 @@
 # Classes: E effects, P PostgreSQL, T tracing, D dependency/module, B behavior,
 # F filesystem, C compiler capability, R retirement.
 source	classes	owner	replacement_tranche
-src/docker_driver.rs	B,E,P	control-driver	R3
+crates/control-driver/src/release_generation_fs.rs	C,F	control-driver	R3
+crates/control-driver/src/route_set_generation_fs.rs	C,F,R	control-driver	R3
 src/docker_driver/generation_retention_scheduler.rs	D,R	control-driver	R3
 src/docker_driver/recovery.rs	C,P	control-driver	R3
 src/docker_driver/release.rs	B,E,P	control-driver	R3
@@ -14,11 +15,10 @@ src/docker_driver/release_route_retention.rs	E,R,T	control-driver	R3
 src/docker_driver/release_runtime_observation.rs	B,C	control-driver	R3
 src/docker_driver/route_set_prior.rs	C,D,F,R	control-driver	R3
 src/docker_driver/route_set_publication.rs	D,E,R,T	control-driver	R3
-src/docker_driver/route_set_publication_db.rs	D,P,R,T	control-persistence	R3
+src/docker_driver/route_set_publication_db.rs	D,R,T	control-persistence	R3
 src/docker_driver/route_set_recovery_db.rs	P,R,T	control-persistence	R3
 src/docker_driver/route_set_recovery_publication_db.rs	P,R,T	control-persistence	R3
 src/docker_driver/route_set_retention.rs	E,R,T	control-driver	R3
 src/docker_driver/route_set_staging.rs	D,R	control-driver	R3
 src/docker_driver/route_set_startup_publication_db.rs	C,P,R	control-persistence	R3
 src/docker_driver/startup.rs	B,E,F,P	control-driver	R3
-tests/worker_route_authority.rs	C,E,F,P	control-worker	R1

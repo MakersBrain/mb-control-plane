@@ -43,6 +43,106 @@ fn tagged_digest(character: char) -> String {
     format!("sha256:{}", character.to_string().repeat(64))
 }
 
+#[tokio::test]
+#[ignore = "requires a disposable CONTROL_TEST_DATABASE_URL"]
+async fn interrupted_connection_limit_recovery_is_bounded_and_composite() {
+    use control_persistence::driver_postgres::{
+        InterruptedConnectionLimit, finish_connection_limit_recovery, interrupted_connection_limits,
+    };
+
+    let store = store().await;
+    let workshop_id = Uuid::new_v4();
+    let other_workshop_id = Uuid::new_v4();
+    let database_id = Uuid::new_v4();
+    let suffix = database_id.simple().to_string();
+    sqlx::query(
+        "insert into control.workshops(id,slug,display_name,time_zone)
+         values($1,$2,'Interrupted lifecycle fixture','Europe/Paris'),
+               ($3,$4,'Other lifecycle fixture','Europe/Paris')",
+    )
+    .bind(workshop_id)
+    .bind(format!("lifecycle-{suffix}"))
+    .bind(other_workshop_id)
+    .bind(format!("lifecycle-other-{suffix}"))
+    .execute(store.pool())
+    .await
+    .expect("insert lifecycle workshops");
+    sqlx::query(
+        "insert into control.odoo_databases(
+           id,workshop_id,kind,database_ref,public_hostname,label,state,routable,
+           connection_limit_before_lifecycle
+         ) values($1,$2,'primary',$3,$4,'Primary','ready',true,27)",
+    )
+    .bind(database_id)
+    .bind(workshop_id)
+    .bind(control_domain::opaque_database_ref(database_id))
+    .bind(format!("lifecycle-{suffix}.example.test"))
+    .execute(store.pool())
+    .await
+    .expect("insert interrupted lifecycle database");
+
+    let physical = control_persistence::driver_postgres::physical_database_identity(
+        &store,
+        workshop_id,
+        database_id,
+    )
+    .await
+    .expect("resolve composite physical identity")
+    .expect("exact composite identity exists");
+    assert_eq!(physical.workshop_id(), workshop_id);
+    assert_eq!(physical.database_id(), database_id);
+    assert_eq!(
+        physical.database_ref(),
+        control_domain::opaque_database_ref(database_id)
+    );
+    assert!(
+        control_persistence::driver_postgres::physical_database_identity(
+            &store,
+            other_workshop_id,
+            database_id,
+        )
+        .await
+        .expect("cross-workshop lookup is deterministic")
+        .is_none()
+    );
+
+    let recoveries = interrupted_connection_limits(store.pool())
+        .await
+        .expect("discover bounded recoveries");
+    assert!(recoveries.len() <= 100);
+    let recovery = recoveries
+        .into_iter()
+        .find(|recovery| recovery.database_id == database_id)
+        .expect("discover exact composite recovery");
+    assert_eq!(recovery.workshop_id, workshop_id);
+    assert_eq!(recovery.prior_limit, 27);
+
+    let substituted = InterruptedConnectionLimit {
+        workshop_id: other_workshop_id,
+        ..recovery.clone()
+    };
+    assert!(
+        !finish_connection_limit_recovery(store.pool(), &substituted)
+            .await
+            .expect("reject cross-tenant substitution")
+    );
+    let retained: Option<i32> = sqlx::query_scalar(
+        "select connection_limit_before_lifecycle
+           from control.odoo_databases where id=$1 and workshop_id=$2",
+    )
+    .bind(database_id)
+    .bind(workshop_id)
+    .fetch_one(store.pool())
+    .await
+    .expect("read retained marker");
+    assert_eq!(retained, Some(27));
+    assert!(
+        finish_connection_limit_recovery(store.pool(), &recovery)
+            .await
+            .expect("finish exact composite recovery")
+    );
+}
+
 fn signed_evidence(character: char) -> serde_json::Value {
     let subject = tagged_digest(character);
     serde_json::json!({
@@ -187,6 +287,26 @@ async fn startup_projection_set_digest(store: &Store, effect_run_id: Uuid) -> St
 async fn store() -> Store {
     let url = std::env::var(DATABASE_URL).expect("disposable CONTROL_TEST_DATABASE_URL");
     Store::connect(&url).await.expect("connect to PostgreSQL")
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable CONTROL_TEST_DATABASE_URL"]
+async fn startup_route_reader_catalog_preserves_bounded_gap_free_keyset_contract() {
+    let store = store().await;
+    let definition = sqlx::query_scalar::<_, String>(
+        "select pg_get_functiondef(
+           'control.read_startup_route_rebuild_batch(uuid,uuid,uuid,uuid,bigint,uuid,integer)'
+           ::regprocedure)",
+    )
+    .fetch_one(store.pool())
+    .await
+    .expect("read installed route reader definition");
+    let normalized: String = definition.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        normalized.contains("p_after_workshop is null or reservation.workshop_id>p_after_workshop")
+    );
+    assert!(normalized.contains("order by reservation.workshop_id limit p_limit"));
+    assert!(normalized.contains("p_limit between 1 and 500"));
 }
 
 #[tokio::test]
@@ -448,6 +568,14 @@ async fn route_publication_mutation_replay_and_fences_are_enforced_end_to_end() 
     .execute(store.pool())
     .await
     .expect("restore global idle lease after fixture isolation");
+    sqlx::query(
+        "insert into control.capability_registry_versions(version,source_digest)
+         values(1,$1) on conflict (version) do nothing",
+    )
+    .bind(tagged_digest('0'))
+    .execute(store.pool())
+    .await
+    .expect("ensure the referenced capability registry version exists");
     sqlx::query(
         "update control.route_set_publication_protocol_state
          set normal_ready=true,recovery_ready=true,startup_ready=true,release_ready=true,

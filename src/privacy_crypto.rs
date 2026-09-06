@@ -7,9 +7,250 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 use crate::domain::IntegrationError;
+use control_worker::config::PrivacyCryptoInputs;
 
 const NONCE_BYTES: usize = 12;
 pub(crate) const MAX_EXPORT_BYTES: usize = 128 * 1024 * 1024;
+
+/// Startup-constructed privacy cryptography and artifact capability.
+pub(crate) struct PrivacyCrypto {
+    lookup_key_id: String,
+    lookup_key: LessSafeKey,
+    export: Option<ExportCrypto>,
+}
+
+struct ExportCrypto {
+    key_id: String,
+    key: LessSafeKey,
+    root: PathBuf,
+    #[allow(dead_code)]
+    retained: std::collections::BTreeMap<String, LessSafeKey>,
+}
+
+impl PrivacyCrypto {
+    pub(crate) fn from_inputs(inputs: PrivacyCryptoInputs) -> Result<Self, IntegrationError> {
+        let lookup_key_id = validate_key_id(inputs.lookup_key_id)?;
+        let lookup_key = decode_key(&inputs.lookup_key.expose_for_construction())?;
+        let export = match (inputs.export_key_id, inputs.export_key, inputs.export_root) {
+            (Some(key_id), Some(key), Some(root)) => {
+                let key_id = validate_key_id(key_id)?;
+                fs::create_dir_all(&root).map_err(|_| IntegrationError::Unauthorized)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
+                        .map_err(|_| IntegrationError::Unauthorized)?;
+                }
+                let root = fs::canonicalize(root).map_err(|_| IntegrationError::Unauthorized)?;
+                let retained = inputs
+                    .retained_export_keys_file
+                    .map(|path| load_retained_keys(&path, &key_id))
+                    .transpose()?
+                    .unwrap_or_default();
+                Some(ExportCrypto {
+                    key_id,
+                    key: decode_key(&key.expose_for_construction())?,
+                    root,
+                    retained,
+                })
+            }
+            (None, None, None) => None,
+            _ => return Err(IntegrationError::ContractDrift),
+        };
+        Ok(Self {
+            lookup_key_id,
+            lookup_key,
+            export,
+        })
+    }
+
+    pub(crate) fn lookup_key_id(&self) -> &str {
+        &self.lookup_key_id
+    }
+    pub(crate) fn export_key_id(&self) -> Result<&str, IntegrationError> {
+        self.export
+            .as_ref()
+            .map(|value| value.key_id.as_str())
+            .ok_or(IntegrationError::ContractDrift)
+    }
+    pub(crate) fn encrypt_lookup(
+        &self,
+        id: Uuid,
+        plaintext: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u8>), IntegrationError> {
+        encrypt_with_key(&self.lookup_key, id, plaintext, 4096)
+    }
+    pub(crate) fn decrypt_lookup(
+        &self,
+        id: Uuid,
+        nonce: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<Vec<u8>, IntegrationError> {
+        decrypt_with_key_ref(&self.lookup_key, id, nonce, ciphertext)
+    }
+    pub(crate) fn encrypt_export(
+        &self,
+        id: Uuid,
+        plaintext: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u8>), IntegrationError> {
+        let export = self
+            .export
+            .as_ref()
+            .ok_or(IntegrationError::ContractDrift)?;
+        encrypt_with_key(&export.key, id, plaintext, MAX_EXPORT_BYTES)
+    }
+    #[allow(dead_code)]
+    pub(crate) fn decrypt_export(
+        &self,
+        id: Uuid,
+        key_id: &str,
+        nonce: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<Vec<u8>, IntegrationError> {
+        let export = self
+            .export
+            .as_ref()
+            .ok_or(IntegrationError::ContractDrift)?;
+        let key = if key_id == export.key_id {
+            &export.key
+        } else {
+            export
+                .retained
+                .get(key_id)
+                .ok_or(IntegrationError::Unauthorized)?
+        };
+        decrypt_with_key_ref(key, id, nonce, ciphertext)
+    }
+    fn artifact_path(
+        &self,
+        export_id: Uuid,
+        storage_ref: &str,
+    ) -> Result<PathBuf, IntegrationError> {
+        let export = self
+            .export
+            .as_ref()
+            .ok_or(IntegrationError::ContractDrift)?;
+        if storage_ref != format!("file:{}", artifact_name(export_id)) {
+            return Err(IntegrationError::ContractDrift);
+        }
+        Ok(export.root.join(artifact_name(export_id)))
+    }
+    pub(crate) fn store_export(
+        &self,
+        id: Uuid,
+        ciphertext: &[u8],
+    ) -> Result<String, IntegrationError> {
+        let export = self
+            .export
+            .as_ref()
+            .ok_or(IntegrationError::ContractDrift)?;
+        store_artifact(&export.root, id, ciphertext)
+    }
+    pub(crate) fn delete_export(
+        &self,
+        id: Uuid,
+        storage_ref: &str,
+    ) -> Result<(), IntegrationError> {
+        match fs::remove_file(self.artifact_path(id, storage_ref)?) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(IntegrationError::Unavailable),
+        }
+    }
+}
+
+fn load_retained_keys(
+    path: &PathBuf,
+    current: &str,
+) -> Result<std::collections::BTreeMap<String, LessSafeKey>, IntegrationError> {
+    let metadata = fs::symlink_metadata(path).map_err(|_| IntegrationError::Unauthorized)?;
+    if !metadata.file_type().is_file() || metadata.len() > 64 * 1024 {
+        return Err(IntegrationError::ContractDrift);
+    }
+    let values: std::collections::BTreeMap<String, String> =
+        serde_json::from_slice(&fs::read(path).map_err(|_| IntegrationError::Unauthorized)?)
+            .map_err(|_| IntegrationError::ContractDrift)?;
+    if values.is_empty() || values.len() > 16 || values.contains_key(current) {
+        return Err(IntegrationError::ContractDrift);
+    }
+    values
+        .into_iter()
+        .map(|(id, key)| Ok((validate_key_id(id)?, decode_key(&key)?)))
+        .collect()
+}
+
+fn encrypt_with_key(
+    key: &LessSafeKey,
+    context: Uuid,
+    plaintext: &[u8],
+    maximum: usize,
+) -> Result<(Vec<u8>, Vec<u8>), IntegrationError> {
+    if plaintext.is_empty() || plaintext.len() > maximum {
+        return Err(IntegrationError::TooLarge);
+    }
+    let mut nonce_bytes = [0_u8; NONCE_BYTES];
+    rand::rng().fill_bytes(&mut nonce_bytes);
+    let mut ciphertext = plaintext.to_vec();
+    key.seal_in_place_append_tag(
+        Nonce::assume_unique_for_key(nonce_bytes),
+        Aad::from(context.as_bytes()),
+        &mut ciphertext,
+    )
+    .map_err(|_| IntegrationError::Unavailable)?;
+    Ok((nonce_bytes.to_vec(), ciphertext))
+}
+
+fn decrypt_with_key_ref(
+    key: &LessSafeKey,
+    context: Uuid,
+    nonce: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, IntegrationError> {
+    let nonce: [u8; NONCE_BYTES] = nonce
+        .try_into()
+        .map_err(|_| IntegrationError::ContractDrift)?;
+    let mut plaintext = ciphertext.to_vec();
+    let value = key
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(context.as_bytes()),
+            &mut plaintext,
+        )
+        .map_err(|_| IntegrationError::Unauthorized)?;
+    Ok(value.to_vec())
+}
+
+fn store_artifact(
+    root: &PathBuf,
+    export: Uuid,
+    ciphertext: &[u8],
+) -> Result<String, IntegrationError> {
+    if !(17..=MAX_EXPORT_BYTES + 16).contains(&ciphertext.len()) {
+        return Err(IntegrationError::TooLarge);
+    }
+    let final_path = root.join(artifact_name(export));
+    let temporary = root.join(format!(".{export}.{}.tmp", Uuid::new_v4()));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let result = (|| -> std::io::Result<()> {
+        let mut file = options.open(&temporary)?;
+        file.write_all(ciphertext)?;
+        file.sync_all()?;
+        fs::rename(&temporary, &final_path)?;
+        OpenOptions::new().read(true).open(root)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+        return Err(IntegrationError::Unavailable);
+    }
+    Ok(format!("file:{}", artifact_name(export)))
+}
 
 fn decode_key(encoded: &str) -> Result<LessSafeKey, IntegrationError> {
     let decoded = base64::engine::general_purpose::STANDARD
@@ -83,6 +324,7 @@ fn retained_export_key(key_id: &str) -> Result<LessSafeKey, IntegrationError> {
     decode_key(values.get(key_id).ok_or(IntegrationError::Unauthorized)?)
 }
 
+#[allow(dead_code)]
 pub(crate) fn validate_configuration() -> Result<(), IntegrationError> {
     let _ = lookup_key_id()?;
     let _ = key("CONTROL_PRIVACY_LOOKUP_KEY")?;
@@ -102,6 +344,7 @@ pub(crate) fn validate_export_configuration() -> Result<(), IntegrationError> {
     Ok(())
 }
 
+#[allow(dead_code)]
 pub(crate) fn lookup_key_id() -> Result<String, IntegrationError> {
     configured_key_id("CONTROL_PRIVACY_LOOKUP_KEY_ID")
 }
@@ -110,6 +353,7 @@ pub(crate) fn export_key_id() -> Result<String, IntegrationError> {
     configured_key_id("CONTROL_PRIVACY_EXPORT_KEY_ID")
 }
 
+#[allow(dead_code)]
 pub(crate) fn encrypt(
     tombstone: Uuid,
     plaintext: &[u8],
@@ -117,6 +361,7 @@ pub(crate) fn encrypt(
     encrypt_with("CONTROL_PRIVACY_LOOKUP_KEY", tombstone, plaintext, 4096)
 }
 
+#[allow(dead_code)]
 pub(crate) fn encrypt_export(
     export: Uuid,
     plaintext: &[u8],
@@ -157,6 +402,7 @@ fn artifact_path(export: Uuid, storage_ref: &str) -> Result<PathBuf, Integration
     Ok(export_root()?.join(artifact_name(export)))
 }
 
+#[allow(dead_code)]
 pub(crate) fn store_export_artifact(
     export: Uuid,
     ciphertext: &[u8],
@@ -231,6 +477,7 @@ pub(crate) fn delete_export_artifact(
     }
 }
 
+#[allow(dead_code)]
 fn encrypt_with(
     environment: &str,
     context: Uuid,
@@ -253,6 +500,7 @@ fn encrypt_with(
     Ok((nonce_bytes.to_vec(), ciphertext))
 }
 
+#[allow(dead_code)]
 pub(crate) fn decrypt(
     tombstone: Uuid,
     nonce: &[u8],
@@ -285,6 +533,7 @@ pub(crate) fn decrypt_export_with_key_id(
     decrypt_with_key(key, export, nonce, ciphertext)
 }
 
+#[allow(dead_code)]
 fn decrypt_with(
     environment: &str,
     context: Uuid,

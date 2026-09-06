@@ -15,7 +15,10 @@ use crate::integrations::deployment_driver::{
 use crate::persistence::{LeasedOperation, TenantStore};
 use crate::worker_config::DeploymentDriverConfig;
 
-struct ProductionLifecycleEffects<'a>(&'a DeploymentDriverConfig);
+struct ProductionLifecycleEffects<'a> {
+    driver: &'a DeploymentDriverConfig,
+    crypto: &'a crate::privacy_crypto::PrivacyCrypto,
+}
 
 #[async_trait]
 impl LifecycleEffects for ProductionLifecycleEffects<'_> {
@@ -30,7 +33,7 @@ impl LifecycleEffects for ProductionLifecycleEffects<'_> {
             workshop,
             "lifecycle-delete-tombstone",
             projection,
-            self.0,
+            self.driver,
         )
         .await
     }
@@ -45,7 +48,7 @@ impl LifecycleEffects for ProductionLifecycleEffects<'_> {
             workshop,
             &format!("restore-maintenance-enter:{}", operation.id),
             &json!({"reason":"restore"}),
-            self.0,
+            self.driver,
         )
         .await
     }
@@ -61,7 +64,7 @@ impl LifecycleEffects for ProductionLifecycleEffects<'_> {
             workshop,
             &format!("restore-maintenance-exit:{}", operation.id),
             &json!({"effect_run_id":effect_run_id}),
-            self.0,
+            self.driver,
         )
         .await
     }
@@ -77,17 +80,18 @@ impl LifecycleEffects for ProductionLifecycleEffects<'_> {
             TenantDriverAction::Lifecycle,
             &operation.id.to_string(),
             &operation.payload,
-            self.0,
+            self.driver,
         )
         .await
     }
 
     fn decrypt_subject(&self, replay: &ErasureReplay) -> Result<ErasureSubject, IntegrationError> {
-        if replay.key_id != crate::privacy_crypto::lookup_key_id()? {
+        if replay.key_id != self.crypto.lookup_key_id() {
             return Err(IntegrationError::Unauthorized);
         }
         let plaintext =
-            crate::privacy_crypto::decrypt(replay.tombstone_id, &replay.nonce, &replay.ciphertext)?;
+            self.crypto
+                .decrypt_lookup(replay.tombstone_id, &replay.nonce, &replay.ciphertext)?;
         let lookup: Value =
             serde_json::from_slice(&plaintext).map_err(|_| IntegrationError::ContractDrift)?;
         Ok(ErasureSubject {
@@ -116,7 +120,7 @@ impl LifecycleEffects for ProductionLifecycleEffects<'_> {
         driver_request_with_key(operation, workshop, TenantDriverAction::Erasure, &format!("erasure-replay:{}:{location}", replay.tombstone_id), &json!({
             "restore_operation_id":operation.id,"replay_id":replay.replay_id,"tombstone_id":replay.tombstone_id,"location":location,
             "control_user_id":subject.control_user_id,"rauthy_subject":subject.rauthy_subject,"subject_key":replay.subject_key
-        }), self.0).await?;
+        }), self.driver).await?;
         Ok(())
     }
 }
@@ -127,12 +131,16 @@ pub(crate) async fn run(
     workshop: Uuid,
     operation: &LeasedOperation,
     deployment_driver: &DeploymentDriverConfig,
+    crypto: &crate::privacy_crypto::PrivacyCrypto,
 ) -> Result<(), IntegrationError> {
     control_worker::lifecycle::run(
         tenant_store,
         workshop,
         operation,
-        &ProductionLifecycleEffects(deployment_driver),
+        &ProductionLifecycleEffects {
+            driver: deployment_driver,
+            crypto,
+        },
     )
     .await
 }

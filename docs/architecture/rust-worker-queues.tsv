@@ -1,6 +1,6 @@
 # Exact worker queue, process-bootstrap, service identity, and deployment command contract.
 # canonical_policy=crates/control-worker/src/queue_policy.rs
-# root_consumer=src/worker_config.rs
+# production_consumer=crates/control-worker/src/config.rs
 queue	service_name	process	compose_service	tenant_domain	deployment_driver
 tenant-provisioning	mb-worker-provisioning	provisioning_worker	worker-provisioning	yes	yes
 membership-provisioning	mb-worker-membership	membership_worker	worker-membership	no	no

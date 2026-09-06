@@ -3,6 +3,36 @@
 use control_domain::IntegrationError;
 use control_runtime_secrets::{SecretReferenceError, SecretReferenceResolver, SecretString};
 
+/// Startup-constructed capability for resolving durable service-secret references.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WorkerSecretResolver {
+    resolver: SecretReferenceResolver,
+}
+
+impl WorkerSecretResolver {
+    /// Constructs the worker's typed secret-resolution capability.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            resolver: SecretReferenceResolver,
+        }
+    }
+
+    /// Resolves a durable reference for immediate authenticated-client construction.
+    ///
+    /// # Errors
+    ///
+    /// Returns only bounded integration failure classes; secret material and paths
+    /// are never included in the error.
+    pub fn resolve(&self, reference: &str) -> Result<String, IntegrationError> {
+        self.resolver
+            .resolve(reference)
+            .map(SecretString::new)
+            .map(SecretString::expose_for_construction)
+            .map_err(classify)
+    }
+}
+
 /// Resolves one persisted service-secret reference for immediate client construction.
 ///
 /// The returned value is intended to be consumed by the authenticated client
@@ -14,7 +44,7 @@ use control_runtime_secrets::{SecretReferenceError, SecretReferenceResolver, Sec
 /// configured secret is classified as unauthorized, preserving the existing
 /// worker retry policy without exposing filesystem or secret detail.
 pub fn resolve_service_secret(reference: &str) -> Result<String, IntegrationError> {
-    resolve_service_secret_value(reference).map(SecretString::expose_for_construction)
+    WorkerSecretResolver::new().resolve(reference)
 }
 
 /// Resolves one durable service reference into a redacted, consuming value.

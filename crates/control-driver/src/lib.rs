@@ -2,17 +2,35 @@
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
+/// Secret-consuming driver application construction and listener ownership.
+pub mod application;
 /// Read-only release-executor identity and quiescence orchestration.
 pub mod executor_quiescence;
 /// Observation-only fleet reconciliation policy.
 pub mod fleet_reconciliation;
+/// Physical database identity derivation before privileged provisioning effects.
+pub mod provisioning;
+/// Authorized recovery and maintenance orchestration.
+pub mod recovery_orchestration;
 /// Immutable release-overlay generation filesystem typestates.
 pub mod release_generation_fs;
+/// Fleet release adoption and publication orchestration.
+pub mod release_orchestration;
+/// Bounded immutable-generation retention orchestration.
+pub mod retention;
 /// Safe descriptor-relative validation and observation for immutable route generations.
 pub mod route_generation_fs;
 /// Immutable route projection validation and deterministic gateway rendering.
 pub mod route_projection;
 /// Immutable full-route-set generation filesystem typestates.
 pub mod route_set_generation_fs;
+/// Capability-driven full route-set publication orchestration.
+pub mod route_set_orchestration;
+/// Runtime backend selection and bounded Docker Engine transport.
+pub mod runtime;
 /// Startup route generation filesystem typestates.
 pub mod startup_generation_fs;
+/// Capability-driven deployment-driver startup publication orchestration.
+pub mod startup_orchestration;
+/// Structured driver task supervision.
+pub mod task_supervision;

@@ -1,204 +1,79 @@
 use super::*;
 
+async fn application_authority(
+    state: &AppState,
+    scope: &PlatformScope,
+) -> ApiResult<control_api::authentication::PlatformAuthority> {
+    control_api::platform::authorize(
+        &state.store.platform_overview(),
+        scope.principal(),
+        scope.permission(),
+    )
+    .await
+    .map_err(|error| match error {
+        control_api::platform::PlatformError::Forbidden => ApiError::Forbidden,
+        error => ApiError::Internal(error.into()),
+    })
+}
+
+fn platform_error(error: control_api::platform::PlatformError) -> ApiError {
+    match error {
+        control_api::platform::PlatformError::Forbidden => ApiError::Forbidden,
+        control_api::platform::PlatformError::Validation(message) => ApiError::Validation(message),
+        control_api::platform::PlatformError::NotFound => ApiError::NotFound,
+        control_api::platform::PlatformError::Conflict(message) => ApiError::Conflict(message),
+        error => ApiError::Internal(error.into()),
+    }
+}
+
 pub(super) async fn platform_overview(
     State(state): State<Arc<AppState>>,
-    Extension(_scope): Extension<PlatformScope>,
+    Extension(scope): Extension<PlatformScope>,
 ) -> ApiResult<Json<PlatformOverviewResponse>> {
-    let workshops = sqlx::query_as::<_, (i64, i64, i64)>(
-        "select count(*),count(*) filter(where status in ('active','trial')),count(*) filter(where status in ('past_due','restricted','suspended','deleting')) from control.workshops where status<>'deleted'",
-    )
-    .fetch_one(state.store.pool())
-    .await?;
-    let users = sqlx::query_as::<_, (i64, i64)>(
-        "select count(*),count(*) filter(where disabled_at is not null) from control.users",
-    )
-    .fetch_one(state.store.pool())
-    .await?;
-    let operations = sqlx::query_as::<_, (i64, i64, i64)>(
-        "select count(*) filter(where state in ('pending','awaiting_reconciliation')),count(*) filter(where state='in_flight'),count(*) filter(where state='dead_letter') from control.operations",
-    )
-    .fetch_one(state.store.pool())
-    .await?;
-    let degraded_services = sqlx::query_scalar::<_, i64>(
-        "select count(*) from control.service_instances where health in ('degraded','failed')",
-    )
-    .fetch_one(state.store.pool())
-    .await?;
-    let attention = sqlx::query_as::<_, (Uuid,String,String,Option<String>,Option<Uuid>,Option<String>,OffsetDateTime,i16)>(
-        "select o.id,o.kind,o.state,o.failure_class,o.workshop_id,w.display_name,o.created_at,o.progress_percent from control.operations o left join control.workshops w on w.id=o.workshop_id where o.state in ('dead_letter','in_flight','awaiting_reconciliation') order by case when o.state='dead_letter' then 0 else 1 end,o.created_at limit 12",
-    )
-    .fetch_all(state.store.pool())
-    .await?;
-    Ok(Json(PlatformOverviewResponse {
-        workshops: CountHealthResponse {
-            total: workshops.0,
-            healthy: workshops.1,
-            attention: workshops.2,
-        },
-        users: CountDisabledResponse {
-            total: users.0,
-            disabled: users.1,
-        },
-        operations: CountOperationsResponse {
-            queued: operations.0,
-            running: operations.1,
-            failed: operations.2,
-        },
-        degraded_services,
-        attention: attention
-            .into_iter()
-            .map(|row| -> ApiResult<_> {
-                Ok(AttentionOperationResponse {
-                    id: row.0,
-                    kind: row.1,
-                    state: row.2,
-                    failure_class: row.3,
-                    workshop_id: row.4,
-                    workshop_name: row.5,
-                    created_at: api_timestamp(row.6)?,
-                    progress_percent: row.7,
-                })
-            })
-            .collect::<ApiResult<Vec<_>>>()?,
-    }))
+    let authority = application_authority(&state, &scope).await?;
+    control_api::platform::overview(&state.store.platform_overview(), &authority)
+        .await
+        .map(Json)
+        .map_err(|error| match error {
+            control_api::platform::PlatformError::Forbidden => ApiError::Forbidden,
+            error => ApiError::Internal(error.into()),
+        })
 }
 
 pub(super) async fn platform_workshops(
     State(state): State<Arc<AppState>>,
-    Extension(_scope): Extension<PlatformScope>,
+    Extension(scope): Extension<PlatformScope>,
 ) -> ApiResult<Json<Vec<PlatformWorkshopResponse>>> {
-    let rows = sqlx::query_as::<_, (Uuid,String,String,String,String,OffsetDateTime,i64,i64)>(
-        "select w.id,w.slug,w.display_name,w.status,w.plan,w.created_at,count(distinct m.user_id) filter(where m.status='active'),count(distinct s.id) filter(where s.health in ('degraded','failed')) from control.workshops w left join control.memberships m on m.workshop_id=w.id left join control.service_instances s on s.workshop_id=w.id where w.status<>'deleted' group by w.id order by w.created_at desc,w.id",
-    )
-    .fetch_all(state.store.pool())
-    .await?;
-    Ok(Json(
-        rows.into_iter()
-            .map(|row| -> ApiResult<_> {
-                Ok(PlatformWorkshopResponse {
-                    id: row.0,
-                    slug: row.1,
-                    display_name: row.2,
-                    status: row.3,
-                    plan: row.4,
-                    created_at: api_timestamp(row.5)?,
-                    member_count: row.6,
-                    degraded_service_count: row.7,
-                })
-            })
-            .collect::<ApiResult<Vec<_>>>()?,
-    ))
+    let authority = application_authority(&state, &scope).await?;
+    control_api::platform::workshops(&state.store.platform_overview(), &authority)
+        .await
+        .map(Json)
+        .map_err(|error| match error {
+            control_api::platform::PlatformError::Forbidden => ApiError::Forbidden,
+            error => ApiError::Internal(error.into()),
+        })
 }
 
 pub(super) async fn platform_workshop(
     State(state): State<Arc<AppState>>,
-    Extension(_scope): Extension<PlatformScope>,
+    Extension(scope): Extension<PlatformScope>,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<PlatformWorkshopDetailResponse>> {
-    let workshop = sqlx::query_as::<_, (String,String,String,String,Option<String>,Option<String>,OffsetDateTime,i64)>(
-        "select slug,display_name,status,plan,legal_name,country_code,created_at,version from control.workshops where id=$1",
-    ).bind(id).fetch_optional(state.store.pool()).await?.ok_or(ApiError::NotFound)?;
-    let members = sqlx::query_as::<_, (Uuid,String,Option<String>,String,String)>(
-        "select u.id,u.email,u.display_name,m.role,m.status from control.memberships m join control.users u on u.id=m.user_id where m.workshop_id=$1 order by u.email",
-    ).bind(id).fetch_all(state.store.pool()).await?;
-    let services = sqlx::query_as::<_, (String,String,String,Option<String>,Option<String>,i32,i32)>(
-        "select service,base_url,health,release_id,safe_error_class,desired_epoch,applied_epoch from control.service_instances where workshop_id=$1 order by service",
-    ).bind(id).fetch_all(state.store.pool()).await?;
-    let entitlement = sqlx::query_as::<_, (i64,String,String,Value,Option<OffsetDateTime>,OffsetDateTime)>(
-        "select version,plan,status,limits,expires_at,updated_at from control.entitlements where workshop_id=$1",
-    ).bind(id).fetch_optional(state.store.pool()).await?;
-    let usage = sqlx::query_as::<_, (String,i64,OffsetDateTime)>(
-        "select metric,quantity,updated_at from control.usage_counters where workshop_id=$1 and period=date_trunc('month',current_date)::date order by metric",
-    ).bind(id).fetch_all(state.store.pool()).await?;
-    let primary_hostname = sqlx::query_scalar::<_, String>(
-        "select public_hostname from control.odoo_databases where workshop_id=$1 and kind='primary' and deleted_at is null and public_hostname is not null",
-    ).bind(id).fetch_optional(state.store.pool()).await?;
-    let operations = platform_operation_rows(&state, Some(id), None, 30).await?;
-    let workshop_slug = workshop.0.clone();
-    let primary_hostname_for_services = primary_hostname.clone();
-    let deletion = sqlx::query_as::<_, (String,Uuid,Uuid,OffsetDateTime,Option<OffsetDateTime>,OffsetDateTime,Option<String>)>(
-        "select state,operation_id,final_recovery_point_id,requested_at,quarantined_at,purge_after,failure_class from control.workshop_deletions where workshop_id=$1",
-    ).bind(id).fetch_optional(state.store.pool()).await?;
-    Ok(Json(PlatformWorkshopDetailResponse {
+    let authority = application_authority(&state, &scope).await?;
+    let origins = control_api::platform::PlatformServiceOrigins {
+        scheme: state.public_origin.scheme().to_owned(),
+        tenant_domain: state.tenant_domain.clone(),
+        tenant_public_port: state.tenant_public_port,
+    };
+    control_api::platform::workshop_detail(
+        &state.store.platform_overview(),
+        &authority,
         id,
-        slug: workshop.0,
-        display_name: workshop.1,
-        status: workshop.2,
-        plan: workshop.3,
-        legal_name: workshop.4,
-        country_code: workshop.5,
-        created_at: api_timestamp(workshop.6)?,
-        version: workshop.7,
-        etag: format!("\"workshop-{id}-v{}\"", workshop.7),
-        members: members
-            .into_iter()
-            .map(|row| PlatformMemberResponse {
-                id: row.0,
-                email: row.1,
-                display_name: row.2,
-                role: row.3.parse().expect("database role constraint"),
-                status: row.4,
-            })
-            .collect(),
-        services: services
-            .into_iter()
-            .map(|row| {
-                let external_url = service_external_url(
-                    state.as_ref(),
-                    &row.0,
-                    &workshop_slug,
-                    primary_hostname_for_services.as_deref(),
-                );
-                PlatformServiceInstanceResponse {
-                    service: row.0,
-                    url: row.1,
-                    external_url,
-                    health: row.2,
-                    release_id: row.3,
-                    error: row.4,
-                    desired_epoch: row.5,
-                    applied_epoch: row.6,
-                }
-            })
-            .collect(),
-        entitlement: entitlement
-            .map(|row| -> ApiResult<_> {
-                Ok(EntitlementResponse {
-                    version: row.0,
-                    plan: row.1,
-                    status: row.2,
-                    limits: row.3,
-                    expires_at: row.4.map(api_timestamp).transpose()?,
-                    updated_at: api_timestamp(row.5)?,
-                })
-            })
-            .transpose()?,
-        usage: usage
-            .into_iter()
-            .map(|row| {
-                Ok(UsageCounterResponse {
-                    metric: row.0,
-                    quantity: row.1,
-                    updated_at: api_timestamp(row.2)?,
-                })
-            })
-            .collect::<ApiResult<Vec<_>>>()?,
-        primary_hostname,
-        operations,
-        deletion: deletion
-            .map(|row| -> ApiResult<_> {
-                Ok(WorkshopDeletionResponse {
-                    state: row.0,
-                    operation_id: row.1,
-                    final_recovery_point_id: row.2,
-                    requested_at: api_timestamp(row.3)?,
-                    quarantined_at: row.4.map(api_timestamp).transpose()?,
-                    purge_after: api_timestamp(row.5)?,
-                    failure_class: row.6,
-                })
-            })
-            .transpose()?,
-    }))
+        &origins,
+    )
+    .await
+    .map(Json)
+    .map_err(platform_error)
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -361,297 +236,85 @@ pub(super) async fn platform_reconcile_workshop(
     Extension(scope): Extension<PlatformScope>,
     Path(id): Path<Uuid>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let who = scope.principal();
     let key = idempotency(&headers)?.to_owned();
-    let semantic = json!({"workshop_id":id});
-    let correlation = Uuid::new_v4();
-    let mut tx = state.store.begin().await?;
-    revalidate_platform_scope(&mut tx, &scope).await?;
-    let command_id = match tx
-        .admit_command(NewCommand {
-            actor_user_id: who.user_id,
-            scope: &format!("platform:workshop:{id}"),
-            command_kind: "tenant.reconcile",
-            idempotency_key: &key,
-            semantic_request: &semantic,
-            expected_version: None,
-        })
-        .await
-        .map_err(command_error)?
-    {
-        CommandAdmission::New { command_id } => command_id,
-        CommandAdmission::Replay {
-            response_status,
-            response_body,
-            ..
-        } => {
-            tx.commit().await?;
-            return Ok((
-                StatusCode::from_u16(response_status).unwrap_or(StatusCode::ACCEPTED),
-                Json(response_body.unwrap_or_else(|| json!({"replayed":true}))),
-            ));
-        }
-        CommandAdmission::InProgress {
-            command_id,
-            operation_id,
-        } => {
-            tx.commit().await?;
-            return Ok((
-                StatusCode::ACCEPTED,
-                Json(
-                    json!({"command_id":command_id,"operation_id":operation_id,"in_progress":true}),
-                ),
-            ));
-        }
-    };
-    let mut snapshot_tx = state.tenant_store.begin(id).await?;
-    let tenant=sqlx::query_as::<_,(Uuid,String,String,String)>("select d.id,w.slug,d.database_ref,d.public_hostname from control.workshops w join control.odoo_databases d on d.workshop_id=w.id where w.id=$1 and w.status<>'deleted' and d.kind='primary' and d.deleted_at is null and d.public_hostname is not null")
-        .bind(id).fetch_optional(&mut *snapshot_tx).await?.ok_or(ApiError::NotFound)?;
-    let paperless_enabled=sqlx::query_scalar::<_,bool>("select exists(select 1 from control.workshop_modules where workshop_id=$1 and module_key='documents' and state='enabled')").bind(id).fetch_one(&mut *snapshot_tx).await?;
-    let custom_hostnames =
-        crate::persistence::route_projection::routable_custom_hostnames(&mut snapshot_tx).await?;
-    snapshot_tx.commit().await?;
-    let payload = json!({"database_id":tenant.0,"database_ref":tenant.2,"public_hostname":tenant.3,"paperless_hostname":format!("docs-{}.{}",tenant.1,state.tenant_domain),"paperless_enabled":paperless_enabled,"custom_hostnames":custom_hostnames});
-    let operation_id = Store::enqueue(
-        &mut tx,
-        NewOperation {
-            kind: OperationKind::TenantReconcile,
-            workshop_id: Some(id),
-            target_user_id: None,
-            desired_epoch: None,
-            payload: &payload,
-            requested_by: Some(who.user_id),
-            correlation_id: correlation,
-            idempotency_key: &format!("command:{command_id}"),
-        },
-    )
-    .await?;
-    audit_command(
-        &mut tx,
-        (Some(who.user_id), Some(id)),
-        "tenant.reconcile",
-        "workshop",
-        id.to_string(),
-        correlation,
-        command_id,
-    )
-    .await?;
-    let response = json!({"operation_id":operation_id});
-    let result_ref = id.to_string();
-    tx.complete_command(
-        command_id,
-        CommandResult {
-            operation_id: Some(operation_id),
-            response_status: StatusCode::ACCEPTED.as_u16(),
-            response_body: Some(&response),
-            result_ref: Some(&result_ref),
-        },
+    let authority = application_authority(&state, &scope).await?;
+    let outcome = control_api::platform::reconcile_workshop(
+        &state.store.platform_mutations(&state.tenant_store),
+        &authority,
+        id,
+        &key,
+        &state.tenant_domain,
+        Uuid::new_v4(),
+        crate::telemetry::current_trace_context(),
     )
     .await
-    .map_err(command_error)?;
-    tx.commit().await?;
-    Ok((StatusCode::ACCEPTED, Json(response)))
-}
-
-#[derive(Deserialize)]
-pub(super) struct PlatformOperationQuery {
-    state: Option<String>,
-    workshop_id: Option<Uuid>,
-    limit: Option<i64>,
+    .map_err(platform_error)?;
+    Ok((
+        StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::ACCEPTED),
+        Json(outcome.body),
+    ))
 }
 
 pub(super) async fn platform_operations(
     State(state): State<Arc<AppState>>,
-    Extension(_scope): Extension<PlatformScope>,
-    Query(query): Query<PlatformOperationQuery>,
+    Extension(scope): Extension<PlatformScope>,
+    Query(query): Query<control_api::platform::PlatformOperationQuery>,
 ) -> ApiResult<Json<Vec<PlatformOperationResponse>>> {
-    if query.state.as_deref().is_some_and(|value| {
-        !matches!(
-            value,
-            "pending" | "in_flight" | "awaiting_reconciliation" | "succeeded" | "dead_letter"
-        )
-    }) {
-        return Err(ApiError::Validation("invalid operation state"));
-    }
-    Ok(Json(
-        platform_operation_rows(
-            &state,
-            query.workshop_id,
-            query.state.as_deref(),
-            query.limit.unwrap_or(100).clamp(1, 200),
-        )
-        .await?,
-    ))
-}
-
-async fn platform_operation_rows(
-    state: &AppState,
-    workshop: Option<Uuid>,
-    operation_state: Option<&str>,
-    limit: i64,
-) -> ApiResult<Vec<PlatformOperationResponse>> {
-    let rows = sqlx::query_as::<_, (Uuid,String,String,Option<String>,Option<Uuid>,Option<String>,i32,i32,OffsetDateTime,Option<OffsetDateTime>,i16,Option<String>,Option<String>)>(
-        "select o.id,o.kind,o.state,o.failure_class,o.workshop_id,w.display_name,o.attempt,o.max_attempts,o.created_at,o.finished_at,o.progress_percent,o.progress_phase,o.progress_message from control.operations o left join control.workshops w on w.id=o.workshop_id where ($1::uuid is null or o.workshop_id=$1) and ($2::text is null or o.state=$2) order by o.created_at desc,o.id desc limit $3",
-    ).bind(workshop).bind(operation_state).bind(limit).fetch_all(state.store.pool()).await?;
-    rows.into_iter()
-        .map(|row| {
-            Ok(PlatformOperationResponse {
-                id: row.0,
-                kind: row.1,
-                state: row.2,
-                failure_class: row.3,
-                workshop_id: row.4,
-                workshop_name: row.5,
-                attempt: row.6,
-                max_attempts: row.7,
-                created_at: api_timestamp(row.8)?,
-                finished_at: row.9.map(api_timestamp).transpose()?,
-                progress_percent: row.10,
-                progress_phase: row.11,
-                progress_message: row.12,
-            })
+    let authority = application_authority(&state, &scope).await?;
+    control_api::platform::operations(&state.store.platform_overview(), &authority, query)
+        .await
+        .map(Json)
+        .map_err(|error| match error {
+            control_api::platform::PlatformError::Forbidden => ApiError::Forbidden,
+            control_api::platform::PlatformError::Validation(message) => {
+                ApiError::Validation(message)
+            }
+            error => ApiError::Internal(error.into()),
         })
-        .collect::<ApiResult<Vec<_>>>()
 }
 
 pub(super) async fn platform_users(
     State(state): State<Arc<AppState>>,
-    Extension(_scope): Extension<PlatformScope>,
+    Extension(scope): Extension<PlatformScope>,
 ) -> ApiResult<Json<Vec<PlatformUserResponse>>> {
-    let rows = sqlx::query_as::<_, (Uuid,String,Option<String>,String,OffsetDateTime,Option<OffsetDateTime>,bool,i64)>(
-        "select u.id,u.email,u.display_name,u.locale,u.created_at,u.disabled_at,exists(select 1 from control.external_identities i where i.user_id=u.id and i.disabled_at is null),count(m.workshop_id) filter(where m.status='active') from control.users u left join control.memberships m on m.user_id=u.id group by u.id order by u.created_at desc,u.id",
-    ).fetch_all(state.store.pool()).await?;
-    Ok(Json(
-        rows.into_iter()
-            .map(|row| {
-                Ok(PlatformUserResponse {
-                    id: row.0,
-                    email: row.1,
-                    display_name: row.2,
-                    locale: row.3,
-                    created_at: api_timestamp(row.4)?,
-                    disabled_at: row.5.map(api_timestamp).transpose()?,
-                    identity_linked: row.6,
-                    workshop_count: row.7,
-                })
-            })
-            .collect::<ApiResult<Vec<_>>>()?,
-    ))
+    let authority = application_authority(&state, &scope).await?;
+    control_api::platform::users(&state.store.platform_overview(), &authority)
+        .await
+        .map(Json)
+        .map_err(|error| match error {
+            control_api::platform::PlatformError::Forbidden => ApiError::Forbidden,
+            error => ApiError::Internal(error.into()),
+        })
 }
 
 pub(super) async fn platform_status(
     State(state): State<Arc<AppState>>,
-    Extension(_scope): Extension<PlatformScope>,
+    Extension(scope): Extension<PlatformScope>,
 ) -> ApiResult<Json<PlatformStatusResponse>> {
-    let queues = sqlx::query_as::<_, (String,i64,i64,i64,Option<OffsetDateTime>,Option<OffsetDateTime>)>(
-        "with known(queue) as (values ('tenant-provisioning'),('membership-provisioning'),('invoice-capture'),('inventory-capture'),('email-delivery'),('tenant-reconciliation'),('tenant-lifecycle'),('release-adoption'),('privacy-operations')) select known.queue,count(o.id) filter(where o.state in ('pending','awaiting_reconciliation')),count(o.id) filter(where o.state='in_flight'),count(o.id) filter(where o.state='dead_letter'),min(o.created_at) filter(where o.state in ('pending','in_flight','awaiting_reconciliation')),max(o.finished_at) from known left join control.operations o on o.queue=known.queue group by known.queue order by known.queue",
-    ).fetch_all(state.store.pool()).await?;
-    let services = sqlx::query_as::<_, (String,String,i64)>(
-        "select service,health,count(*) from control.service_instances group by service,health order by service,health",
-    ).fetch_all(state.store.pool()).await?;
-    let newest_backup = sqlx::query_as::<_, (Uuid,Uuid,String,OffsetDateTime,Option<String>)>(
-        "select r.id,r.workshop_id,w.display_name,r.ready_at,r.source_release from control.workshop_recovery_points r join control.workshops w on w.id=r.workshop_id where r.kind='backup' and r.state='ready' and r.verification_state='verified' order by r.ready_at desc nulls last limit 1",
-    ).fetch_optional(state.store.pool()).await?;
-    let rehearsal = sqlx::query_as::<_, (Uuid,Uuid,String,Option<String>,OffsetDateTime,Option<OffsetDateTime>)>(
-        "select h.id,h.workshop_id,h.state,h.safe_error,h.started_at,h.finished_at from control.workshop_recovery_rehearsals h order by h.started_at desc limit 1",
-    ).fetch_optional(state.store.pool()).await?;
-    let workers=sqlx::query_as::<_,(String,String,String,OffsetDateTime,OffsetDateTime,Option<Uuid>,Option<OffsetDateTime>,bool)>("select worker_id,queue,release_id,started_at,last_heartbeat_at,active_operation_id,shutdown_at,shutdown_at is null and last_heartbeat_at>now()-interval '30 seconds' from control.worker_heartbeats order by queue,last_heartbeat_at desc")
-        .fetch_all(state.store.pool()).await?;
-    Ok(Json(PlatformStatusResponse {
-        release: PlatformReleaseIdentityResponse {
-            api: env!("CARGO_PKG_VERSION").into(),
-            schema: crate::persistence::EMBEDDED_SCHEMA_RELEASE.into(),
-        },
-        queues: queues
-            .into_iter()
-            .map(|row| {
-                Ok(QueueStatusResponse {
-                    queue: row.0,
-                    queued: row.1,
-                    running: row.2,
-                    failed: row.3,
-                    oldest_active_at: row.4.map(api_timestamp).transpose()?,
-                    last_finished_at: row.5.map(api_timestamp).transpose()?,
-                })
-            })
-            .collect::<ApiResult<Vec<_>>>()?,
-        services: services
-            .into_iter()
-            .map(|row| ServiceStatusResponse {
-                service: row.0,
-                health: row.1,
-                count: row.2,
-            })
-            .collect(),
-        newest_verified_backup: newest_backup
-            .map(|row| -> ApiResult<_> {
-                Ok(BackupStatusResponse {
-                    id: row.0,
-                    workshop_id: row.1,
-                    workshop_name: row.2,
-                    ready_at: api_timestamp(row.3)?,
-                    source_release: row.4,
-                })
-            })
-            .transpose()?,
-        latest_rehearsal: rehearsal
-            .map(|row| -> ApiResult<_> {
-                Ok(RehearsalStatusResponse {
-                    id: row.0,
-                    workshop_id: row.1,
-                    state: row.2,
-                    safe_error: row.3,
-                    started_at: api_timestamp(row.4)?,
-                    finished_at: row.5.map(api_timestamp).transpose()?,
-                })
-            })
-            .transpose()?,
-        workers: workers
-            .into_iter()
-            .map(|row| {
-                Ok(WorkerStatusResponse {
-                    worker_id: row.0,
-                    queue: row.1,
-                    release_id: row.2,
-                    started_at: api_timestamp(row.3)?,
-                    last_heartbeat_at: api_timestamp(row.4)?,
-                    active_operation_id: row.5,
-                    shutdown_at: row.6.map(api_timestamp).transpose()?,
-                    fresh: row.7,
-                })
-            })
-            .collect::<ApiResult<Vec<_>>>()?,
-    }))
+    let authority = application_authority(&state, &scope).await?;
+    control_api::platform::status(
+        &state.store.platform_overview(),
+        &authority,
+        env!("CARGO_PKG_VERSION"),
+        crate::persistence::EMBEDDED_SCHEMA_RELEASE,
+    )
+    .await
+    .map(Json)
+    .map_err(platform_error)
 }
 
 pub(super) async fn platform_releases(
     State(state): State<Arc<AppState>>,
-    Extension(_scope): Extension<PlatformScope>,
+    Extension(scope): Extension<PlatformScope>,
 ) -> ApiResult<Json<Vec<ApplicationReleaseResponse>>> {
-    let rows = sqlx::query_as::<_, (String,String,String,String,String,String,String,i64,OffsetDateTime,OffsetDateTime)>(
-        "select id,status,source_commit,odoo_subject_digest,extension_subject_digest,change_class,odoo_version,version,published_at,updated_at
-         from control.application_releases order by published_at desc,id desc",
-    )
-    .fetch_all(state.store.pool())
-    .await?;
-    Ok(Json(
-        rows.into_iter()
-            .map(|row| {
-                Ok(ApplicationReleaseResponse {
-                    id: row.0,
-                    status: row.1,
-                    source_commit: row.2,
-                    odoo_subject_digest: row.3,
-                    extension_subject_digest: row.4,
-                    change_class: row.5,
-                    odoo_version: row.6,
-                    version: row.7,
-                    published_at: api_timestamp(row.8)?,
-                    updated_at: api_timestamp(row.9)?,
-                })
-            })
-            .collect::<ApiResult<Vec<_>>>()?,
-    ))
+    let authority = application_authority(&state, &scope).await?;
+    control_api::platform::releases(&state.store.platform_overview(), &authority)
+        .await
+        .map(Json)
+        .map_err(|error| match error {
+            control_api::platform::PlatformError::Forbidden => ApiError::Forbidden,
+            error => ApiError::Internal(error.into()),
+        })
 }
 
 pub(super) async fn publish_release(
@@ -795,125 +458,28 @@ pub(super) async fn publish_release(
 
 pub(super) async fn platform_release(
     State(state): State<Arc<AppState>>,
-    Extension(_scope): Extension<PlatformScope>,
+    Extension(scope): Extension<PlatformScope>,
     Path(id): Path<String>,
 ) -> ApiResult<(HeaderMap, Json<ApplicationReleaseDetailResponse>)> {
-    let row = sqlx::query_as::<
-        _,
-        (
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-            Value,
-            Value,
-            String,
-            i64,
-            Value,
-            Value,
-            i64,
-            OffsetDateTime,
-            OffsetDateTime,
-        ),
-    >(
-        "select id,status,source_commit,odoo_subject_digest,extension_subject_digest,manifest_digest,change_class,
-                addon_versions,compatibility,bridge_contract,schema_epoch,
-                required_postconditions,manifest,version,published_at,updated_at
-         from control.application_releases where id=$1",
-    )
-    .bind(&id)
-    .fetch_optional(state.store.pool())
-    .await?
-    .ok_or(ApiError::NotFound)?;
-    let slots = sqlx::query_as::<_, (String, String, String, String, String, String, String, String, i64, Value)>(
-        "select runtime_key,slot,release_id,state,odoo_subject_digest,extension_subject_digest,extension_volume,pair_qualification_digest,version,evidence
-         from control.runtime_release_slots where release_id=$1 order by runtime_key,slot",
-    )
-    .bind(&id)
-    .fetch_all(state.store.pool())
-    .await?;
-    let version = row.13;
-    Ok((
-        etag(&format!("release-{id}"), version)?,
-        Json(ApplicationReleaseDetailResponse {
-            id: row.0,
-            status: row.1,
-            source_commit: row.2,
-            odoo_subject_digest: row.3,
-            extension_subject_digest: row.4,
-            manifest_digest: row.5,
-            change_class: row.6,
-            addon_versions: row.7,
-            compatibility: row.8,
-            bridge_contract: row.9,
-            schema_epoch: row.10,
-            required_postconditions: row.11,
-            manifest: row.12,
-            version,
-            published_at: api_timestamp(row.14)?,
-            updated_at: api_timestamp(row.15)?,
-            runtime_slots: slots
-                .into_iter()
-                .map(|slot| RuntimeReleaseSlotResponse {
-                    runtime_key: slot.0,
-                    slot: slot.1,
-                    release_id: slot.2,
-                    state: slot.3,
-                    odoo_subject_digest: slot.4,
-                    extension_subject_digest: slot.5,
-                    extension_volume: slot.6,
-                    pair_qualification_digest: slot.7,
-                    version: slot.8,
-                    evidence: slot.9,
-                })
-                .collect(),
-        }),
-    ))
+    let authority = application_authority(&state, &scope).await?;
+    let response =
+        control_api::platform::release(&state.store.platform_overview(), &authority, &id)
+            .await
+            .map_err(platform_error)?;
+    let version = response.version;
+    Ok((etag(&format!("release-{id}"), version)?, Json(response)))
 }
 
 pub(super) async fn platform_release_tenants(
     State(state): State<Arc<AppState>>,
-    Extension(_scope): Extension<PlatformScope>,
+    Extension(scope): Extension<PlatformScope>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Vec<TenantReleaseAdoptionResponse>>> {
-    let exists = sqlx::query_scalar::<_, bool>(
-        "select exists(select 1 from control.application_releases where id=$1)",
-    )
-    .bind(&id)
-    .fetch_one(state.store.pool())
-    .await?;
-    if !exists {
-        return Err(ApiError::NotFound);
-    }
-    let rows = sqlx::query_as::<_, (Uuid,String,Uuid,String,Option<String>,String,Option<Uuid>,Option<Uuid>,Option<String>,Value,i64,OffsetDateTime)>(
-        "select a.workshop_id,w.display_name,a.database_id,a.release_id,a.source_release_id,
-                a.state,a.operation_id,a.backup_recovery_id,a.failure_class,a.evidence,a.version,a.updated_at
-         from control.tenant_release_adoptions a join control.workshops w on w.id=a.workshop_id
-         where a.release_id=$1 order by w.created_at,w.id",
-    ).bind(&id).fetch_all(state.store.pool()).await?;
-    Ok(Json(
-        rows.into_iter()
-            .map(|row| {
-                Ok(TenantReleaseAdoptionResponse {
-                    workshop_id: row.0,
-                    workshop_name: row.1,
-                    database_id: row.2,
-                    release_id: row.3,
-                    source_release_id: row.4,
-                    state: row.5,
-                    operation_id: row.6,
-                    backup_recovery_id: row.7,
-                    failure_class: row.8,
-                    evidence: row.9,
-                    version: row.10,
-                    updated_at: api_timestamp(row.11)?,
-                })
-            })
-            .collect::<ApiResult<Vec<_>>>()?,
-    ))
+    let authority = application_authority(&state, &scope).await?;
+    control_api::platform::release_tenants(&state.store.platform_overview(), &authority, &id)
+        .await
+        .map(Json)
+        .map_err(platform_error)
 }
 
 pub(super) async fn platform_release_preflight(
@@ -1270,59 +836,26 @@ pub(super) async fn platform_release_retry_failed(
 
 pub(super) async fn platform_email_deliveries(
     State(state): State<Arc<AppState>>,
-    Extension(_scope): Extension<PlatformScope>,
+    Extension(scope): Extension<PlatformScope>,
 ) -> ApiResult<Json<Vec<EmailDeliveryResponse>>> {
-    let rows = sqlx::query_as::<_, (Uuid,String,String,String,i32,OffsetDateTime,OffsetDateTime,Option<OffsetDateTime>)>(
-        "select id,recipient,template,state,attempts,next_attempt_at,created_at,sent_at from control.outbox order by created_at desc,id desc limit 200",
-    ).fetch_all(state.store.pool()).await?;
-    Ok(Json(
-        rows.into_iter()
-            .map(|row| {
-                Ok(EmailDeliveryResponse {
-                    id: row.0,
-                    recipient: row.1,
-                    template: row.2,
-                    state: row.3,
-                    attempts: row.4,
-                    next_attempt_at: api_timestamp(row.5)?,
-                    created_at: api_timestamp(row.6)?,
-                    sent_at: row.7.map(api_timestamp).transpose()?,
-                })
-            })
-            .collect::<ApiResult<Vec<_>>>()?,
-    ))
-}
-
-#[derive(Deserialize)]
-pub(super) struct PlatformAuditQuery {
-    limit: Option<i64>,
+    let authority = application_authority(&state, &scope).await?;
+    control_api::platform::email_deliveries(&state.store.platform_overview(), &authority)
+        .await
+        .map(Json)
+        .map_err(|error| match error {
+            control_api::platform::PlatformError::Forbidden => ApiError::Forbidden,
+            error => ApiError::Internal(error.into()),
+        })
 }
 
 pub(super) async fn platform_audit_events(
     State(state): State<Arc<AppState>>,
-    Extension(_scope): Extension<PlatformScope>,
-    Query(query): Query<PlatformAuditQuery>,
+    Extension(scope): Extension<PlatformScope>,
+    Query(query): Query<control_api::platform::PlatformAuditQuery>,
 ) -> ApiResult<Json<Vec<AuditEventResponse>>> {
-    let rows = sqlx::query_as::<_, (Uuid,Option<String>,Option<Uuid>,Option<String>,String,Option<String>,Option<String>,Uuid,String,Value,OffsetDateTime)>(
-        "select a.id,u.email,a.workshop_id,w.display_name,a.action,a.target_type,a.target_id,a.correlation_id,a.outcome,a.detail,a.created_at from control.audit_events a left join control.users u on u.audit_subject_id=a.actor_audit_subject_id left join control.workshops w on w.id=a.workshop_id order by a.created_at desc,a.id desc limit $1",
-    ).bind(query.limit.unwrap_or(100).clamp(1,200)).fetch_all(state.store.pool()).await?;
-    Ok(Json(
-        rows.into_iter()
-            .map(|row| {
-                Ok(AuditEventResponse {
-                    id: row.0,
-                    actor_email: row.1,
-                    workshop_id: row.2,
-                    workshop_name: row.3,
-                    action: row.4,
-                    target_type: row.5,
-                    target_id: row.6,
-                    correlation_id: row.7,
-                    outcome: row.8,
-                    detail: row.9,
-                    created_at: api_timestamp(row.10)?,
-                })
-            })
-            .collect::<ApiResult<Vec<_>>>()?,
-    ))
+    let authority = application_authority(&state, &scope).await?;
+    control_api::platform::audit_events(&state.store.platform_overview(), &authority, query)
+        .await
+        .map(Json)
+        .map_err(platform_error)
 }

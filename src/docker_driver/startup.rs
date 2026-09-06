@@ -190,36 +190,6 @@ pub(super) fn install_fail_closed_routes(route_root: &Path) -> anyhow::Result<us
     Ok(removed)
 }
 
-struct DatabaseSealPending(startup_generation_fs::StartupGeneration<startup_generation_fs::Sealed>);
-
-impl DatabaseSealPending {
-    fn new(
-        generation: startup_generation_fs::StartupGeneration<startup_generation_fs::Sealed>,
-    ) -> Self {
-        Self(generation)
-    }
-
-    fn confirmed(self) -> startup_generation_fs::StartupGeneration<startup_generation_fs::Sealed> {
-        self.0
-    }
-}
-
-struct DatabasePublicationStartPending(
-    startup_generation_fs::StartupGeneration<startup_generation_fs::Sealed>,
-);
-
-impl DatabasePublicationStartPending {
-    fn new(
-        generation: startup_generation_fs::StartupGeneration<startup_generation_fs::Sealed>,
-    ) -> Self {
-        Self(generation)
-    }
-
-    fn confirmed(self) -> startup_generation_fs::StartupGeneration<startup_generation_fs::Sealed> {
-        self.0
-    }
-}
-
 #[tracing::instrument(
     name = "deployment_driver.startup_routes.admit",
     skip_all,
@@ -316,16 +286,19 @@ async fn renew_startup_route_rebuild(
     Ok(())
 }
 
-async fn with_startup_route_heartbeat<T>(
-    effect: impl Future<Output = Result<T, DriverError>>,
+async fn with_startup_route_heartbeat<T, E>(
+    effect: impl Future<Output = Result<T, E>>,
     heartbeat: impl Future<Output = DriverError>,
-) -> Result<T, DriverError> {
+) -> Result<T, E>
+where
+    E: From<DriverError>,
+{
     tokio::pin!(effect);
     tokio::pin!(heartbeat);
     tokio::select! {
         biased;
         result = &mut effect => result,
-        error = &mut heartbeat => Err(error),
+        error = &mut heartbeat => Err(E::from(error)),
     }
 }
 
@@ -1461,6 +1434,33 @@ async fn staged_startup_heartbeat(
     }
 }
 
+type PostSealStartupFailure = control_driver::route_set_orchestration::SealedRouteSetFailure<
+    startup_generation_fs::PriorSelector,
+    startup_generation_fs::StartupGeneration<startup_generation_fs::Sealed>,
+    Box<startup_generation_fs::RecoveryRequired>,
+    DriverError,
+>;
+
+enum StagedStartupExecutionError {
+    Driver(DriverError),
+    RecoveryRequired(Box<PostSealStartupFailure>),
+}
+
+impl StagedStartupExecutionError {
+    fn safe_class(&self) -> &'static str {
+        match self {
+            Self::Driver(error) => error.safe_class(),
+            Self::RecoveryRequired(failure) => failure.source().safe_class(),
+        }
+    }
+}
+
+impl From<DriverError> for StagedStartupExecutionError {
+    fn from(error: DriverError) -> Self {
+        Self::Driver(error)
+    }
+}
+
 #[tracing::instrument(
     name = "deployment_driver.startup_publication.execute",
     skip_all,
@@ -1469,7 +1469,7 @@ async fn staged_startup_heartbeat(
 async fn execute_staged_startup_publication(
     state: &DriverState,
     lease: &startup_publication::StartupPublicationLease,
-) -> Result<usize, DriverError> {
+) -> Result<usize, StagedStartupExecutionError> {
     let prior = startup_generation_fs::observe_current_selector(&state.config.route_root)
         .map_err(DriverError::internal)?;
     let prior_identity =
@@ -1483,7 +1483,8 @@ async fn execute_staged_startup_publication(
     if confirmed_prior != prior {
         return Err(DriverError::internal(
             "startup selector changed during prior gateway observation",
-        ));
+        )
+        .into());
     }
     let prior_observation = prior_gateway_observation(&prior, prior_identity.as_ref());
     startup_publication::record_prior(state, lease, &prior_observation).await?;
@@ -1494,6 +1495,7 @@ async fn execute_staged_startup_publication(
     let mut published_generation = None;
     let mut cleanup_candidate = None;
     let mut recovery_required = false;
+    let mut post_seal_failure = None;
     let effect = async {
         if lease.fleet_release_unresolved {
             return Err(DriverError::internal(
@@ -1657,28 +1659,35 @@ async fn execute_staged_startup_publication(
                 "filesystem and database startup publication counts differ",
             ));
         }
-        // Database seal is commit-ambiguous from immediately before polling.
-        // Moving the handle out prevents all pre-seal cleanup on an error.
+        // The package coordinator owns every post-seal linearization point.
+        // It moves the handle before polling either commit-ambiguous database
+        // write and retains forward-recovery ownership on every failure.
         recovery_required = true;
-        let database_seal_pending =
-            DatabaseSealPending::new(sealed_generation.take().ok_or_else(|| {
+        let published = match control_driver::route_set_orchestration::publish_sealed_route_set(
+            prior.clone(),
+            sealed_generation.take().ok_or_else(|| {
                 DriverError::internal("sealed startup generation state is unavailable")
-            })?);
-        startup_publication::seal(state, lease, &seal).await?;
-        sealed_generation = Some(database_seal_pending.confirmed());
-
-        // Database publication start is independently commit-ambiguous. The
-        // sealed handle again moves into the transition before it is polled.
-        let database_publication_pending =
-            DatabasePublicationStartPending::new(sealed_generation.take().ok_or_else(|| {
-                DriverError::internal("database-sealed startup generation state is unavailable")
-            })?);
-        startup_publication::start_publication(state, lease, &seal.projection_set_digest).await?;
-        let (published, _) = database_publication_pending
-            .confirmed()
-            .publish(&prior)
-            .map_err(|failure| DriverError::internal(failure.error))?;
-        published_generation = Some(published);
+            })?,
+            || startup_publication::seal(state, lease, &seal),
+            || startup_publication::start_publication(state, lease, &seal.projection_set_digest),
+            |generation, authenticated_prior| {
+                generation
+                    .publish(authenticated_prior)
+                    .map(|(published, _)| published)
+                    .map_err(|failure| (failure.recovery, DriverError::internal(failure.error)))
+            },
+        )
+        .await
+        {
+            Ok(published) => published,
+            Err(failure) => {
+                post_seal_failure = Some(failure);
+                return Err(DriverError::internal(
+                    "startup publication requires typed forward recovery",
+                ));
+            }
+        };
+        published_generation = Some(published.into_published());
         reload_gateway_runtime(state, &seal.projection_set_digest).await?;
         observe_running_gateway_generation(state, &sealed.identity).await?;
         published_generation
@@ -1713,7 +1722,8 @@ async fn execute_staged_startup_publication(
         if observed_prior != prior {
             return Err(DriverError::internal(
                 "startup selector changed before prepublication cleanup",
-            ));
+            )
+            .into());
         }
         if let Some(candidate) = cleanup_candidate.take() {
             candidate.dispose().map_err(DriverError::internal)?;
@@ -1732,7 +1742,12 @@ async fn execute_staged_startup_publication(
         }
         startup_publication::abort(state, lease, &prior_observation).await?;
     }
-    effect
+    match post_seal_failure {
+        Some(failure) => Err(StagedStartupExecutionError::RecoveryRequired(Box::new(
+            failure,
+        ))),
+        None => effect.map_err(StagedStartupExecutionError::Driver),
+    }
 }
 
 fn staged_unavailable_error_class(
@@ -2487,39 +2502,6 @@ mod tests {
             staged_unavailable_error_class(Unavailable::RuntimeAmbiguous),
             "runtime_identity_ambiguous"
         );
-    }
-
-    #[test]
-    fn staged_publication_has_one_explicit_unknown_outcome_boundary() {
-        let source = include_str!("startup.rs");
-        let staged = source
-            .split_once("async fn execute_staged_startup_publication")
-            .unwrap()
-            .1
-            .split_once("fn staged_unavailable_error_class")
-            .unwrap()
-            .0;
-        let start = staged
-            .find("recovery_required = true;")
-            .expect("database seal boundary must be explicit");
-        let database_seal = staged
-            .find("startup_publication::seal")
-            .expect("database seal transition must exist");
-        let database_start = staged
-            .find("startup_publication::start_publication")
-            .expect("database publication transition must exist");
-        let filesystem_publish = staged
-            .find(".publish(&prior)")
-            .expect("filesystem selector publication must exist");
-        let cleanup = staged
-            .find("if effect.is_err() && !recovery_required")
-            .expect("cleanup must be recovery-gated");
-
-        assert!(start < database_seal);
-        assert!(database_seal < database_start);
-        assert!(database_start < filesystem_publish);
-        assert!(filesystem_publish < cleanup);
-        assert!(!staged.contains("fail_closed_startup_route_rebuild"));
     }
 
     #[test]

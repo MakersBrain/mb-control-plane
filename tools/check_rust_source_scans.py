@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+import tomllib
 from collections import Counter
 from pathlib import Path
 
@@ -20,6 +21,10 @@ READ_TO_STRING_ALIAS = re.compile(
 )
 FS_ALIAS = re.compile(
     r"\buse\s+(?:std::)?fs\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\s*;"
+)
+MODULE_DECLARATION = re.compile(
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;",
+    re.MULTILINE,
 )
 
 
@@ -56,24 +61,70 @@ def test_functions(source: str) -> list[tuple[int, str]]:
     return tests
 
 
+def declared_package_sources(package_root: Path) -> list[Path]:
+    """Follow the ordinary module graph rooted at a workspace package library."""
+    entry = package_root / "src" / "lib.rs"
+    if not entry.is_file():
+        return []
+    pending = [entry]
+    observed: set[Path] = set()
+    while pending:
+        path = pending.pop()
+        if path in observed:
+            continue
+        observed.add(path)
+        source = path.read_text(encoding="utf-8")
+        module_directory = (
+            path.parent
+            if path.name in {"lib.rs", "main.rs", "mod.rs"}
+            else path.with_suffix("")
+        )
+        for name in MODULE_DECLARATION.findall(source):
+            candidates = [
+                module_directory / f"{name}.rs",
+                module_directory / name / "mod.rs",
+            ]
+            matches = [candidate for candidate in candidates if candidate.is_file()]
+            if len(matches) != 1:
+                raise ValueError(f"cannot resolve declared module {name!r} from {path}")
+            pending.append(matches[0])
+    return sorted(observed)
+
+
 def observed_scans(root: Path) -> Counter[tuple[str, str, tuple[str, ...]]]:
     observed: Counter[tuple[str, str, tuple[str, ...]]] = Counter()
-    for directory in (root / "src", root / "tests"):
-        for path in sorted(directory.rglob("*.rs")):
-            source = path.read_text(encoding="utf-8")
-            functions = test_functions(source)
-            grouped: dict[str, list[str]] = {}
-            for include in RUST_INCLUDE.finditer(source):
-                owners = [name for offset, name in functions if offset < include.start()]
-                owner = owners[-1] if owners else "<outside-test>"
-                grouped.setdefault(owner, []).append(include.group(1))
-            for source_read in dynamic_source_reads(source):
-                owners = [name for offset, name in functions if offset < source_read]
-                if owners:
-                    grouped.setdefault(owners[-1], []).append("<dynamic Rust source path>")
-            relative = path.relative_to(root).as_posix()
-            for owner, targets in grouped.items():
-                observed[(relative, owner, tuple(sorted(targets)))] += 1
+    package_roots = [root]
+    manifest = root / "Cargo.toml"
+    if manifest.is_file():
+        workspace = tomllib.loads(manifest.read_text(encoding="utf-8")).get("workspace", {})
+        for member in workspace.get("members", []):
+            package_root = (root / member).resolve()
+            if package_root.parent != (root / "crates").resolve():
+                raise ValueError(
+                    f"workspace member is outside the declared in-repo crates boundary: {member}"
+                )
+            package_roots.append(package_root)
+    paths = list((root / "src").rglob("*.rs")) + list((root / "tests").rglob("*.rs"))
+    for package_root in package_roots[1:]:
+        paths.extend(declared_package_sources(package_root))
+        package_tests = package_root / "tests"
+        if package_tests.is_dir():
+            paths.extend(package_tests.rglob("*.rs"))
+    for path in sorted(set(paths)):
+        source = path.read_text(encoding="utf-8")
+        functions = test_functions(source)
+        grouped: dict[str, list[str]] = {}
+        for include in RUST_INCLUDE.finditer(source):
+            owners = [name for offset, name in functions if offset < include.start()]
+            owner = owners[-1] if owners else "<outside-test>"
+            grouped.setdefault(owner, []).append(include.group(1))
+        for source_read in dynamic_source_reads(source):
+            owners = [name for offset, name in functions if offset < source_read]
+            if owners:
+                grouped.setdefault(owners[-1], []).append("<dynamic Rust source path>")
+        relative = path.relative_to(root).as_posix()
+        for owner, targets in grouped.items():
+            observed[(relative, owner, tuple(sorted(targets)))] += 1
     return observed
 
 

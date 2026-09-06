@@ -1,3 +1,6 @@
+use control_persistence::driver_fleet_reconciliation::{
+    InitialReconciliationAdmission, admit_initial,
+};
 use mb_control_plane::command::{
     CommandAdmission, CommandError, CommandResult, CommandTransaction, NewCommand,
 };
@@ -290,6 +293,28 @@ struct RouteApplicationCall {
     instance_owner: Uuid,
     execution_token: Uuid,
     resource_lease_token: Uuid,
+}
+
+impl RouteApplicationCall {
+    fn admission_request(
+        &self,
+    ) -> control_persistence::driver_route_application::AdmissionRequest<'_> {
+        control_persistence::driver_route_application::AdmissionRequest {
+            control_operation_id: self.control.id,
+            control_operation_attempt: self.control.attempt,
+            control_operation_owner: &self.control.owner,
+            workshop_id: self.control.workshop,
+            action: "route-project",
+            idempotency_key: &self.idempotency_key,
+            request_digest: &self.request_digest,
+            projection_generation: self.generation,
+            projection_digest: &self.projection_digest,
+            instance_owner: self.instance_owner,
+            execution_token: self.execution_token,
+            resource_lease_token: self.resource_lease_token,
+            ttl_seconds: 300,
+        }
+    }
 }
 
 type RouteProjectionRow = (
@@ -2231,33 +2256,37 @@ async fn workshop_route_projection_protocol_is_monotonic_fenced_and_replayable()
         ..application.clone()
     };
     let database_url = std::env::var("CONTROL_TEST_DATABASE_URL").unwrap();
-    let first_pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&database_url)
-        .await
-        .unwrap();
-    let second_pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&database_url)
-        .await
-        .unwrap();
+    let first_store = Store::connect(&database_url).await.unwrap();
+    let second_store = Store::connect(&database_url).await.unwrap();
+    let application_request = application.admission_request();
+    let contender_request = contender.admission_request();
     let admissions = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         tokio::join!(
-            admit_route_application(&first_pool, &application),
-            admit_route_application(&second_pool, &contender)
+            control_persistence::driver_route_application::admit(
+                &first_store,
+                &application_request
+            ),
+            control_persistence::driver_route_application::admit(&second_store, &contender_request)
         )
     })
     .await
     .expect("concurrent route admissions must not deadlock");
-    let (winner, replay_caller, acquired, busy) = match (&admissions.0.0[..], &admissions.1.0[..]) {
-        ("acquired", "busy") => (&application, &contender, &admissions.0, &admissions.1),
-        ("busy", "acquired") => (&contender, &application, &admissions.1, &admissions.0),
+    let first = admissions.0.expect("first named admission");
+    let second = admissions.1.expect("second named admission");
+    let (winner, replay_caller, acquired, busy) = match (&first.outcome[..], &second.outcome[..]) {
+        ("acquired", "busy") => (&application, &contender, first, second),
+        ("busy", "acquired") => (&contender, &application, second, first),
         outcomes => panic!("expected one acquired and one busy, got {outcomes:?}"),
     };
-    let driver_operation = acquired.1.expect("acquired driver operation");
-    let fence = acquired.2.expect("acquired fence");
-    assert_eq!(busy.1, Some(driver_operation));
-    assert_eq!(busy.2, Some(fence));
+    let driver_operation = acquired
+        .driver_operation_id
+        .expect("acquired driver operation");
+    let fence = acquired.fence_token.expect("acquired fence");
+    assert_eq!(busy.driver_operation_id, Some(driver_operation));
+    assert_eq!(busy.fence_token, Some(fence));
+    let winner_authority = acquired
+        .into_authority()
+        .expect("acquired named admission mints authority");
     let receipt_count: i64 = sqlx::query_scalar(
         "select count(*) from control.deployment_driver_operations
           where workshop_id=$1 and route_generation=2",
@@ -2267,6 +2296,21 @@ async fn workshop_route_projection_protocol_is_monotonic_fenced_and_replayable()
     .await
     .unwrap();
     assert_eq!(receipt_count, 1);
+
+    let durable_disposition = control_persistence::driver_route_application::read_disposition(
+        &store,
+        workshop,
+        2,
+        &second_digest,
+    )
+    .await
+    .expect("read exact projection disposition through named capability");
+    assert_eq!(durable_disposition.as_deref(), Some("present"));
+    assert!(
+        control_persistence::driver_route_application::renew(&store, &winner_authority, 300)
+            .await
+            .expect("renew exact route authority through named capability")
+    );
 
     let rendered_digest = format!("sha256:{}", "d".repeat(64));
     let response = json!({
@@ -2327,7 +2371,7 @@ async fn workshop_route_projection_protocol_is_monotonic_fenced_and_replayable()
             winner,
             driver_operation,
             fence + 1,
-            ("succeeded", Some(&response), Some(&rendered_digest), None,),
+            ("succeeded", Some(&response), Some(&rendered_digest), None),
         )
         .await
     );
@@ -2341,14 +2385,16 @@ async fn workshop_route_projection_protocol_is_monotonic_fenced_and_replayable()
     .unwrap();
     assert_eq!(unapplied, None);
     assert!(
-        finish_route_application(
-            store.pool(),
-            winner,
-            driver_operation,
-            fence,
-            ("succeeded", Some(&response), Some(&rendered_digest), None,),
+        control_persistence::driver_route_application::finish(
+            &store,
+            &winner_authority,
+            "succeeded",
+            Some(&response),
+            Some(&rendered_digest),
+            None,
         )
         .await
+        .expect("finish exact route authority through named capability")
     );
     let applied: AppliedRouteRow = sqlx::query_as(
         "select applied_generation,applied_digest,applied_rendered_digest,
@@ -2370,11 +2416,30 @@ async fn workshop_route_projection_protocol_is_monotonic_fenced_and_replayable()
         )
     );
 
-    let replay = admit_route_application(store.pool(), replay_caller).await;
-    assert_eq!(replay.0, "replay");
-    assert_eq!(replay.1, Some(driver_operation));
-    assert_eq!(replay.2, Some(fence));
-    assert_eq!(replay.3.as_ref(), Some(&response));
+    let replay = control_persistence::driver_route_application::admit(
+        &store,
+        &control_persistence::driver_route_application::AdmissionRequest {
+            control_operation_id: replay_caller.control.id,
+            control_operation_attempt: replay_caller.control.attempt,
+            control_operation_owner: &replay_caller.control.owner,
+            workshop_id: replay_caller.control.workshop,
+            action: "route-project",
+            idempotency_key: &replay_caller.idempotency_key,
+            request_digest: &replay_caller.request_digest,
+            projection_generation: replay_caller.generation,
+            projection_digest: &replay_caller.projection_digest,
+            instance_owner: replay_caller.instance_owner,
+            execution_token: replay_caller.execution_token,
+            resource_lease_token: replay_caller.resource_lease_token,
+            ttl_seconds: 300,
+        },
+    )
+    .await
+    .expect("replay through named route application capability");
+    assert_eq!(replay.outcome, "replay");
+    assert_eq!(replay.driver_operation_id, Some(driver_operation));
+    assert_eq!(replay.fence_token, Some(fence));
+    assert_eq!(replay.stored_response.as_ref(), Some(&response));
 
     let superseded_call = RouteApplicationCall {
         control: first_control.clone(),
@@ -2496,8 +2561,8 @@ async fn workshop_route_projection_protocol_is_monotonic_fenced_and_replayable()
     assert_eq!(closed_admission.0, "upstream_lease_lost");
     assert_eq!(closed_admission.1, None);
 
-    first_pool.close().await;
-    second_pool.close().await;
+    first_store.pool().close().await;
+    second_store.pool().close().await;
 }
 
 #[tokio::test]
@@ -5948,53 +6013,48 @@ async fn release_driver_lease_serializes_replicas_replays_and_quarantines_expiry
     .unwrap();
     let reconciliation_owner = Uuid::new_v4();
     let reconciliation_token = Uuid::new_v4();
-    let mismatched_request: String = sqlx::query_scalar(
-        "select outcome from control.admit_initial_release_reconciliation(
-            $1,$2,$3,$4,$5,$6,$7,$8,120)",
+    let mismatched_digest = "b".repeat(64);
+    let mismatched_request = admit_initial(
+        store.pool(),
+        &InitialReconciliationAdmission {
+            operation_id: loser.control_operation_id,
+            operation_attempt: loser.control_operation_attempt,
+            operation_owner: &loser.control_operation_owner,
+            idempotency_key: &loser.idempotency_key,
+            target_key: &loser.target_key,
+            request_digest: &mismatched_digest,
+            instance_owner: reconciliation_owner,
+            execution_token: reconciliation_token,
+            ttl_seconds: 120,
+        },
     )
-    .bind(loser.control_operation_id)
-    .bind(loser.control_operation_attempt)
-    .bind(&loser.control_operation_owner)
-    .bind(&loser.idempotency_key)
-    .bind(&loser.target_key)
-    .bind("b".repeat(64))
-    .bind(reconciliation_owner)
-    .bind(reconciliation_token)
-    .fetch_one(store.pool())
     .await
     .unwrap();
-    assert_eq!(mismatched_request, "not_reconcilable");
-    let reconciliation = sqlx::query_as::<
-        _,
-        (
-            String,
-            Option<Uuid>,
-            Option<Uuid>,
-            Option<i64>,
-            Option<Value>,
-        ),
-    >(
-        "select outcome,reconciliation_id,driver_operation_id,
-                original_fence_token,stored_evidence
-         from control.admit_initial_release_reconciliation(
-            $1,$2,$3,$4,$5,$6,$7,$8,120)",
+    assert_eq!(mismatched_request.outcome, "not_reconcilable");
+    let reconciliation = admit_initial(
+        store.pool(),
+        &InitialReconciliationAdmission {
+            operation_id: loser.control_operation_id,
+            operation_attempt: loser.control_operation_attempt,
+            operation_owner: &loser.control_operation_owner,
+            idempotency_key: &loser.idempotency_key,
+            target_key: &loser.target_key,
+            request_digest: &loser.request_digest,
+            instance_owner: reconciliation_owner,
+            execution_token: reconciliation_token,
+            ttl_seconds: 120,
+        },
     )
-    .bind(loser.control_operation_id)
-    .bind(loser.control_operation_attempt)
-    .bind(&loser.control_operation_owner)
-    .bind(&loser.idempotency_key)
-    .bind(&loser.target_key)
-    .bind(&loser.request_digest)
-    .bind(reconciliation_owner)
-    .bind(reconciliation_token)
-    .fetch_one(store.pool())
     .await
     .unwrap();
-    assert_eq!(reconciliation.0, "acquired");
-    assert_eq!(reconciliation.2, Some(second_operation));
-    assert_eq!(reconciliation.3, Some(second_fence));
-    assert_eq!(reconciliation.4, Some(prepared_evidence.clone()));
-    let reconciliation_id = reconciliation.1.unwrap();
+    assert_eq!(reconciliation.outcome, "acquired");
+    assert_eq!(reconciliation.driver_operation_id, Some(second_operation));
+    assert_eq!(reconciliation.original_fence_token, Some(second_fence));
+    assert_eq!(
+        reconciliation.stored_evidence,
+        Some(prepared_evidence.clone())
+    );
+    let reconciliation_id = reconciliation.reconciliation_id.unwrap();
     let competing = sqlx::query_as::<
         _,
         (

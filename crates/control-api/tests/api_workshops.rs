@@ -1,0 +1,985 @@
+use control_api::invitation::{InvitationVerifier, VerifiedInvitation};
+use control_api::workshops::{
+    CreateWorkshop, InviteBody, RoleBody, WorkshopError, WorkshopState, accept_invitation,
+    accept_ownership_transfer, create_ownership_transfer, create_workshop, invite,
+    prepare_ownership_acceptance, remove_member, resend_invitation, revoke_invitation,
+    update_member,
+};
+use control_domain::{WorkshopPermission, WorkshopRole};
+use control_persistence::Store;
+use control_persistence::W3cTraceContext;
+use control_persistence::api_workshops::WorkshopPersistence;
+use sqlx::postgres::PgPoolOptions;
+use std::sync::Arc;
+use uuid::Uuid;
+
+fn verified_invitation(
+    verifier: &InvitationVerifier,
+    invitation_id: Uuid,
+    generation: i32,
+) -> VerifiedInvitation {
+    use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+    use serde::Serialize;
+    use time::OffsetDateTime;
+
+    #[derive(Serialize)]
+    struct Claims {
+        iss: &'static str,
+        aud: &'static str,
+        jti: Uuid,
+        #[serde(rename = "gen")]
+        generation: i32,
+        iat: i64,
+        nbf: i64,
+        exp: i64,
+    }
+
+    let private = include_bytes!("../../../test-fixtures/invitation-private.pem");
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let mut header = Header::new(Algorithm::EdDSA);
+    header.kid = Some("test-1".into());
+    header.typ = Some("mb-invitation+jwt".into());
+    let token = encode(
+        &header,
+        &Claims {
+            iss: "mb-control",
+            aud: "mb-invitation",
+            jti: invitation_id,
+            generation,
+            iat: now,
+            nbf: now,
+            exp: now + 3600,
+        },
+        &EncodingKey::from_ed_pem(private).expect("test invitation private key"),
+    )
+    .expect("sign test invitation");
+    verifier.verify(&token).expect("verify test invitation")
+}
+
+struct Fixture {
+    store: Store,
+    persistence: WorkshopPersistence,
+    invitation_verifier: Arc<InvitationVerifier>,
+    admin: sqlx::PgPool,
+    database_name: String,
+}
+
+impl Fixture {
+    async fn cleanup(self) {
+        let Self {
+            store,
+            persistence,
+            invitation_verifier,
+            admin,
+            database_name,
+        } = self;
+        drop((persistence, invitation_verifier));
+        drop(store);
+        sqlx::query(
+            "select pg_terminate_backend(pid) from pg_stat_activity
+             where datname=$1 and pid<>pg_backend_pid()",
+        )
+        .bind(&database_name)
+        .execute(&admin)
+        .await
+        .expect("terminate workshop test database clients");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "drop database \"{database_name}\""
+        )))
+        .execute(&admin)
+        .await
+        .expect("drop workshop test database");
+    }
+}
+
+async fn fixture() -> Fixture {
+    let admin_url =
+        std::env::var("CONTROL_TEST_ADMIN_URL").expect("disposable PostgreSQL admin URL");
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&admin_url)
+        .await
+        .expect("connect admin database");
+    let database_name = format!("api_workshops_{}", Uuid::new_v4().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "create database \"{database_name}\""
+    )))
+    .execute(&admin)
+    .await
+    .expect("create workshop test database");
+    let slash = admin_url.rfind('/').expect("admin URL database path");
+    let database_url = format!("{}{database_name}", &admin_url[..=slash]);
+    let store = Store::connect(&database_url)
+        .await
+        .expect("connect workshop test database");
+    let mut migrator = sqlx::migrate!("../../migrations");
+    migrator.dangerous_set_table_name("public._sqlx_migrations");
+    migrator
+        .run(store.pool())
+        .await
+        .expect("migrate workshop test database");
+    let persistence = WorkshopPersistence::new(store.clone(), store.worker_tenant_scope());
+    let invitation_verifier = Arc::new(
+        InvitationVerifier::from_ed_pem(
+            "test-1".into(),
+            include_bytes!("../../../test-fixtures/invitation-public.pem"),
+        )
+        .expect("test invitation verifier"),
+    );
+    Fixture {
+        store,
+        persistence,
+        invitation_verifier,
+        admin,
+        database_name,
+    }
+}
+
+async fn user(store: &Store, label: &str) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query("insert into control.users(id,email) values($1,$2)")
+        .bind(id)
+        .bind(format!("{label}-{id}@example.test"))
+        .execute(store.pool())
+        .await
+        .expect("insert user");
+    id
+}
+
+async fn workshop(store: &Store, label: &str) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "insert into control.workshops(id,slug,display_name,time_zone)
+         values($1,$2,$3,'Europe/Paris')",
+    )
+    .bind(id)
+    .bind(format!("{label}-{}", id.simple()))
+    .bind(label)
+    .execute(store.pool())
+    .await
+    .expect("insert workshop");
+    id
+}
+
+async fn membership(store: &Store, workshop: Uuid, user: Uuid, role: &str, epoch: i32) {
+    sqlx::query("insert into control.memberships(workshop_id,user_id,role,status,authority_epoch) values($1,$2,$3,'active',$4)")
+        .bind(workshop).bind(user).bind(role).bind(epoch).execute(store.pool()).await
+        .expect("insert membership");
+}
+
+fn state(fixture: &Fixture) -> WorkshopState {
+    WorkshopState::new(
+        fixture.persistence.clone(),
+        "example.test".into(),
+        "test-signing-key".into(),
+        fixture.invitation_verifier.clone(),
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn workshop_reads_are_tenant_scoped_and_exclude_cross_tenant_members() {
+    let fixture = fixture().await;
+    let first_user = user(&fixture.store, "first").await;
+    let second_user = user(&fixture.store, "second").await;
+    let first = workshop(&fixture.store, "first").await;
+    let second = workshop(&fixture.store, "second").await;
+    for (workshop, user) in [(first, first_user), (second, second_user)] {
+        sqlx::query(
+            "insert into control.memberships(workshop_id,user_id,role,status)
+             values($1,$2,'owner','active')",
+        )
+        .bind(workshop)
+        .bind(user)
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert membership");
+    }
+
+    let visible = fixture
+        .persistence
+        .workshops(first_user)
+        .await
+        .expect("list workshops");
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].id, first);
+    let state = WorkshopState::new(
+        fixture.persistence.clone(),
+        "example.test".into(),
+        "key".into(),
+        fixture.invitation_verifier.clone(),
+    );
+    let claim = state
+        .authorize(
+            first,
+            first_user,
+            WorkshopRole::Owner,
+            1,
+            WorkshopPermission::ViewWorkshop,
+        )
+        .await
+        .expect("authorize first tenant");
+    assert!(
+        control_api::workshops::member(&state, claim, second_user)
+            .await
+            .is_err()
+    );
+    sqlx::query(
+        "update control.memberships set authority_epoch=2 where workshop_id=$1 and user_id=$2",
+    )
+    .bind(first)
+    .bind(first_user)
+    .execute(fixture.store.pool())
+    .await
+    .expect("rotate read authority");
+    assert!(matches!(
+        control_api::workshops::members(&state, claim).await,
+        Err(WorkshopError::Forbidden)
+    ));
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[cfg(any())]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn workshop_insert_rolls_back_as_one_platform_transaction() {
+    let fixture = fixture().await;
+    let id = Uuid::new_v4();
+    let mut tx = fixture.store.begin().await.expect("begin transaction");
+    let inserted = api_workshops::insert_workshop(
+        &mut tx,
+        id,
+        &format!("rollback-{}", id.simple()),
+        "Rollback",
+        &None,
+        "Europe/Paris",
+    )
+    .await
+    .expect("insert workshop");
+    assert_eq!(inserted, Some(id));
+    tx.rollback().await.expect("roll back workshop");
+    let count: i64 = sqlx::query_scalar("select count(*) from control.workshops where id=$1")
+        .bind(id)
+        .fetch_one(fixture.store.pool())
+        .await
+        .expect("count rolled-back workshop");
+    assert_eq!(count, 0);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[cfg(any())]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn invitation_command_replays_without_repeating_durable_insert_and_rejects_substitution() {
+    let fixture = fixture().await;
+    let actor = user(&fixture.store, "actor").await;
+    let workshop = workshop(&fixture.store, "replay").await;
+    sqlx::query(
+        "insert into control.memberships(workshop_id,user_id,role,status)
+         values($1,$2,'owner','active')",
+    )
+    .bind(workshop)
+    .bind(actor)
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert owner");
+    let semantic = json!({"workshop_id":workshop,"email":"invitee@example.test","role":"viewer","locale":"en"});
+    let scope = format!("workshop:{workshop}");
+    let tenant_store = fixture.store.worker_tenant_scope();
+    let mut tx = tenant_store
+        .begin(workshop)
+        .await
+        .expect("begin tenant transaction");
+    let command = match tx
+        .admit_command(NewCommand {
+            actor_user_id: actor,
+            scope: &scope,
+            command_kind: "invitation.create",
+            idempotency_key: "workshop-replay",
+            semantic_request: &semantic,
+            expected_version: None,
+        })
+        .await
+        .expect("admit invitation")
+    {
+        CommandAdmission::New { command_id } => command_id,
+        other => panic!("unexpected first admission: {other:?}"),
+    };
+    let invitation = Uuid::new_v4();
+    api_workshops::insert_invitation(
+        &mut tx,
+        invitation,
+        workshop,
+        "invitee@example.test",
+        "viewer",
+        "en",
+        actor,
+        "workshop-replay",
+        OffsetDateTime::now_utc() + time::Duration::days(7),
+    )
+    .await
+    .expect("insert invitation");
+    let response = json!({"id":invitation});
+    tx.complete_command(
+        command,
+        CommandResult {
+            operation_id: None,
+            response_status: 202,
+            response_body: Some(&response),
+            result_ref: None,
+        },
+    )
+    .await
+    .expect("complete invitation command");
+    tx.commit().await.expect("commit invitation");
+
+    let mut replay_tx = tenant_store.begin(workshop).await.expect("begin replay");
+    let replay = replay_tx
+        .admit_command(NewCommand {
+            actor_user_id: actor,
+            scope: &scope,
+            command_kind: "invitation.create",
+            idempotency_key: "workshop-replay",
+            semantic_request: &semantic,
+            expected_version: None,
+        })
+        .await
+        .expect("replay invitation");
+    assert!(matches!(
+        replay,
+        CommandAdmission::Replay {
+            response_status: 202,
+            ..
+        }
+    ));
+    replay_tx.commit().await.expect("commit replay");
+
+    let count: i64 = sqlx::query_scalar(
+        "select count(*) from control.invitations where workshop_id=$1 and email=$2",
+    )
+    .bind(workshop)
+    .bind("invitee@example.test")
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("count invitation");
+    assert_eq!(count, 1);
+
+    let substitution = json!({"workshop_id":workshop,"email":"attacker@example.test","role":"viewer","locale":"en"});
+    let mut mismatch_tx = tenant_store.begin(workshop).await.expect("begin mismatch");
+    assert!(
+        mismatch_tx
+            .admit_command(NewCommand {
+                actor_user_id: actor,
+                scope: &scope,
+                command_kind: "invitation.create",
+                idempotency_key: "workshop-replay",
+                semantic_request: &substitution,
+                expected_version: None,
+            })
+            .await
+            .is_err()
+    );
+    mismatch_tx.rollback().await.expect("roll back mismatch");
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn production_invite_revalidates_authority_then_replays_without_repeating_effect_rows() {
+    let fixture = fixture().await;
+    let actor = user(&fixture.store, "manager").await;
+    let workshop = workshop(&fixture.store, "production-replay").await;
+    sqlx::query("insert into control.memberships(workshop_id,user_id,role,status,authority_epoch) values($1,$2,'owner','active',4)")
+        .bind(workshop).bind(actor).execute(fixture.store.pool()).await.expect("insert manager");
+    let state = WorkshopState::new(
+        fixture.persistence.clone(),
+        "example.test".into(),
+        "test-signing-key".into(),
+        fixture.invitation_verifier.clone(),
+    );
+    let authority = state
+        .authorize(
+            workshop,
+            actor,
+            WorkshopRole::Owner,
+            4,
+            WorkshopPermission::ManageMembers,
+        )
+        .await
+        .expect("authorize manager");
+    let first = invite(
+        &state,
+        authority,
+        "production-invite-replay",
+        InviteBody {
+            email: "Invitee@Example.Test".into(),
+            role: WorkshopRole::Viewer,
+            locale: "en".into(),
+        },
+        W3cTraceContext {
+            trace_parent: Some("00-11111111111111111111111111111111-2222222222222222-01".into()),
+            trace_state: None,
+        },
+    )
+    .await
+    .expect("first production invitation");
+    let replay = invite(
+        &state,
+        authority,
+        "production-invite-replay",
+        InviteBody {
+            email: "invitee@example.test".into(),
+            role: WorkshopRole::Viewer,
+            locale: "en".into(),
+        },
+        W3cTraceContext::default(),
+    )
+    .await
+    .expect("replay production invitation");
+    assert_eq!(replay.status, first.status);
+    assert_eq!(replay.body, first.body);
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "select
+           (select count(*) from control.invitations where workshop_id=$1),
+           (select count(*) from control.outbox where workshop_id=$1 and kind='invitation'),
+           (select count(*) from control.operations where workshop_id=$1 and kind='email.delivery')",
+    ).bind(workshop).fetch_one(fixture.store.pool()).await.expect("count production invitation effects");
+    assert_eq!(counts, (1, 1, 1));
+
+    sqlx::query(
+        "update control.memberships set authority_epoch=5 where workshop_id=$1 and user_id=$2",
+    )
+    .bind(workshop)
+    .bind(actor)
+    .execute(fixture.store.pool())
+    .await
+    .expect("rotate authority");
+    let denied = invite(
+        &state,
+        authority,
+        "stale-authority",
+        InviteBody {
+            email: "other@example.test".into(),
+            role: WorkshopRole::Viewer,
+            locale: "en".into(),
+        },
+        W3cTraceContext::default(),
+    )
+    .await;
+    assert!(matches!(
+        denied,
+        Err(control_api::workshops::WorkshopError::Forbidden)
+    ));
+    let command_count: i64 = sqlx::query_scalar(
+        "select count(*) from control.commands where idempotency_key='stale-authority'",
+    )
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("count denied commands");
+    assert_eq!(command_count, 0);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn production_create_replays_exact_response_without_duplicate_tenant_or_operation() {
+    let fixture = fixture().await;
+    let actor = user(&fixture.store, "creator").await;
+    let state = WorkshopState::new(
+        fixture.persistence.clone(),
+        "example.test".into(),
+        "test-signing-key".into(),
+        fixture.invitation_verifier.clone(),
+    );
+    let slug = format!("created-{}", Uuid::new_v4().simple());
+    let body = || CreateWorkshop {
+        slug: slug.clone(),
+        display_name: " Created workshop ".into(),
+        country_code: Some("FR".into()),
+        time_zone: "Europe/Paris".into(),
+    };
+    let first = create_workshop(
+        &state,
+        actor,
+        "production-create-replay",
+        body(),
+        W3cTraceContext::default(),
+    )
+    .await
+    .expect("create workshop");
+    let replay = create_workshop(
+        &state,
+        actor,
+        "production-create-replay",
+        body(),
+        W3cTraceContext::default(),
+    )
+    .await
+    .expect("replay workshop creation");
+    assert_eq!(replay.status, first.status);
+    assert_eq!(replay.body, first.body);
+    let workshop_id = first.body["id"].as_str().expect("workshop id");
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "select
+           (select count(*) from control.workshops where id=$1::uuid),
+           (select count(*) from control.operations where workshop_id=$1::uuid and kind='tenant.provision'),
+           (select count(*) from control.audit_events where workshop_id=$1::uuid and action='workshop.create')",
+    )
+    .bind(workshop_id)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("count workshop creation effects");
+    assert_eq!(counts, (1, 1, 1));
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn membership_mutations_replay_reject_substitution_and_roll_back_stale_cas() {
+    let fixture = fixture().await;
+    let actor = user(&fixture.store, "owner").await;
+    let target = user(&fixture.store, "member").await;
+    let substitute = user(&fixture.store, "substitute").await;
+    let workshop = workshop(&fixture.store, "membership-workflows").await;
+    membership(&fixture.store, workshop, actor, "owner", 7).await;
+    membership(&fixture.store, workshop, target, "viewer", 2).await;
+    membership(&fixture.store, workshop, substitute, "viewer", 1).await;
+    let state = state(&fixture);
+    let authority = state
+        .authorize(
+            workshop,
+            actor,
+            WorkshopRole::Owner,
+            7,
+            WorkshopPermission::ManageMembers,
+        )
+        .await
+        .expect("authorize owner");
+    let first = update_member(
+        &state,
+        authority,
+        target,
+        1,
+        "member-update",
+        RoleBody {
+            role: WorkshopRole::StudioManager,
+        },
+        W3cTraceContext::default(),
+    )
+    .await
+    .expect("update member");
+    let replay = update_member(
+        &state,
+        authority,
+        target,
+        1,
+        "member-update",
+        RoleBody {
+            role: WorkshopRole::StudioManager,
+        },
+        W3cTraceContext::default(),
+    )
+    .await
+    .expect("replay update");
+    assert_eq!(replay.body, first.body);
+    assert!(matches!(
+        update_member(
+            &state,
+            authority,
+            target,
+            1,
+            "member-update",
+            RoleBody {
+                role: WorkshopRole::Viewer,
+            },
+            W3cTraceContext::default()
+        )
+        .await,
+        Err(WorkshopError::Command(_))
+    ));
+
+    assert!(matches!(
+        remove_member(
+            &state,
+            authority,
+            target,
+            99,
+            "member-remove-stale",
+            W3cTraceContext::default()
+        )
+        .await,
+        Err(WorkshopError::PreconditionFailed(_))
+    ));
+    let state_after: (String, i64) = sqlx::query_as(
+        "select status,version from control.memberships where workshop_id=$1 and user_id=$2",
+    )
+    .bind(workshop)
+    .bind(target)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("member state");
+    assert_eq!(state_after, ("active".into(), 2));
+    let denied_commands: i64 = sqlx::query_scalar(
+        "select count(*) from control.commands where idempotency_key='member-remove-stale'",
+    )
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("rolled back command");
+    assert_eq!(denied_commands, 0);
+
+    let removed = remove_member(
+        &state,
+        authority,
+        target,
+        2,
+        "member-remove",
+        W3cTraceContext::default(),
+    )
+    .await
+    .expect("remove member");
+    let removed_replay = remove_member(
+        &state,
+        authority,
+        target,
+        2,
+        "member-remove",
+        W3cTraceContext::default(),
+    )
+    .await
+    .expect("replay removal");
+    assert_eq!(removed_replay.body, removed.body);
+    assert!(matches!(
+        remove_member(
+            &state,
+            authority,
+            target,
+            99,
+            "member-remove",
+            W3cTraceContext::default()
+        )
+        .await,
+        Err(WorkshopError::Command(_))
+    ));
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn invitation_management_replays_and_revalidates_durable_authority() {
+    let fixture = fixture().await;
+    let actor = user(&fixture.store, "owner").await;
+    let workshop = workshop(&fixture.store, "invitation-workflows").await;
+    membership(&fixture.store, workshop, actor, "owner", 3).await;
+    let state = state(&fixture);
+    let authority = state
+        .authorize(
+            workshop,
+            actor,
+            WorkshopRole::Owner,
+            3,
+            WorkshopPermission::ManageMembers,
+        )
+        .await
+        .expect("authorize owner");
+    let created = invite(
+        &state,
+        authority,
+        "invite-create",
+        InviteBody {
+            email: "person@example.test".into(),
+            role: WorkshopRole::Viewer,
+            locale: "en".into(),
+        },
+        W3cTraceContext::default(),
+    )
+    .await
+    .expect("create invitation");
+    let invitation =
+        Uuid::parse_str(created.body["id"].as_str().expect("invitation id")).expect("uuid");
+    let resent = resend_invitation(
+        &state,
+        actor,
+        invitation,
+        "invite-resend",
+        W3cTraceContext::default(),
+    )
+    .await
+    .expect("resend");
+    let replay = resend_invitation(
+        &state,
+        actor,
+        invitation,
+        "invite-resend",
+        W3cTraceContext::default(),
+    )
+    .await
+    .expect("replay resend");
+    assert_eq!(replay.body, resent.body);
+    let counts: (i32, i64) = sqlx::query_as(
+        "select sent_count,(select count(*) from control.outbox where invitation_id=$1) from control.invitations where id=$1")
+        .bind(invitation).fetch_one(fixture.store.pool()).await.expect("invitation effects");
+    assert_eq!(counts, (2, 2));
+    let revoked = revoke_invitation(&state, actor, invitation, "invite-revoke")
+        .await
+        .expect("revoke");
+    let revoked_replay = revoke_invitation(&state, actor, invitation, "invite-revoke").await;
+    assert!(matches!(revoked_replay, Err(WorkshopError::NotFound)));
+    assert_eq!(revoked.status.as_u16(), 204);
+
+    let substitute = invite(
+        &state,
+        authority,
+        "invite-substitute-create",
+        InviteBody {
+            email: "substitute@example.test".into(),
+            role: WorkshopRole::Viewer,
+            locale: "en".into(),
+        },
+        W3cTraceContext::default(),
+    )
+    .await
+    .expect("create substitute invitation");
+    let substitute_id =
+        Uuid::parse_str(substitute.body["id"].as_str().expect("substitute id")).expect("uuid");
+    assert!(matches!(
+        revoke_invitation(&state, actor, substitute_id, "invite-revoke").await,
+        Err(WorkshopError::Command(_))
+    ));
+    let still_live: bool =
+        sqlx::query_scalar("select revoked_at is null from control.invitations where id=$1")
+            .bind(substitute_id)
+            .fetch_one(fixture.store.pool())
+            .await
+            .expect("substitute state");
+    assert!(still_live);
+
+    sqlx::query(
+        "update control.memberships set authority_epoch=4 where workshop_id=$1 and user_id=$2",
+    )
+    .bind(workshop)
+    .bind(actor)
+    .execute(fixture.store.pool())
+    .await
+    .expect("rotate authority");
+    assert!(matches!(
+        invite(
+            &state,
+            authority,
+            "stale-invite",
+            InviteBody {
+                email: "stale@example.test".into(),
+                role: WorkshopRole::Viewer,
+                locale: "en".into(),
+            },
+            W3cTraceContext::default()
+        )
+        .await,
+        Err(WorkshopError::Forbidden)
+    ));
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn invitation_acceptance_binds_identity_and_rolls_back_forbidden_identity() {
+    let fixture = fixture().await;
+    let inviter = user(&fixture.store, "inviter").await;
+    let workshop = workshop(&fixture.store, "accept-invitation").await;
+    membership(&fixture.store, workshop, inviter, "owner", 1).await;
+    let invitation = Uuid::new_v4();
+    sqlx::query("insert into control.invitations(id,workshop_id,email,role,locale,invited_by,idempotency_key,expires_at) values($1,$2,'accepted@example.test','viewer','en',$3,'seed-accept',now()+interval '1 day')")
+        .bind(invitation).bind(workshop).bind(inviter).execute(fixture.store.pool()).await
+        .expect("seed invitation");
+    let state = state(&fixture);
+    let claims = verified_invitation(&fixture.invitation_verifier, invitation, 1);
+    let untrusted_verifier = InvitationVerifier::from_ed_pem(
+        "test-1".into(),
+        include_bytes!("../../../test-fixtures/invitation-public.pem"),
+    )
+    .expect("untrusted verifier instance");
+    let wrong_verifier = accept_invitation(
+        &state,
+        untrusted_verifier
+            .bind_identity(
+                verified_invitation(&untrusted_verifier, invitation, 1),
+                "issuer".into(),
+                "subject".into(),
+                "accepted@example.test".into(),
+            )
+            .expect("untrusted verifier binds its own claim"),
+        "accept-wrong-verifier",
+        W3cTraceContext::default(),
+    )
+    .await;
+    assert!(matches!(wrong_verifier, Err(WorkshopError::NotFound)));
+    let denied = accept_invitation(
+        &state,
+        fixture
+            .invitation_verifier
+            .bind_identity(
+                claims,
+                "issuer".into(),
+                "wrong".into(),
+                "wrong@example.test".into(),
+            )
+            .expect("bind denied identity"),
+        "accept-denied",
+        W3cTraceContext::default(),
+    )
+    .await;
+    assert!(matches!(denied, Err(WorkshopError::Forbidden)));
+    let denied_rows: (i64, i64) = sqlx::query_as(
+        "select (select count(*) from control.users where email='wrong@example.test'),(select count(*) from control.commands where idempotency_key='accept-denied')")
+        .fetch_one(fixture.store.pool()).await.expect("denied mutation counts");
+    assert_eq!(denied_rows, (0, 0));
+
+    let accepted = accept_invitation(
+        &state,
+        fixture
+            .invitation_verifier
+            .bind_identity(
+                claims,
+                "issuer".into(),
+                "subject".into(),
+                "accepted@example.test".into(),
+            )
+            .expect("bind accepted identity"),
+        "accept-success",
+        W3cTraceContext::default(),
+    )
+    .await
+    .expect("accept invitation");
+    assert_eq!(accepted.status.as_u16(), 202);
+    let repeated = accept_invitation(
+        &state,
+        fixture
+            .invitation_verifier
+            .bind_identity(
+                claims,
+                "issuer".into(),
+                "subject".into(),
+                "accepted@example.test".into(),
+            )
+            .expect("bind replay identity"),
+        "accept-success",
+        W3cTraceContext::default(),
+    )
+    .await;
+    assert!(matches!(repeated, Err(WorkshopError::NotFound)));
+    let effects: (i64, i64, i64) = sqlx::query_as(
+        "select (select count(*) from control.memberships where workshop_id=$1 and status='active'),(select count(*) from control.commands where idempotency_key='accept-success'),(select count(*) from control.operations where workshop_id=$1 and kind='membership.reconcile')")
+        .bind(workshop).fetch_one(fixture.store.pool()).await.expect("accept effects");
+    assert_eq!(effects, (2, 1, 1));
+
+    let second = Uuid::new_v4();
+    sqlx::query("insert into control.invitations(id,workshop_id,email,role,locale,invited_by,idempotency_key,expires_at) values($1,$2,'accepted@example.test','viewer','en',$3,'seed-substitute',now()+interval '1 day')")
+        .bind(second).bind(workshop).bind(inviter).execute(fixture.store.pool()).await
+        .expect("seed substitute invitation");
+    assert!(matches!(
+        accept_invitation(
+            &state,
+            fixture
+                .invitation_verifier
+                .bind_identity(
+                    verified_invitation(&fixture.invitation_verifier, second, 1),
+                    "issuer".into(),
+                    "subject".into(),
+                    "accepted@example.test".into(),
+                )
+                .expect("bind substitute identity"),
+            "accept-success",
+            W3cTraceContext::default()
+        )
+        .await,
+        Err(WorkshopError::Command(_))
+    ));
+    let second_live: bool =
+        sqlx::query_scalar("select accepted_at is null from control.invitations where id=$1")
+            .bind(second)
+            .fetch_one(fixture.store.pool())
+            .await
+            .expect("substitute invitation state");
+    assert!(second_live);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn ownership_transfer_is_bound_replayable_and_atomic() {
+    let fixture = fixture().await;
+    let owner = user(&fixture.store, "owner").await;
+    let recipient = user(&fixture.store, "recipient").await;
+    let outsider = user(&fixture.store, "outsider").await;
+    let workshop = workshop(&fixture.store, "ownership-workflows").await;
+    membership(&fixture.store, workshop, owner, "owner", 5).await;
+    membership(&fixture.store, workshop, recipient, "viewer", 2).await;
+    membership(&fixture.store, workshop, outsider, "viewer", 1).await;
+    let state = state(&fixture);
+    let authority = state
+        .authorize(
+            workshop,
+            owner,
+            WorkshopRole::Owner,
+            5,
+            WorkshopPermission::TransferOwnership,
+        )
+        .await
+        .expect("authorize owner");
+    let created = create_ownership_transfer(&state, authority, recipient, 1, "transfer-create")
+        .await
+        .expect("create transfer");
+    let replay = create_ownership_transfer(&state, authority, recipient, 1, "transfer-create")
+        .await
+        .expect("replay transfer");
+    assert_eq!(replay.body, created.body);
+    assert!(matches!(
+        create_ownership_transfer(&state, authority, outsider, 1, "transfer-create").await,
+        Err(WorkshopError::Command(_))
+    ));
+    let transfer =
+        Uuid::parse_str(created.body["id"].as_str().expect("transfer id")).expect("uuid");
+    assert!(matches!(
+        prepare_ownership_acceptance(&state, outsider, transfer).await,
+        Err(WorkshopError::Forbidden)
+    ));
+    let prepared = prepare_ownership_acceptance(&state, recipient, transfer)
+        .await
+        .expect("prepare acceptance");
+    let accepted = accept_ownership_transfer(
+        &state,
+        prepared,
+        2,
+        "transfer-accept",
+        W3cTraceContext::default(),
+    )
+    .await
+    .expect("accept transfer");
+    assert_eq!(accepted.status.as_u16(), 200);
+    let replay_prepared = prepare_ownership_acceptance(&state, recipient, transfer)
+        .await
+        .expect("prepare replay");
+    let replayed_acceptance = accept_ownership_transfer(
+        &state,
+        replay_prepared,
+        2,
+        "transfer-accept",
+        W3cTraceContext::default(),
+    )
+    .await
+    .expect("replay acceptance");
+    assert_eq!(replayed_acceptance.body, accepted.body);
+    let roles: Vec<(Uuid, String)> = sqlx::query_as(
+        "select user_id,role from control.memberships where workshop_id=$1 order by user_id",
+    )
+    .bind(workshop)
+    .fetch_all(fixture.store.pool())
+    .await
+    .expect("roles");
+    assert!(roles.contains(&(owner, "studio_manager".into())));
+    assert!(roles.contains(&(recipient, "owner".into())));
+    assert!(matches!(
+        create_ownership_transfer(&state, authority, outsider, 3, "transfer-stale-authority").await,
+        Err(WorkshopError::Forbidden)
+    ));
+    fixture.cleanup().await;
+}

@@ -63,7 +63,7 @@ fn odoo(
         endpoint.database_reference.as_deref(),
         timeout,
     )
-    .map_err(ApiError::Internal)
+    .map_err(|error| ApiError::Internal(anyhow::Error::new(error)))
 }
 
 fn response(status: crate::integrations::odoo::WebshopSmtpStatus) -> WebshopSmtpResponse {

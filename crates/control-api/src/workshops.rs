@@ -1,0 +1,732 @@
+//! Workshop, invitation, membership, and ownership-transfer request contracts.
+
+use crate::contracts::{
+    InvitationResponse, MemberDetailResponse, MemberResponse, OwnershipTransferResponse,
+    WorkshopSummaryResponse,
+};
+use axum::http::StatusCode;
+use control_domain::{WorkshopPermission, WorkshopRole, normalize_email};
+use control_persistence::api_commands::CommandError;
+use control_persistence::api_workshops::{self as workshop_db, WorkshopPersistence};
+use control_persistence::{PersistenceError, W3cTraceContext};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use thiserror::Error;
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use crate::invitation::{InvitationVerifier, VerifiedInvitation, VerifiedInvitationAcceptance};
+use std::sync::Arc;
+
+/// Bounded workshop request failure decided before persistence or effects.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum WorkshopRequestError {
+    /// A required field is empty or malformed.
+    #[error("workshop request validation failed")]
+    Validation(&'static str),
+    /// The requested role is outside the caller's membership-management authority.
+    #[error("workshop request is forbidden")]
+    Forbidden,
+}
+
+/// Bounded workshop application failure.
+#[derive(Debug, Error)]
+pub enum WorkshopError {
+    /// Request validation failed.
+    #[error(transparent)]
+    Request(#[from] WorkshopRequestError),
+    /// Durable resource does not exist.
+    #[error("workshop resource was not found")]
+    NotFound,
+    /// Authenticated principal lacks current authority.
+    #[error("workshop action is forbidden")]
+    Forbidden,
+    /// Durable state conflicts with the request.
+    #[error("workshop action conflicts")]
+    Conflict(&'static str),
+    /// Optimistic concurrency precondition is stale.
+    #[error("workshop precondition failed")]
+    PreconditionFailed(&'static str),
+    /// Stored role data violates the closed role contract.
+    #[error("stored workshop role is invalid")]
+    ContractDrift,
+    /// Command identity admission failed.
+    #[error(transparent)]
+    Command(#[from] CommandError),
+    /// PostgreSQL workflow failed.
+    #[error(transparent)]
+    Persistence(#[from] PersistenceError),
+}
+
+/// Authenticated workshop authority captured by route middleware.
+#[derive(Clone, Copy)]
+pub struct WorkshopAuthority {
+    claim: workshop_db::AuthorityClaim,
+}
+
+/// Opaque recipient-authorized ownership acceptance preparation.
+pub struct PreparedOwnershipAcceptance {
+    workshop_id: Uuid,
+    actor: Uuid,
+    transfer_id: Uuid,
+}
+
+impl PreparedOwnershipAcceptance {
+    /// Resource identifier needed for the route's If-Match parsing.
+    #[must_use]
+    pub fn resource(&self) -> String {
+        format!("workshop-{}", self.workshop_id)
+    }
+}
+
+/// Exact status/body result retained for idempotent replay.
+pub struct WorkshopMutation {
+    /// HTTP status.
+    pub status: StatusCode,
+    /// JSON response.
+    pub body: Value,
+}
+
+/// Least-capability application state for workshop routes.
+#[derive(Clone)]
+pub struct WorkshopState {
+    persistence: WorkshopPersistence,
+    tenant_domain: String,
+    invitation_signing_key_id: String,
+    invitation_verifier: Arc<InvitationVerifier>,
+}
+
+impl WorkshopState {
+    /// Constructs workshop application state.
+    #[must_use]
+    pub fn new(
+        persistence: WorkshopPersistence,
+        tenant_domain: String,
+        invitation_signing_key_id: String,
+        invitation_verifier: Arc<InvitationVerifier>,
+    ) -> Self {
+        Self {
+            persistence,
+            tenant_domain,
+            invitation_signing_key_id,
+            invitation_verifier,
+        }
+    }
+
+    /// Revalidates middleware authority and returns an opaque capability.
+    pub async fn authorize(
+        &self,
+        workshop_id: Uuid,
+        principal_id: Uuid,
+        expected_role: WorkshopRole,
+        expected_epoch: i32,
+        permission: WorkshopPermission,
+    ) -> Result<WorkshopAuthority, WorkshopError> {
+        let claim = self
+            .persistence
+            .authorize(
+                workshop_id,
+                principal_id,
+                expected_role,
+                expected_epoch,
+                permission,
+            )
+            .await
+            .map_err(workflow_error)?;
+        Ok(WorkshopAuthority { claim })
+    }
+}
+
+/// Projects workshops visible to one authenticated principal.
+pub async fn workshops(
+    state: &WorkshopState,
+    user: Uuid,
+) -> Result<Vec<WorkshopSummaryResponse>, WorkshopError> {
+    state
+        .persistence
+        .workshops(user)
+        .await?
+        .into_iter()
+        .map(|row| {
+            Ok(WorkshopSummaryResponse {
+                id: row.id,
+                slug: row.slug,
+                display_name: row.display_name,
+                status: row.status,
+                plan: row.plan,
+                version: row.version,
+                role: role(&row.role)?,
+                authority_epoch: row.authority_epoch,
+            })
+        })
+        .collect()
+}
+
+/// Projects one already-authorized workshop.
+pub async fn workshop(
+    state: &WorkshopState,
+    authority: WorkshopAuthority,
+) -> Result<WorkshopSummaryResponse, WorkshopError> {
+    let workshop_id = authority.claim.workshop_id();
+    let role = authority.claim.role();
+    let authority_epoch = authority.claim.authority_epoch();
+    let row = state
+        .persistence
+        .workshop(authority.claim)
+        .await
+        .map_err(workflow_error)?;
+    Ok(WorkshopSummaryResponse {
+        id: workshop_id,
+        slug: row.slug,
+        display_name: row.display_name,
+        status: row.status,
+        plan: row.plan,
+        version: row.version,
+        role,
+        authority_epoch,
+    })
+}
+
+/// Projects members and reconciliation state in one already-authorized workshop.
+pub async fn members(
+    state: &WorkshopState,
+    authority: WorkshopAuthority,
+) -> Result<Vec<MemberResponse>, WorkshopError> {
+    let workshop_id = authority.claim.workshop_id();
+    state
+        .persistence
+        .members(authority.claim)
+        .await
+        .map_err(workflow_error)?
+        .into_iter()
+        .map(|row| {
+            let targets =
+                serde_json::from_value(row.targets).map_err(|_| WorkshopError::ContractDrift)?;
+            Ok(MemberResponse {
+                id: row.id,
+                email: row.email,
+                display_name: row.display_name,
+                role: role(&row.role)?,
+                status: row.status,
+                authority_epoch: row.authority_epoch,
+                version: row.version,
+                etag: format!("\"member-{workshop_id}-{}-v{}\"", row.id, row.version),
+                targets,
+                operation_id: row.operation_id,
+                operation_state: row.operation_state,
+            })
+        })
+        .collect()
+}
+
+/// Projects pending invitations in one already-authorized workshop.
+pub async fn invitations(
+    state: &WorkshopState,
+    authority: WorkshopAuthority,
+) -> Result<Vec<InvitationResponse>, WorkshopError> {
+    state
+        .persistence
+        .invitations(authority.claim)
+        .await
+        .map_err(workflow_error)?
+        .into_iter()
+        .map(|row| {
+            Ok(InvitationResponse {
+                id: row.id,
+                email: row.email,
+                role: role(&row.role)?,
+                locale: row.locale,
+                expires_at: crate::timestamp::format_api_timestamp(row.expires_at)
+                    .map_err(|_| WorkshopError::ContractDrift)?,
+                sent_count: row.sent_count,
+                last_sent_at: crate::timestamp::format_api_timestamp(row.last_sent_at)
+                    .map_err(|_| WorkshopError::ContractDrift)?,
+            })
+        })
+        .collect()
+}
+
+/// Projects one member in an already-authorized workshop.
+pub async fn member(
+    state: &WorkshopState,
+    authority: WorkshopAuthority,
+    user_id: Uuid,
+) -> Result<MemberDetailResponse, WorkshopError> {
+    let row = state
+        .persistence
+        .member(authority.claim, user_id)
+        .await
+        .map_err(workflow_error)?
+        .ok_or(WorkshopError::NotFound)?;
+    Ok(MemberDetailResponse {
+        id: user_id,
+        email: row.email,
+        display_name: row.display_name,
+        role: role(&row.role)?,
+        status: row.status,
+        authority_epoch: row.authority_epoch,
+        version: row.version,
+    })
+}
+
+/// Projects ownership transfers visible to one actor.
+pub async fn ownership_transfers(
+    state: &WorkshopState,
+    authority: WorkshopAuthority,
+) -> Result<Vec<OwnershipTransferResponse>, WorkshopError> {
+    let workshop_id = authority.claim.workshop_id();
+    let actor = authority.claim.principal_id();
+    state
+        .persistence
+        .ownership_transfers(authority.claim)
+        .await
+        .map_err(workflow_error)?
+        .into_iter()
+        .map(|row| {
+            Ok(OwnershipTransferResponse {
+                id: row.id,
+                from_user_id: row.from_user_id,
+                to_user_id: row.to_user_id,
+                expires_at: crate::timestamp::format_api_timestamp(row.expires_at)
+                    .map_err(|_| WorkshopError::ContractDrift)?,
+                can_accept: row.to_user_id == actor,
+                etag: format!("\"workshop-{workshop_id}-v{}\"", row.version),
+            })
+        })
+        .collect()
+}
+
+/// Projects a verified live invitation capability.
+pub async fn validate_invitation(
+    state: &WorkshopState,
+    invitation: VerifiedInvitation,
+) -> Result<Value, WorkshopError> {
+    if !state.invitation_verifier.authorizes(invitation) {
+        return Err(WorkshopError::NotFound);
+    }
+    let row = state
+        .persistence
+        .live_invitation_projection(invitation.invitation_id(), invitation.generation())
+        .await?
+        .ok_or(WorkshopError::NotFound)?;
+    Ok(
+        json!({"email":row.email,"role":row.role,"locale":row.locale,"workshop_name":row.workshop_display_name}),
+    )
+}
+
+fn role(value: &str) -> Result<WorkshopRole, WorkshopError> {
+    value.parse().map_err(|_| WorkshopError::ContractDrift)
+}
+
+fn workflow_error(error: workshop_db::WorkshopWorkflowError) -> WorkshopError {
+    match error {
+        workshop_db::WorkshopWorkflowError::NotFound => WorkshopError::NotFound,
+        workshop_db::WorkshopWorkflowError::Forbidden => WorkshopError::Forbidden,
+        workshop_db::WorkshopWorkflowError::ContractDrift => WorkshopError::ContractDrift,
+        workshop_db::WorkshopWorkflowError::Conflict(message) => WorkshopError::Conflict(message),
+        workshop_db::WorkshopWorkflowError::PreconditionFailed => {
+            WorkshopError::PreconditionFailed("If-Match is stale")
+        }
+        workshop_db::WorkshopWorkflowError::Command(error) => WorkshopError::Command(error),
+        workshop_db::WorkshopWorkflowError::Persistence(error) => WorkshopError::Persistence(error),
+    }
+}
+
+fn authority_claim(authority: WorkshopAuthority) -> workshop_db::AuthorityClaim {
+    authority.claim
+}
+
+/// Workshop creation body.
+#[derive(Deserialize, ToSchema)]
+pub struct CreateWorkshop {
+    /// Stable tenant slug.
+    pub slug: String,
+    /// Human-readable name.
+    pub display_name: String,
+    /// Optional ISO country code retained by the persistence schema.
+    pub country_code: Option<String>,
+    /// IANA time-zone name retained by the persistence schema.
+    pub time_zone: String,
+}
+
+impl CreateWorkshop {
+    /// Returns the trimmed display name or rejects an empty one.
+    pub fn validated_display_name(&self) -> Result<&str, WorkshopRequestError> {
+        let display_name = self.display_name.trim();
+        if display_name.is_empty() {
+            Err(WorkshopRequestError::Validation("display_name is required"))
+        } else {
+            Ok(display_name)
+        }
+    }
+}
+
+/// Invitation creation body.
+#[derive(Deserialize, ToSchema)]
+pub struct InviteBody {
+    /// Recipient email address.
+    pub email: String,
+    /// Membership role to grant after acceptance.
+    #[schema(value_type = crate::contracts::WorkshopRoleSchema)]
+    pub role: WorkshopRole,
+    /// Supported notification locale.
+    #[serde(default = "default_locale")]
+    pub locale: String,
+}
+
+fn default_locale() -> String {
+    "en".into()
+}
+
+impl InviteBody {
+    /// Enforces the role and locale checks that precede idempotency validation.
+    pub fn validate_before_idempotency(&self) -> Result<(), WorkshopRequestError> {
+        if !self.role.can_invite() {
+            return Err(WorkshopRequestError::Forbidden);
+        }
+        if !matches!(self.locale.as_str(), "en" | "fr") {
+            return Err(WorkshopRequestError::Validation("locale must be en or fr"));
+        }
+        Ok(())
+    }
+
+    /// Enforces the exact invitation role, locale, and email policy before persistence.
+    pub fn validate(&self) -> Result<(), WorkshopRequestError> {
+        self.validate_before_idempotency()?;
+        normalize_email(&self.email)
+            .map(|_| ())
+            .map_err(WorkshopRequestError::Validation)
+    }
+}
+
+/// Invitation capability token body.
+#[derive(Deserialize, ToSchema)]
+pub struct InvitationTokenBody {
+    /// Signed invitation token.
+    pub token: String,
+}
+
+/// Membership role-update body.
+#[derive(Deserialize, ToSchema)]
+pub struct RoleBody {
+    /// Replacement non-owner role.
+    #[schema(value_type = crate::contracts::WorkshopRoleSchema)]
+    pub role: WorkshopRole,
+}
+
+impl RoleBody {
+    /// Rejects direct owner assignment; ownership uses the transfer workflow.
+    pub fn validate(&self) -> Result<(), WorkshopRequestError> {
+        if self.role == WorkshopRole::Owner {
+            Err(WorkshopRequestError::Forbidden)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Ownership-transfer creation body.
+#[derive(Deserialize, ToSchema)]
+pub struct TransferBody {
+    /// Intended replacement owner.
+    pub to_user_id: Uuid,
+}
+
+/// Creates or replays one workshop and its durable provisioning operation.
+pub async fn create_workshop(
+    state: &WorkshopState,
+    actor: Uuid,
+    idempotency_key: &str,
+    body: CreateWorkshop,
+    trace: W3cTraceContext,
+) -> Result<WorkshopMutation, WorkshopError> {
+    state
+        .persistence
+        .ensure_creation_available()
+        .await
+        .map_err(workflow_error)?;
+    let display_name = body.validated_display_name()?.to_owned();
+    let public_hostname = format!("{}.{}", body.slug, state.tenant_domain);
+    let paperless_hostname = format!("docs-{}.{}", body.slug, state.tenant_domain);
+    let outcome = state
+        .persistence
+        .create_workshop(workshop_db::CreateWorkshopInput {
+            actor,
+            slug: &body.slug,
+            display_name: &display_name,
+            country_code: &body.country_code,
+            time_zone: &body.time_zone,
+            public_hostname: &public_hostname,
+            paperless_hostname: &paperless_hostname,
+            idempotency_key,
+            trace,
+        })
+        .await
+        .map_err(workflow_error)?;
+    Ok(WorkshopMutation {
+        status: StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::ACCEPTED),
+        body: outcome.body.unwrap_or_else(|| json!({"replayed":true})),
+    })
+}
+
+/// Creates or replays one invitation after transaction-time authority revalidation.
+pub async fn invite(
+    state: &WorkshopState,
+    authority: WorkshopAuthority,
+    idempotency_key: &str,
+    body: InviteBody,
+    trace: W3cTraceContext,
+) -> Result<WorkshopMutation, WorkshopError> {
+    body.validate()?;
+    let email = normalize_email(&body.email).map_err(WorkshopRequestError::Validation)?;
+    let outcome = state
+        .persistence
+        .invite(
+            authority_claim(authority),
+            &email,
+            body.role,
+            &body.locale,
+            &state.invitation_signing_key_id,
+            idempotency_key,
+            trace,
+        )
+        .await
+        .map_err(workflow_error)?;
+    Ok(WorkshopMutation {
+        status: StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::ACCEPTED),
+        body: outcome.body.unwrap_or_else(|| json!({"replayed":true})),
+    })
+}
+
+/// Updates or replays one non-owner membership role mutation.
+pub async fn update_member(
+    state: &WorkshopState,
+    authority: WorkshopAuthority,
+    user_id: Uuid,
+    expected_version: i64,
+    idempotency_key: &str,
+    body: RoleBody,
+    trace: W3cTraceContext,
+) -> Result<WorkshopMutation, WorkshopError> {
+    body.validate()?;
+    let outcome = state
+        .persistence
+        .update_member(
+            authority_claim(authority),
+            user_id,
+            body.role,
+            expected_version,
+            idempotency_key,
+            trace,
+        )
+        .await
+        .map_err(workflow_error)?;
+    Ok(WorkshopMutation {
+        status: StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::OK),
+        body: outcome.body.unwrap_or_else(|| json!({"replayed":true})),
+    })
+}
+/// Removes or replays one non-owner membership mutation.
+pub async fn remove_member(
+    state: &WorkshopState,
+    authority: WorkshopAuthority,
+    user_id: Uuid,
+    expected_version: i64,
+    idempotency_key: &str,
+    trace: W3cTraceContext,
+) -> Result<WorkshopMutation, WorkshopError> {
+    let outcome = state
+        .persistence
+        .remove_member(
+            authority_claim(authority),
+            user_id,
+            expected_version,
+            idempotency_key,
+            trace,
+        )
+        .await
+        .map_err(workflow_error)?;
+    Ok(WorkshopMutation {
+        status: StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::ACCEPTED),
+        body: outcome.body.unwrap_or_else(|| json!({"replayed":true})),
+    })
+}
+/// Resends or replays one invitation through opaque-ID durable authorization.
+pub async fn resend_invitation(
+    state: &WorkshopState,
+    actor: Uuid,
+    invitation_id: Uuid,
+    idempotency_key: &str,
+    trace: W3cTraceContext,
+) -> Result<WorkshopMutation, WorkshopError> {
+    let outcome = state
+        .persistence
+        .resend_invitation(
+            actor,
+            invitation_id,
+            &state.invitation_signing_key_id,
+            idempotency_key,
+            trace,
+        )
+        .await
+        .map_err(workflow_error)?;
+    Ok(WorkshopMutation {
+        status: StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::ACCEPTED),
+        body: outcome.body.unwrap_or_else(|| json!({"replayed":true})),
+    })
+}
+
+/// Revokes or replays one invitation after opaque-ID authorization.
+pub async fn revoke_invitation(
+    state: &WorkshopState,
+    actor: Uuid,
+    invitation_id: Uuid,
+    idempotency_key: &str,
+) -> Result<WorkshopMutation, WorkshopError> {
+    let outcome = state
+        .persistence
+        .revoke_invitation(actor, invitation_id, idempotency_key)
+        .await
+        .map_err(workflow_error)?;
+    Ok(WorkshopMutation {
+        status: StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::NO_CONTENT),
+        body: outcome.body.unwrap_or(Value::Null),
+    })
+}
+
+/// Accepts or replays a verified invitation capability atomically.
+pub async fn accept_invitation(
+    state: &WorkshopState,
+    acceptance: VerifiedInvitationAcceptance,
+    idempotency_key: &str,
+    trace: W3cTraceContext,
+) -> Result<WorkshopMutation, WorkshopError> {
+    let (invitation, issuer, subject, email) = acceptance.into_parts();
+    if !state.invitation_verifier.authorizes(invitation) {
+        return Err(WorkshopError::NotFound);
+    }
+    let outcome = state
+        .persistence
+        .accept_invitation(workshop_db::AcceptInvitationInput {
+            invitation_id: invitation.invitation_id(),
+            generation: invitation.generation(),
+            issuer: &issuer,
+            subject: &subject,
+            email: &email,
+            idempotency_key,
+            trace,
+        })
+        .await
+        .map_err(workflow_error)?;
+    Ok(WorkshopMutation {
+        status: StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::ACCEPTED),
+        body: outcome.body.unwrap_or_else(|| json!({"replayed":true})),
+    })
+}
+
+/// Creates or replays one ownership transfer with exact workshop-version fencing.
+pub async fn create_ownership_transfer(
+    state: &WorkshopState,
+    authority: WorkshopAuthority,
+    to_user_id: Uuid,
+    expected_version: i64,
+    idempotency_key: &str,
+) -> Result<WorkshopMutation, WorkshopError> {
+    let outcome = state
+        .persistence
+        .create_ownership_transfer(
+            authority_claim(authority),
+            to_user_id,
+            expected_version,
+            idempotency_key,
+        )
+        .await
+        .map_err(workflow_error)?;
+    Ok(WorkshopMutation {
+        status: StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::ACCEPTED),
+        body: outcome.body.unwrap_or_else(|| json!({"replayed":true})),
+    })
+}
+
+/// Performs recipient authorization and binds an opaque transfer preparation.
+pub async fn prepare_ownership_acceptance(
+    state: &WorkshopState,
+    actor: Uuid,
+    transfer_id: Uuid,
+) -> Result<PreparedOwnershipAcceptance, WorkshopError> {
+    let workshop_id = state
+        .persistence
+        .prepare_ownership_acceptance(actor, transfer_id)
+        .await
+        .map_err(workflow_error)?;
+    Ok(PreparedOwnershipAcceptance {
+        workshop_id,
+        actor,
+        transfer_id,
+    })
+}
+
+/// Accepts or replays one exactly prepared ownership transfer.
+pub async fn accept_ownership_transfer(
+    state: &WorkshopState,
+    prepared: PreparedOwnershipAcceptance,
+    expected_version: i64,
+    idempotency_key: &str,
+    trace: W3cTraceContext,
+) -> Result<WorkshopMutation, WorkshopError> {
+    let outcome = state
+        .persistence
+        .accept_ownership_transfer(
+            prepared.actor,
+            prepared.transfer_id,
+            prepared.workshop_id,
+            expected_version,
+            idempotency_key,
+            trace,
+        )
+        .await
+        .map_err(workflow_error)?;
+    Ok(WorkshopMutation {
+        status: StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::OK),
+        body: outcome.body.unwrap_or_else(|| json!({"replayed":true})),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workshop_validation_rejects_before_persistence_inputs_are_prepared() {
+        let body = CreateWorkshop {
+            slug: "valid".into(),
+            display_name: "   ".into(),
+            country_code: None,
+            time_zone: "Europe/Paris".into(),
+        };
+        assert_eq!(
+            body.validated_display_name(),
+            Err(WorkshopRequestError::Validation("display_name is required"))
+        );
+    }
+
+    #[test]
+    fn invitation_validation_preserves_role_locale_and_normalization_policy() {
+        let forbidden = InviteBody {
+            email: "person@example.test".into(),
+            role: WorkshopRole::Owner,
+            locale: "en".into(),
+        };
+        assert_eq!(forbidden.validate(), Err(WorkshopRequestError::Forbidden));
+
+        let malformed_locale = InviteBody {
+            email: "person@example.test".into(),
+            role: WorkshopRole::StudioManager,
+            locale: "de".into(),
+        };
+        assert_eq!(
+            malformed_locale.validate(),
+            Err(WorkshopRequestError::Validation("locale must be en or fr"))
+        );
+    }
+}

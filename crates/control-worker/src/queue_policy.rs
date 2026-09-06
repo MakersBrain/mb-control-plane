@@ -1,5 +1,33 @@
 //! Queue ownership of startup-constructed worker capabilities.
 
+use thiserror::Error;
+
+/// Stable worker queues accepted by startup composition, in dispatch order.
+pub const WORKER_QUEUES: [&str; 9] = [
+    "tenant-provisioning",
+    "membership-provisioning",
+    "invoice-capture",
+    "inventory-capture",
+    "email-delivery",
+    "tenant-reconciliation",
+    "tenant-lifecycle",
+    "release-adoption",
+    "privacy-operations",
+];
+
+/// An unsupported worker queue supplied before startup performs I/O.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[error("worker queue is unsupported")]
+pub struct UnsupportedQueue;
+
+/// Validates that a queue belongs to the closed worker dispatch set.
+pub fn validate_queue(queue: &str) -> Result<(), UnsupportedQueue> {
+    WORKER_QUEUES
+        .contains(&queue)
+        .then_some(())
+        .ok_or(UnsupportedQueue)
+}
+
 /// Queues which construct tenant hostnames and therefore require a tenant domain.
 ///
 /// Order is stable and matches the worker configuration contract.
@@ -46,6 +74,12 @@ pub fn requires_extraction_broker(queue: &str) -> bool {
     )
 }
 
+/// Whether `queue` reconciles identities through Rauthy.
+#[must_use]
+pub fn requires_rauthy(queue: &str) -> bool {
+    queue == "membership-provisioning"
+}
+
 /// Whether `queue` owns email-delivery configuration.
 #[must_use]
 pub fn requires_email_delivery(queue: &str) -> bool {
@@ -70,6 +104,30 @@ pub fn requires_custom_hostname_provider(queue: &str) -> bool {
     queue == "tenant-reconciliation"
 }
 
+/// Whether `queue` verifies immutable release provenance.
+#[must_use]
+pub fn requires_release_provenance(queue: &str) -> bool {
+    queue == "release-adoption"
+}
+
+/// Whether `queue` encrypts or decrypts privacy lookup subjects.
+#[must_use]
+pub fn requires_privacy_lookup_crypto(queue: &str) -> bool {
+    matches!(queue, "tenant-lifecycle" | "privacy-operations")
+}
+
+/// Whether `queue` publishes encrypted privacy export artifacts.
+#[must_use]
+pub fn requires_privacy_export_crypto(queue: &str) -> bool {
+    queue == "privacy-operations"
+}
+
+/// Whether `queue` reconciles hosted webshop email domains.
+#[must_use]
+pub fn requires_email_domain_provider(queue: &str) -> bool {
+    queue == "tenant-reconciliation"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,6 +138,7 @@ mod tests {
         invoice_extraction: bool,
         inventory_extraction: bool,
         extraction_broker: bool,
+        rauthy: bool,
         email_delivery: bool,
         deployment_driver: bool,
         privacy_driver: bool,
@@ -88,6 +147,20 @@ mod tests {
 
     #[test]
     fn queue_sets_preserve_exact_names_and_order() {
+        assert_eq!(
+            WORKER_QUEUES,
+            [
+                "tenant-provisioning",
+                "membership-provisioning",
+                "invoice-capture",
+                "inventory-capture",
+                "email-delivery",
+                "tenant-reconciliation",
+                "tenant-lifecycle",
+                "release-adoption",
+                "privacy-operations",
+            ]
+        );
         assert_eq!(
             TENANT_DOMAIN_QUEUES,
             [
@@ -114,6 +187,7 @@ mod tests {
             invoice_extraction: false,
             inventory_extraction: false,
             extraction_broker: false,
+            rauthy: false,
             email_delivery: false,
             deployment_driver: false,
             privacy_driver: false,
@@ -128,7 +202,13 @@ mod tests {
                     ..none
                 },
             ),
-            ("membership-provisioning", none),
+            (
+                "membership-provisioning",
+                ExpectedCapabilities {
+                    rauthy: true,
+                    ..none
+                },
+            ),
             (
                 "invoice-capture",
                 ExpectedCapabilities {
@@ -206,6 +286,7 @@ mod tests {
                 expected.extraction_broker,
                 "{queue}"
             );
+            assert_eq!(requires_rauthy(queue), expected.rauthy, "{queue}");
             assert_eq!(
                 requires_email_delivery(queue),
                 expected.email_delivery,
@@ -225,6 +306,32 @@ mod tests {
                 requires_custom_hostname_provider(queue),
                 expected.custom_hostname_provider,
                 "{queue}"
+            );
+        }
+        assert_eq!(validate_queue("unknown-queue"), Err(UnsupportedQueue));
+        for queue in WORKER_QUEUES {
+            assert_eq!(validate_queue(queue), Ok(()), "{queue}");
+        }
+    }
+
+    #[test]
+    fn sensitive_worker_capabilities_are_queue_minimal() {
+        for queue in WORKER_QUEUES {
+            assert_eq!(
+                requires_release_provenance(queue),
+                queue == "release-adoption"
+            );
+            assert_eq!(
+                requires_privacy_lookup_crypto(queue),
+                matches!(queue, "tenant-lifecycle" | "privacy-operations")
+            );
+            assert_eq!(
+                requires_privacy_export_crypto(queue),
+                queue == "privacy-operations"
+            );
+            assert_eq!(
+                requires_email_domain_provider(queue),
+                queue == "tenant-reconciliation"
             );
         }
     }

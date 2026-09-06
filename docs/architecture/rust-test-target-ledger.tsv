@@ -1,15 +1,17 @@
 # Exact integration-test targets and their post-extraction package owner.
 target	destination	tranche	kind	source_inspection
+crates/control-api/tests/api_domains.rs	control-api	A2	postgres	no
 crates/control-api/tests/api_internal.rs	control-api	A3	postgres	no
+crates/control-api/tests/api_platform.rs	control-api	A4	postgres	no
+crates/control-api/tests/api_workshops.rs	control-api	A3	postgres	no
 crates/control-contracts/tests/extraction_v1_fixtures.rs	control-contracts	R0	behavioral	no
 crates/control-persistence/tests/driver_adapters_postgres.rs	control-persistence	D2	postgres	no
+crates/control-worker/tests/bridge_compatibility.rs	control-worker	W8	behavioral	no
+crates/control-worker/tests/lifecycle_orchestration.rs	control-worker	W3	postgres	no
 tests/api_carrier_secrets.rs	control-api	A2	postgres	no
 tests/api_email_domains.rs	control-api	A2	postgres	no
 tests/api_smtp.rs	control-api	A2	postgres	no
-tests/bridge_compatibility.rs	control-worker	R1	behavioral	no
-tests/lifecycle_orchestration.rs	control-worker	W3	postgres	no
 tests/postgres.rs	control-persistence	R1-R3	postgres	no
 tests/schema_epoch.rs	control-persistence	R1	postgres	no
 tests/startup_publication.rs	control-driver	R3	postgres-filesystem	no
 tests/tenant_isolation.rs	control-persistence	R1-R3	postgres-source-ratchet	yes
-tests/worker_route_authority.rs	control-worker	R1	behavioral-source-ratchet	yes

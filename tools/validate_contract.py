@@ -54,10 +54,10 @@ def compose_references() -> set[str]:
 
 
 def worker_queues() -> set[str]:
-    text = (CONTROL / "src/worker.rs").read_text()
-    match = re.search(r"const QUEUES:.*?= \[(.*?)\];", text, re.DOTALL)
+    text = (CONTROL / "crates/control-worker/src/queue_policy.rs").read_text()
+    match = re.search(r"const WORKER_QUEUES:.*?= \[(.*?)\];", text, re.DOTALL)
     if match is None:
-        raise ValueError("control-plane/src/worker.rs: QUEUES constant not found")
+        raise ValueError("control-worker queue policy: WORKER_QUEUES constant not found")
     return set(re.findall(r'"([a-z][a-z-]+)"', match.group(1)))
 
 

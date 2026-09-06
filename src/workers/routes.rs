@@ -3,65 +3,12 @@ use uuid::Uuid;
 
 use crate::domain::IntegrationError;
 use crate::integrations::deployment_driver::project_route;
-use crate::persistence::{LeasedOperation, WorkshopTransaction};
+use crate::persistence::LeasedOperation;
 use crate::worker_config::DeploymentDriverConfig;
 
-pub(crate) use control_persistence::route_projection::{CommittedRouteProjection, RouteProjection};
-
-pub(crate) struct ConfirmedRouteApplication(control_worker::routes::ConfirmedRouteApplication);
-
-impl ConfirmedRouteApplication {
-    pub(crate) fn route_evidence(&self) -> &Value {
-        self.0.route_evidence()
-    }
-}
-
-pub(crate) async fn lock_current_operation(
-    transaction: &mut WorkshopTransaction<'_>,
-    operation: &LeasedOperation,
-) -> Result<(), IntegrationError> {
-    control_persistence::route_projection::lock_current_operation(transaction, operation).await
-}
-
-pub(crate) async fn lock_authority(
-    transaction: &mut WorkshopTransaction<'_>,
-    operation: &LeasedOperation,
-) -> Result<(), IntegrationError> {
-    control_persistence::route_projection::lock_authority(transaction, operation).await
-}
-
-pub(crate) async fn materialize(
-    transaction: &mut WorkshopTransaction<'_>,
-    operation: &LeasedOperation,
-    tenant_domain: &str,
-    project_to_odoo: bool,
-) -> Result<RouteProjection, IntegrationError> {
-    control_persistence::route_projection::materialize(
-        transaction,
-        operation,
-        tenant_domain,
-        project_to_odoo,
-    )
-    .await
-}
-
-pub(crate) async fn commit_projection(
-    transaction: WorkshopTransaction<'_>,
-    projection: RouteProjection,
-) -> Result<CommittedRouteProjection, IntegrationError> {
-    control_persistence::route_projection::commit_projection(transaction, projection)
-        .await
-        .map_err(|error| match error {
-            crate::persistence::PersistenceError::AmbiguousCommit => {
-                IntegrationError::UnknownOutcome
-            }
-            crate::persistence::PersistenceError::Unavailable
-            | crate::persistence::PersistenceError::Constraint
-            | crate::persistence::PersistenceError::Authorization
-            | crate::persistence::PersistenceError::Serialization
-            | crate::persistence::PersistenceError::NotFound => IntegrationError::Unavailable,
-        })
-}
+use control_persistence::route_projection::CommittedRouteProjection;
+#[cfg(test)]
+use control_persistence::route_projection::RouteProjection;
 
 struct DriverRoutes<'a> {
     config: &'a DeploymentDriverConfig,
@@ -88,27 +35,6 @@ impl control_worker::routes::RouteDriver for DriverRoutes<'_> {
     }
 }
 
-pub(crate) async fn apply(
-    operation: &LeasedOperation,
-    workshop: Uuid,
-    key_prefix: &str,
-    route: &CommittedRouteProjection,
-    deployment_driver: &DeploymentDriverConfig,
-) -> Result<ConfirmedRouteApplication, IntegrationError> {
-    control_worker::routes::apply(
-        operation,
-        workshop,
-        key_prefix,
-        route,
-        &DriverRoutes {
-            config: deployment_driver,
-            projection: route,
-        },
-    )
-    .await
-    .map(ConfirmedRouteApplication)
-}
-
 pub(crate) async fn apply_worker(
     operation: &LeasedOperation,
     workshop: Uuid,
@@ -120,7 +46,7 @@ pub(crate) async fn apply_worker(
         operation,
         workshop,
         key_prefix,
-        route,
+        control_worker::routes::select_root(route),
         &DriverRoutes {
             config: deployment_driver,
             projection: route,

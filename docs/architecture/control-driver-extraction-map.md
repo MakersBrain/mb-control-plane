@@ -1,0 +1,23 @@
+# Control-driver extraction map
+
+This map records the Phase 3 destination boundary. A destination being present
+does not by itself retire its compatibility source; cutover is complete only
+when the named semantic proof replaces the corresponding source-scan row.
+
+| Plan item | Compatibility source | Declared destination | Required cutover proof |
+|---|---|---|---|
+| D2 runtime backend / Docker protocol | `src/docker_driver/runtime_backend.rs`, `src/docker_driver/docker_client.rs` | `control_driver::runtime` | Docker capability and disposable recovery suites use the package client |
+| D2 executor and fleet observation | root driver observation adapters | `control_driver::{executor_quiescence,fleet_reconciliation}` | PostgreSQL adapter tests and real runtime recording tests |
+| D2 route/generation filesystem | root gateway/generation modules | `control_driver::{route_generation_fs,route_projection,startup_generation_fs,route_set_generation_fs,release_generation_fs}` | descriptor-safe filesystem tests and frozen digest artifacts |
+| D3 startup orchestration | `src/docker_driver/startup.rs` | `control_driver::startup_orchestration` | **active:** the production post-seal path delegates database seal, publication start, and local marker/selector publication to the package coordinator; recording and fault tests retain exact recovery ownership. Remaining admission, staging, and interrupted-recovery scans stay registered until those workflows move. |
+| D4 route-set publication | dormant root route-set modules and active route writers | `control_driver::route_set_orchestration`, `control_persistence::driver_route_application` | **active partial cutover:** startup's full-fleet post-seal path binds the authenticated prior selector through the package coordinator. The deployed flat writer's complete disposition/admission/renew/finalize SQL now uses a named persistence capability with PostgreSQL replay and substituted-fence proof. Migration-0027 publication and recovery writers remain deliberately unactivated. |
+| D4 generation retention | `src/docker_driver/generation_retention_scheduler.rs` and retention coordinators | `control_driver::retention` | bounded keyset discovery and one-generation claims run through supervision |
+| D5 recovery | root recovery and route-recovery modules | `control_driver::recovery_orchestration` | composite identity, opaque maintenance admission, digest authentication, and finalize-before-exit |
+| D6 release | root release and release-route modules | `control_driver::release_orchestration` | verified snapshot, empty initial fleet, quarantine-on-dispatch, runtime observation, exact receipt |
+| D7 supervision | `src/docker_driver/task_supervisor.rs` | `control_driver::task_supervision` | admission/drain race, capacity release, failure/panic aggregation |
+| D7 startup/listener composition | root driver constructor and two root binaries | `control_driver::application` | PostgreSQL startup, consumed-secret sentinel, TCP and inherited-socket server suites |
+
+The root `mb_control_plane::docker_driver` facade and the executable names
+`control-docker-driver` and `control-container-driver` remain compatibility
+surfaces until their consumers in `rust-compatibility-shim-ledger.tsv` reach
+zero.

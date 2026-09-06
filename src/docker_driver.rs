@@ -26,6 +26,7 @@ use crate::domain::IntegrationError;
 use crate::integrations::odoo::{ErasureReplayCommand, OdooClient, TenantBootstrapCommand};
 use crate::integrations::paperless::PaperlessClient;
 use crate::persistence::{Store, TenantStore};
+use control_driver::runtime::RuntimeBackendKind as DriverBackendKind;
 
 mod docker_client;
 mod executor_quiescence;
@@ -72,22 +73,6 @@ use recovery::*;
 use runtime_backend::*;
 use services::*;
 use startup::*;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DriverBackendKind {
-    Docker,
-    Quadlet,
-}
-
-impl DriverBackendKind {
-    fn parse(value: &str) -> anyhow::Result<Self> {
-        match value {
-            "docker" => Ok(Self::Docker),
-            "quadlet" => Ok(Self::Quadlet),
-            _ => anyhow::bail!("DRIVER_BACKEND must be docker or quadlet"),
-        }
-    }
-}
 
 #[derive(Clone)]
 struct ContainerRuntime {
@@ -177,7 +162,8 @@ struct S3BackupConfig {
 impl DockerDriverConfig {
     pub fn from_env() -> anyhow::Result<Self> {
         let environment = required("DRIVER_ENVIRONMENT")?;
-        let backend = DriverBackendKind::parse(&required("DRIVER_BACKEND")?)?;
+        let backend = DriverBackendKind::parse(&required("DRIVER_BACKEND")?)
+            .map_err(|_| anyhow::anyhow!("DRIVER_BACKEND must be docker or quadlet"))?;
         if backend == DriverBackendKind::Docker && environment != "development" {
             anyhow::bail!(
                 "the Docker socket driver is development-only; staging and production must use the infrastructure driver"
@@ -523,6 +509,7 @@ fn driver_tenant_domain() -> anyhow::Result<String> {
 struct DriverState {
     instance_id: Uuid,
     config: DockerDriverConfig,
+    store: Store,
     ledger: PgPool,
     tenant_ledger: TenantStore,
     postgres: PgPool,
@@ -713,6 +700,7 @@ pub async fn build_application(config: DockerDriverConfig) -> anyhow::Result<Dri
     let state = Arc::new(DriverState {
         instance_id,
         config,
+        store: ledger_store,
         ledger,
         tenant_ledger,
         postgres,
@@ -765,44 +753,19 @@ fn readiness_status(startup_ready: bool, accepting_tasks: bool) -> StatusCode {
     fields(scope.kind = "bounded_fleet")
 )]
 async fn recover_database_connection_limits(state: &DriverState) -> Result<(), DriverError> {
-    let rows = sqlx::query(
-        "select d.id,d.workshop_id,d.database_ref,d.connection_limit_before_lifecycle
-           from control.odoo_databases d
-          where d.connection_limit_before_lifecycle is not null
-            and not exists (
-              select 1 from control.deployment_driver_operations o
-               where o.workshop_id=d.workshop_id and o.action='lifecycle'
-                 and o.state='in_progress'
-            )
-          order by d.workshop_id,d.id
-          limit 100",
-    )
-    .fetch_all(&state.ledger)
-    .await
-    .map_err(DriverError::internal)?;
-    for row in rows {
-        let id: Uuid = row.get("id");
-        let workshop: Uuid = row.get("workshop_id");
-        let database: String = row.get("database_ref");
-        let limit: i32 = row.get("connection_limit_before_lifecycle");
-        set_database_connection_limit(state, &database, limit).await?;
-        sqlx::query(
-            "update control.odoo_databases database
-                set connection_limit_before_lifecycle=null
-              where database.id=$1 and database.workshop_id=$2
-                and database.connection_limit_before_lifecycle=$3
-                and not exists(
-                    select 1 from control.deployment_driver_operations operation
-                     where operation.workshop_id=database.workshop_id
-                       and operation.action='lifecycle' and operation.state='in_progress')",
+    let recoveries =
+        control_persistence::driver_postgres::interrupted_connection_limits(&state.ledger)
+            .await
+            .map_err(DriverError::internal)?;
+    for recovery in recoveries {
+        set_database_connection_limit(state, &recovery.database_ref, recovery.prior_limit).await?;
+        control_persistence::driver_postgres::finish_connection_limit_recovery(
+            &state.ledger,
+            &recovery,
         )
-        .bind(id)
-        .bind(workshop)
-        .bind(limit)
-        .execute(&state.ledger)
         .await
         .map_err(DriverError::internal)?;
-        tracing::warn!(database_id=%id,"recovered PostgreSQL connection limit left by an interrupted lifecycle operation");
+        tracing::warn!(database_id=%recovery.database_id,"recovered PostgreSQL connection limit left by an interrupted lifecycle operation");
     }
     Ok(())
 }
@@ -1009,16 +972,11 @@ struct RouteProjectionContract {
 }
 
 struct RouteApplicationLease {
-    driver_operation_id: Uuid,
-    control_operation: ControlOperationLease,
+    authority: control_persistence::driver_route_application::Lease,
     workshop: Uuid,
     generation: i64,
     projection_digest: String,
     disposition: String,
-    instance_owner: Uuid,
-    execution_token: Uuid,
-    resource_lease_token: Uuid,
-    fence_token: i64,
 }
 
 struct RecoveryRouteEffectLease {
@@ -1902,54 +1860,45 @@ async fn admit_initial_release_reconciliation(
     request_digest: &str,
 ) -> Result<ReleaseDriverAdmission, DriverError> {
     let execution_token = Uuid::new_v4();
-    let row = sqlx::query_as::<
-        _,
-        (
-            String,
-            Option<Uuid>,
-            Option<Uuid>,
-            Option<i64>,
-            Option<Value>,
-        ),
-    >(
-        "select outcome,reconciliation_id,driver_operation_id,
-                original_fence_token,stored_evidence
-         from control.admit_initial_release_reconciliation(
-            $1,$2,$3,$4,$5,$6,$7,$8,120)",
+    let target_key = target.target_key();
+    let row = control_persistence::driver_fleet_reconciliation::admit_initial(
+        &state.ledger,
+        &control_persistence::driver_fleet_reconciliation::InitialReconciliationAdmission {
+            operation_id: operation.id,
+            operation_attempt: operation.attempt,
+            operation_owner: &operation.owner,
+            idempotency_key,
+            target_key,
+            request_digest,
+            instance_owner: state.instance_id,
+            execution_token,
+            ttl_seconds: 120,
+        },
     )
-    .bind(operation.id)
-    .bind(operation.attempt)
-    .bind(&operation.owner)
-    .bind(idempotency_key)
-    .bind(target.target_key())
-    .bind(request_digest)
-    .bind(state.instance_id)
-    .bind(execution_token)
-    .fetch_one(&state.ledger)
     .await
     .map_err(DriverError::internal)?;
-    tracing::Span::current().record("reconciliation.outcome", row.0.as_str());
-    if let Some(driver_operation_id) = row.2 {
+    tracing::Span::current().record("reconciliation.outcome", row.outcome.as_str());
+    if let Some(driver_operation_id) = row.driver_operation_id {
         tracing::Span::current().record(
             "driver_operation_id",
             tracing::field::display(driver_operation_id),
         );
     }
-    match row.0.as_str() {
+    match row.outcome.as_str() {
         "acquired" => {
-            row.3
+            row.original_fence_token
                 .ok_or_else(|| DriverError::internal("reconciled release fence token is absent"))?;
             Ok(ReleaseDriverAdmission::ReconcileInitial(
                 InitialReleaseReconciliation {
-                    id: row.1.ok_or_else(|| {
+                    id: row.reconciliation_id.ok_or_else(|| {
                         DriverError::internal("initial release reconciliation id is absent")
                     })?,
-                    driver_operation_id: row.2.ok_or_else(|| {
+                    driver_operation_id: row.driver_operation_id.ok_or_else(|| {
                         DriverError::internal("reconciled release driver operation id is absent")
                     })?,
                     instance_owner: state.instance_id,
                     execution_token,
-                    evidence: row.4.ok_or_else(|| {
+                    evidence: row.stored_evidence.ok_or_else(|| {
                         DriverError::internal("initial release reconciliation evidence is absent")
                     })?,
                 },
@@ -2208,17 +2157,17 @@ async fn monitor_release_driver_lease(
     skip_all,
     fields(
         resource = "runtime/shared-odoo",
-        lease.outcome = outcome,
+        lease.outcome = tracing::field::Empty,
         lease.finished = tracing::field::Empty
     )
 )]
 async fn finish_release_driver_operation(
     state: &DriverState,
     lease: &ReleaseDriverLease,
-    outcome: &str,
-    response: Option<&Value>,
-    safe_error: Option<&str>,
+    completion: control_driver::release_orchestration::ReleaseDriverCompletion<'_>,
 ) -> Result<(), DriverError> {
+    let durable = control_driver::release_orchestration::finalize_release_dispatch(completion);
+    tracing::Span::current().record("lease.outcome", durable.outcome());
     let finished = sqlx::query_scalar::<_, bool>(
         "select control.finish_release_driver_operation($1,$2,$3,$4,$5,$6,$7,$8)",
     )
@@ -2227,9 +2176,9 @@ async fn finish_release_driver_operation(
     .bind(lease.execution_token)
     .bind(lease.resource_lease_token)
     .bind(lease.fence_token)
-    .bind(outcome)
-    .bind(response)
-    .bind(safe_error)
+    .bind(durable.outcome())
+    .bind(durable.response())
+    .bind(durable.safe_error())
     .fetch_one(&state.ledger)
     .await
     .map_err(DriverError::internal)?;
@@ -2260,14 +2209,12 @@ async fn admit_route_application(
     request_digest: &str,
     projection: &RouteProjectionContract,
 ) -> Result<RouteApplicationAdmission, DriverError> {
-    let stored_disposition = sqlx::query_scalar::<_, String>(
-        "select disposition
-           from control.read_workshop_route_projection_disposition($1,$2,$3)",
+    let stored_disposition = control_persistence::driver_route_application::read_disposition(
+        &state.store,
+        workshop,
+        projection.generation,
+        &projection.digest,
     )
-    .bind(workshop)
-    .bind(projection.generation)
-    .bind(&projection.digest)
-    .fetch_optional(&state.ledger)
     .await
     .map_err(DriverError::internal)?
     .ok_or_else(|| {
@@ -2284,47 +2231,42 @@ async fn admit_route_application(
     }
     let execution_token = Uuid::new_v4();
     let resource_lease_token = Uuid::new_v4();
-    let row = sqlx::query_as::<_, (String, Option<Uuid>, Option<i64>, Option<Value>)>(
-        "select outcome,driver_operation_id,fence_token,stored_response
-           from control.admit_workshop_route_application(
-             $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
-    )
-    .bind(control_operation.id)
-    .bind(control_operation.attempt)
-    .bind(&control_operation.owner)
-    .bind(workshop)
-    .bind(action)
-    .bind(idempotency_key)
-    .bind(request_digest)
-    .bind(projection.generation)
-    .bind(&projection.digest)
-    .bind(state.instance_id)
-    .bind(execution_token)
-    .bind(resource_lease_token)
-    .bind(ROUTE_APPLICATION_LEASE_SECONDS)
-    .fetch_one(&state.ledger)
-    .await
-    .map_err(DriverError::internal)?;
-    tracing::Span::current().record("route.admission", row.0.as_str());
-    match row.0.as_str() {
-        "acquired" => Ok(RouteApplicationAdmission::Acquired(RouteApplicationLease {
-            driver_operation_id: row
-                .1
-                .ok_or_else(|| DriverError::internal("route application operation id is absent"))?,
-            control_operation,
-            workshop,
-            generation: projection.generation,
-            projection_digest: projection.digest.clone(),
-            disposition: projection.disposition.clone(),
+    let row = control_persistence::driver_route_application::admit(
+        &state.store,
+        &control_persistence::driver_route_application::AdmissionRequest {
+            control_operation_id: control_operation.id,
+            control_operation_attempt: control_operation.attempt,
+            control_operation_owner: &control_operation.owner,
+            workshop_id: workshop,
+            action,
+            idempotency_key,
+            request_digest,
+            projection_generation: projection.generation,
+            projection_digest: &projection.digest,
             instance_owner: state.instance_id,
             execution_token,
             resource_lease_token,
-            fence_token: row
-                .2
-                .ok_or_else(|| DriverError::internal("route application fence token is absent"))?,
-        })),
+            ttl_seconds: ROUTE_APPLICATION_LEASE_SECONDS,
+        },
+    )
+    .await
+    .map_err(DriverError::internal)?;
+    tracing::Span::current().record("route.admission", row.outcome.as_str());
+    match row.outcome.as_str() {
+        "acquired" => {
+            let authority = row
+                .into_authority()
+                .ok_or_else(|| DriverError::internal("route application authority is absent"))?;
+            Ok(RouteApplicationAdmission::Acquired(RouteApplicationLease {
+                authority,
+                workshop,
+                generation: projection.generation,
+                projection_digest: projection.digest.clone(),
+                disposition: projection.disposition.clone(),
+            }))
+        }
         "replay" => {
-            let mut response = row.3.ok_or_else(|| {
+            let mut response = row.stored_response.ok_or_else(|| {
                 DriverError::internal("route application replay response is absent")
             })?;
             let evidence = response
@@ -2350,7 +2292,7 @@ async fn admit_route_application(
             Ok(RouteApplicationAdmission::Replay(response))
         }
         "superseded" => {
-            let mut response = row.3.unwrap_or_else(|| json!({}));
+            let mut response = row.stored_response.unwrap_or_else(|| json!({}));
             response["outcome"] = json!("superseded");
             Ok(RouteApplicationAdmission::Superseded(response))
         }
@@ -2389,20 +2331,11 @@ async fn renew_route_application(
     state: &DriverState,
     lease: &RouteApplicationLease,
 ) -> Result<(), DriverError> {
-    let renewed = sqlx::query_scalar::<_, bool>(
-        "select control.renew_workshop_route_application(
-            $1,$2,$3,$4,$5,$6,$7,$8,$9)",
+    let renewed = control_persistence::driver_route_application::renew(
+        &state.store,
+        &lease.authority,
+        ROUTE_APPLICATION_LEASE_SECONDS,
     )
-    .bind(lease.driver_operation_id)
-    .bind(lease.control_operation.id)
-    .bind(lease.control_operation.attempt)
-    .bind(&lease.control_operation.owner)
-    .bind(lease.instance_owner)
-    .bind(lease.execution_token)
-    .bind(lease.resource_lease_token)
-    .bind(lease.fence_token)
-    .bind(ROUTE_APPLICATION_LEASE_SECONDS)
-    .fetch_one(&state.ledger)
     .await
     .map_err(DriverError::internal)?;
     tracing::Span::current().record("route.renewed", renewed);
@@ -2430,20 +2363,14 @@ async fn finish_route_application(
     rendered_digest: Option<&str>,
     safe_error: Option<&str>,
 ) -> Result<(), DriverError> {
-    let finished = sqlx::query_scalar::<_, bool>(
-        "select control.finish_workshop_route_application(
-            $1,$2,$3,$4,$5,$6,$7,$8,$9)",
+    let finished = control_persistence::driver_route_application::finish(
+        &state.store,
+        &lease.authority,
+        outcome,
+        response,
+        rendered_digest,
+        safe_error,
     )
-    .bind(lease.driver_operation_id)
-    .bind(lease.instance_owner)
-    .bind(lease.execution_token)
-    .bind(lease.resource_lease_token)
-    .bind(lease.fence_token)
-    .bind(outcome)
-    .bind(response)
-    .bind(rendered_digest)
-    .bind(safe_error)
-    .fetch_one(&state.ledger)
     .await
     .map_err(DriverError::internal)?;
     tracing::Span::current().record("route.finished", finished);
@@ -2841,8 +2768,14 @@ async fn tenant(
                 )
                 .await?;
             } else if let Some(lease) = &release_lease {
-                finish_release_driver_operation(&state, lease, "succeeded", Some(&value), None)
-                    .await?;
+                finish_release_driver_operation(
+                    &state,
+                    lease,
+                    control_driver::release_orchestration::ReleaseDriverCompletion::Succeeded(
+                        &value,
+                    ),
+                )
+                .await?;
             } else {
                 finish_driver_operation(
                     &state.ledger,
@@ -2880,9 +2813,7 @@ async fn tenant(
                 finish_release_driver_operation(
                     &state,
                     lease,
-                    "unknown",
-                    None,
-                    Some("runtime_outcome_unknown"),
+                    control_driver::release_orchestration::ReleaseDriverCompletion::DispatchUncertain,
                 )
                 .await?;
             } else if error.0.is_client_error() {
@@ -3043,8 +2974,24 @@ async fn provision(
     }
     let release_id = active_platform_release(state).await?;
     let database_id = payload_uuid(payload, "database_id")?;
-    let database_ref =
-        database_ref(WorkshopRecoveryLedger::new(state, workshop), database_id).await?;
+    let database_identity = control_driver::provisioning::resolve_physical_database_identity(
+        &state.store,
+        workshop,
+        database_id,
+    )
+    .await
+    .map_err(|error| match error {
+        control_driver::provisioning::PhysicalDatabaseIdentityError::Lookup(error) => {
+            DriverError::internal(error)
+        }
+        control_driver::provisioning::PhysicalDatabaseIdentityError::NotFound => {
+            DriverError(StatusCode::NOT_FOUND, "database not found".into())
+        }
+        control_driver::provisioning::PhysicalDatabaseIdentityError::Invalid => {
+            DriverError::internal("durable physical database identity is invalid")
+        }
+    })?;
+    let database_ref = database_identity.database_ref();
     let odoo_hostname = hostname(payload, "public_hostname")?;
     let paperless_enabled = payload
         .get("paperless_enabled")
@@ -3068,10 +3015,10 @@ async fn provision(
     secure_directory(&odoo_runtime).map_err(DriverError::internal)?;
     let _odoo_admin =
         secret_value(&odoo_runtime.join("admin-password"), 64).map_err(DriverError::internal)?;
-    ensure_database(&state.postgres, &database_ref, "odoo", None).await?;
+    ensure_database(&state.postgres, database_ref, "odoo", None).await?;
     let (odoo_client_id, paperless_oidc) =
         ensure_oidc_clients(state, &compact, odoo_hostname, paperless_hostname).await?;
-    ensure_odoo_database(state, &database_ref, &compact).await?;
+    ensure_odoo_database(state, database_ref, &compact).await?;
     let (tenant_bridge_token, tenant_credential_created) =
         tenant_bridge_secret(&tenant_secret_dir.join("odoo")).map_err(DriverError::internal)?;
     write_secret(
@@ -3119,7 +3066,7 @@ async fn provision(
     let bootstrap_client = OdooClient::new(
         &odoo_runtime_url,
         bootstrap_token,
-        Some(&database_ref),
+        Some(database_ref),
         Duration::from_secs(30),
     )
     .map_err(DriverError::internal)?;
@@ -3135,7 +3082,7 @@ async fn provision(
         .bootstrap_tenant(&bootstrap)
         .await
         .map_err(DriverError::internal)?;
-    ensure_odoo_break_glass(state, workshop, &database_ref, &compact).await?;
+    ensure_odoo_break_glass(state, workshop, database_ref, &compact).await?;
     let mut response = json!({
         "workshop_id": workshop,
         "action": "provision",
@@ -3329,8 +3276,8 @@ async fn apply_route_projection(
             "projection_digest":lease.projection_digest,
             "disposition":lease.disposition,
             "rendered_digest":rendered_digest,
-            "driver_operation_id":lease.driver_operation_id,
-            "route_fence_token":lease.fence_token
+            "driver_operation_id":lease.authority.driver_operation_id(),
+            "route_fence_token":lease.authority.fence_token()
         }
     }))
 }
@@ -3969,58 +3916,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn release_dispatch_errors_always_quarantine_shared_authority() {
-        let source = include_str!("docker_driver.rs");
-        let tenant = source
-            .split("async fn tenant(")
-            .nth(1)
-            .unwrap()
-            .split("fn carrier_secret_path(")
-            .next()
-            .unwrap();
-        let error_branch = tenant.split("Err(error) => {").last().unwrap();
-        let release_branch = error_branch
-            .split("else if let Some(lease) = &release_lease {")
-            .nth(1)
-            .unwrap()
-            .split("} else if error.0.is_client_error()")
-            .next()
-            .unwrap();
-        assert!(release_branch.contains("\"unknown\""));
-        assert!(release_branch.contains("runtime_outcome_unknown"));
-        assert!(!release_branch.contains("is_client_error"));
-        assert!(!release_branch.contains("\"failed\""));
-    }
-
-    #[test]
-    fn initial_release_reconciliation_binds_the_original_request_identity() {
-        let source = include_str!("docker_driver.rs");
-        let admission = source
-            .split("async fn admit_initial_release_reconciliation(")
-            .nth(1)
-            .unwrap()
-            .split("async fn finish_initial_release_reconciliation(")
-            .next()
-            .unwrap();
-        assert!(admission.contains("$1,$2,$3,$4,$5,$6,$7,$8,120"));
-        for binding in [
-            ".bind(operation.id)",
-            ".bind(operation.attempt)",
-            ".bind(&operation.owner)",
-            ".bind(idempotency_key)",
-            ".bind(target.target_key())",
-            ".bind(request_digest)",
-            ".bind(state.instance_id)",
-            ".bind(execution_token)",
-        ] {
-            assert!(
-                admission.contains(binding),
-                "initial reconciliation admission is missing {binding}"
-            );
-        }
-    }
-
     struct DropSignal(Arc<AtomicBool>);
 
     impl Drop for DropSignal {
@@ -4358,37 +4253,6 @@ mod tests {
                 "captured driver log leaked {sensitive}"
             );
         }
-    }
-
-    #[test]
-    fn provision_derives_the_physical_database_identity_before_side_effects() {
-        let source = include_str!("docker_driver.rs");
-        let provision = source.split("async fn provision(").nth(1).unwrap();
-        let derived_identity = provision.find("database_ref(").unwrap();
-        let first_database_effect = provision.find("ensure_database(").unwrap();
-
-        assert!(derived_identity < first_database_effect);
-        assert!(
-            !provision[..first_database_effect].contains("payload.get(\"database_ref\")"),
-            "a caller-provided PostgreSQL identifier must not reach privileged effects"
-        );
-    }
-
-    #[test]
-    fn interrupted_lifecycle_recovery_is_bounded_and_uses_composite_identity() {
-        let source = include_str!("docker_driver.rs");
-        let recovery = source
-            .split("async fn recover_database_connection_limits(")
-            .nth(1)
-            .unwrap()
-            .split("#[derive(Debug)]")
-            .next()
-            .unwrap();
-
-        assert!(recovery.contains("limit 100"));
-        assert!(recovery.contains("database.id=$1 and database.workshop_id=$2"));
-        assert!(recovery.contains("database.connection_limit_before_lifecycle=$3"));
-        assert!(recovery.contains("operation.workshop_id=database.workshop_id"));
     }
 
     #[test]

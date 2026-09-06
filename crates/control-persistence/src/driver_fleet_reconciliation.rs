@@ -1,6 +1,7 @@
 //! Durable workflows for forward-only fleet-release reconciliation.
 
 use serde_json::Value;
+use sqlx::PgPool;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -45,6 +46,87 @@ pub struct ReconcilingRelease {
     pub status: String,
     /// Expected Odoo runtime subject digest.
     pub odoo_subject_digest: String,
+}
+
+/// Exact original request identity used to admit initial-release reconciliation.
+pub struct InitialReconciliationAdmission<'a> {
+    /// Upstream durable control operation.
+    pub operation_id: Uuid,
+    /// Positive upstream attempt.
+    pub operation_attempt: i32,
+    /// Current upstream lease owner.
+    pub operation_owner: &'a str,
+    /// Original idempotency key.
+    pub idempotency_key: &'a str,
+    /// Original `initial/<release>` target key.
+    pub target_key: &'a str,
+    /// Original bare SHA-256 request digest.
+    pub request_digest: &'a str,
+    /// Current driver instance.
+    pub instance_owner: Uuid,
+    /// Fresh execution capability.
+    pub execution_token: Uuid,
+    /// Bounded reconciliation lease duration.
+    pub ttl_seconds: i32,
+}
+
+/// Closed PostgreSQL result for initial-release reconciliation admission.
+pub struct InitialReconciliationAdmissionResult {
+    /// Closed outcome label.
+    pub outcome: String,
+    /// Reconciliation identity when present.
+    pub reconciliation_id: Option<Uuid>,
+    /// Original driver operation when present.
+    pub driver_operation_id: Option<Uuid>,
+    /// Original positive fence when present.
+    pub original_fence_token: Option<i64>,
+    /// Frozen runtime evidence when present.
+    pub stored_evidence: Option<Value>,
+}
+
+/// Admits reconciliation using the exact original request identity.
+///
+/// # Errors
+///
+/// Returns a deterministic persistence error or an ambiguous mutation outcome.
+pub async fn admit_initial(
+    pool: &PgPool,
+    request: &InitialReconciliationAdmission<'_>,
+) -> Result<InitialReconciliationAdmissionResult, FleetReconciliationError> {
+    let row = sqlx::query_as::<
+        _,
+        (
+            String,
+            Option<Uuid>,
+            Option<Uuid>,
+            Option<i64>,
+            Option<Value>,
+        ),
+    >(
+        "select outcome,reconciliation_id,driver_operation_id,
+                original_fence_token,stored_evidence
+           from control.admit_initial_release_reconciliation(
+             $1,$2,$3,$4,$5,$6,$7,$8,$9)",
+    )
+    .bind(request.operation_id)
+    .bind(request.operation_attempt)
+    .bind(request.operation_owner)
+    .bind(request.idempotency_key)
+    .bind(request.target_key)
+    .bind(request.request_digest)
+    .bind(request.instance_owner)
+    .bind(request.execution_token)
+    .bind(request.ttl_seconds)
+    .fetch_one(pool)
+    .await
+    .map_err(mutation_error)?;
+    Ok(InitialReconciliationAdmissionResult {
+        outcome: row.0,
+        reconciliation_id: row.1,
+        driver_operation_id: row.2,
+        original_fence_token: row.3,
+        stored_evidence: row.4,
+    })
 }
 
 /// Finishes an exact fleet-release reconciliation attempt.

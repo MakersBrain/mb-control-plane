@@ -1,0 +1,1171 @@
+//! Platform-administration persistence workflows.
+//!
+//! Each public method owns its complete SQL read or transaction so the API
+//! application never receives a pool or executor.
+
+use serde_json::Value;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::api_commands::{
+    CommandAdmission, CommandError, CommandResult, CommandTransaction as _, NewCommand,
+};
+use crate::{NewOperation, TenantStore, W3cTraceContext};
+use crate::{PersistenceError, Store};
+use control_domain::OperationKind;
+use serde_json::json;
+use thiserror::Error;
+
+/// Opaque current platform-role evidence read from durable assignments.
+#[derive(Debug, Clone)]
+pub struct CurrentPlatformRoles {
+    roles: Vec<String>,
+}
+
+impl CurrentPlatformRoles {
+    /// Returns whether at least one exact accepted role is current.
+    #[must_use]
+    pub fn has_any(&self, accepted: &[&str]) -> bool {
+        self.roles
+            .iter()
+            .any(|role| accepted.contains(&role.as_str()))
+    }
+
+    /// Returns whether any durable platform role is current.
+    #[must_use]
+    pub fn is_authorized_reader(&self) -> bool {
+        !self.roles.is_empty()
+    }
+}
+
+/// Aggregate workshop health counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkshopHealthCounts {
+    /// Workshops not durably deleted.
+    pub total: i64,
+    /// Active or trial workshops.
+    pub healthy: i64,
+    /// Workshops requiring operational attention.
+    pub attention: i64,
+}
+
+/// Aggregate user counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UserCounts {
+    /// All users.
+    pub total: i64,
+    /// Disabled users.
+    pub disabled: i64,
+}
+
+/// Aggregate durable-operation counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OperationCounts {
+    /// Pending or reconciliation-pending operations.
+    pub queued: i64,
+    /// In-flight operations.
+    pub running: i64,
+    /// Dead-letter operations.
+    pub failed: i64,
+}
+
+/// One operation currently requiring operator attention.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttentionOperation {
+    /// Durable operation identifier.
+    pub id: Uuid,
+    /// Operation kind.
+    pub kind: String,
+    /// Durable state.
+    pub state: String,
+    /// Bounded failure class, when present.
+    pub failure_class: Option<String>,
+    /// Workshop scope, when present.
+    pub workshop_id: Option<Uuid>,
+    /// Workshop display name, when present.
+    pub workshop_name: Option<String>,
+    /// Creation timestamp.
+    pub created_at: OffsetDateTime,
+    /// Durable progress percentage.
+    pub progress_percent: i16,
+}
+
+/// Coherent platform-overview persistence projection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlatformOverviewSnapshot {
+    /// Workshop counts.
+    pub workshops: WorkshopHealthCounts,
+    /// User counts.
+    pub users: UserCounts,
+    /// Operation counts.
+    pub operations: OperationCounts,
+    /// Number of degraded or failed services.
+    pub degraded_services: i64,
+    /// Bounded list of operations requiring attention.
+    pub attention: Vec<AttentionOperation>,
+}
+
+/// One workshop in the platform-wide workshop listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlatformWorkshopListRow {
+    /// Workshop identifier.
+    pub id: Uuid,
+    /// Stable workshop slug.
+    pub slug: String,
+    /// Workshop display name.
+    pub display_name: String,
+    /// Durable lifecycle status.
+    pub status: String,
+    /// Commercial plan identifier.
+    pub plan: String,
+    /// Creation timestamp.
+    pub created_at: OffsetDateTime,
+    /// Active member count.
+    pub member_count: i64,
+    /// Degraded or failed service count.
+    pub degraded_service_count: i64,
+}
+
+/// One user in the platform-wide user listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlatformUserRow {
+    /// User identifier.
+    pub id: Uuid,
+    /// Normalized email.
+    pub email: String,
+    /// Optional display name.
+    pub display_name: Option<String>,
+    /// Preferred locale.
+    pub locale: String,
+    /// Creation timestamp.
+    pub created_at: OffsetDateTime,
+    /// Disablement timestamp, when disabled.
+    pub disabled_at: Option<OffsetDateTime>,
+    /// Whether an enabled external identity is linked.
+    pub identity_linked: bool,
+    /// Active workshop membership count.
+    pub workshop_count: i64,
+}
+
+/// One application release in the platform release listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplicationReleaseRow {
+    /// Immutable release identifier.
+    pub id: String,
+    /// Durable release state.
+    pub status: String,
+    /// Source commit identifier.
+    pub source_commit: String,
+    /// Odoo image subject digest.
+    pub odoo_subject_digest: String,
+    /// Extension image subject digest.
+    pub extension_subject_digest: String,
+    /// Release change class.
+    pub change_class: String,
+    /// Odoo version.
+    pub odoo_version: String,
+    /// Optimistic-concurrency version.
+    pub version: i64,
+    /// Publication timestamp.
+    pub published_at: OffsetDateTime,
+    /// Last update timestamp.
+    pub updated_at: OffsetDateTime,
+}
+
+/// One bounded transactional-mail delivery projection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmailDeliveryRow {
+    /// Outbox identifier.
+    pub id: Uuid,
+    /// Recipient address.
+    pub recipient: String,
+    /// Template key.
+    pub template: String,
+    /// Durable delivery state.
+    pub state: String,
+    /// Delivery attempts.
+    pub attempts: i32,
+    /// Next eligible attempt.
+    pub next_attempt_at: OffsetDateTime,
+    /// Creation timestamp.
+    pub created_at: OffsetDateTime,
+    /// Successful delivery timestamp.
+    pub sent_at: Option<OffsetDateTime>,
+}
+
+/// One durable operation in the platform operator listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlatformOperationRow {
+    /// Operation identifier.
+    pub id: Uuid,
+    /// Operation kind.
+    pub kind: String,
+    /// Durable operation state.
+    pub state: String,
+    /// Bounded failure class.
+    pub failure_class: Option<String>,
+    /// Optional workshop scope.
+    pub workshop_id: Option<Uuid>,
+    /// Optional workshop display name.
+    pub workshop_name: Option<String>,
+    /// Current attempt number.
+    pub attempt: i32,
+    /// Maximum attempts.
+    pub max_attempts: i32,
+    /// Creation timestamp.
+    pub created_at: OffsetDateTime,
+    /// Completion timestamp.
+    pub finished_at: Option<OffsetDateTime>,
+    /// Durable progress percentage.
+    pub progress_percent: i16,
+    /// Bounded progress phase.
+    pub progress_phase: Option<String>,
+    /// Bounded progress message.
+    pub progress_message: Option<String>,
+}
+
+/// Aggregate status for one durable operation queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueStatusRow {
+    /// Queue name.
+    pub queue: String,
+    /// Queued operation count.
+    pub queued: i64,
+    /// Running operation count.
+    pub running: i64,
+    /// Failed operation count.
+    pub failed: i64,
+    /// Oldest active operation timestamp.
+    pub oldest_active_at: Option<OffsetDateTime>,
+    /// Newest completion timestamp.
+    pub last_finished_at: Option<OffsetDateTime>,
+}
+
+/// Aggregate status for one service and health pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceStatusRow {
+    /// Service name.
+    pub service: String,
+    /// Durable health state.
+    pub health: String,
+    /// Instance count.
+    pub count: i64,
+}
+
+/// Newest verified backup visible in platform status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupStatusRow {
+    /// Recovery-point identifier.
+    pub id: Uuid,
+    /// Workshop identifier.
+    pub workshop_id: Uuid,
+    /// Workshop display name.
+    pub workshop_name: String,
+    /// Backup-ready timestamp.
+    pub ready_at: OffsetDateTime,
+    /// Source release, when known.
+    pub source_release: Option<String>,
+}
+
+/// Latest recovery rehearsal visible in platform status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RehearsalStatusRow {
+    /// Rehearsal identifier.
+    pub id: Uuid,
+    /// Workshop identifier.
+    pub workshop_id: Uuid,
+    /// Durable rehearsal state.
+    pub state: String,
+    /// Safe bounded failure, when present.
+    pub safe_error: Option<String>,
+    /// Start timestamp.
+    pub started_at: OffsetDateTime,
+    /// Finish timestamp.
+    pub finished_at: Option<OffsetDateTime>,
+}
+
+/// One worker heartbeat visible in platform status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerStatusRow {
+    /// Worker identifier.
+    pub worker_id: String,
+    /// Claimed queue.
+    pub queue: String,
+    /// Worker release identifier.
+    pub release_id: String,
+    /// Worker start timestamp.
+    pub started_at: OffsetDateTime,
+    /// Last heartbeat timestamp.
+    pub last_heartbeat_at: OffsetDateTime,
+    /// Active operation, when present.
+    pub active_operation_id: Option<Uuid>,
+    /// Graceful shutdown timestamp.
+    pub shutdown_at: Option<OffsetDateTime>,
+    /// Whether the heartbeat is currently fresh.
+    pub fresh: bool,
+}
+
+/// Coherent platform status persistence projection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlatformStatusSnapshot {
+    /// Known queue aggregates.
+    pub queues: Vec<QueueStatusRow>,
+    /// Service-health aggregates.
+    pub services: Vec<ServiceStatusRow>,
+    /// Newest verified backup.
+    pub newest_verified_backup: Option<BackupStatusRow>,
+    /// Latest recovery rehearsal.
+    pub latest_rehearsal: Option<RehearsalStatusRow>,
+    /// Known worker heartbeats.
+    pub workers: Vec<WorkerStatusRow>,
+}
+
+/// One runtime slot associated with a release.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeReleaseSlotRow {
+    /// Runtime key.
+    pub runtime_key: String,
+    /// Runtime slot name.
+    pub slot: String,
+    /// Release identifier.
+    pub release_id: String,
+    /// Durable slot state.
+    pub state: String,
+    /// Odoo image digest.
+    pub odoo_subject_digest: String,
+    /// Extension image digest.
+    pub extension_subject_digest: String,
+    /// Extension volume.
+    pub extension_volume: String,
+    /// Pair qualification digest.
+    pub pair_qualification_digest: String,
+    /// Optimistic-concurrency version.
+    pub version: i64,
+    /// Slot evidence.
+    pub evidence: Value,
+}
+
+/// Complete release detail and its runtime slots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplicationReleaseDetailRow {
+    /// Release identifier.
+    pub id: String,
+    /// Durable release state.
+    pub status: String,
+    /// Source commit.
+    pub source_commit: String,
+    /// Odoo image digest.
+    pub odoo_subject_digest: String,
+    /// Extension image digest.
+    pub extension_subject_digest: String,
+    /// Canonical manifest digest.
+    pub manifest_digest: String,
+    /// Release change class.
+    pub change_class: String,
+    /// Add-on versions.
+    pub addon_versions: Value,
+    /// Compatibility declaration.
+    pub compatibility: Value,
+    /// Bridge contract identifier.
+    pub bridge_contract: String,
+    /// Schema epoch.
+    pub schema_epoch: i64,
+    /// Required postconditions.
+    pub required_postconditions: Value,
+    /// Canonical manifest.
+    pub manifest: Value,
+    /// Optimistic-concurrency version.
+    pub version: i64,
+    /// Publication timestamp.
+    pub published_at: OffsetDateTime,
+    /// Last update timestamp.
+    pub updated_at: OffsetDateTime,
+    /// Runtime slots for this release.
+    pub runtime_slots: Vec<RuntimeReleaseSlotRow>,
+}
+
+/// One tenant's adoption state for a release.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TenantReleaseAdoptionRow {
+    /// Workshop identifier.
+    pub workshop_id: Uuid,
+    /// Workshop display name.
+    pub workshop_name: String,
+    /// Tenant database identifier.
+    pub database_id: Uuid,
+    /// Target release identifier.
+    pub release_id: String,
+    /// Source release identifier.
+    pub source_release_id: Option<String>,
+    /// Durable adoption state.
+    pub state: String,
+    /// Adoption operation identifier.
+    pub operation_id: Option<Uuid>,
+    /// Required backup recovery point.
+    pub backup_recovery_id: Option<Uuid>,
+    /// Bounded failure class.
+    pub failure_class: Option<String>,
+    /// Adoption evidence.
+    pub evidence: Value,
+    /// Optimistic-concurrency version.
+    pub version: i64,
+    /// Last update timestamp.
+    pub updated_at: OffsetDateTime,
+}
+
+/// Release existence plus its tenant adoption rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseTenantsSnapshot {
+    /// Whether the release exists.
+    pub exists: bool,
+    /// Ordered tenant adoption rows.
+    pub tenants: Vec<TenantReleaseAdoptionRow>,
+}
+
+/// One immutable platform audit event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditEventRow {
+    /// Audit event identifier.
+    pub id: Uuid,
+    /// Actor email, when still linkable.
+    pub actor_email: Option<String>,
+    /// Workshop identifier.
+    pub workshop_id: Option<Uuid>,
+    /// Workshop display name.
+    pub workshop_name: Option<String>,
+    /// Audited action.
+    pub action: String,
+    /// Target type.
+    pub target_type: Option<String>,
+    /// Target identifier.
+    pub target_id: Option<String>,
+    /// Request correlation identifier.
+    pub correlation_id: Uuid,
+    /// Audited outcome.
+    pub outcome: String,
+    /// Structured audit detail.
+    pub detail: Value,
+    /// Creation timestamp.
+    pub created_at: OffsetDateTime,
+}
+
+/// Durable workshop identity and lifecycle fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlatformWorkshopDetailRow {
+    /// Stable slug.
+    pub slug: String,
+    /// Display name.
+    pub display_name: String,
+    /// Lifecycle status.
+    pub status: String,
+    /// Commercial plan.
+    pub plan: String,
+    /// Legal name.
+    pub legal_name: Option<String>,
+    /// Country code.
+    pub country_code: Option<String>,
+    /// Creation timestamp.
+    pub created_at: OffsetDateTime,
+    /// Optimistic-concurrency version.
+    pub version: i64,
+}
+
+/// One workshop membership in the operator detail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlatformMemberRow {
+    /// User identifier.
+    pub id: Uuid,
+    /// User email.
+    pub email: String,
+    /// User display name.
+    pub display_name: Option<String>,
+    /// Constrained membership role.
+    pub role: String,
+    /// Membership status.
+    pub status: String,
+}
+
+/// One workshop service instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlatformServiceInstanceRow {
+    /// Service name.
+    pub service: String,
+    /// Internal base URL.
+    pub base_url: String,
+    /// Health state.
+    pub health: String,
+    /// Applied release identifier.
+    pub release_id: Option<String>,
+    /// Safe bounded error class.
+    pub safe_error_class: Option<String>,
+    /// Desired reconciliation epoch.
+    pub desired_epoch: i32,
+    /// Applied reconciliation epoch.
+    pub applied_epoch: i32,
+}
+
+/// Workshop entitlement projection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlatformEntitlementRow {
+    /// Entitlement version.
+    pub version: i64,
+    /// Commercial plan.
+    pub plan: String,
+    /// Entitlement state.
+    pub status: String,
+    /// Structured limits.
+    pub limits: Value,
+    /// Optional expiry timestamp.
+    pub expires_at: Option<OffsetDateTime>,
+    /// Last update timestamp.
+    pub updated_at: OffsetDateTime,
+}
+
+/// Current-period workshop usage counter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlatformUsageRow {
+    /// Usage metric.
+    pub metric: String,
+    /// Current quantity.
+    pub quantity: i64,
+    /// Last update timestamp.
+    pub updated_at: OffsetDateTime,
+}
+
+/// Scheduled workshop deletion state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlatformWorkshopDeletionRow {
+    /// Deletion state.
+    pub state: String,
+    /// Owning operation identifier.
+    pub operation_id: Uuid,
+    /// Final recovery point identifier.
+    pub final_recovery_point_id: Uuid,
+    /// Request timestamp.
+    pub requested_at: OffsetDateTime,
+    /// Quarantine timestamp.
+    pub quarantined_at: Option<OffsetDateTime>,
+    /// Earliest purge timestamp.
+    pub purge_after: OffsetDateTime,
+    /// Bounded failure class.
+    pub failure_class: Option<String>,
+}
+
+/// Complete workshop operator detail persistence projection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlatformWorkshopDetailSnapshot {
+    /// Workshop identity and lifecycle.
+    pub workshop: PlatformWorkshopDetailRow,
+    /// Ordered memberships.
+    pub members: Vec<PlatformMemberRow>,
+    /// Ordered service instances.
+    pub services: Vec<PlatformServiceInstanceRow>,
+    /// Current entitlement.
+    pub entitlement: Option<PlatformEntitlementRow>,
+    /// Current-period usage.
+    pub usage: Vec<PlatformUsageRow>,
+    /// Primary public hostname.
+    pub primary_hostname: Option<String>,
+    /// Newest workshop operations.
+    pub operations: Vec<PlatformOperationRow>,
+    /// Scheduled deletion state.
+    pub deletion: Option<PlatformWorkshopDeletionRow>,
+}
+
+/// Named persistence capability for platform overview reads.
+#[derive(Clone)]
+pub struct PlatformOverviewStore {
+    store: Store,
+}
+
+/// Persistence capability for atomic platform mutation workflows.
+#[derive(Clone)]
+pub struct PlatformMutationStore {
+    store: Store,
+    tenant_store: TenantStore,
+}
+
+/// Exact durable HTTP result, including replay and in-progress responses.
+pub struct PlatformMutationOutcome {
+    /// Stored or newly selected HTTP status.
+    pub status: u16,
+    /// Stable response body.
+    pub body: Value,
+}
+
+/// Failure from an atomic platform mutation workflow.
+#[derive(Debug, Error)]
+pub enum PlatformMutationError {
+    /// The actor no longer holds the required current platform role.
+    #[error("platform authority is no longer current")]
+    Forbidden,
+    /// The workshop or its primary tenant no longer exists.
+    #[error("platform workshop was not found")]
+    NotFound,
+    /// Idempotent command admission or completion failed.
+    #[error(transparent)]
+    Command(#[from] CommandError),
+    /// Durable persistence failed.
+    #[error(transparent)]
+    Persistence(#[from] PersistenceError),
+}
+
+impl PlatformMutationStore {
+    /// Builds the named mutation capability from unscoped and tenant stores.
+    #[must_use]
+    pub fn new(store: Store, tenant_store: TenantStore) -> Self {
+        Self {
+            store,
+            tenant_store,
+        }
+    }
+
+    /// Atomically admits a tenant-reconciliation command and its operation.
+    pub async fn reconcile_workshop(
+        &self,
+        actor: Uuid,
+        workshop_id: Uuid,
+        idempotency_key: &str,
+        tenant_domain: &str,
+        correlation_id: Uuid,
+        trace_context: W3cTraceContext,
+    ) -> Result<PlatformMutationOutcome, PlatformMutationError> {
+        let semantic = json!({"workshop_id":workshop_id});
+        let command_scope = format!("platform:workshop:{workshop_id}");
+        let mut tx = self.store.begin().await?;
+        let roles = sqlx::query_scalar::<_, String>("select role from control.platform_role_assignments where user_id=$1 and revoked_at is null order by role for share")
+            .bind(actor).fetch_all(&mut *tx).await.map_err(PersistenceError::from)?;
+        if !roles
+            .iter()
+            .any(|role| role == "technical_admin" || role == "release_operator")
+        {
+            return Err(PlatformMutationError::Forbidden);
+        }
+        let command_id = match tx
+            .admit_command(NewCommand {
+                actor_user_id: actor,
+                scope: &command_scope,
+                command_kind: "tenant.reconcile",
+                idempotency_key,
+                semantic_request: &semantic,
+                expected_version: None,
+            })
+            .await?
+        {
+            CommandAdmission::New { command_id } => command_id,
+            CommandAdmission::Replay {
+                response_status,
+                response_body,
+                ..
+            } => {
+                tx.commit().await.map_err(PersistenceError::from)?;
+                return Ok(PlatformMutationOutcome {
+                    status: response_status,
+                    body: response_body.unwrap_or_else(|| json!({"replayed":true})),
+                });
+            }
+            CommandAdmission::InProgress {
+                command_id,
+                operation_id,
+            } => {
+                tx.commit().await.map_err(PersistenceError::from)?;
+                return Ok(PlatformMutationOutcome {
+                    status: 202,
+                    body: json!({"command_id":command_id,"operation_id":operation_id,"in_progress":true}),
+                });
+            }
+        };
+        let mut tenant_tx = self.tenant_store.begin(workshop_id).await?;
+        let tenant = sqlx::query_as::<_,(Uuid,String,String,String)>("select d.id,w.slug,d.database_ref,d.public_hostname from control.workshops w join control.odoo_databases d on d.workshop_id=w.id where w.id=$1 and w.status<>'deleted' and d.kind='primary' and d.deleted_at is null and d.public_hostname is not null")
+            .bind(workshop_id).fetch_optional(&mut *tenant_tx).await.map_err(PersistenceError::from)?.ok_or(PlatformMutationError::NotFound)?;
+        let paperless_enabled = sqlx::query_scalar::<_,bool>("select exists(select 1 from control.workshop_modules where workshop_id=$1 and module_key='documents' and state='enabled')")
+            .bind(workshop_id).fetch_one(&mut *tenant_tx).await.map_err(PersistenceError::from)?;
+        let custom_hostnames =
+            crate::route_projection::routable_custom_hostnames(&mut tenant_tx).await?;
+        tenant_tx.commit().await?;
+        let payload = json!({"database_id":tenant.0,"database_ref":tenant.2,"public_hostname":tenant.3,"paperless_hostname":format!("docs-{}.{}",tenant.1,tenant_domain),"paperless_enabled":paperless_enabled,"custom_hostnames":custom_hostnames});
+        let operation_id = Store::enqueue(
+            &mut tx,
+            NewOperation {
+                kind: OperationKind::TenantReconcile,
+                workshop_id: Some(workshop_id),
+                target_user_id: None,
+                desired_epoch: None,
+                payload: &payload,
+                requested_by: Some(actor),
+                correlation_id,
+                idempotency_key: &format!("command:{command_id}"),
+            },
+            trace_context,
+        )
+        .await?;
+        sqlx::query("insert into control.audit_events(id,actor_audit_subject_id,workshop_id,action,target_type,target_id,correlation_id,outcome,detail) select $1,(select audit_subject_id from control.users where id=$2),$3,'tenant.reconcile','workshop',$4,$5,'accepted',jsonb_build_object('command_id',$6,'request_digest',encode(c.request_digest,'hex'),'result_class','accepted') from control.commands c where c.id=$6")
+            .bind(Uuid::new_v4()).bind(actor).bind(workshop_id).bind(workshop_id.to_string()).bind(correlation_id).bind(command_id).execute(&mut *tx).await.map_err(PersistenceError::from)?;
+        let body = json!({"operation_id":operation_id});
+        tx.complete_command(
+            command_id,
+            CommandResult {
+                operation_id: Some(operation_id),
+                response_status: 202,
+                response_body: Some(&body),
+                result_ref: None,
+            },
+        )
+        .await?;
+        tx.commit().await.map_err(PersistenceError::from)?;
+        Ok(PlatformMutationOutcome { status: 202, body })
+    }
+}
+
+impl PlatformOverviewStore {
+    /// Builds the named capability from the application store.
+    #[must_use]
+    pub fn new(store: Store) -> Self {
+        Self { store }
+    }
+
+    /// Reads opaque current platform-role evidence for one principal.
+    pub async fn current_roles(
+        &self,
+        principal_id: Uuid,
+    ) -> Result<CurrentPlatformRoles, PersistenceError> {
+        let roles = sqlx::query_scalar::<_, String>(
+            "select role from control.platform_role_assignments where user_id=$1 and revoked_at is null order by role",
+        )
+        .bind(principal_id)
+        .fetch_all(self.store.pool())
+        .await
+        .map_err(PersistenceError::from)?;
+        Ok(CurrentPlatformRoles { roles })
+    }
+
+    /// Reads the platform overview using the established query order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a bounded persistence error when any required projection cannot
+    /// be read. No partial projection is returned.
+    pub async fn overview(&self) -> Result<PlatformOverviewSnapshot, PersistenceError> {
+        let (workshops_total, workshops_healthy, workshops_attention) =
+            sqlx::query_as::<_, (i64, i64, i64)>(
+                "select count(*),count(*) filter(where status in ('active','trial')),count(*) filter(where status in ('past_due','restricted','suspended','deleting')) from control.workshops where status<>'deleted'",
+            )
+            .fetch_one(self.store.pool())
+            .await
+            .map_err(PersistenceError::from)?;
+        let (users_total, users_disabled) = sqlx::query_as::<_, (i64, i64)>(
+            "select count(*),count(*) filter(where disabled_at is not null) from control.users",
+        )
+        .fetch_one(self.store.pool())
+        .await
+        .map_err(PersistenceError::from)?;
+        let (operations_queued, operations_running, operations_failed) =
+            sqlx::query_as::<_, (i64, i64, i64)>(
+                "select count(*) filter(where state in ('pending','awaiting_reconciliation')),count(*) filter(where state='in_flight'),count(*) filter(where state='dead_letter') from control.operations",
+            )
+            .fetch_one(self.store.pool())
+            .await
+            .map_err(PersistenceError::from)?;
+        let degraded_services = sqlx::query_scalar::<_, i64>(
+            "select count(*) from control.service_instances where health in ('degraded','failed')",
+        )
+        .fetch_one(self.store.pool())
+        .await
+        .map_err(PersistenceError::from)?;
+        let attention = sqlx::query_as::<
+            _,
+            (
+                Uuid,
+                String,
+                String,
+                Option<String>,
+                Option<Uuid>,
+                Option<String>,
+                OffsetDateTime,
+                i16,
+            ),
+        >(
+            "select o.id,o.kind,o.state,o.failure_class,o.workshop_id,w.display_name,o.created_at,o.progress_percent from control.operations o left join control.workshops w on w.id=o.workshop_id where o.state in ('dead_letter','in_flight','awaiting_reconciliation') order by case when o.state='dead_letter' then 0 else 1 end,o.created_at limit 12",
+        )
+        .fetch_all(self.store.pool())
+        .await
+        .map_err(PersistenceError::from)?
+        .into_iter()
+        .map(|row| AttentionOperation {
+            id: row.0,
+            kind: row.1,
+            state: row.2,
+            failure_class: row.3,
+            workshop_id: row.4,
+            workshop_name: row.5,
+            created_at: row.6,
+            progress_percent: row.7,
+        })
+        .collect();
+
+        Ok(PlatformOverviewSnapshot {
+            workshops: WorkshopHealthCounts {
+                total: workshops_total,
+                healthy: workshops_healthy,
+                attention: workshops_attention,
+            },
+            users: UserCounts {
+                total: users_total,
+                disabled: users_disabled,
+            },
+            operations: OperationCounts {
+                queued: operations_queued,
+                running: operations_running,
+                failed: operations_failed,
+            },
+            degraded_services,
+            attention,
+        })
+    }
+
+    /// Lists every non-deleted workshop with coherent aggregate counts.
+    pub async fn workshops(&self) -> Result<Vec<PlatformWorkshopListRow>, PersistenceError> {
+        sqlx::query_as::<_, (Uuid, String, String, String, String, OffsetDateTime, i64, i64)>(
+            "select w.id,w.slug,w.display_name,w.status,w.plan,w.created_at,count(distinct m.user_id) filter(where m.status='active'),count(distinct s.id) filter(where s.health in ('degraded','failed')) from control.workshops w left join control.memberships m on m.workshop_id=w.id left join control.service_instances s on s.workshop_id=w.id where w.status<>'deleted' group by w.id order by w.created_at desc,w.id",
+        )
+        .fetch_all(self.store.pool())
+        .await
+        .map_err(PersistenceError::from)
+        .map(|rows| {
+            rows.into_iter()
+                .map(|row| PlatformWorkshopListRow {
+                    id: row.0,
+                    slug: row.1,
+                    display_name: row.2,
+                    status: row.3,
+                    plan: row.4,
+                    created_at: row.5,
+                    member_count: row.6,
+                    degraded_service_count: row.7,
+                })
+                .collect()
+        })
+    }
+
+    /// Lists every user with identity and active-membership aggregates.
+    pub async fn users(&self) -> Result<Vec<PlatformUserRow>, PersistenceError> {
+        sqlx::query_as::<
+            _,
+            (
+                Uuid,
+                String,
+                Option<String>,
+                String,
+                OffsetDateTime,
+                Option<OffsetDateTime>,
+                bool,
+                i64,
+            ),
+        >(
+            "select u.id,u.email,u.display_name,u.locale,u.created_at,u.disabled_at,exists(select 1 from control.external_identities i where i.user_id=u.id and i.disabled_at is null),count(m.workshop_id) filter(where m.status='active') from control.users u left join control.memberships m on m.user_id=u.id group by u.id order by u.created_at desc,u.id",
+        )
+        .fetch_all(self.store.pool())
+        .await
+        .map_err(PersistenceError::from)
+        .map(|rows| {
+            rows.into_iter()
+                .map(|row| PlatformUserRow {
+                    id: row.0,
+                    email: row.1,
+                    display_name: row.2,
+                    locale: row.3,
+                    created_at: row.4,
+                    disabled_at: row.5,
+                    identity_linked: row.6,
+                    workshop_count: row.7,
+                })
+                .collect()
+        })
+    }
+
+    /// Lists all application releases in stable newest-first order.
+    pub async fn releases(&self) -> Result<Vec<ApplicationReleaseRow>, PersistenceError> {
+        sqlx::query_as::<
+            _,
+            (
+                String,
+                String,
+                String,
+                String,
+                String,
+                String,
+                String,
+                i64,
+                OffsetDateTime,
+                OffsetDateTime,
+            ),
+        >(
+            "select id,status,source_commit,odoo_subject_digest,extension_subject_digest,change_class,odoo_version,version,published_at,updated_at from control.application_releases order by published_at desc,id desc",
+        )
+        .fetch_all(self.store.pool())
+        .await
+        .map_err(PersistenceError::from)
+        .map(|rows| {
+            rows.into_iter()
+                .map(|row| ApplicationReleaseRow {
+                    id: row.0,
+                    status: row.1,
+                    source_commit: row.2,
+                    odoo_subject_digest: row.3,
+                    extension_subject_digest: row.4,
+                    change_class: row.5,
+                    odoo_version: row.6,
+                    version: row.7,
+                    published_at: row.8,
+                    updated_at: row.9,
+                })
+                .collect()
+        })
+    }
+
+    /// Lists the newest 200 transactional-mail delivery records.
+    pub async fn email_deliveries(&self) -> Result<Vec<EmailDeliveryRow>, PersistenceError> {
+        sqlx::query_as::<
+            _,
+            (
+                Uuid,
+                String,
+                String,
+                String,
+                i32,
+                OffsetDateTime,
+                OffsetDateTime,
+                Option<OffsetDateTime>,
+            ),
+        >(
+            "select id,recipient,template,state,attempts,next_attempt_at,created_at,sent_at from control.outbox order by created_at desc,id desc limit 200",
+        )
+        .fetch_all(self.store.pool())
+        .await
+        .map_err(PersistenceError::from)
+        .map(|rows| {
+            rows.into_iter()
+                .map(|row| EmailDeliveryRow {
+                    id: row.0,
+                    recipient: row.1,
+                    template: row.2,
+                    state: row.3,
+                    attempts: row.4,
+                    next_attempt_at: row.5,
+                    created_at: row.6,
+                    sent_at: row.7,
+                })
+                .collect()
+        })
+    }
+
+    /// Lists durable operations with optional workshop and state filters.
+    pub async fn operations(
+        &self,
+        workshop_id: Option<Uuid>,
+        state: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<PlatformOperationRow>, PersistenceError> {
+        sqlx::query_as::<
+            _,
+            (
+                Uuid,
+                String,
+                String,
+                Option<String>,
+                Option<Uuid>,
+                Option<String>,
+                i32,
+                i32,
+                OffsetDateTime,
+                Option<OffsetDateTime>,
+                i16,
+                Option<String>,
+                Option<String>,
+            ),
+        >(
+            "select o.id,o.kind,o.state,o.failure_class,o.workshop_id,w.display_name,o.attempt,o.max_attempts,o.created_at,o.finished_at,o.progress_percent,o.progress_phase,o.progress_message from control.operations o left join control.workshops w on w.id=o.workshop_id where ($1::uuid is null or o.workshop_id=$1) and ($2::text is null or o.state=$2) order by o.created_at desc,o.id desc limit $3",
+        )
+        .bind(workshop_id)
+        .bind(state)
+        .bind(limit)
+        .fetch_all(self.store.pool())
+        .await
+        .map_err(PersistenceError::from)
+        .map(|rows| {
+            rows.into_iter()
+                .map(|row| PlatformOperationRow {
+                    id: row.0,
+                    kind: row.1,
+                    state: row.2,
+                    failure_class: row.3,
+                    workshop_id: row.4,
+                    workshop_name: row.5,
+                    attempt: row.6,
+                    max_attempts: row.7,
+                    created_at: row.8,
+                    finished_at: row.9,
+                    progress_percent: row.10,
+                    progress_phase: row.11,
+                    progress_message: row.12,
+                })
+                .collect()
+        })
+    }
+
+    /// Reads the complete operator status projection in established query order.
+    pub async fn status(&self) -> Result<PlatformStatusSnapshot, PersistenceError> {
+        let queues = sqlx::query_as::<_, (String,i64,i64,i64,Option<OffsetDateTime>,Option<OffsetDateTime>)>(
+            "with known(queue) as (values ('tenant-provisioning'),('membership-provisioning'),('invoice-capture'),('inventory-capture'),('email-delivery'),('tenant-reconciliation'),('tenant-lifecycle'),('release-adoption'),('privacy-operations')) select known.queue,count(o.id) filter(where o.state in ('pending','awaiting_reconciliation')),count(o.id) filter(where o.state='in_flight'),count(o.id) filter(where o.state='dead_letter'),min(o.created_at) filter(where o.state in ('pending','in_flight','awaiting_reconciliation')),max(o.finished_at) from known left join control.operations o on o.queue=known.queue group by known.queue order by known.queue",
+        ).fetch_all(self.store.pool()).await.map_err(PersistenceError::from)?
+            .into_iter().map(|r| QueueStatusRow { queue:r.0, queued:r.1, running:r.2, failed:r.3, oldest_active_at:r.4, last_finished_at:r.5 }).collect();
+        let services = sqlx::query_as::<_, (String,String,i64)>(
+            "select service,health,count(*) from control.service_instances group by service,health order by service,health",
+        ).fetch_all(self.store.pool()).await.map_err(PersistenceError::from)?
+            .into_iter().map(|r| ServiceStatusRow { service:r.0, health:r.1, count:r.2 }).collect();
+        let newest_verified_backup = sqlx::query_as::<_, (Uuid,Uuid,String,OffsetDateTime,Option<String>)>(
+            "select r.id,r.workshop_id,w.display_name,r.ready_at,r.source_release from control.workshop_recovery_points r join control.workshops w on w.id=r.workshop_id where r.kind='backup' and r.state='ready' and r.verification_state='verified' order by r.ready_at desc nulls last limit 1",
+        ).fetch_optional(self.store.pool()).await.map_err(PersistenceError::from)?
+            .map(|r| BackupStatusRow { id:r.0, workshop_id:r.1, workshop_name:r.2, ready_at:r.3, source_release:r.4 });
+        let latest_rehearsal = sqlx::query_as::<_, (Uuid,Uuid,String,Option<String>,OffsetDateTime,Option<OffsetDateTime>)>(
+            "select h.id,h.workshop_id,h.state,h.safe_error,h.started_at,h.finished_at from control.workshop_recovery_rehearsals h order by h.started_at desc limit 1",
+        ).fetch_optional(self.store.pool()).await.map_err(PersistenceError::from)?
+            .map(|r| RehearsalStatusRow { id:r.0, workshop_id:r.1, state:r.2, safe_error:r.3, started_at:r.4, finished_at:r.5 });
+        let workers = sqlx::query_as::<_,(String,String,String,OffsetDateTime,OffsetDateTime,Option<Uuid>,Option<OffsetDateTime>,bool)>(
+            "select worker_id,queue,release_id,started_at,last_heartbeat_at,active_operation_id,shutdown_at,shutdown_at is null and last_heartbeat_at>now()-interval '30 seconds' from control.worker_heartbeats order by queue,last_heartbeat_at desc",
+        ).fetch_all(self.store.pool()).await.map_err(PersistenceError::from)?
+            .into_iter().map(|r| WorkerStatusRow { worker_id:r.0, queue:r.1, release_id:r.2, started_at:r.3, last_heartbeat_at:r.4, active_operation_id:r.5, shutdown_at:r.6, fresh:r.7 }).collect();
+        Ok(PlatformStatusSnapshot {
+            queues,
+            services,
+            newest_verified_backup,
+            latest_rehearsal,
+            workers,
+        })
+    }
+
+    /// Reads one release and all of its runtime slots.
+    pub async fn release(
+        &self,
+        id: &str,
+    ) -> Result<Option<ApplicationReleaseDetailRow>, PersistenceError> {
+        let row = sqlx::query_as::<_, (String,String,String,String,String,String,String,Value,Value,String,i64,Value,Value,i64,OffsetDateTime,OffsetDateTime)>(
+            "select id,status,source_commit,odoo_subject_digest,extension_subject_digest,manifest_digest,change_class,addon_versions,compatibility,bridge_contract,schema_epoch,required_postconditions,manifest,version,published_at,updated_at from control.application_releases where id=$1",
+        ).bind(id).fetch_optional(self.store.pool()).await.map_err(PersistenceError::from)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let slots = sqlx::query_as::<_, (String,String,String,String,String,String,String,String,i64,Value)>(
+            "select runtime_key,slot,release_id,state,odoo_subject_digest,extension_subject_digest,extension_volume,pair_qualification_digest,version,evidence from control.runtime_release_slots where release_id=$1 order by runtime_key,slot",
+        ).bind(id).fetch_all(self.store.pool()).await.map_err(PersistenceError::from)?
+            .into_iter().map(|s| RuntimeReleaseSlotRow { runtime_key:s.0, slot:s.1, release_id:s.2, state:s.3, odoo_subject_digest:s.4, extension_subject_digest:s.5, extension_volume:s.6, pair_qualification_digest:s.7, version:s.8, evidence:s.9 }).collect();
+        Ok(Some(ApplicationReleaseDetailRow {
+            id: row.0,
+            status: row.1,
+            source_commit: row.2,
+            odoo_subject_digest: row.3,
+            extension_subject_digest: row.4,
+            manifest_digest: row.5,
+            change_class: row.6,
+            addon_versions: row.7,
+            compatibility: row.8,
+            bridge_contract: row.9,
+            schema_epoch: row.10,
+            required_postconditions: row.11,
+            manifest: row.12,
+            version: row.13,
+            published_at: row.14,
+            updated_at: row.15,
+            runtime_slots: slots,
+        }))
+    }
+
+    /// Reads release existence before its ordered tenant adoption projection.
+    pub async fn release_tenants(
+        &self,
+        id: &str,
+    ) -> Result<ReleaseTenantsSnapshot, PersistenceError> {
+        let exists = sqlx::query_scalar::<_, bool>(
+            "select exists(select 1 from control.application_releases where id=$1)",
+        )
+        .bind(id)
+        .fetch_one(self.store.pool())
+        .await
+        .map_err(PersistenceError::from)?;
+        if !exists {
+            return Ok(ReleaseTenantsSnapshot {
+                exists,
+                tenants: Vec::new(),
+            });
+        }
+        let tenants = sqlx::query_as::<_, (Uuid,String,Uuid,String,Option<String>,String,Option<Uuid>,Option<Uuid>,Option<String>,Value,i64,OffsetDateTime)>(
+            "select a.workshop_id,w.display_name,a.database_id,a.release_id,a.source_release_id,a.state,a.operation_id,a.backup_recovery_id,a.failure_class,a.evidence,a.version,a.updated_at from control.tenant_release_adoptions a join control.workshops w on w.id=a.workshop_id where a.release_id=$1 order by w.created_at,w.id",
+        ).bind(id).fetch_all(self.store.pool()).await.map_err(PersistenceError::from)?
+            .into_iter().map(|r| TenantReleaseAdoptionRow { workshop_id:r.0, workshop_name:r.1, database_id:r.2, release_id:r.3, source_release_id:r.4, state:r.5, operation_id:r.6, backup_recovery_id:r.7, failure_class:r.8, evidence:r.9, version:r.10, updated_at:r.11 }).collect();
+        Ok(ReleaseTenantsSnapshot { exists, tenants })
+    }
+
+    /// Lists newest audit events with a caller-bounded limit.
+    pub async fn audit_events(&self, limit: i64) -> Result<Vec<AuditEventRow>, PersistenceError> {
+        sqlx::query_as::<_, (Uuid,Option<String>,Option<Uuid>,Option<String>,String,Option<String>,Option<String>,Uuid,String,Value,OffsetDateTime)>(
+            "select a.id,u.email,a.workshop_id,w.display_name,a.action,a.target_type,a.target_id,a.correlation_id,a.outcome,a.detail,a.created_at from control.audit_events a left join control.users u on u.audit_subject_id=a.actor_audit_subject_id left join control.workshops w on w.id=a.workshop_id order by a.created_at desc,a.id desc limit $1",
+        ).bind(limit).fetch_all(self.store.pool()).await.map_err(PersistenceError::from)
+            .map(|rows| rows.into_iter().map(|r| AuditEventRow { id:r.0, actor_email:r.1, workshop_id:r.2, workshop_name:r.3, action:r.4, target_type:r.5, target_id:r.6, correlation_id:r.7, outcome:r.8, detail:r.9, created_at:r.10 }).collect())
+    }
+
+    /// Reads the complete workshop detail in the established query order.
+    pub async fn workshop_detail(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<PlatformWorkshopDetailSnapshot>, PersistenceError> {
+        let workshop = sqlx::query_as::<_, (String,String,String,String,Option<String>,Option<String>,OffsetDateTime,i64)>(
+            "select slug,display_name,status,plan,legal_name,country_code,created_at,version from control.workshops where id=$1",
+        ).bind(id).fetch_optional(self.store.pool()).await.map_err(PersistenceError::from)?;
+        let Some(workshop) = workshop else {
+            return Ok(None);
+        };
+        let members = sqlx::query_as::<_, (Uuid,String,Option<String>,String,String)>(
+            "select u.id,u.email,u.display_name,m.role,m.status from control.memberships m join control.users u on u.id=m.user_id where m.workshop_id=$1 order by u.email",
+        ).bind(id).fetch_all(self.store.pool()).await.map_err(PersistenceError::from)?
+            .into_iter().map(|r| PlatformMemberRow { id:r.0,email:r.1,display_name:r.2,role:r.3,status:r.4 }).collect();
+        let services = sqlx::query_as::<_, (String,String,String,Option<String>,Option<String>,i32,i32)>(
+            "select service,base_url,health,release_id,safe_error_class,desired_epoch,applied_epoch from control.service_instances where workshop_id=$1 order by service",
+        ).bind(id).fetch_all(self.store.pool()).await.map_err(PersistenceError::from)?
+            .into_iter().map(|r| PlatformServiceInstanceRow { service:r.0,base_url:r.1,health:r.2,release_id:r.3,safe_error_class:r.4,desired_epoch:r.5,applied_epoch:r.6 }).collect();
+        let entitlement = sqlx::query_as::<_, (i64,String,String,Value,Option<OffsetDateTime>,OffsetDateTime)>(
+            "select version,plan,status,limits,expires_at,updated_at from control.entitlements where workshop_id=$1",
+        ).bind(id).fetch_optional(self.store.pool()).await.map_err(PersistenceError::from)?
+            .map(|r| PlatformEntitlementRow { version:r.0,plan:r.1,status:r.2,limits:r.3,expires_at:r.4,updated_at:r.5 });
+        let usage = sqlx::query_as::<_, (String,i64,OffsetDateTime)>(
+            "select metric,quantity,updated_at from control.usage_counters where workshop_id=$1 and period=date_trunc('month',current_date)::date order by metric",
+        ).bind(id).fetch_all(self.store.pool()).await.map_err(PersistenceError::from)?
+            .into_iter().map(|r| PlatformUsageRow { metric:r.0,quantity:r.1,updated_at:r.2 }).collect();
+        let primary_hostname = sqlx::query_scalar::<_, String>(
+            "select public_hostname from control.odoo_databases where workshop_id=$1 and kind='primary' and deleted_at is null and public_hostname is not null",
+        ).bind(id).fetch_optional(self.store.pool()).await.map_err(PersistenceError::from)?;
+        let operations = self.operations(Some(id), None, 30).await?;
+        let deletion = sqlx::query_as::<_, (String,Uuid,Uuid,OffsetDateTime,Option<OffsetDateTime>,OffsetDateTime,Option<String>)>(
+            "select state,operation_id,final_recovery_point_id,requested_at,quarantined_at,purge_after,failure_class from control.workshop_deletions where workshop_id=$1",
+        ).bind(id).fetch_optional(self.store.pool()).await.map_err(PersistenceError::from)?
+            .map(|r| PlatformWorkshopDeletionRow { state:r.0,operation_id:r.1,final_recovery_point_id:r.2,requested_at:r.3,quarantined_at:r.4,purge_after:r.5,failure_class:r.6 });
+        Ok(Some(PlatformWorkshopDetailSnapshot {
+            workshop: PlatformWorkshopDetailRow {
+                slug: workshop.0,
+                display_name: workshop.1,
+                status: workshop.2,
+                plan: workshop.3,
+                legal_name: workshop.4,
+                country_code: workshop.5,
+                created_at: workshop.6,
+                version: workshop.7,
+            },
+            members,
+            services,
+            entitlement,
+            usage,
+            primary_hostname,
+            operations,
+            deletion,
+        }))
+    }
+}

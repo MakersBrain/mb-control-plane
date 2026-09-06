@@ -3,15 +3,20 @@ use std::time::Duration;
 
 use url::Url;
 
+use control_worker::config::{
+    AuthenticatedEndpointInputs, EmailDeliveryInputs, RauthyInputs, ReleaseProvenanceInputs,
+    WorkerRuntimeInputs,
+};
+#[cfg(test)]
 use control_worker::queue_policy::{
-    requires_custom_hostname_provider, requires_deployment_driver, requires_email_delivery,
-    requires_extraction_broker, requires_inventory_extraction, requires_invoice_extraction,
-    requires_privacy_driver, requires_tenant_domain,
+    requires_custom_hostname_provider, requires_deployment_driver, requires_rauthy,
+    requires_tenant_domain,
 };
 
 use crate::config::ConfigError;
 use crate::integrations::cloudflare::CloudflareCustomHostnameClient;
 use crate::integrations::extraction::ExtractionBrokerClient;
+use crate::integrations::rauthy::RauthyClient;
 use crate::invitation::InvitationSigner;
 use crate::outbound_http::internal_service_builder;
 
@@ -23,7 +28,6 @@ pub use control_worker::deployment_driver::DeploymentDriverConfig;
 /// worker therefore cannot register itself, lease work, and only then discover
 /// that its release identity or tenant routing suffix is malformed.
 pub struct WorkerConfig {
-    database_url: String,
     release_id: String,
     tenant_domain: Option<String>,
     invoice_extraction: Option<InvoiceExtractionConfig>,
@@ -33,6 +37,10 @@ pub struct WorkerConfig {
     deployment_driver: Option<DeploymentDriverConfig>,
     privacy_driver: Option<PrivacyDriverConfig>,
     custom_hostname_provider: Option<CloudflareCustomHostnameClient>,
+    rauthy: Option<RauthyClient>,
+    release_provenance: Option<ReleaseProvenanceInputs>,
+    privacy_crypto: Option<crate::privacy_crypto::PrivacyCrypto>,
+    email_domain_provider: Option<crate::workers::email_domains::ScalewayEmailDomains>,
 }
 
 pub struct InvoiceExtractionConfig {
@@ -71,37 +79,100 @@ pub struct PrivacyDriverConfig {
 }
 
 impl WorkerConfig {
-    pub fn from_env(queue: &str) -> Result<Self, ConfigError> {
-        Self::from_lookup(
-            queue,
-            &|name| {
-                crate::runtime_secret::configuration(name)
-                    .map_err(|reason| ConfigError::Invalid { name, reason })
-            },
-            &|name| {
-                crate::runtime_secret::environment(name)
-                    .map_err(|reason| ConfigError::Invalid { name, reason })
-            },
-        )
+    pub fn from_startup_inputs(
+        inputs: WorkerRuntimeInputs,
+        release_id: String,
+    ) -> Result<Self, ConfigError> {
+        let (
+            tenant_domain,
+            invoice_extraction,
+            inventory_extraction,
+            extraction_broker,
+            email_delivery,
+            deployment_driver,
+            privacy_driver,
+            custom_hostname_provider,
+            rauthy,
+            release_provenance,
+            privacy_crypto,
+            email_domain_provider,
+        ) = inputs.into_components();
+        Ok(Self {
+            release_id,
+            tenant_domain,
+            invoice_extraction: invoice_extraction.map(|input| InvoiceExtractionConfig {
+                captured_tag_ids: input.captured_tag_ids,
+                monthly_page_limit: input.monthly_page_limit,
+                azure_min_interval: input.azure_min_interval,
+            }),
+            inventory_extraction: inventory_extraction.map(|input| InventoryExtractionConfig {
+                azure_monthly_image_limit: input.azure_monthly_image_limit,
+                ai_monthly_image_limit: input.ai_monthly_image_limit,
+                azure_min_interval: input.azure_min_interval,
+            }),
+            extraction_broker: extraction_broker.map(build_extraction_broker).transpose()?,
+            email_delivery: email_delivery
+                .map(EmailDeliveryConfig::from_inputs)
+                .transpose()?,
+            deployment_driver: deployment_driver.map(build_deployment_driver).transpose()?,
+            privacy_driver: privacy_driver
+                .map(PrivacyDriverConfig::from_inputs)
+                .transpose()?,
+            custom_hostname_provider: custom_hostname_provider
+                .map(|input| {
+                    CloudflareCustomHostnameClient::new(
+                        input.token.expose_for_construction(),
+                        input.zone_id,
+                        Duration::from_secs(20),
+                    )
+                    .map_err(|_| ConfigError::Invalid {
+                        name: "CONTROL_CLOUDFLARE_API_TOKEN",
+                        reason: "custom-hostname provider credentials are malformed".into(),
+                    })
+                })
+                .transpose()?,
+            rauthy: rauthy.map(build_rauthy).transpose()?,
+            release_provenance,
+            privacy_crypto: privacy_crypto
+                .map(crate::privacy_crypto::PrivacyCrypto::from_inputs)
+                .transpose()
+                .map_err(|_| ConfigError::Invalid {
+                    name: "privacy crypto",
+                    reason: "privacy cryptography inputs are invalid".into(),
+                })?,
+            email_domain_provider: email_domain_provider
+                .map(crate::workers::email_domains::ScalewayEmailDomains::from_inputs)
+                .transpose()
+                .map_err(|_| ConfigError::Invalid {
+                    name: "email domain provider",
+                    reason: "provider inputs are invalid".into(),
+                })?,
+        })
     }
 
+    #[cfg(test)]
     fn from_lookup(
         queue: &str,
         configuration: &dyn Fn(&'static str) -> Result<Option<String>, ConfigError>,
         secret: &dyn Fn(&'static str) -> Result<Option<String>, ConfigError>,
     ) -> Result<Self, ConfigError> {
+        use control_worker::queue_policy::*;
+        control_worker::queue_policy::validate_queue(queue).map_err(|_| ConfigError::Invalid {
+            name: "worker queue",
+            reason: "is unsupported".into(),
+        })?;
         let database_url = required(secret, "CONTROL_DATABASE_URL")?;
         crate::config::validate_database_url("CONTROL_DATABASE_URL", &database_url)?;
         let release_id = required(configuration, "CONTROL_RELEASE_ID")?;
         validate_release_id(&release_id)?;
-        let tenant_domain = if requires_tenant_domain(queue) {
-            Some(crate::config::parse_tenant_domain(required(
-                configuration,
-                "CONTROL_TENANT_DOMAIN",
-            )?)?)
-        } else {
-            None
-        };
+        let tenant_domain = requires_tenant_domain(queue)
+            .then(|| {
+                crate::config::parse_tenant_domain(required(
+                    configuration,
+                    "CONTROL_TENANT_DOMAIN",
+                )?)
+            })
+            .transpose()?;
         let invoice_extraction = requires_invoice_extraction(queue)
             .then(|| InvoiceExtractionConfig::load(configuration))
             .transpose()?;
@@ -110,13 +181,14 @@ impl WorkerConfig {
             .transpose()?;
         let extraction_broker = requires_extraction_broker(queue)
             .then(|| {
-                let url = required(configuration, "CONTROL_EXTRACTION_BROKER_URL")?;
-                let token = required(secret, "CONTROL_EXTRACTION_BROKER_TOKEN")?;
-                ExtractionBrokerClient::new(&url, &token, Duration::from_secs(120)).map_err(|_| {
-                    ConfigError::Invalid {
-                        name: "CONTROL_EXTRACTION_BROKER_URL",
-                        reason: "could not initialize the extraction broker capability".into(),
-                    }
+                ExtractionBrokerClient::new(
+                    &required(configuration, "CONTROL_EXTRACTION_BROKER_URL")?,
+                    &required(secret, "CONTROL_EXTRACTION_BROKER_TOKEN")?,
+                    Duration::from_secs(120),
+                )
+                .map_err(|_| ConfigError::Invalid {
+                    name: "CONTROL_EXTRACTION_BROKER_URL",
+                    reason: "could not initialize the extraction broker capability".into(),
                 })
             })
             .transpose()?;
@@ -142,8 +214,20 @@ impl WorkerConfig {
                 })
             })
             .transpose()?;
+        let rauthy = requires_rauthy(queue)
+            .then(|| {
+                RauthyClient::new(
+                    &required(configuration, "CONTROL_RAUTHY_ADMIN_URL")?,
+                    &required(secret, "CONTROL_RAUTHY_ADMIN_KEY")?,
+                    Duration::from_secs(10),
+                )
+                .map_err(|_| ConfigError::Invalid {
+                    name: "CONTROL_RAUTHY_ADMIN_URL",
+                    reason: "could not initialize the Rauthy capability".into(),
+                })
+            })
+            .transpose()?;
         Ok(Self {
-            database_url,
             release_id,
             tenant_domain,
             invoice_extraction,
@@ -153,11 +237,11 @@ impl WorkerConfig {
             deployment_driver,
             privacy_driver,
             custom_hostname_provider,
+            rauthy,
+            release_provenance: None,
+            privacy_crypto: None,
+            email_domain_provider: None,
         })
-    }
-
-    pub fn database_url(&self) -> &str {
-        &self.database_url
     }
 
     pub fn release_id(&self) -> &str {
@@ -197,9 +281,70 @@ impl WorkerConfig {
     pub fn custom_hostname_provider(&self) -> Option<&CloudflareCustomHostnameClient> {
         self.custom_hostname_provider.as_ref()
     }
+
+    pub fn rauthy(&self) -> Option<&RauthyClient> {
+        self.rauthy.as_ref()
+    }
+
+    pub fn release_provenance(&self) -> Option<&ReleaseProvenanceInputs> {
+        self.release_provenance.as_ref()
+    }
+
+    pub(crate) fn privacy_crypto(&self) -> Option<&crate::privacy_crypto::PrivacyCrypto> {
+        self.privacy_crypto.as_ref()
+    }
+
+    pub(crate) fn email_domain_provider(
+        &self,
+    ) -> Option<&crate::workers::email_domains::ScalewayEmailDomains> {
+        self.email_domain_provider.as_ref()
+    }
+}
+
+fn build_rauthy(inputs: RauthyInputs) -> Result<RauthyClient, ConfigError> {
+    RauthyClient::new(
+        inputs.url.as_str(),
+        &inputs.key.expose_for_construction(),
+        Duration::from_secs(10),
+    )
+    .map_err(|_| ConfigError::Invalid {
+        name: "CONTROL_RAUTHY_ADMIN_URL",
+        reason: "could not initialize the Rauthy capability".into(),
+    })
 }
 
 impl EmailDeliveryConfig {
+    fn from_inputs(inputs: EmailDeliveryInputs) -> Result<Self, ConfigError> {
+        let authorization = sensitive_bearer(
+            "CONTROL_MAIL_WEBHOOK_TOKEN",
+            inputs.token.expose_for_construction(),
+        )?;
+        InvitationSigner::from_json_file(
+            inputs.invitation_signing_key_id.clone(),
+            &inputs.invitation_signing_keys_file,
+        )
+        .map_err(|_| ConfigError::Invalid {
+            name: "CONTROL_INVITATION_SIGNING_KEYS_FILE",
+            reason: "must contain a valid signing key ring including the current key ID".into(),
+        })?;
+        let client = internal_service_builder("mb-control-worker/email")
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|error| ConfigError::Invalid {
+                name: "CONTROL_MAIL_WEBHOOK_URL",
+                reason: format!("could not initialize the mail gateway transport: {error}"),
+            })?;
+        Ok(Self {
+            webhook_url: inputs.webhook_url,
+            authorization,
+            client,
+            invitation_accept_url: inputs.invitation_accept_url,
+            invitation_signing_key_id: inputs.invitation_signing_key_id,
+            invitation_signing_keys_file: inputs.invitation_signing_keys_file,
+        })
+    }
+
+    #[cfg(test)]
     fn load(
         configuration: &dyn Fn(&'static str) -> Result<Option<String>, ConfigError>,
         secret: &dyn Fn(&'static str) -> Result<Option<String>, ConfigError>,
@@ -294,6 +439,7 @@ impl EmailDeliveryConfig {
 }
 
 impl InvoiceExtractionConfig {
+    #[cfg(test)]
     fn load(
         lookup: &dyn Fn(&'static str) -> Result<Option<String>, ConfigError>,
     ) -> Result<Self, ConfigError> {
@@ -326,6 +472,7 @@ impl InvoiceExtractionConfig {
 }
 
 impl InventoryExtractionConfig {
+    #[cfg(test)]
     fn load(
         lookup: &dyn Fn(&'static str) -> Result<Option<String>, ConfigError>,
     ) -> Result<Self, ConfigError> {
@@ -362,6 +509,28 @@ impl InventoryExtractionConfig {
 }
 
 impl PrivacyDriverConfig {
+    fn from_inputs(inputs: AuthenticatedEndpointInputs) -> Result<Self, ConfigError> {
+        let authorization = sensitive_bearer(
+            "CONTROL_PRIVACY_DRIVER_TOKEN",
+            inputs.token.expose_for_construction(),
+        )?;
+        let client = crate::integrations::deployment_driver::client(
+            Duration::from_secs(300),
+            inputs.socket.as_deref(),
+        )
+        .map_err(|error| ConfigError::Invalid {
+            name: "CONTROL_PRIVACY_DRIVER_URL",
+            reason: format!("could not initialize the privacy driver transport: {error}"),
+        })?;
+        Ok(Self {
+            url: inputs.url,
+            authorization,
+            socket: inputs.socket,
+            client,
+        })
+    }
+
+    #[cfg(test)]
     fn load(
         configuration: &dyn Fn(&'static str) -> Result<Option<String>, ConfigError>,
         secret: &dyn Fn(&'static str) -> Result<Option<String>, ConfigError>,
@@ -413,6 +582,7 @@ impl PrivacyDriverConfig {
     }
 }
 
+#[cfg(test)]
 fn deployment_driver_config(
     configuration: &dyn Fn(&'static str) -> Result<Option<String>, ConfigError>,
     secret: &dyn Fn(&'static str) -> Result<Option<String>, ConfigError>,
@@ -446,6 +616,43 @@ fn deployment_driver_config(
     ))
 }
 
+fn build_extraction_broker(
+    inputs: AuthenticatedEndpointInputs,
+) -> Result<ExtractionBrokerClient, ConfigError> {
+    ExtractionBrokerClient::new(
+        inputs.url.as_str(),
+        &inputs.token.expose_for_construction(),
+        Duration::from_secs(120),
+    )
+    .map_err(|_| ConfigError::Invalid {
+        name: "CONTROL_EXTRACTION_BROKER_URL",
+        reason: "could not initialize the extraction broker capability".into(),
+    })
+}
+
+fn build_deployment_driver(
+    inputs: AuthenticatedEndpointInputs,
+) -> Result<DeploymentDriverConfig, ConfigError> {
+    let authorization = sensitive_bearer(
+        "CONTROL_DEPLOYMENT_DRIVER_TOKEN",
+        inputs.token.expose_for_construction(),
+    )?;
+    let client = crate::integrations::deployment_driver::client(
+        Duration::from_secs(900),
+        inputs.socket.as_deref(),
+    )
+    .map_err(|error| ConfigError::Invalid {
+        name: "CONTROL_DEPLOYMENT_DRIVER_URL",
+        reason: format!("could not initialize the deployment driver transport: {error}"),
+    })?;
+    Ok(DeploymentDriverConfig::from_validated_parts(
+        inputs.url,
+        authorization,
+        inputs.socket,
+        client,
+    ))
+}
+
 fn sensitive_bearer(
     name: &'static str,
     token: String,
@@ -459,6 +666,7 @@ fn sensitive_bearer(
     Ok(authorization)
 }
 
+#[cfg(test)]
 fn required(
     lookup: &dyn Fn(&'static str) -> Result<Option<String>, ConfigError>,
     name: &'static str,
@@ -468,6 +676,7 @@ fn required(
         .ok_or(ConfigError::Missing(name))
 }
 
+#[cfg(test)]
 fn optional(
     lookup: &dyn Fn(&'static str) -> Result<Option<String>, ConfigError>,
     name: &'static str,
@@ -475,6 +684,7 @@ fn optional(
     Ok(lookup(name)?.filter(|value| !value.trim().is_empty()))
 }
 
+#[cfg(test)]
 fn bounded_i64(
     lookup: &dyn Fn(&'static str) -> Result<Option<String>, ConfigError>,
     name: &'static str,
@@ -501,6 +711,7 @@ fn bounded_i64(
     Ok(parsed)
 }
 
+#[cfg(test)]
 fn azure_min_interval(
     lookup: &dyn Fn(&'static str) -> Result<Option<String>, ConfigError>,
 ) -> Result<Duration, ConfigError> {
@@ -514,6 +725,7 @@ fn azure_min_interval(
     Ok(Duration::from_millis(millis as u64))
 }
 
+#[cfg(test)]
 fn parse_captured_tag_ids(value: String) -> Result<Vec<i64>, ConfigError> {
     let mut ids = value
         .split(',')
@@ -540,6 +752,7 @@ fn parse_captured_tag_ids(value: String) -> Result<Vec<i64>, ConfigError> {
     Ok(ids)
 }
 
+#[cfg(test)]
 fn absolute_http_url(name: &'static str, value: &str) -> Result<Url, ConfigError> {
     let url = Url::parse(value).map_err(|error| ConfigError::Invalid {
         name,
@@ -564,6 +777,7 @@ fn absolute_http_url(name: &'static str, value: &str) -> Result<Url, ConfigError
     Ok(url)
 }
 
+#[cfg(test)]
 fn exact_http_route(
     name: &'static str,
     value: &str,
@@ -579,6 +793,7 @@ fn exact_http_route(
     Ok(url)
 }
 
+#[cfg(test)]
 fn trusted_root_origin(name: &'static str, value: &str) -> Result<Url, ConfigError> {
     let url = absolute_http_url(name, value)?;
     let loopback_http = url.scheme() == "http"
@@ -594,6 +809,7 @@ fn trusted_root_origin(name: &'static str, value: &str) -> Result<Url, ConfigErr
     Ok(url)
 }
 
+#[cfg(test)]
 fn validate_key_id(value: &str) -> Result<(), ConfigError> {
     if !(1..=100).contains(&value.len())
         || !value
@@ -608,6 +824,7 @@ fn validate_key_id(value: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
+#[cfg(test)]
 fn validate_release_id(value: &str) -> Result<(), ConfigError> {
     if !(1..=200).contains(&value.len()) || !value.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Err(ConfigError::Invalid {
@@ -646,6 +863,14 @@ mod tests {
             values
                 .entry("CONTROL_CLOUDFLARE_ZONE_ID")
                 .or_insert("cloudflare-zone-identity");
+        }
+        if requires_rauthy(queue) {
+            values
+                .entry("CONTROL_RAUTHY_ADMIN_URL")
+                .or_insert("https://identity.example.test/auth/v1");
+            values
+                .entry("CONTROL_RAUTHY_ADMIN_KEY")
+                .or_insert("private-rauthy-key");
         }
         if matches!(
             queue,
@@ -717,20 +942,18 @@ mod tests {
             )
             .is_err()
         );
-        let config = load(
-            "membership-provisioning",
-            &[
-                ("CONTROL_RELEASE_ID", "release-1"),
-                (
-                    "CONTROL_DATABASE_URL",
-                    "postgresql://worker:secret@db/control",
-                ),
-            ],
-        )
-        .unwrap();
-        assert_eq!(
-            config.database_url(),
-            "postgresql://worker:secret@db/control"
+        assert!(
+            load(
+                "membership-provisioning",
+                &[
+                    ("CONTROL_RELEASE_ID", "release-1"),
+                    (
+                        "CONTROL_DATABASE_URL",
+                        "postgresql://worker:secret@db/control",
+                    ),
+                ],
+            )
+            .is_ok()
         );
     }
 
@@ -783,6 +1006,36 @@ mod tests {
         assert!(config.deployment_driver().is_none());
         assert!(config.privacy_driver().is_none());
         assert!(config.custom_hostname_provider().is_none());
+        assert!(config.rauthy().is_some());
+    }
+
+    #[test]
+    fn membership_worker_consumes_rauthy_credentials_at_startup_only() {
+        let membership = load(
+            "membership-provisioning",
+            &[
+                ("CONTROL_RELEASE_ID", "release-1"),
+                (
+                    "CONTROL_RAUTHY_ADMIN_URL",
+                    "https://identity.example.test/auth/v1",
+                ),
+                ("CONTROL_RAUTHY_ADMIN_KEY", "private-key"),
+            ],
+        )
+        .unwrap();
+        assert!(membership.rauthy().is_some());
+
+        let invoice = load(
+            "invoice-capture",
+            &[
+                ("CONTROL_RELEASE_ID", "release-1"),
+                ("CONTROL_TENANT_DOMAIN", "example.test"),
+                ("CONTROL_RAUTHY_ADMIN_URL", "not a URL"),
+                ("CONTROL_RAUTHY_ADMIN_KEY", "ignored\nsecret"),
+            ],
+        )
+        .unwrap();
+        assert!(invoice.rauthy().is_none());
     }
 
     #[test]

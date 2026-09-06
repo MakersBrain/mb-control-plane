@@ -7,24 +7,22 @@ use crate::domain::IntegrationError;
 use crate::integrations::scaleway_tem::ScalewayTemDomainClient;
 use crate::persistence::{LeasedOperation, Store, TenantStore};
 
-struct ScalewayEmailDomains {
+pub(crate) struct ScalewayEmailDomains {
     client: ScalewayTemDomainClient,
     topic_arn: String,
 }
 
 impl ScalewayEmailDomains {
-    fn load() -> Result<Self, IntegrationError> {
-        let token = crate::runtime_secret::required("CONTROL_MAIL_SCW_SECRET_KEY")
-            .map_err(|_| IntegrationError::ContractDrift)?;
-        let project = crate::runtime_secret::required_configuration("CONTROL_MAIL_SCW_PROJECT_ID")
-            .map_err(|_| IntegrationError::ContractDrift)?
-            .parse()
-            .map_err(|_| IntegrationError::ContractDrift)?;
-        let topic_arn = crate::runtime_secret::required_configuration("CONTROL_MAIL_SNS_TOPIC_ARN")
-            .map_err(|_| IntegrationError::ContractDrift)?;
+    pub(crate) fn from_inputs(
+        inputs: control_worker::config::EmailDomainProviderInputs,
+    ) -> Result<Self, IntegrationError> {
         Ok(Self {
-            client: ScalewayTemDomainClient::new(token, project, Duration::from_secs(20))?,
-            topic_arn,
+            client: ScalewayTemDomainClient::new(
+                inputs.token.expose_for_construction(),
+                inputs.project_id,
+                Duration::from_secs(20),
+            )?,
+            topic_arn: inputs.topic_arn,
         })
     }
 }
@@ -73,12 +71,13 @@ pub(crate) async fn run(
     store: &Store,
     tenant_store: &TenantStore,
     operation: &LeasedOperation,
+    provider: &ScalewayEmailDomains,
 ) -> Result<(), IntegrationError> {
     control_worker::email_domains::run(
         store,
         tenant_store,
         operation,
-        &ScalewayEmailDomains::load()?,
+        provider,
         crate::telemetry::current_trace_context(),
     )
     .await

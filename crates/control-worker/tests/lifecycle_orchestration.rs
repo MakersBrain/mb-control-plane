@@ -36,6 +36,110 @@ struct TombstoneDriver<'a> {
     fault: Fault,
 }
 
+#[derive(Clone, Copy)]
+enum RestoreFault {
+    None,
+    Maintenance,
+    Effect,
+    Erasure,
+    Exit,
+}
+
+struct RestoreEffects {
+    store: Store,
+    database: Uuid,
+    events: Arc<Mutex<Vec<&'static str>>>,
+    fault: RestoreFault,
+    effect: Uuid,
+}
+
+#[async_trait]
+impl LifecycleEffects for RestoreEffects {
+    async fn apply_tombstone(
+        &self,
+        _: &LeasedOperation,
+        _: Uuid,
+        _: &CommittedRouteProjection,
+    ) -> Result<ConfirmedRouteApplication, IntegrationError> {
+        Err(IntegrationError::ContractDrift)
+    }
+
+    async fn enter_maintenance(
+        &self,
+        _: &LeasedOperation,
+        workshop: Uuid,
+    ) -> Result<Value, IntegrationError> {
+        self.events.lock().unwrap().push("maintenance");
+        if matches!(self.fault, RestoreFault::Maintenance) {
+            return Err(IntegrationError::Unavailable);
+        }
+        Ok(
+            json!({"outcome":"maintenance","effect_run_id":self.effect,"route_fence_token":7,"route_evidence":{"effect_run_id":self.effect,"workshop_id":workshop,"generation":3,"projection_digest":format!("sha256:{}", "a".repeat(64)),"disposition":"present","rendered_digest":format!("sha256:{}", "b".repeat(64)),"route_fence_token":7,"mode":"maintenance"}}),
+        )
+    }
+
+    async fn exit_maintenance(
+        &self,
+        _: &LeasedOperation,
+        workshop: Uuid,
+        effect: Uuid,
+    ) -> Result<Value, IntegrationError> {
+        let finalized = sqlx::query_scalar::<_, bool>("select state='ready' and last_restored_at is not null from control.odoo_databases where id=$1 and workshop_id=$2")
+            .bind(self.database)
+            .bind(workshop)
+            .fetch_one(self.store.pool())
+            .await
+            .map_err(|_| IntegrationError::Unavailable)?;
+        if !finalized {
+            return Err(IntegrationError::ContractDrift);
+        }
+        self.events.lock().unwrap().push("exit");
+        if matches!(self.fault, RestoreFault::Exit) {
+            return Err(IntegrationError::Unavailable);
+        }
+        Ok(
+            json!({"outcome":"restored","effect_run_id":effect,"route_evidence":{"effect_run_id":effect,"workshop_id":workshop,"generation":3,"projection_digest":format!("sha256:{}", "a".repeat(64)),"disposition":"present","rendered_digest":format!("sha256:{}", "b".repeat(64)),"route_fence_token":8,"mode":"restored"}}),
+        )
+    }
+
+    async fn execute(&self, _: &LeasedOperation, _: Uuid) -> Result<Value, IntegrationError> {
+        self.events.lock().unwrap().push("restore_effect");
+        if matches!(self.fault, RestoreFault::Effect) {
+            return Err(IntegrationError::Unavailable);
+        }
+        Ok(
+            json!({"action":"restore","restore_status":"restored","safety_recovery_point":receipt()}),
+        )
+    }
+
+    fn decrypt_subject(&self, _: &ErasureReplay) -> Result<ErasureSubject, IntegrationError> {
+        self.events.lock().unwrap().push("decrypt");
+        Ok(ErasureSubject {
+            control_user_id: Uuid::new_v4(),
+            rauthy_subject: "subject".into(),
+        })
+    }
+
+    async fn replay_erasure(
+        &self,
+        _: &LeasedOperation,
+        _: Uuid,
+        _: &ErasureReplay,
+        location: &str,
+        _: &ErasureSubject,
+    ) -> Result<(), IntegrationError> {
+        self.events.lock().unwrap().push(if location == "odoo" {
+            "erasure_odoo"
+        } else {
+            "erasure_paperless"
+        });
+        if matches!(self.fault, RestoreFault::Erasure) {
+            return Err(IntegrationError::Unavailable);
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl RouteDriver for TombstoneDriver<'_> {
     async fn apply_route(
@@ -119,7 +223,7 @@ impl LifecycleEffects for RecordingEffects {
             operation,
             workshop,
             "test-delete",
-            projection,
+            control_worker::routes::select_root(projection),
             &TombstoneDriver {
                 events: &self.events,
                 fault: self.fault,
@@ -236,12 +340,153 @@ async fn fixture(store: &Store) -> (Uuid, LeasedOperation, Uuid, Uuid) {
     )
 }
 
+async fn restore_fixture(store: &Store) -> (Uuid, Uuid, LeasedOperation) {
+    let user = Uuid::new_v4();
+    let workshop = Uuid::new_v4();
+    let database = Uuid::new_v4();
+    let source = Uuid::new_v4();
+    let safety = Uuid::new_v4();
+    let operation_id = Uuid::new_v4();
+    let request = Uuid::new_v4();
+    let tombstone = Uuid::new_v4();
+    let replay = Uuid::new_v4();
+    sqlx::query("insert into control.users(id,email) values($1,$2)")
+        .bind(user)
+        .bind(format!("restore-{user}@example.test"))
+        .execute(store.pool())
+        .await
+        .unwrap();
+    sqlx::query("insert into control.workshops(id,slug,display_name,time_zone,status) values($1,$2,'Restore ordering','Europe/Paris','restricted')").bind(workshop).bind(format!("restore-{}", workshop.simple())).execute(store.pool()).await.unwrap();
+    sqlx::query("insert into control.odoo_databases(id,workshop_id,kind,database_ref,public_hostname,label,state,routable) values($1,$2,'primary',$3,$4,'Primary','ready',true)").bind(database).bind(workshop).bind(format!("mb_{}", database.simple())).bind(format!("{}.example.test", database.simple())).execute(store.pool()).await.unwrap();
+    let payload = json!({"action":"restore","database_id":database,"recovery_point_id":source,"safety_recovery_point_id":safety,"erasure_replay_required":true});
+    sqlx::query("insert into control.operations(id,kind,queue,workshop_id,payload,correlation_id,idempotency_key,state,attempt,leased_by,lease_expires_at) values($1,'tenant.lifecycle','tenant-lifecycle',$2,$3,$4,$5,'in_flight',1,'worker',now()+interval '5 minutes')").bind(operation_id).bind(workshop).bind(&payload).bind(Uuid::new_v4()).bind(format!("restore:{operation_id}")).execute(store.pool()).await.unwrap();
+    sqlx::query("insert into control.workshop_recovery_points(id,workshop_id,database_id,kind,label,requested_by,state,storage_ref,ready_at,verification_state,verified_at,manifest_digest,format_version,storage_location) values($1,$2,$3,'backup','Source',$4,'ready','opaque/source',now(),'verified',now(),$5,'mb-workshop-recovery-v2','local')").bind(source).bind(workshop).bind(database).bind(user).bind("a".repeat(64)).execute(store.pool()).await.unwrap();
+    sqlx::query("insert into control.workshop_recovery_points(id,workshop_id,database_id,operation_id,kind,label,requested_by,state) values($1,$2,$3,$4,'backup','Safety',$5,'queued')").bind(safety).bind(workshop).bind(database).bind(operation_id).bind(user).execute(store.pool()).await.unwrap();
+    sqlx::query("insert into control.data_subject_requests(id,subject_user_id,request_type,status) values($1,$2,'erasure','executing')").bind(request).bind(user).execute(store.pool()).await.unwrap();
+    sqlx::query("insert into control.erasure_tombstones(id,subject_key,subject_user_id,workshop_id,source_request_id,required_locations,state) values($1,$2,$3,$4,$5,array['odoo','paperless'],'pending')").bind(tombstone).bind(Uuid::new_v4()).bind(user).bind(workshop).bind(request).execute(store.pool()).await.unwrap();
+    sqlx::query("insert into control.erasure_subject_lookups(tombstone_id,key_id,nonce,ciphertext) values($1,'lookup-1',$2,$3)").bind(tombstone).bind(vec![0_u8;12]).bind(vec![0_u8;17]).execute(store.pool()).await.unwrap();
+    sqlx::query("insert into control.erasure_restore_replays(id,tombstone_id,recovery_point_id,operation_id,workshop_id,required_locations) values($1,$2,$3,$4,$5,array['odoo','paperless'])").bind(replay).bind(tombstone).bind(source).bind(operation_id).bind(workshop).execute(store.pool()).await.unwrap();
+    (
+        workshop,
+        database,
+        LeasedOperation {
+            id: operation_id,
+            kind: "tenant.lifecycle".into(),
+            workshop_id: Some(workshop),
+            target_user_id: None,
+            desired_epoch: None,
+            payload,
+            attempt: 1,
+            max_attempts: 3,
+            leased_by: "worker".into(),
+            reconciling: false,
+            trace_parent: None,
+            trace_state: None,
+        },
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable CONTROL_TEST_DATABASE_URL"]
+async fn restore_runs_real_maintenance_erasure_and_exit_path_with_failure_short_circuiting() {
+    let url = std::env::var("CONTROL_TEST_DATABASE_URL").expect("disposable database URL");
+    let store = Store::connect(&url).await.unwrap();
+    let mut migrator = sqlx::migrate!("../../migrations");
+    migrator.dangerous_set_table_name("public._sqlx_migrations");
+    migrator.run(store.pool()).await.unwrap();
+    for (fault, expected) in [
+        (RestoreFault::Maintenance, vec!["maintenance"]),
+        (RestoreFault::Effect, vec!["maintenance", "restore_effect"]),
+        (
+            RestoreFault::Erasure,
+            vec!["maintenance", "restore_effect", "decrypt", "erasure_odoo"],
+        ),
+        (
+            RestoreFault::Exit,
+            vec![
+                "maintenance",
+                "restore_effect",
+                "decrypt",
+                "erasure_odoo",
+                "erasure_paperless",
+                "exit",
+            ],
+        ),
+    ] {
+        let (workshop, database, operation) = restore_fixture(&store).await;
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let result = control_worker::lifecycle::run(
+            &store.worker_tenant_scope(),
+            workshop,
+            &operation,
+            &RestoreEffects {
+                store: store.clone(),
+                database,
+                events: events.clone(),
+                fault,
+                effect: Uuid::new_v4(),
+            },
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(*events.lock().unwrap(), expected);
+        let durable = sqlx::query_as::<_, (String, bool)>(
+            "select state,last_restored_at is not null from control.odoo_databases where id=$1",
+        )
+        .bind(database)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        if matches!(fault, RestoreFault::Exit) {
+            assert_eq!(durable, ("ready".into(), true));
+        } else {
+            assert_eq!(durable, ("restoring".into(), false));
+            assert!(!events.lock().unwrap().contains(&"exit"));
+        }
+    }
+    let (workshop, database, operation) = restore_fixture(&store).await;
+    let events = Arc::new(Mutex::new(Vec::new()));
+    control_worker::lifecycle::run(
+        &store.worker_tenant_scope(),
+        workshop,
+        &operation,
+        &RestoreEffects {
+            store: store.clone(),
+            database,
+            events: events.clone(),
+            fault: RestoreFault::None,
+            effect: Uuid::new_v4(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        *events.lock().unwrap(),
+        [
+            "maintenance",
+            "restore_effect",
+            "decrypt",
+            "erasure_odoo",
+            "erasure_paperless",
+            "exit"
+        ]
+    );
+    let durable = sqlx::query_as::<_, (String, bool)>(
+        "select state,last_restored_at is not null from control.odoo_databases where id=$1",
+    )
+    .bind(database)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(durable, ("ready".into(), true));
+}
+
 #[tokio::test]
 #[ignore = "requires a disposable CONTROL_TEST_DATABASE_URL"]
 async fn lifecycle_run_orders_every_boundary_and_post_effect_faults_require_reconciliation() {
     let url = std::env::var("CONTROL_TEST_DATABASE_URL").expect("disposable database URL");
     let store = Store::connect(&url).await.unwrap();
-    let mut migrator = sqlx::migrate!("./migrations");
+    let mut migrator = sqlx::migrate!("../../migrations");
     migrator.dangerous_set_table_name("public._sqlx_migrations");
     migrator.run(store.pool()).await.unwrap();
 

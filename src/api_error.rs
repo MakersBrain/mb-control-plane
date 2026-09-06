@@ -1,7 +1,4 @@
-use axum::Json;
-use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use serde::Serialize;
 
 #[derive(Debug)]
 pub enum ApiError {
@@ -17,69 +14,32 @@ pub enum ApiError {
     Internal(anyhow::Error),
 }
 
-#[derive(Serialize)]
-struct ErrorBody<'a> {
-    error: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    message: Option<&'a str>,
-}
-
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let (status, code, message) = match &self {
-            Self::Unauthenticated => (StatusCode::UNAUTHORIZED, "unauthenticated", None),
-            Self::Forbidden => (StatusCode::FORBIDDEN, "forbidden", None),
-            Self::NotFound => (StatusCode::NOT_FOUND, "not_found", None),
-            Self::Conflict(message) => (StatusCode::CONFLICT, "conflict", Some(*message)),
-            Self::Validation(message) => {
-                (StatusCode::BAD_REQUEST, "validation_failed", Some(*message))
+        let kind = match self {
+            Self::Unauthenticated => control_api::error::ApiErrorKind::Unauthenticated,
+            Self::Forbidden => control_api::error::ApiErrorKind::Forbidden,
+            Self::NotFound => control_api::error::ApiErrorKind::NotFound,
+            Self::Conflict(message) => control_api::error::ApiErrorKind::Conflict(message),
+            Self::Validation(message) => control_api::error::ApiErrorKind::Validation(message),
+            Self::Precondition(message) => control_api::error::ApiErrorKind::Precondition(message),
+            Self::PreconditionFailed(message) => {
+                control_api::error::ApiErrorKind::PreconditionFailed(message)
             }
-            Self::Precondition(message) => (
-                StatusCode::PRECONDITION_REQUIRED,
-                "precondition_required",
-                Some(*message),
-            ),
-            Self::PreconditionFailed(message) => (
-                StatusCode::PRECONDITION_FAILED,
-                "precondition_failed",
-                Some(*message),
-            ),
-            Self::PrivacyGate(message) => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "privacy_production_gate",
-                Some(*message),
-            ),
-            Self::Gone(message) => (StatusCode::GONE, "gone", Some(*message)),
+            Self::PrivacyGate(message) => control_api::error::ApiErrorKind::PrivacyGate(message),
+            Self::Gone(message) => control_api::error::ApiErrorKind::Gone(message),
             Self::Internal(error) => {
                 let (error_classes, error_chain_truncated) =
-                    crate::error_reporting::safe_anyhow_chain(error);
-                tracing::error!(?error_classes, error_chain_truncated, "request failed");
-                (StatusCode::INTERNAL_SERVER_ERROR, "internal", None)
+                    crate::error_reporting::safe_anyhow_chain(&error);
+                control_api::error::ApiErrorKind::Internal(
+                    control_api::error::BoundedInternalError::new(
+                        error_classes,
+                        error_chain_truncated,
+                    ),
+                )
             }
         };
-        let mut response = (
-            status,
-            Json(ErrorBody {
-                error: code,
-                message,
-            }),
-        )
-            .into_response();
-        if status == StatusCode::UNAUTHORIZED {
-            response.headers_mut().insert(
-                header::WWW_AUTHENTICATE,
-                axum::http::HeaderValue::from_static("Bearer"),
-            );
-        }
-        response.headers_mut().insert(
-            header::CACHE_CONTROL,
-            axum::http::HeaderValue::from_static("no-store"),
-        );
-        response.headers_mut().insert(
-            header::REFERRER_POLICY,
-            axum::http::HeaderValue::from_static("no-referrer"),
-        );
-        response
+        control_api::error::into_response(kind)
     }
 }
 
@@ -111,6 +71,7 @@ mod tests {
     use tracing_subscriber::layer::SubscriberExt as _;
 
     use super::*;
+    use axum::http::StatusCode;
 
     #[derive(Clone, Default)]
     struct RecordedEvents(Arc<Mutex<Vec<String>>>);

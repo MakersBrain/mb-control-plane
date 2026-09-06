@@ -10,12 +10,6 @@ fn startup_failure(error_class: &'static str) -> ExitCode {
     ExitCode::FAILURE
 }
 
-fn shutdown_signal_failed(
-    result: &Result<mb_control_plane::ShutdownReason, mb_control_plane::ShutdownSignalError>,
-) -> bool {
-    result.is_err()
-}
-
 #[tokio::main]
 async fn main() -> ExitCode {
     if mb_control_plane::startup_config::validate_process("backup_scheduler").is_err() {
@@ -46,40 +40,20 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if !config.enabled() {
-        tracing::info!("nightly workshop backup scheduling is disabled");
-    }
-    let shutdown = mb_control_plane::shutdown_signal();
-    tokio::pin!(shutdown);
-    let shutdown_result = loop {
-        if config.enabled()
-            && let Err(error) = scheduler.schedule_due_backups().await
-        {
-            let (error_classes, error_chain_truncated) =
-                mb_control_plane::error_reporting::safe_anyhow_chain(&error);
-            tracing::error!(
-                ?error_classes,
-                error_chain_truncated,
-                "nightly backup scheduling failed"
-            );
-        }
-        if config.enabled()
-            && let Err(error) = scheduler.rehearse_due_recoveries().await
-        {
-            let (error_classes, error_chain_truncated) =
-                mb_control_plane::error_reporting::safe_anyhow_chain(&error);
-            tracing::error!(
-                ?error_classes,
-                error_chain_truncated,
-                "monthly recovery rehearsal scheduling failed"
-            );
-        }
-        tokio::select! {
-            _ = tokio::time::sleep(config.interval()) => {},
-            result = &mut shutdown => break result,
-        }
-    };
-    if shutdown_signal_failed(&shutdown_result) {
+    if control_worker::backup_scheduler::run(
+        &scheduler,
+        config.enabled(),
+        config.interval(),
+        async {
+            mb_control_plane::shutdown_signal()
+                .await
+                .map(|_| ())
+                .map_err(|_| ())
+        },
+    )
+    .await
+    .is_err()
+    {
         tracing::error!(
             error_class = "shutdown_signal_failed",
             "backup scheduler shutdown failed"
@@ -87,16 +61,4 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn signal_registration_failure_is_a_scheduler_failure() {
-        assert!(shutdown_signal_failed(&Err(
-            mb_control_plane::ShutdownSignalError
-        )));
-    }
 }

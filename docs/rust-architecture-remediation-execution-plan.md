@@ -12,6 +12,19 @@ This plan is complete only when the final gate in this document passes at one
 revision. Passing an earlier tranche does not waive a later compatibility,
 database, Docker, Odoo, or release check.
 
+## Checkpoint status (2026-09-06)
+
+The worker extraction, authentication/error boundary, domain and workshop API
+verticals, initial platform workflows, and typed driver orchestration tranche
+are implemented and independently reviewed. The source-inspection registry is
+down to 33 tests (70 literal reads, zero dynamic scans), and all four required
+golden-artifact families have independent checked-in evidence. The full local
+workspace test and strict Clippy gates pass. The canonical PostgreSQL 17 wrapper
+and real digest-pinned Odoo bridge suite also pass. Remaining work includes the
+rest of the platform API, router/binary facade extraction, production cutover of
+the remaining driver implementation, the final 33 semantic scan replacements,
+compatibility-root removal, Docker recovery, and the exact-SHA release dry-run.
+
 ## Current baseline
 
 The workspace currently contains:
@@ -961,7 +974,7 @@ bootstrap token, and executes:
 ```sh
 export MB_ODOO_BASE_URL=http://127.0.0.1:8069
 export MB_ODOO_BOOTSTRAP_TOKEN=<generated-per-run-token>
-cargo test --locked --test bridge_compatibility -- --ignored --test-threads=1
+cargo test --locked -p control-worker --test bridge_compatibility -- --ignored --test-threads=1
 ```
 
 Do not substitute a mock server: this suite exists to prove the real Odoo
@@ -1001,7 +1014,7 @@ Run these commands at the same revision, with no generated or source diff:
 tools/verify-rust-architecture.sh
 tools/verify-postgres-suites.sh
 tools/verify-docker-recovery.sh
-cargo test --locked --test bridge_compatibility -- --ignored --test-threads=1
+cargo test --locked -p control-worker --test bridge_compatibility -- --ignored --test-threads=1
 tools/verify-release-dry-run.sh
 python3 tools/check_rust_source_scans.py --require-zero
 git diff --check
@@ -1033,7 +1046,7 @@ dry-run. All statuses must refer to that exact SHA.
 - [ ] All twelve binary names and their CLI/deployment behavior are unchanged.
 - [ ] All 48 remaining Rust-source inspection tests have semantic replacements.
 - [ ] The source checker passes permanently with `--require-zero`.
-- [ ] Extraction v1 and all three generation digest families have independent,
+- [x] Extraction v1 and all three generation digest families have independent,
   SHA-pinned file-backed fixtures, explicit preimage specifications, and a
   checked-in non-Rust reference oracle.
 - [ ] Generated OpenAPI/TypeScript output is unchanged.

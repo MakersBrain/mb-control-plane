@@ -336,7 +336,7 @@ jobs:
         env:
           MB_ODOO_BASE_URL: http://127.0.0.1:8069
           MB_ODOO_BOOTSTRAP_TOKEN: ${{ steps.bridge.outputs.token }}
-        run: cargo test --locked --test bridge_compatibility -- --ignored --test-threads=1
+        run: cargo test --locked -p control-worker --test bridge_compatibility -- --ignored --test-threads=1
 
       - name: Bridge logs and a raw probe on failure
         if: failure()

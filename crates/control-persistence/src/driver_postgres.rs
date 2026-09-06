@@ -4,8 +4,9 @@
 //! queries: creating, replacing, and dropping tenant databases require the
 //! deployment driver's administrative database role.
 
-use sqlx::AssertSqlSafe;
+use sqlx::{AssertSqlSafe, PgPool, Row as _};
 use thiserror::Error;
+use uuid::Uuid;
 
 use crate::{PersistenceError, Store};
 
@@ -24,6 +25,170 @@ pub enum DriverPostgresError {
     /// PostgreSQL rejected or could not complete the workflow.
     #[error(transparent)]
     Persistence(#[from] PersistenceError),
+    /// A conditional durable clear may have committed before its response was lost.
+    #[error("PostgreSQL lifecycle recovery outcome is unknown")]
+    OutcomeUnknown,
+}
+
+/// Opaque physical database identity authenticated by its composite durable key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PhysicalDatabaseIdentity {
+    workshop_id: Uuid,
+    database_id: Uuid,
+    database_ref: String,
+}
+
+impl PhysicalDatabaseIdentity {
+    /// Owning workshop authenticated by the lookup.
+    #[must_use]
+    pub const fn workshop_id(&self) -> Uuid {
+        self.workshop_id
+    }
+
+    /// Durable database UUID authenticated by the lookup.
+    #[must_use]
+    pub const fn database_id(&self) -> Uuid {
+        self.database_id
+    }
+
+    /// Validated physical PostgreSQL identifier read from durable state.
+    #[must_use]
+    pub fn database_ref(&self) -> &str {
+        &self.database_ref
+    }
+}
+
+/// Resolves a physical identity only from the exact workshop/database durable row.
+///
+/// # Errors
+///
+/// Returns a persistence failure or rejects an unsafe stored identifier.
+pub async fn physical_database_identity(
+    store: &Store,
+    workshop_id: Uuid,
+    database_id: Uuid,
+) -> Result<Option<PhysicalDatabaseIdentity>, DriverPostgresError> {
+    let database_ref: Option<String> = sqlx::query_scalar(
+        "select database_ref from control.odoo_databases
+          where workshop_id=$1 and id=$2 and deleted_at is null",
+    )
+    .bind(workshop_id)
+    .bind(database_id)
+    .fetch_optional(store.pool())
+    .await
+    .map_err(PersistenceError::from)?;
+    database_ref
+        .map(|database_ref| {
+            if !safe_identifier(&database_ref) {
+                return Err(DriverPostgresError::InvalidIdentifier);
+            }
+            Ok(PhysicalDatabaseIdentity {
+                workshop_id,
+                database_id,
+                database_ref,
+            })
+        })
+        .transpose()
+}
+
+/// ```compile_fail
+/// use control_persistence::driver_postgres::PhysicalDatabaseIdentity;
+/// # use uuid::Uuid;
+/// let _forged = PhysicalDatabaseIdentity {
+///     workshop_id: Uuid::nil(), database_id: Uuid::nil(), database_ref: "forged".into()
+/// };
+/// ```
+pub struct PhysicalDatabaseIdentityCannotBeForged;
+
+/// Composite database identity left by an interrupted lifecycle operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InterruptedConnectionLimit {
+    /// Physical database identity.
+    pub database_id: Uuid,
+    /// Owning workshop identity.
+    pub workshop_id: Uuid,
+    /// Validated physical PostgreSQL name.
+    pub database_ref: String,
+    /// Exact connection limit to restore.
+    pub prior_limit: i32,
+}
+
+/// Discovers at most 100 interrupted lifecycle connection-limit restorations.
+///
+/// The query excludes every workshop with an active lifecycle driver operation
+/// and always returns composite workshop/database identity.
+///
+/// # Errors
+///
+/// Returns a classified persistence failure.
+pub async fn interrupted_connection_limits(
+    pool: &PgPool,
+) -> Result<Vec<InterruptedConnectionLimit>, DriverPostgresError> {
+    let rows = sqlx::query(
+        "select d.id,d.workshop_id,d.database_ref,d.connection_limit_before_lifecycle
+           from control.odoo_databases d
+          where d.connection_limit_before_lifecycle is not null
+            and not exists (
+              select 1 from control.deployment_driver_operations o
+               where o.workshop_id=d.workshop_id and o.action='lifecycle'
+                 and o.state='in_progress'
+            )
+          order by d.workshop_id,d.id
+          limit 100",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(PersistenceError::from)?;
+    rows.into_iter()
+        .map(|row| {
+            let database_ref: String = row.get("database_ref");
+            if !safe_identifier(&database_ref) {
+                return Err(DriverPostgresError::InvalidIdentifier);
+            }
+            Ok(InterruptedConnectionLimit {
+                database_id: row.get("id"),
+                workshop_id: row.get("workshop_id"),
+                database_ref,
+                prior_limit: row.get("connection_limit_before_lifecycle"),
+            })
+        })
+        .collect()
+}
+
+/// Clears the exact composite recovery marker after the host effect succeeds.
+///
+/// A concurrent lifecycle operation or changed prior limit makes this a safe
+/// no-op rather than clearing newer authority.
+///
+/// # Errors
+///
+/// Returns a deterministic persistence error or ambiguous mutation outcome.
+pub async fn finish_connection_limit_recovery(
+    pool: &PgPool,
+    recovery: &InterruptedConnectionLimit,
+) -> Result<bool, DriverPostgresError> {
+    let result = sqlx::query(
+        "update control.odoo_databases database
+            set connection_limit_before_lifecycle=null
+          where database.id=$1 and database.workshop_id=$2
+            and database.connection_limit_before_lifecycle=$3
+            and not exists(
+                select 1 from control.deployment_driver_operations operation
+                 where operation.workshop_id=database.workshop_id
+                   and operation.action='lifecycle' and operation.state='in_progress')",
+    )
+    .bind(recovery.database_id)
+    .bind(recovery.workshop_id)
+    .bind(recovery.prior_limit)
+    .execute(pool)
+    .await
+    .map_err(|error| match error {
+        sqlx::Error::Database(_) | sqlx::Error::RowNotFound => {
+            DriverPostgresError::Persistence(PersistenceError::from(error))
+        }
+        _ => DriverPostgresError::OutcomeUnknown,
+    })?;
+    Ok(result.rows_affected() == 1)
 }
 
 /// Returns whether a value is in the bounded identifier subset used for

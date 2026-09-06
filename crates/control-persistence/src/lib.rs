@@ -15,6 +15,8 @@ use uuid::Uuid;
 use control_domain::{IntegrationError, OperationKind};
 use serde::Deserialize;
 
+/// Durable identity lookup for API bearer authentication.
+pub mod api_authentication;
 /// Tenant-scoped carrier credential persistence workflows.
 pub mod api_carrier_secrets;
 pub mod api_commands;
@@ -24,10 +26,16 @@ pub mod api_domains;
 pub mod api_email_domains;
 /// Durable internal-API workflows.
 pub mod api_internal;
+/// Platform-administration persistence workflows.
+pub mod api_platform;
 /// Tenant-scoped webshop SMTP persistence workflows.
 pub mod api_smtp;
 /// Durable webshop dashboard and onboarding workflows used by the HTTP API.
 pub mod api_webshop;
+/// Workshop, invitation, membership, and ownership-transfer API persistence.
+pub mod api_workshops;
+/// Durable backup admission and recovery-rehearsal persistence workflows.
+pub mod backup_scheduler;
 /// Webshop custom-domain reconciliation persistence workflows.
 pub mod domains;
 /// Read-only PostgreSQL executor-quiescence observations.
@@ -46,6 +54,8 @@ pub mod driver_release_route_publication;
 pub mod driver_release_route_recovery;
 /// Read-only fleet-release runtime observation queries.
 pub mod driver_release_runtime_observation;
+/// Durable active route-application workflow during immutable route-set cutover.
+pub mod driver_route_application;
 /// Durable normal route-set publication workflow.
 pub mod driver_route_set_publication;
 /// Durable recovery claims and decisions for interrupted route-set publication.
@@ -74,6 +84,8 @@ pub mod periodic_admission;
 pub mod route_projection;
 /// Service-instance lookup queries.
 pub mod service_instances;
+/// Legacy worker-application membership and entitlement persistence workflows.
+pub mod worker_application;
 /// Durable extraction admission, usage, and evidence workflows.
 pub mod worker_extraction;
 /// Durable privacy-worker persistence workflows.

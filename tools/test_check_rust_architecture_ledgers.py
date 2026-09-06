@@ -85,6 +85,7 @@ class WorkerQueueLedgerTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         files = (
             "docs/architecture/rust-worker-queues.tsv",
+            "crates/control-worker/src/config.rs",
             "crates/control-worker/src/lib.rs",
             "crates/control-worker/src/queue_policy.rs",
             "src/worker.rs",
@@ -107,7 +108,7 @@ class WorkerQueueLedgerTests(unittest.TestCase):
         architecture_ledgers.ARCH = self.old_arch
         self.temporary.cleanup()
 
-    def test_canonical_policy_and_root_consumer_match(self) -> None:
+    def test_canonical_policy_and_package_consumer_match(self) -> None:
         architecture_ledgers.check_worker_queues()
 
     def test_canonical_policy_drift_is_rejected(self) -> None:
@@ -121,15 +122,80 @@ class WorkerQueueLedgerTests(unittest.TestCase):
         with self.assertRaisesRegex(architecture_ledgers.LedgerError, "queue ownership"):
             architecture_ledgers.check_worker_queues()
 
-    def test_root_must_consume_canonical_policy(self) -> None:
-        consumer = self.root / "src/worker_config.rs"
-        consumer.write_text(
-            consumer.read_text(encoding="utf-8").replace(
-                "requires_tenant_domain(queue)", "false", 1
+    def test_legacy_root_consumer_metadata_is_rejected(self) -> None:
+        ledger = self.root / "docs/architecture/rust-worker-queues.tsv"
+        ledger.write_text(
+            ledger.read_text(encoding="utf-8").replace(
+                "# production_consumer=crates/control-worker/src/config.rs",
+                "# root_consumer=src/worker_config.rs",
             ),
             encoding="utf-8",
         )
-        with self.assertRaisesRegex(architecture_ledgers.LedgerError, "does not consume"):
+        with self.assertRaisesRegex(
+            architecture_ledgers.LedgerError, "ownership metadata differs"
+        ):
+            architecture_ledgers.check_worker_queues()
+
+    def test_package_must_consume_every_canonical_policy_decision(self) -> None:
+        consumer = self.root / "crates/control-worker/src/config.rs"
+        source = consumer.read_text(encoding="utf-8")
+        for function in (
+            "validate_queue",
+            "requires_tenant_domain",
+            "requires_invoice_extraction",
+            "requires_inventory_extraction",
+            "requires_extraction_broker",
+            "requires_rauthy",
+            "requires_email_delivery",
+            "requires_deployment_driver",
+            "requires_privacy_driver",
+            "requires_custom_hostname_provider",
+            "requires_release_provenance",
+            "requires_privacy_lookup_crypto",
+            "requires_privacy_export_crypto",
+            "requires_email_domain_provider",
+        ):
+            with self.subTest(function=function):
+                consumer.write_text(
+                    source.replace(
+                        f"queue_policy::{function}(queue)",
+                        "false" if function.startswith("requires_") else "Ok(())",
+                        1,
+                    ),
+                    encoding="utf-8",
+                )
+                with self.assertRaisesRegex(
+                    architecture_ledgers.LedgerError,
+                    f"does not consume queue policy decision {function}",
+                ):
+                    architecture_ledgers.check_worker_queues()
+        consumer.write_text(source, encoding="utf-8")
+
+    def test_root_must_not_consume_canonical_policy_in_production(self) -> None:
+        consumer = self.root / "src/worker_config.rs"
+        consumer.write_text(
+            "fn forbidden(queue: &str) -> bool {\n"
+            "    control_worker::queue_policy::requires_tenant_domain(queue)\n"
+            "}\n"
+            + consumer.read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(
+            architecture_ledgers.LedgerError,
+            "root consumes canonical queue policy in production",
+        ):
+            architecture_ledgers.check_worker_queues()
+
+    def test_root_must_not_duplicate_canonical_policy(self) -> None:
+        consumer = self.root / "src/worker_config.rs"
+        consumer.write_text(
+            'const QUEUES: [&str; 1] = ["invoice-capture"];\n'
+            + consumer.read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(
+            architecture_ledgers.LedgerError, "root duplicates canonical queue policy"
+        ):
             architecture_ledgers.check_worker_queues()
 
 

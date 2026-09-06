@@ -1,13 +1,120 @@
-//! Custom-domain wire contracts, validation, and safe projection.
+//! Custom-domain application workflows, wire contracts, and safe projection.
 
+use axum::http::StatusCode;
+use control_domain::{WorkshopPermission, WorkshopRole};
+use control_persistence::W3cTraceContext;
 use control_persistence::api_domains::{ApiDomainList, ApiDomainRecord};
+use control_persistence::api_domains::{
+    CreateDomainInput, DomainMutationInput, DomainObservationEvidence, DomainPersistence,
+    DomainWorkflowError, VerifyDomainPreparation,
+};
+use rand::distr::{Alphanumeric, SampleString};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use thiserror::Error;
 use url::Host;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::timestamp::{TimestampError, format_api_timestamp};
+
+/// Least-capability state for custom-domain application workflows.
+#[derive(Clone)]
+pub struct DomainsState {
+    persistence: DomainPersistence,
+    tenant_domain: String,
+}
+
+impl DomainsState {
+    /// Constructs custom-domain state from its persistence capability and tenant suffix.
+    #[must_use]
+    pub fn new(persistence: DomainPersistence, tenant_domain: String) -> Self {
+        Self {
+            persistence,
+            tenant_domain,
+        }
+    }
+}
+
+/// Exact route authority observed by workshop middleware.
+#[derive(Clone, Copy)]
+pub struct DomainsScope {
+    /// Authorized workshop.
+    pub workshop_id: Uuid,
+    /// Authenticated principal.
+    pub principal_id: Uuid,
+    /// Role observed by middleware.
+    pub role: WorkshopRole,
+    /// Authority epoch observed by middleware.
+    pub authority_epoch: i32,
+    /// Permission required by the route.
+    pub permission: WorkshopPermission,
+}
+
+/// Successful status and JSON body from a domain mutation.
+pub struct DomainsReply {
+    /// Exact new or replayed HTTP status.
+    pub status: StatusCode,
+    /// Exact new or replayed body.
+    pub body: Value,
+}
+
+/// Closed DNS observation failure classes exposed to the HTTP adapter.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+pub enum DnsObservationError {
+    /// The resolver transport or upstream service is unavailable.
+    #[error("DNS verification is temporarily unavailable")]
+    Unavailable,
+    /// The resolver returned a successful but invalid response.
+    #[error("DNS verification returned an invalid response")]
+    InvalidResponse,
+}
+
+/// Narrow external capability used only after durable verification preflight commits.
+pub trait DnsOwnershipObserver:
+    control_persistence::api_domains::DomainOwnershipObserver<Error = DnsObservationError>
+{
+}
+
+impl<T> DnsOwnershipObserver for T where
+    T: control_persistence::api_domains::DomainOwnershipObserver<Error = DnsObservationError>
+{
+}
+
+/// Bounded custom-domain application failures.
+#[derive(Debug, Error)]
+pub enum DomainsError {
+    /// Untrusted request data failed validation.
+    #[error("custom-domain validation failed")]
+    Validation(&'static str),
+    /// Current authorization is absent or the resource is hidden.
+    #[error("custom-domain resource was not found")]
+    NotFound,
+    /// Current durable authority is stale.
+    #[error("custom-domain action is forbidden")]
+    Forbidden,
+    /// The webshop capability must be enabled first.
+    #[error("webshop capability is disabled")]
+    WebshopDisabled,
+    /// The requested hostname is already owned.
+    #[error("custom hostname is already claimed")]
+    HostnameConflict,
+    /// Optimistic version or DNS challenge is stale.
+    #[error("custom-domain precondition failed")]
+    PreconditionFailed(&'static str),
+    /// External DNS verification is unavailable.
+    #[error(transparent)]
+    Dns(#[from] DnsObservationError),
+    /// Durable command admission failed.
+    #[error(transparent)]
+    Command(#[from] control_persistence::api_commands::CommandError),
+    /// Persistence failed.
+    #[error(transparent)]
+    Persistence(#[from] control_persistence::PersistenceError),
+    /// A closed durable or projection contract returned impossible data.
+    #[error("custom-domain contract drift")]
+    ContractDrift,
+}
 
 /// Request body for claiming a custom storefront hostname.
 #[derive(Deserialize, ToSchema)]
@@ -138,6 +245,24 @@ fn edge_verification_records(value: Value) -> Vec<EdgeVerificationRecordResponse
         .collect()
 }
 
+/// Matches a DNS-over-HTTPS JSON response against one exact TXT value.
+#[must_use]
+pub fn txt_answer_matches(payload: &Value, expected: &str) -> bool {
+    payload
+        .get("Answer")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|answer| answer.get("type").and_then(Value::as_u64) == Some(16))
+        .filter_map(|answer| answer.get("data").and_then(Value::as_str))
+        .any(|data| {
+            data.chars()
+                .filter(|character| *character != '"' && !character.is_ascii_whitespace())
+                .collect::<String>()
+                == expected
+        })
+}
+
 /// Projects one persistence-owned record into its bounded wire representation.
 pub fn render_domain(
     row: ApiDomainRecord,
@@ -211,8 +336,224 @@ pub fn render_domain_list(
     Ok(result)
 }
 
+fn persistence_scope(scope: DomainsScope) -> control_persistence::api_domains::DomainScope {
+    control_persistence::api_domains::DomainScope {
+        workshop_id: scope.workshop_id,
+        principal_id: scope.principal_id,
+        role: scope.role,
+        authority_epoch: scope.authority_epoch,
+        permission: scope.permission,
+    }
+}
+
+fn workflow_error(error: DomainWorkflowError) -> DomainsError {
+    match error {
+        DomainWorkflowError::NotFound => DomainsError::NotFound,
+        DomainWorkflowError::Forbidden => DomainsError::Forbidden,
+        DomainWorkflowError::WebshopDisabled => DomainsError::WebshopDisabled,
+        DomainWorkflowError::HostnameConflict => DomainsError::HostnameConflict,
+        DomainWorkflowError::PreconditionFailed(message) => {
+            DomainsError::PreconditionFailed(message)
+        }
+        DomainWorkflowError::ContractDrift => DomainsError::ContractDrift,
+        DomainWorkflowError::Command(error) => DomainsError::Command(error),
+        DomainWorkflowError::Persistence(error) => DomainsError::Persistence(error),
+    }
+}
+
+fn reply(
+    outcome: control_persistence::api_domains::DomainWorkflowOutcome,
+    invalid_status_fallback: StatusCode,
+) -> DomainsReply {
+    DomainsReply {
+        status: StatusCode::from_u16(outcome.status).unwrap_or(invalid_status_fallback),
+        body: outcome.body,
+    }
+}
+
+fn render_value(row: ApiDomainRecord) -> Result<Value, ()> {
+    render_domain(row, true)
+        .map_err(|_| ())
+        .and_then(|value| serde_json::to_value(value).map_err(|_| ()))
+}
+
+/// Lists a coherent domain projection for one authorized workshop.
+pub async fn list(
+    state: &DomainsState,
+    scope: DomainsScope,
+) -> Result<Vec<WebshopDomainResponse>, DomainsError> {
+    let listing = state
+        .persistence
+        .list(persistence_scope(scope))
+        .await
+        .map_err(workflow_error)?;
+    render_domain_list(listing, scope.role.can_manage_modules())
+        .map_err(|_| DomainsError::ContractDrift)
+}
+
+/// Claims or replays a custom hostname after transaction-time authorization.
+pub async fn create(
+    state: &DomainsState,
+    scope: DomainsScope,
+    idempotency_key: &str,
+    body: CustomDomainCreateBody,
+) -> Result<DomainsReply, DomainsError> {
+    let hostname = normalize_custom_hostname(&body.hostname, &state.tenant_domain)
+        .map_err(DomainsError::Validation)?;
+    let token = Alphanumeric.sample_string(&mut rand::rng(), 32);
+    let verification_name = format!("_mb-challenge.{hostname}");
+    let verification_value = format!("mb-verification={token}");
+    let routing_target = format!("shops.{}", state.tenant_domain);
+    state
+        .persistence
+        .create(CreateDomainInput {
+            scope: persistence_scope(scope),
+            hostname: &hostname,
+            verification_name: &verification_name,
+            verification_value: &verification_value,
+            routing_target: &routing_target,
+            idempotency_key,
+        })
+        .await
+        .map(|outcome| reply(outcome, StatusCode::OK))
+        .map_err(workflow_error)
+}
+
+/// Verifies or replays ownership without holding database locks across DNS I/O.
+pub async fn verify<O: DnsOwnershipObserver>(
+    state: &DomainsState,
+    observer: &O,
+    scope: DomainsScope,
+    domain_id: Uuid,
+    idempotency_key: &str,
+    trace: W3cTraceContext,
+) -> Result<DomainsReply, DomainsError> {
+    let input = DomainMutationInput {
+        scope: persistence_scope(scope),
+        domain_id,
+        idempotency_key,
+        expected_version: None,
+        trace: trace.clone(),
+    };
+    let evidence =
+        match prepare_then_observe(state.persistence.prepare_verification(&input), observer).await?
+        {
+            ObservedPreparation::Existing(outcome) => {
+                return Ok(reply(outcome, StatusCode::OK));
+            }
+            ObservedPreparation::Observed(evidence) => evidence,
+        };
+    finish_observed(&state.persistence, input, evidence)
+        .await
+        .map(|outcome| reply(outcome, StatusCode::OK))
+        .map_err(workflow_error)
+}
+
+struct ObservedDomainEvidence(DomainObservationEvidence);
+
+async fn finish_observed(
+    persistence: &DomainPersistence,
+    input: DomainMutationInput<'_>,
+    evidence: ObservedDomainEvidence,
+) -> Result<control_persistence::api_domains::DomainWorkflowOutcome, DomainWorkflowError> {
+    persistence
+        .finish_verification(input, evidence.0, render_value)
+        .await
+}
+
+enum ObservedPreparation {
+    Existing(control_persistence::api_domains::DomainWorkflowOutcome),
+    Observed(ObservedDomainEvidence),
+}
+
+async fn prepare_then_observe<O: DnsOwnershipObserver>(
+    preparation: impl std::future::Future<Output = Result<VerifyDomainPreparation, DomainWorkflowError>>,
+    observer: &O,
+) -> Result<ObservedPreparation, DomainsError> {
+    after_preflight(
+        async { preparation.await.map_err(workflow_error) },
+        |prepared| async move {
+            match prepared {
+                VerifyDomainPreparation::Existing(outcome) => {
+                    Ok(ObservedPreparation::Existing(outcome))
+                }
+                VerifyDomainPreparation::Observe(challenge) => challenge
+                    .observe_with(observer)
+                    .await
+                    .map(ObservedDomainEvidence)
+                    .map(ObservedPreparation::Observed)
+                    .map_err(DomainsError::Dns),
+            }
+        },
+    )
+    .await
+}
+
+async fn after_preflight<P, T, E, F, O, OF>(preflight: F, observe: O) -> Result<T, E>
+where
+    F: std::future::Future<Output = Result<P, E>>,
+    O: FnOnce(P) -> OF,
+    OF: std::future::Future<Output = Result<T, E>>,
+{
+    observe(preflight.await?).await
+}
+
+/// Makes or replays an active current domain canonical.
+pub async fn make_canonical(
+    state: &DomainsState,
+    scope: DomainsScope,
+    domain_id: Uuid,
+    expected_version: i64,
+    idempotency_key: &str,
+    trace: W3cTraceContext,
+) -> Result<DomainsReply, DomainsError> {
+    state
+        .persistence
+        .make_canonical(
+            DomainMutationInput {
+                scope: persistence_scope(scope),
+                domain_id,
+                idempotency_key,
+                expected_version: Some(expected_version),
+                trace,
+            },
+            render_value,
+        )
+        .await
+        .map(|outcome| reply(outcome, StatusCode::ACCEPTED))
+        .map_err(workflow_error)
+}
+
+/// Disconnects or replays a connected current domain.
+pub async fn disconnect(
+    state: &DomainsState,
+    scope: DomainsScope,
+    domain_id: Uuid,
+    expected_version: i64,
+    idempotency_key: &str,
+    trace: W3cTraceContext,
+) -> Result<DomainsReply, DomainsError> {
+    state
+        .persistence
+        .disconnect(
+            DomainMutationInput {
+                scope: persistence_scope(scope),
+                domain_id,
+                idempotency_key,
+                expected_version: Some(expected_version),
+                trace,
+            },
+            render_value,
+        )
+        .await
+        .map(|outcome| reply(outcome, StatusCode::ACCEPTED))
+        .map_err(workflow_error)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use serde_json::json;
 
     use super::*;
@@ -241,6 +582,16 @@ mod tests {
     }
 
     #[test]
+    fn dns_json_txt_matching_handles_quoted_and_split_txt_answers() {
+        let payload = json!({"Answer":[
+            {"type":1,"data":"192.0.2.1"},
+            {"type":16,"data":"\"mb-\" \"verification=abc\""}
+        ]});
+        assert!(txt_answer_matches(&payload, "mb-verification=abc"));
+        assert!(!txt_answer_matches(&payload, "mb-verification=other"));
+    }
+
+    #[test]
     fn edge_verification_projection_exposes_only_complete_typed_records() {
         let records = edge_verification_records(json!([
             {"type":"txt","name":"_acme.example.test","value":"proof","provider_debug":"private"},
@@ -251,6 +602,36 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&records).unwrap(),
             json!([{"type":"txt","name":"_acme.example.test","value":"proof"}])
+        );
+    }
+
+    #[tokio::test]
+    async fn verification_preflight_completes_before_external_dns_observation() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let preflight_events = events.clone();
+        let observation_events = events.clone();
+        let observed = after_preflight(
+            async move {
+                preflight_events
+                    .lock()
+                    .expect("record preflight")
+                    .push("preflight_committed");
+                Ok::<_, ()>("prepared")
+            },
+            move |_| async move {
+                observation_events
+                    .lock()
+                    .expect("record observation")
+                    .push("dns");
+                Ok::<_, ()>(true)
+            },
+        )
+        .await
+        .expect("observe after preflight");
+        assert!(observed);
+        assert_eq!(
+            *events.lock().expect("read events"),
+            ["preflight_committed", "dns"]
         );
     }
 }

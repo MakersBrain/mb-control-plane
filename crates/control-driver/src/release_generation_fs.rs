@@ -45,6 +45,8 @@ const PUBLICATION_MARKER_FILE: &str = ".release-overlay-publication-started-v1";
 const RETENTION_MARKER_FILE: &str = ".release-overlay-retention-v1";
 const MAX_RELEASE_ROUTES: usize = 500;
 const MAX_EVIDENCE_LINE_BYTES: usize = 512;
+#[cfg(test)]
+const ACTIVE_RELEASE_CUTOVER_ALLOWED: bool = false;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ReleaseGenerationName(String);
@@ -605,7 +607,7 @@ impl ReleaseGenerationDirectory<Sealed> {
         }
     }
 
-    #[cfg(any(test, feature = "test-seams"))]
+    #[cfg(test)]
     pub fn test_install_publication_marker(
         self,
     ) -> io::Result<ReleaseGenerationDirectory<PublicationStarted>> {
@@ -677,7 +679,7 @@ impl ReleaseGenerationDirectory<PublicationStarted> {
         Ok(captured)
     }
 
-    #[cfg(any(test, feature = "test-seams"))]
+    #[cfg(test)]
     pub fn test_prepare_publish_exchange(&self) -> io::Result<()> {
         let exchange = cstring(exchange_artifact_name(
             &self.intent,
@@ -691,7 +693,7 @@ impl ReleaseGenerationDirectory<PublicationStarted> {
         self.root.sync_all()
     }
 
-    #[cfg(any(test, feature = "test-seams"))]
+    #[cfg(test)]
     pub fn test_crash_after_publish_exchange(
         &self,
         expected_prior: &PriorSelector,
@@ -2167,7 +2169,7 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(fixture.routes.len(), fixture.route_count);
-        let evidence = fixture
+        let mut evidence = fixture
             .routes
             .into_iter()
             .map(|route| {
@@ -2184,10 +2186,10 @@ mod tests {
                 }
             })
             .collect::<Vec<_>>();
-        assert_eq!(
-            release_route_set_digest(&evidence).unwrap(),
-            fixture.expected_digest
-        );
+        let frozen_digest = release_route_set_digest(&evidence).unwrap();
+        assert_eq!(frozen_digest, fixture.expected_digest);
+        evidence[0].projection_generation += 1;
+        assert_ne!(release_route_set_digest(&evidence).unwrap(), frozen_digest);
     }
 
     struct TestRoot(PathBuf);
@@ -3441,5 +3443,13 @@ mod tests {
         let live_fifo = root.0.join("generations/boot-live/trap.conf");
         control_driver_os::test_fixture::create_fifo(&live_fifo).unwrap();
         let (_generation, _) = seal_two(generation);
+    }
+
+    #[test]
+    fn active_cutover_remains_forbidden_until_normal_route_writes_are_copy_on_write() {
+        assert!(!std::hint::black_box(ACTIVE_RELEASE_CUTOVER_ALLOWED));
+        let gateway_source = include_str!("../../../src/docker_driver/gateway.rs");
+        assert!(gateway_source.contains("selected_route_root(&state.config.route_root)"));
+        assert!(gateway_source.contains("write_gateway_file"));
     }
 }

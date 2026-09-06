@@ -1,56 +1,39 @@
+#[cfg(test)]
 use std::future::Future;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use serde_json::{Value, json};
-use tracing::Instrument as _;
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use uuid::Uuid;
 
+#[cfg(test)]
 use control_worker::operation_policy::{OperationDisposition, operation_disposition};
 
-use crate::domain::{IntegrationError, OperationExecutionScope, OperationKind};
+use crate::domain::IntegrationError;
+#[cfg(test)]
+use crate::domain::OperationExecutionScope;
+#[cfg(test)]
+use crate::domain::OperationKind;
 use crate::integrations::deployment_driver::{TenantDriverAction, driver_request};
 use crate::integrations::extraction::ExtractionBrokerClient;
-use crate::integrations::odoo::{
+use crate::integrations::paperless::PaperlessClient;
+#[cfg(test)]
+use crate::persistence::lock_current_operation_lease;
+use crate::persistence::{LeaseRenewal, LeasedOperation, OperationStoreError, Store, TenantStore};
+use crate::worker_config::{DeploymentDriverConfig, WorkerConfig};
+use crate::workers::OperationExecutionError;
+use control_worker::odoo::{
     EntitlementCommand, MembershipCommand, ModuleEnableCommand, ModuleRestrictCommand, OdooClient,
 };
-use crate::integrations::paperless::PaperlessClient;
-use crate::integrations::rauthy::RauthyClient;
-use crate::persistence::{
-    LeaseRenewal, LeasedOperation, OperationStoreError, Store, TenantStore, WorkshopTransaction,
-    lock_current_operation_lease, route_projection,
-    service_instances::{self, ServiceEndpoint},
-};
-use crate::privacy_crypto;
-use crate::worker_config::{DeploymentDriverConfig, WorkerConfig};
-use crate::workers::{OperationExecutionError, resolve_service_secret};
 
-const QUEUES: [&str; 9] = [
-    "tenant-provisioning",
-    "membership-provisioning",
-    "invoice-capture",
-    "inventory-capture",
-    "email-delivery",
-    "tenant-reconciliation",
-    "tenant-lifecycle",
-    "release-adoption",
-    "privacy-operations",
-];
-const TENANT_RECONCILIATION_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
-const WEBSHOP_DOMAIN_RECONCILIATION_INTERVAL: Duration = Duration::from_secs(5 * 60);
-const WEBSHOP_EMAIL_DOMAIN_RECONCILIATION_INTERVAL: Duration = Duration::from_secs(5 * 60);
-const OPERATION_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
-const OPERATION_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
-
-#[derive(Debug)]
-enum LeaseHeartbeatError {
-    Database,
-}
-
+#[cfg(test)]
 struct WorkerShutdown<E> {
     signal: Result<crate::ShutdownReason, crate::ShutdownSignalError>,
     unregistration: Result<(), E>,
 }
 
+#[cfg(test)]
 async fn complete_worker_shutdown<U, F, E>(
     signal: Result<crate::ShutdownReason, crate::ShutdownSignalError>,
     unregister: U,
@@ -66,6 +49,7 @@ where
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
 enum GuardedOperation<T> {
     Completed(T),
@@ -77,6 +61,7 @@ enum GuardedOperation<T> {
 /// No heartbeat task outlives `work`: completion drops the timer, while a
 /// definitive renewal failure drops (and therefore cancels) `work` before the
 /// caller can run terminal compensation or finalization.
+#[cfg(test)]
 async fn guard_operation_lease<T, E, Work, Renew, RenewFuture>(
     work: Work,
     heartbeat_interval: Duration,
@@ -101,22 +86,22 @@ where
     }
 }
 
-enum ValidatedOperation<'a> {
+#[cfg(test)]
+enum ValidatedOperation {
     Workshop {
         kind: OperationKind,
         workshop_id: Uuid,
-        operation: &'a LeasedOperation,
     },
     Fleet {
         kind: OperationKind,
-        operation: &'a LeasedOperation,
     },
 }
 
-fn validate_operation<'a>(
+#[cfg(test)]
+fn validate_operation(
     queue: &str,
-    operation: &'a LeasedOperation,
-) -> Result<ValidatedOperation<'a>, IntegrationError> {
+    operation: &LeasedOperation,
+) -> Result<ValidatedOperation, IntegrationError> {
     let kind = operation
         .kind
         .parse::<OperationKind>()
@@ -125,1251 +110,51 @@ fn validate_operation<'a>(
         .execution_scope(queue, operation.workshop_id)
         .map_err(|_| IntegrationError::ContractDrift)?
     {
-        OperationExecutionScope::Workshop(workshop_id) => Ok(ValidatedOperation::Workshop {
-            kind,
-            workshop_id,
-            operation,
-        }),
-        OperationExecutionScope::Fleet => Ok(ValidatedOperation::Fleet { kind, operation }),
-    }
-}
-
-pub async fn run(store: Store, queue: &str, config: WorkerConfig) -> anyhow::Result<()> {
-    if !QUEUES.contains(&queue) {
-        anyhow::bail!("unknown worker queue {queue}")
-    }
-    if queue == "release-adoption" {
-        crate::workers::release::validate_configuration()?;
-    }
-    if matches!(queue, "tenant-lifecycle" | "privacy-operations") {
-        privacy_crypto::validate_configuration()
-            .map_err(|_| anyhow::anyhow!("privacy lookup encryption is not configured"))?;
-    }
-    if queue == "privacy-operations" {
-        privacy_crypto::validate_export_configuration()
-            .map_err(|_| anyhow::anyhow!("privacy export encryption is not configured"))?;
-    }
-    let worker_id = format!("{queue}-{}", Uuid::new_v4());
-    let tenant_store = store.worker_tenant_scope();
-    store
-        .start_worker(&worker_id, queue, config.release_id())
-        .await?;
-    tracing::info!(queue,worker=%worker_id,"worker started");
-    let mut next_privacy_export_cleanup = Instant::now();
-    let mut next_tenant_reconciliation = Instant::now();
-    let mut next_webshop_domain_reconciliation = Instant::now();
-    let mut next_webshop_email_domain_reconciliation = Instant::now();
-    loop {
-        tokio::select! {
-            _=tokio::time::sleep(Duration::from_secs(2))=>{
-                if !store.heartbeat_worker(&worker_id,None).await? {
-                    anyhow::bail!("worker heartbeat registration disappeared")
-                }
-                if queue == "tenant-reconciliation" {
-                    admit_capability_restriction(&store).await?;
-                    if Instant::now() >= next_webshop_domain_reconciliation {
-                        let admitted = store.periodic_admission().webshop_domains().await?;
-                        tracing::info!(admitted,"admitted webshop domain reconciliation operations");
-                        next_webshop_domain_reconciliation = Instant::now() + WEBSHOP_DOMAIN_RECONCILIATION_INTERVAL;
-                    }
-                    if Instant::now() >= next_webshop_email_domain_reconciliation {
-                        let admitted = store.periodic_admission().webshop_email_domains().await?;
-                        tracing::info!(admitted,"admitted webshop email domain reconciliation operations");
-                        next_webshop_email_domain_reconciliation = Instant::now() + WEBSHOP_EMAIL_DOMAIN_RECONCILIATION_INTERVAL;
-                    }
-                    if Instant::now() >= next_tenant_reconciliation {
-                        let admitted = store
-                            .periodic_admission()
-                            .tenants(tenant_domain(&config)?)
-                            .await?;
-                        tracing::info!(admitted,"admitted periodic tenant reconciliation operations");
-                        next_tenant_reconciliation = Instant::now() + TENANT_RECONCILIATION_INTERVAL;
-                    }
-                }
-                if queue == "privacy-operations" && Instant::now() >= next_privacy_export_cleanup {
-                    let deleted = crate::workers::privacy::cleanup_export_artifacts(&store, &worker_id)
-                        .await
-                        .map_err(|_| anyhow::anyhow!("privacy export artifact cleanup failed"))?;
-                    if deleted > 0 {
-                        tracing::info!(deleted,"purged expired or consumed privacy export artifacts");
-                    }
-                    next_privacy_export_cleanup = Instant::now() + Duration::from_secs(60);
-                }
-                if let Some(operation)=store.lease(queue,&worker_id).await?{
-                    if !store.heartbeat_worker(&worker_id,Some(operation.id)).await? {
-                        anyhow::bail!("worker heartbeat registration disappeared")
-                    }
-                    let span = tracing::info_span!(
-                        "durable_operation",
-                        operation_id = %operation.id,
-                        operation_kind = operation_kind_class(&operation.kind),
-                        attempt = operation.attempt,
-                        reconciling = operation.reconciling
-                    );
-                    if crate::telemetry::attach_durable_trace_parent(
-                        &span,
-                        operation.trace_parent.as_deref(),
-                        operation.trace_state.as_deref(),
-                    )
-                    .is_err()
-                    {
-                        tracing::warn!(
-                            error_class = "trace_parent_rejected",
-                            "durable operation trace context was not attached"
-                        );
-                    }
-                    let validated = validate_operation(queue, &operation);
-                    let contract_valid = validated.is_ok();
-                    let operation_work = async {
-                        let mut result = match &validated {
-                            Ok(operation) => handle(&store, &tenant_store, operation, &config).await,
-                            Err(error) => Err((*error).into()),
-                        };
-                        let mut terminal_cleanup_error = None;
-                        if contract_valid && operation.kind == "tenant.lifecycle"
-                                && result.as_ref().is_err_and(|error| {
-                                    error.integration().is_some_and(|error| {
-                                        lifecycle_failure_is_terminal(
-                                            error,
-                                            operation.attempt,
-                                            operation.max_attempts,
-                                        )
-                                    })
-                                })
-                                && let Some(workshop) = operation.workshop_id
-                        {
-                            terminal_cleanup_error = crate::workers::lifecycle::failed(
-                                &tenant_store,
-                                workshop,
-                                &operation,
-                            )
-                            .await
-                            .err();
-                        }
-                        if contract_valid && operation.kind == "odoo.release.adopt"
-                                && result.as_ref().is_err_and(|error| {
-                                    error.integration().is_some_and(|error| {
-                                        release_failure_is_terminal(
-                                            error,
-                                            operation.attempt,
-                                            operation.max_attempts,
-                                        )
-                                    })
-                                })
-                                && let Err(error) =
-                                    crate::workers::release::failed(&store, &operation).await
-                        {
-                            result = Err(error);
-                        }
-                        if contract_valid && operation.kind == "webshop-onboarding.reconcile"
-                                && result.as_ref().is_err_and(|error| {
-                                    error.integration().is_some_and(|error| {
-                                        !error.retryable()
-                                            || operation.attempt >= operation.max_attempts
-                                    })
-                                })
-                        {
-                            terminal_cleanup_error = crate::workers::onboarding::failed(
-                                &store,
-                                &operation,
-                            )
-                            .await
-                            .err();
-                        }
-                        if contract_valid && operation.kind == "webshop-domain.reconcile"
-                                && result.as_ref().is_err_and(|error| {
-                                    error.integration().is_some_and(|error| {
-                                        domain_failure_is_terminal(
-                                            error,
-                                            operation.attempt,
-                                            operation.max_attempts,
-                                        )
-                                    })
-                                })
-                                && let Some(workshop) = operation.workshop_id
-                        {
-                            terminal_cleanup_error = crate::workers::domains::failed(
-                                &tenant_store,
-                                workshop,
-                                &operation,
-                            )
-                            .await
-                            .err();
-                        }
-                        if contract_valid && operation.kind == "webshop-email-domain.reconcile"
-                                && result.as_ref().is_err_and(|error| {
-                                    error.integration().is_some_and(|error| {
-                                        !error.retryable()
-                                            || operation.attempt >= operation.max_attempts
-                                    })
-                                })
-                        {
-                            terminal_cleanup_error = crate::workers::email_domains::failed(
-                                &tenant_store,
-                                &operation,
-                            )
-                            .await
-                            .err();
-                        }
-                        if contract_valid && operation.kind == "module.enable"
-                                && result.as_ref().is_err_and(|error| {
-                                    error.integration().is_some_and(|error| {
-                                        !error.retryable()
-                                            || operation.attempt >= operation.max_attempts
-                                    })
-                                })
-                                && let (Some(workshop),Some(module_key))=(operation.workshop_id,operation.payload.get("module_key").and_then(Value::as_str))
-                                && let Err(error)=mark_module_activation_failed(
-                                    &store,
-                                    &operation,
-                                    workshop,
-                                    module_key,
-                                ).await
-                        {
-                            tracing::error!(
-                                operation=%operation.id,
-                                error_class=crate::error_reporting::safe_error_class(&error),
-                                "could not mark capability activation failed"
-                            );
-                            terminal_cleanup_error = Some(error);
-                        }
-                        if let Some(error) = terminal_cleanup_error {
-                            result = Err(if matches!(error, IntegrationError::ContractDrift) {
-                                IntegrationError::ContractDrift
-                            } else {
-                                IntegrationError::UnknownOutcome
-                            }
-                            .into());
-                        }
-                        result
-                    };
-                    let heartbeat_store = store.clone();
-                    let heartbeat_operation_id = operation.id;
-                    let heartbeat_worker = operation.leased_by.clone();
-                    let heartbeat_attempt = operation.attempt;
-                    let guarded = guard_operation_lease(
-                        operation_work.instrument(span),
-                        OPERATION_HEARTBEAT_INTERVAL,
-                        move || {
-                            let heartbeat_store = heartbeat_store.clone();
-                            let heartbeat_worker = heartbeat_worker.clone();
-                            async move {
-                                tokio::time::timeout(OPERATION_HEARTBEAT_TIMEOUT, async {
-                                    match heartbeat_store
-                                        .renew_lease(
-                                            heartbeat_operation_id,
-                                            &heartbeat_worker,
-                                            heartbeat_attempt,
-                                        )
-                                        .await
-                                    {
-                                        Ok(LeaseRenewal::Renewed) => {}
-                                        Ok(LeaseRenewal::Lost)
-                                        | Err(OperationStoreError::LeaseLost) => return Ok(false),
-                                        Err(OperationStoreError::Database(_)) => {
-                                            return Err(LeaseHeartbeatError::Database);
-                                        }
-                                    }
-                                    heartbeat_store
-                                            .heartbeat_worker(
-                                                &heartbeat_worker,
-                                                Some(heartbeat_operation_id),
-                                            )
-                                            .await
-                                            .map_err(|_| LeaseHeartbeatError::Database)
-                                })
-                                .await
-                                .map_err(|_| LeaseHeartbeatError::Database)?
-                            }
-                        },
-                    )
-                    .await;
-                    let disposition = match guarded {
-                        Ok(GuardedOperation::Completed(result)) => {
-                            log_operation_result(&operation, &result);
-                            operation_disposition(result)
-                        }
-                        Ok(GuardedOperation::LeaseLost) => OperationDisposition::LeaseLost,
-                        Err(LeaseHeartbeatError::Database) => OperationDisposition::Database,
-                    };
-                    match disposition {
-                        OperationDisposition::LeaseLost => {
-                            tracing::warn!(
-                                operation = %operation.id,
-                                operation_kind = operation_kind_class(&operation.kind),
-                                attempt = operation.attempt,
-                                outcome = "lease_lost",
-                                "durable operation cancelled after lease loss"
-                            );
-                            if !store.heartbeat_worker(&worker_id, None).await? {
-                                anyhow::bail!("worker heartbeat registration disappeared")
-                            }
-                            continue;
-                        }
-                        OperationDisposition::Database => {
-                            tracing::warn!(
-                                operation = %operation.id,
-                                operation_kind = operation_kind_class(&operation.kind),
-                                attempt = operation.attempt,
-                                outcome = "database_unavailable",
-                                "durable operation cancelled after database failure"
-                            );
-                            let _ = store.shutdown_worker(&worker_id).await;
-                            return Err(anyhow::anyhow!("durable operation database request failed"));
-                        }
-                        OperationDisposition::Finish(outcome) => match store.finish(&operation, outcome).await {
-                            Ok(()) => {}
-                            Err(OperationStoreError::LeaseLost) => {
-                                tracing::warn!(
-                                    operation = %operation.id,
-                                    operation_kind = operation_kind_class(&operation.kind),
-                                    attempt = operation.attempt,
-                                    outcome = "lease_lost",
-                                    "durable operation finalization skipped after lease loss"
-                                );
-                                if !store.heartbeat_worker(&worker_id, None).await? {
-                                    anyhow::bail!("worker heartbeat registration disappeared")
-                                }
-                                continue;
-                            }
-                            Err(OperationStoreError::Database(_)) => {
-                                let _ = store.shutdown_worker(&worker_id).await;
-                                return Err(anyhow::anyhow!("durable operation database request failed"));
-                            }
-                        },
-                    }
-                    store.heartbeat_worker(&worker_id,None).await?;
-                }
-            }
-            signal=crate::shutdown_signal()=>{
-                let shutdown = complete_worker_shutdown(signal, || store.shutdown_worker(&worker_id)).await;
-                match shutdown.signal {
-                    Ok(_) => {
-                        shutdown.unregistration?;
-                        break
-                    }
-                    Err(error) => {
-                        let _ = shutdown.unregistration;
-                        return Err(error.into());
-                    }
-                }
-            },
+        OperationExecutionScope::Workshop(workshop_id) => {
+            Ok(ValidatedOperation::Workshop { kind, workshop_id })
         }
+        OperationExecutionScope::Fleet => Ok(ValidatedOperation::Fleet { kind }),
     }
-    Ok(())
 }
 
-async fn handle(
-    store: &Store,
-    tenant_store: &TenantStore,
-    validated: &ValidatedOperation<'_>,
-    config: &WorkerConfig,
-) -> Result<(), OperationExecutionError> {
-    let operation = match validated {
-        ValidatedOperation::Workshop { operation, .. }
-        | ValidatedOperation::Fleet { operation, .. } => *operation,
-    };
-    tracing::info!(
-        operation=%operation.id,
-        operation_kind=operation_kind_class(&operation.kind),
-        attempt=operation.attempt,
-        reconciling=operation.reconciling,
-        "handling operation"
-    );
-    let result = match validated {
-        ValidatedOperation::Workshop {
-            kind,
-            workshop_id,
-            operation,
-        } => match kind {
-            OperationKind::MembershipReconcile => {
-                membership(tenant_store, *workshop_id, operation).await
-            }
-            OperationKind::EntitlementApply => {
-                entitlement(tenant_store, *workshop_id, operation).await
-            }
-            OperationKind::InvoiceCapture => {
-                return crate::workers::extraction::invoice(
-                    store,
-                    operation,
-                    tenant_domain(config)?,
-                    config
-                        .invoice_extraction()
-                        .ok_or(IntegrationError::ContractDrift)?,
-                    extraction_broker(config)?,
-                )
-                .await
-                .map_err(OperationExecutionError::from);
-            }
-            OperationKind::InventoryCaptureExtract => {
-                return crate::workers::extraction::inventory_capture(
-                    store,
-                    operation,
-                    config
-                        .inventory_extraction()
-                        .ok_or(IntegrationError::ContractDrift)?,
-                    extraction_broker(config)?,
-                )
-                .await;
-            }
-            OperationKind::TenantProvision => driver(
-                tenant_store,
-                operation,
-                "provision",
-                tenant_domain(config)?,
-                deployment_driver(config)?,
-            )
-            .await
-            .map(|_| ()),
-            OperationKind::TenantReconcile => driver(
-                tenant_store,
-                operation,
-                "reconcile",
-                tenant_domain(config)?,
-                deployment_driver(config)?,
-            )
-            .await
-            .map(|_| ()),
-            OperationKind::TenantLifecycle => {
-                crate::workers::lifecycle::run(
-                    tenant_store,
-                    *workshop_id,
-                    operation,
-                    deployment_driver(config)?,
-                )
-                .await
-            }
-            OperationKind::EmailDelivery => {
-                crate::workers::email::deliver(
-                    tenant_store,
-                    *workshop_id,
-                    operation,
-                    config
-                        .email_delivery()
-                        .ok_or(IntegrationError::ContractDrift)?,
-                )
-                .await
-            }
-            OperationKind::ModuleEnable => {
-                enable_module(
-                    store,
-                    tenant_store,
-                    operation,
-                    tenant_domain(config)?,
-                    deployment_driver(config)?,
-                    extraction_broker(config)?,
-                )
-                .await
-            }
-            OperationKind::ModuleRestrict => {
-                restrict_module(
-                    store,
-                    tenant_store,
-                    operation,
-                    tenant_domain(config)?,
-                    deployment_driver(config)?,
-                )
-                .await
-            }
-            OperationKind::WebshopDomainReconcile => {
-                crate::workers::domains::run(
-                    tenant_store,
-                    *workshop_id,
-                    operation,
-                    tenant_domain(config)?,
-                    deployment_driver(config)?,
-                    config
-                        .custom_hostname_provider()
-                        .ok_or(IntegrationError::ContractDrift)?,
-                )
-                .await
-            }
-            OperationKind::WebshopEmailDomainReconcile => {
-                crate::workers::email_domains::run(store, tenant_store, operation).await
-            }
-            OperationKind::WebshopOnboardingReconcile => {
-                crate::workers::onboarding::run(store, operation).await
-            }
-            OperationKind::OdooReleaseAdopt
-            | OperationKind::PrivacyRetention
-            | OperationKind::PrivacyDataSubjectRequest => Err(IntegrationError::ContractDrift),
-        },
-        ValidatedOperation::Fleet { kind, operation } => match kind {
-            OperationKind::OdooReleaseAdopt => {
-                return crate::workers::release::adopt(
-                    store,
-                    operation,
-                    deployment_driver(config)?,
-                )
-                .await;
-            }
-            OperationKind::PrivacyRetention => {
-                crate::workers::privacy::retention(store, operation).await
-            }
-            OperationKind::PrivacyDataSubjectRequest => {
-                crate::workers::privacy::data_subject_request(
-                    store,
-                    tenant_store,
-                    operation,
-                    config
-                        .privacy_driver()
-                        .ok_or(IntegrationError::ContractDrift)?,
-                )
-                .await
-            }
-            OperationKind::TenantProvision
-            | OperationKind::MembershipReconcile
-            | OperationKind::EntitlementApply
-            | OperationKind::InvoiceCapture
-            | OperationKind::InventoryCaptureExtract
-            | OperationKind::TenantReconcile
-            | OperationKind::TenantLifecycle
-            | OperationKind::EmailDelivery
-            | OperationKind::ModuleEnable
-            | OperationKind::ModuleRestrict
-            | OperationKind::WebshopDomainReconcile
-            | OperationKind::WebshopEmailDomainReconcile
-            | OperationKind::WebshopOnboardingReconcile => Err(IntegrationError::ContractDrift),
-        },
-    };
-    result.map_err(OperationExecutionError::from)
+struct RootWorkerRuntime {
+    store: Store,
+    tenant_store: TenantStore,
+    config: WorkerConfig,
+    secrets: control_worker::service_secret::WorkerSecretResolver,
 }
 
-async fn enable_module(
-    store: &Store,
-    tenant_store: &TenantStore,
-    operation: &LeasedOperation,
-    tenant_domain: &str,
-    deployment_driver: &DeploymentDriverConfig,
-    extraction_broker: &ExtractionBrokerClient,
-) -> Result<(), IntegrationError> {
-    let workshop = operation
-        .workshop_id
-        .ok_or(IntegrationError::ContractDrift)?;
-    let module_key = operation
-        .payload
-        .get("module_key")
-        .and_then(Value::as_str)
-        .ok_or(IntegrationError::ContractDrift)?;
-    let bundle = crate::modules::bundle(module_key).ok_or(IntegrationError::ContractDrift)?;
-    let registry_version = operation
-        .payload
-        .get("registry_version")
-        .and_then(Value::as_i64)
-        .and_then(|value| i32::try_from(value).ok())
-        .ok_or(IntegrationError::ContractDrift)?;
-    let release_id = operation
-        .payload
-        .get("application_release_id")
-        .and_then(Value::as_str)
-        .ok_or(IntegrationError::ContractDrift)?;
-    let entitlement_version = operation
-        .payload
-        .get("entitlement_version")
-        .and_then(Value::as_i64)
-        .ok_or(IntegrationError::ContractDrift)?;
-    let resolved = operation
-        .payload
-        .get("resolved_implementation")
-        .ok_or(IntegrationError::ContractDrift)?;
-    let resolved_modules = resolved
-        .get("odoo_modules")
-        .and_then(Value::as_array)
-        .ok_or(IntegrationError::ContractDrift)?;
-    if resolved_modules.len() != bundle.odoo_modules.len()
-        || resolved_modules
-            .iter()
-            .zip(bundle.odoo_modules)
-            .any(|(actual, expected)| actual.as_str() != Some(expected))
-        || resolved.get("service").and_then(Value::as_str) != bundle.service
-    {
-        return Err(IntegrationError::ContractDrift);
-    }
-    let pinned = sqlx::query_as::<
-        _,
-        (
-            i32,
-            Option<String>,
-            Option<i64>,
-            Value,
-            String,
-            Option<Uuid>,
-        ),
-    >(
-        "select registry_version,application_release_id,entitlement_version,
-                resolved_implementation,state,operation_id
-         from control.workshop_modules where workshop_id=$1 and module_key=$2",
-    )
-    .bind(workshop)
-    .bind(module_key)
-    .fetch_optional(store.pool())
-    .await
-    .map_err(|_| IntegrationError::Unavailable)?
-    .ok_or(IntegrationError::NotFound)?;
-    if pinned.0 != registry_version
-        || pinned.1.as_deref() != Some(release_id)
-        || pinned.2 != Some(entitlement_version)
-        || pinned.3 != *resolved
-        || pinned.5 != Some(operation.id)
-    {
-        return Err(IntegrationError::ContractDrift);
-    }
-    if pinned.4 == "enabled" {
-        return Ok(());
-    }
-    let entitled = sqlx::query_scalar::<_, bool>(
-        "select exists(
-           select 1 from control.entitlements e
-           join control.tenant_release_adoptions a on a.workshop_id=e.workshop_id
-           where e.workshop_id=$1 and e.version=$3 and e.status='active'
-             and (e.expires_at is null or e.expires_at>now())
-             and (coalesce(e.limits->'capabilities','[]'::jsonb) ? $2
-                  or coalesce(e.limits->'capabilities','[]'::jsonb) ? '*')
-             and a.release_id=$4 and a.registry_version=$5 and a.state='active'
-         )",
-    )
-    .bind(workshop)
-    .bind(module_key)
-    .bind(entitlement_version)
-    .bind(release_id)
-    .bind(registry_version)
-    .fetch_one(store.pool())
-    .await
-    .map_err(|_| IntegrationError::Unavailable)?;
-    if !entitled {
-        return Err(IntegrationError::Rejected);
-    }
-    if pinned.4 == "requested" {
-        sqlx::query(
-            "update control.workshop_modules set state='installing',version=version+1
-             where workshop_id=$1 and module_key=$2 and operation_id=$3 and state='requested'",
-        )
-        .bind(workshop)
-        .bind(module_key)
-        .bind(operation.id)
-        .execute(store.pool())
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?;
-    } else if pinned.4 != "installing" {
-        return Err(IntegrationError::ContractDrift);
-    }
-    if bundle.service == Some("paperless") {
-        enable_paperless(
-            tenant_store,
-            operation,
-            workshop,
-            tenant_domain,
-            deployment_driver,
-        )
-        .await?;
-    } else if matches!(
-        module_key,
-        "azure-invoice-extraction" | "azure-label-extraction"
-    ) {
-        extraction_broker.ready().await?;
-    } else if module_key == "inventory-ai-fallback" {
-        extraction_broker.vision_ready().await?;
-    } else if !bundle.odoo_modules.is_empty() {
-        let odoo = service_instances::find(store, workshop, "odoo")
-            .await
-            .map_err(|_| IntegrationError::Unavailable)?
-            .ok_or(IntegrationError::NotFound)?;
-        let odoo = OdooClient::new(
-            &odoo.base_url,
-            &resolve_service_secret(&odoo.secret_reference)?,
-            odoo.database_reference.as_deref(),
-            Duration::from_secs(120),
-        )
-        .map_err(|_| IntegrationError::ContractDrift)?;
-        odoo.enable_modules(&ModuleEnableCommand {
-            operation_key: format!("module-enable:{workshop}:{module_key}:{}", operation.id),
-            workshop_id: workshop,
-            module_key: module_key.into(),
-            modules: bundle
-                .odoo_modules
-                .iter()
-                .map(|module| (*module).into())
-                .collect(),
-        })
-        .await?;
-    }
-    if let Some(provider) = module_key.strip_prefix("shipping-") {
-        sqlx::query(
-            "update control.carrier_secrets set state='active',deleted_at=null
-              where workshop_id=$1 and provider=$2 and state='suspended'",
-        )
-        .bind(workshop)
-        .bind(provider)
-        .execute(store.pool())
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?;
-    }
-    let mut tx = tenant_store
-        .begin(workshop)
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?;
-    crate::workers::routes::lock_current_operation(&mut tx, operation).await?;
-    let changed = sqlx::query(
-        "update control.workshop_modules set state='enabled',enabled_at=now(),version=version+1
-         where workshop_id=$1 and module_key=$2 and operation_id=$3 and state='installing'",
-    )
-    .bind(workshop)
-    .bind(module_key)
-    .bind(operation.id)
-    .execute(&mut *tx)
-    .await
-    .map_err(|_| IntegrationError::Unavailable)?
-    .rows_affected();
-    if changed != 1 {
-        return Err(IntegrationError::ContractDrift);
-    }
-    tx.commit()
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?;
-    Ok(())
-}
-
-async fn admit_capability_restriction(store: &Store) -> anyhow::Result<()> {
-    let mut tx = store.begin().await?;
-    let row = sqlx::query_as::<
-        _,
-        (
-            Uuid,
-            String,
-            i64,
-            Uuid,
-            i32,
-            Option<String>,
-            Option<i64>,
-            Value,
-            String,
-        ),
-    >(
-        "select wm.workshop_id,wm.module_key,wm.version,wm.requested_by,
-                wm.registry_version,wm.application_release_id,wm.entitlement_version,
-                wm.resolved_implementation,
-                case when not exists(
-                    select 1 from control.tenant_release_adoptions a
-                     where a.workshop_id=wm.workshop_id and a.state='active'
-                       and a.release_id=wm.application_release_id
-                       and a.registry_version=wm.registry_version
-                ) then 'release_drift' else 'entitlement_inactive' end
-           from control.workshop_modules wm
-          where wm.state='enabled' and (
-            not exists(
-              select 1 from control.tenant_release_adoptions a
-               where a.workshop_id=wm.workshop_id and a.state='active'
-                 and a.release_id=wm.application_release_id
-                 and a.registry_version=wm.registry_version
-            ) or not exists(
-              select 1 from control.entitlements e
-               where e.workshop_id=wm.workshop_id and e.version=wm.entitlement_version
-                 and e.status='active' and (e.expires_at is null or e.expires_at>now())
-                 and (coalesce(e.limits->'capabilities','[]'::jsonb) ? wm.module_key
-                      or coalesce(e.limits->'capabilities','[]'::jsonb) ? '*')
-            )
-          ) order by wm.workshop_id,wm.module_key for update of wm skip locked limit 1",
-    )
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some((
-        workshop,
-        module_key,
-        version,
-        requested_by,
-        registry_version,
-        release_id,
-        entitlement_version,
-        resolved,
-        reason,
-    )) = row
-    else {
-        tx.commit().await?;
-        return Ok(());
-    };
-    let payload = json!({
-        "module_key":module_key,"reason":reason,"registry_version":registry_version,
-        "application_release_id":release_id,"entitlement_version":entitlement_version,
-        "resolved_implementation":resolved
-    });
-    let idempotency_key = format!("module-restrict:{workshop}:{module_key}:{version}:{reason}");
-    let operation_id = Store::enqueue(
-        &mut tx,
-        crate::persistence::NewOperation {
-            kind: crate::domain::OperationKind::ModuleRestrict,
-            workshop_id: Some(workshop),
-            target_user_id: None,
-            desired_epoch: None,
-            payload: &payload,
-            requested_by: Some(requested_by),
-            correlation_id: Uuid::new_v4(),
-            idempotency_key: &idempotency_key,
-        },
-    )
-    .await?;
-    let changed = sqlx::query(
-        "update control.workshop_modules set state='restricting',operation_id=$4,
-                restriction_reason=$3,restriction_evidence=null,restricted_at=null,version=version+1
-          where workshop_id=$1 and module_key=$2 and state='enabled' and version=$5",
-    )
-    .bind(workshop)
-    .bind(&module_key)
-    .bind(&reason)
-    .bind(operation_id)
-    .bind(version)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    if changed != 1 {
-        anyhow::bail!("capability restriction admission lost its row lock");
-    }
-    tx.commit().await?;
-    tracing::info!(
-        operation=%operation_id,
-        reason_class=restriction_reason_class(&reason),
-        "capability restriction admitted"
-    );
-    Ok(())
-}
-
-async fn restrict_module(
-    store: &Store,
-    tenant_store: &TenantStore,
-    operation: &LeasedOperation,
-    tenant_domain: &str,
-    deployment_driver: &DeploymentDriverConfig,
-) -> Result<(), IntegrationError> {
-    let workshop = operation
-        .workshop_id
-        .ok_or(IntegrationError::ContractDrift)?;
-    let module_key = operation
-        .payload
-        .get("module_key")
-        .and_then(Value::as_str)
-        .ok_or(IntegrationError::ContractDrift)?;
-    let reason = operation
-        .payload
-        .get("reason")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty() && value.len() <= 64)
-        .ok_or(IntegrationError::ContractDrift)?;
-    let bundle = crate::modules::bundle(module_key).ok_or(IntegrationError::ContractDrift)?;
-    let pinned = sqlx::query_as::<
-        _,
-        (
-            String,
-            Option<Uuid>,
-            i32,
-            Option<String>,
-            Option<i64>,
-            Value,
-            Option<String>,
-            Option<Value>,
-        ),
-    >(
-        "select state,operation_id,registry_version,application_release_id,
-                entitlement_version,resolved_implementation,restriction_reason,
-                restriction_evidence
-           from control.workshop_modules where workshop_id=$1 and module_key=$2",
-    )
-    .bind(workshop)
-    .bind(module_key)
-    .fetch_optional(store.pool())
-    .await
-    .map_err(|_| IntegrationError::Unavailable)?
-    .ok_or(IntegrationError::NotFound)?;
-    if pinned.1 != Some(operation.id)
-        || operation
-            .payload
-            .get("registry_version")
-            .and_then(Value::as_i64)
-            != Some(i64::from(pinned.2))
-        || operation
-            .payload
-            .get("application_release_id")
-            .and_then(Value::as_str)
-            != pinned.3.as_deref()
-        || operation
-            .payload
-            .get("entitlement_version")
-            .and_then(Value::as_i64)
-            != pinned.4
-        || operation.payload.get("resolved_implementation") != Some(&pinned.5)
-    {
-        return Err(IntegrationError::ContractDrift);
-    }
-    if pinned.0 == "restricted" {
-        if pinned.6.as_deref() == Some(reason)
-            && pinned.7.as_ref().is_some_and(|value| value != &json!({}))
-        {
-            return Ok(());
-        }
-        return Err(IntegrationError::ContractDrift);
-    }
-    if pinned.0 != "restricting" {
-        return Err(IntegrationError::ContractDrift);
-    }
-    let evidence = if bundle.service == Some("paperless") {
-        let mut tx = tenant_store
-            .begin_repeatable_read(workshop)
-            .await
-            .map_err(|_| IntegrationError::Unavailable)?;
-        crate::workers::routes::lock_authority(&mut tx, operation).await?;
-        let owned = sqlx::query_scalar::<_, bool>(
-            "select exists(select 1 from control.workshop_modules
-              where workshop_id=$1 and module_key=$2 and operation_id=$3
-                and state='restricting' and restriction_reason=$4)",
-        )
-        .bind(workshop)
-        .bind(module_key)
-        .bind(operation.id)
-        .bind(reason)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?;
-        if !owned {
-            return Err(IntegrationError::ContractDrift);
-        }
-        let route =
-            crate::workers::routes::materialize(&mut tx, operation, tenant_domain, false).await?;
-        let route = crate::workers::routes::commit_projection(tx, route).await?;
-        tracing::info!(
-            %workshop,
-            operation=%operation.id,
-            route_generation=route.generation,
-            projection_digest=%route.projection_digest,
-            "applying read-only Paperless route projection"
-        );
-        let response = crate::workers::routes::apply(
-            operation,
-            workshop,
-            &format!("module-restrict:{module_key}:{}", operation.id),
-            &route,
-            deployment_driver,
-        )
-        .await?;
-        json!({
-            "adapter":"route_projection",
-            "write_blocked":true,
-            "historical_read_retained":true,
-            "route_evidence":response.route_evidence()
-        })
-    } else if !bundle.odoo_modules.is_empty() {
-        let endpoint = service_instances::find(store, workshop, "odoo")
-            .await
-            .map_err(|_| IntegrationError::Unavailable)?
-            .ok_or(IntegrationError::NotFound)?;
-        OdooClient::new(
-            &endpoint.base_url,
-            &resolve_service_secret(&endpoint.secret_reference)?,
-            endpoint.database_reference.as_deref(),
-            Duration::from_secs(120),
-        )
-        .map_err(|_| IntegrationError::ContractDrift)?
-        .restrict_modules(&ModuleRestrictCommand {
-            operation_key: format!("module-restrict:{workshop}:{module_key}:{}", operation.id),
-            workshop_id: workshop,
-            module_key: module_key.into(),
-            modules: bundle
-                .odoo_modules
-                .iter()
-                .map(|item| (*item).into())
-                .collect(),
-            reason: reason.into(),
-        })
-        .await?
-    } else {
-        json!({"adapter":"control_api_gate","write_blocked":true,
-               "historical_read_retained":true})
-    };
-    if evidence.get("write_blocked").and_then(Value::as_bool) != Some(true)
-        || evidence
-            .get("historical_read_retained")
-            .and_then(Value::as_bool)
-            != Some(true)
-    {
-        return Err(IntegrationError::ContractDrift);
-    }
-    let mut tx = tenant_store
-        .begin(workshop)
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?;
-    crate::workers::routes::lock_current_operation(&mut tx, operation).await?;
-    let changed = sqlx::query(
-        "update control.workshop_modules set state='restricted',restriction_evidence=$4,
-                restricted_at=now(),version=version+1
-          where workshop_id=$1 and module_key=$2 and operation_id=$3 and state='restricting'",
-    )
-    .bind(workshop)
-    .bind(module_key)
-    .bind(operation.id)
-    .bind(evidence)
-    .execute(&mut *tx)
-    .await
-    .map_err(|_| IntegrationError::Unavailable)?
-    .rows_affected();
-    if changed != 1 {
-        return Err(IntegrationError::ContractDrift);
-    }
-    tx.commit()
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?;
-    Ok(())
-}
-
-async fn enable_paperless(
-    tenant_store: &TenantStore,
-    operation: &LeasedOperation,
-    workshop: Uuid,
-    tenant_domain: &str,
-    deployment_driver: &DeploymentDriverConfig,
-) -> Result<(), IntegrationError> {
-    let mut snapshot_tx = tenant_store
-        .begin_repeatable_read(workshop)
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?;
-    let tenant = sqlx::query_as::<_, (Uuid, String, String, String)>(
-        "select d.id,w.slug,d.database_ref,d.public_hostname
-         from control.workshops w
-         join control.odoo_databases d on d.workshop_id=w.id
-         where w.id=$1 and w.status<>'deleted' and d.kind='primary'
-           and d.deleted_at is null and d.public_hostname is not null",
-    )
-    .bind(workshop)
-    .fetch_optional(&mut *snapshot_tx)
-    .await
-    .map_err(|_| IntegrationError::Unavailable)?
-    .ok_or(IntegrationError::NotFound)?;
-    let custom_hostnames = route_projection::routable_custom_hostnames(&mut snapshot_tx)
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?;
-    snapshot_tx
-        .commit()
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?;
-    let paperless_hostname = format!("docs-{}.{}", tenant.1, tenant_domain);
-    let payload = json!({
-        "database_id": tenant.0,
-        "database_ref": tenant.2,
-        "public_hostname": tenant.3,
-        "paperless_hostname": paperless_hostname,
-        "paperless_enabled": true,
-        "custom_hostnames": custom_hostnames,
-    });
-    let value = driver_request(
-        operation,
-        workshop,
-        TenantDriverAction::Reconcile,
-        &payload,
-        deployment_driver,
-    )
-    .await?;
-    let paperless = value
-        .get("paperless")
-        .ok_or(IntegrationError::ContractDrift)?;
-    let mut route_tx = tenant_store
-        .begin_repeatable_read(workshop)
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?;
-    crate::workers::routes::lock_authority(&mut route_tx, operation).await?;
-    let enabling = sqlx::query_scalar::<_, bool>(
-        "select exists(select 1 from control.workshop_modules
-          where workshop_id=$1 and module_key='documents' and operation_id=$2
-            and state='installing')",
-    )
-    .bind(workshop)
-    .bind(operation.id)
-    .fetch_one(&mut *route_tx)
-    .await
-    .map_err(|_| IntegrationError::Unavailable)?;
-    if !enabling {
-        return Err(IntegrationError::ContractDrift);
-    }
-    upsert_service_in_tx(&mut route_tx, workshop, "paperless", paperless, &value).await?;
-    let route =
-        crate::workers::routes::materialize(&mut route_tx, operation, tenant_domain, false).await?;
-    let route = crate::workers::routes::commit_projection(route_tx, route).await?;
-    tracing::info!(
-        %workshop,
-        operation=%operation.id,
-        route_generation=route.generation,
-        projection_digest=%route.projection_digest,
-        "applying Paperless route projection"
-    );
-    crate::workers::routes::apply(
-        operation,
-        workshop,
-        &format!("module-enable:documents:{}", operation.id),
-        &route,
-        deployment_driver,
-    )
-    .await?;
-
-    let mut tx = tenant_store
-        .begin(workshop)
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?;
-    crate::workers::routes::lock_current_operation(&mut tx, operation).await?;
-    let members = sqlx::query_as::<_, (Uuid, i32)>(
-        "select user_id,authority_epoch from control.memberships where workshop_id=$1",
-    )
-    .bind(workshop)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(|_| IntegrationError::Unavailable)?;
-    for (user, epoch) in members {
-        sqlx::query(
-            "insert into control.membership_targets(workshop_id,user_id,target,desired_epoch)
-             values($1,$2,'paperless',$3)
-             on conflict(workshop_id,user_id,target) do update set
-               desired_epoch=excluded.desired_epoch,state='pending',safe_error_class=null",
-        )
-        .bind(workshop)
-        .bind(user)
-        .bind(epoch)
-        .execute(&mut *tx)
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?;
-        let payload = json!({"active":true});
-        let key = format!("documents-enable:{workshop}:{user}:{epoch}");
-        let exists = sqlx::query_scalar::<_, bool>(
-            "select exists(select 1 from control.operations
-             where kind='membership.reconcile' and requested_by is null and idempotency_key=$1)",
-        )
-        .bind(&key)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?;
-        if !exists {
-            Store::enqueue(
-                tx.as_transaction(),
-                crate::persistence::NewOperation {
-                    kind: crate::domain::OperationKind::MembershipReconcile,
-                    workshop_id: Some(workshop),
-                    target_user_id: Some(user),
-                    desired_epoch: Some(epoch),
-                    payload: &payload,
-                    requested_by: None,
-                    correlation_id: Uuid::new_v4(),
-                    idempotency_key: &key,
-                },
-            )
-            .await
-            .map_err(|_| IntegrationError::Unavailable)?;
-        }
-    }
-    tx.commit()
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?;
-    Ok(())
-}
-
-pub(crate) fn env(name: &str) -> Result<String, IntegrationError> {
-    crate::runtime_secret::environment(name)
-        .map_err(|_| IntegrationError::Unauthorized)?
-        .filter(|value| !value.trim().is_empty())
-        .ok_or(IntegrationError::Unauthorized)
-}
-
-pub(crate) fn configuration(name: &str) -> Result<String, IntegrationError> {
-    crate::runtime_secret::required_configuration(name).map_err(|_| IntegrationError::Unauthorized)
-}
-
-fn tenant_domain(config: &WorkerConfig) -> Result<&str, IntegrationError> {
-    config
-        .tenant_domain()
-        .ok_or(IntegrationError::ContractDrift)
-}
-
-async fn scoped_service(
-    tx: &mut WorkshopTransaction<'_>,
-    name: &str,
-) -> Result<ServiceEndpoint, IntegrationError> {
-    service_instances::find_scoped(tx, name)
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?
-        .ok_or(IntegrationError::NotFound)
-}
-
-async fn membership(
-    tenant_store: &TenantStore,
-    workshop: Uuid,
-    operation: &LeasedOperation,
-) -> Result<(), IntegrationError> {
-    let user = operation
-        .target_user_id
-        .ok_or(IntegrationError::ContractDrift)?;
-    let epoch = operation
-        .desired_epoch
-        .ok_or(IntegrationError::ContractDrift)?;
-    let mut tx = tenant_store
-        .begin(workshop)
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?;
-    let row=sqlx::query_as::<_,(String,Option<String>,String,String,String,i32)>("select u.email,u.display_name,i.subject,m.role,m.status,m.authority_epoch from control.users u join control.external_identities i on i.user_id=u.id join control.memberships m on m.user_id=u.id where u.id=$1 and m.workshop_id=$2")
-        .bind(user).bind(workshop).fetch_optional(&mut *tx).await.map_err(|_|IntegrationError::Unavailable)?.ok_or(IntegrationError::NotFound)?;
-    if row.5 != epoch {
-        tx.commit()
-            .await
-            .map_err(|_| IntegrationError::Unavailable)?;
-        return Ok(());
-    }
-    let odoo_service = scoped_service(&mut tx, "odoo").await?;
-    let has_paperless_target = sqlx::query_scalar::<_, bool>(
-        "select exists(
-            select 1 from control.membership_targets t
-            where t.workshop_id=$1 and t.user_id=$2 and t.target='paperless'
-              and (not $3 or exists(
-                select 1 from control.workshop_modules m
-                 where m.workshop_id=t.workshop_id and m.module_key='documents'
-                   and m.state='enabled'
-              ))
-         )",
-    )
-    .bind(workshop)
-    .bind(user)
-    .bind(row.4 == "active")
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|_| IntegrationError::Unavailable)?;
-    let paperless_service = if has_paperless_target {
-        Some(scoped_service(&mut tx, "paperless").await?)
-    } else {
-        None
-    };
-    tx.commit()
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?;
-    let active = row.4 == "active";
-    let rauthy = RauthyClient::new(
-        &configuration("CONTROL_RAUTHY_ADMIN_URL")?,
-        &env("CONTROL_RAUTHY_ADMIN_KEY")?,
-        Duration::from_secs(10),
-    )
-    .map_err(|_| IntegrationError::ContractDrift)?;
-    let rauthy_result = async {
-        rauthy.observe_user(&row.2, &row.0).await?;
-        if !active {
-            rauthy.revoke_sessions(&row.2).await?
+#[async_trait::async_trait]
+impl control_worker::legacy_application::LegacyWorkerEffects for RootWorkerRuntime {
+    async fn reconcile_identity(
+        &self,
+        snapshot: &control_persistence::worker_application::MembershipSnapshot,
+    ) -> Result<(), IntegrationError> {
+        let rauthy = self
+            .config
+            .rauthy()
+            .ok_or(IntegrationError::ContractDrift)?;
+        rauthy
+            .observe_user(&snapshot.subject, &snapshot.email)
+            .await?;
+        if !snapshot.active {
+            rauthy.revoke_sessions(&snapshot.subject).await?;
         }
         Ok(())
     }
-    .await;
-    record_target(
-        tenant_store,
-        workshop,
-        user,
-        "rauthy",
-        epoch,
-        &rauthy_result,
-        if active { "ready" } else { "disabled" },
-    )
-    .await?;
-    let odoo_result = async {
+
+    async fn reconcile_odoo_membership(
+        &self,
+        workshop: Uuid,
+        user: Uuid,
+        epoch: i32,
+        snapshot: &control_persistence::worker_application::MembershipSnapshot,
+    ) -> Result<(), IntegrationError> {
+        let endpoint = &snapshot.odoo_service;
         let client = OdooClient::new(
-            &odoo_service.base_url,
-            &resolve_service_secret(&odoo_service.secret_reference)?,
-            odoo_service.database_reference.as_deref(),
+            &endpoint.base_url,
+            &self.secrets.resolve(&endpoint.secret_reference)?,
+            endpoint.database_reference.as_deref(),
             Duration::from_secs(20),
         )
         .map_err(|_| IntegrationError::ContractDrift)?;
@@ -1378,334 +163,660 @@ async fn membership(
                 operation_key: format!("membership:{workshop}:{user}:{epoch}"),
                 workshop_id: workshop,
                 user_id: user,
-                subject: row.2.clone(),
-                email: row.0.clone(),
-                name: row.1.clone().unwrap_or_else(|| row.0.clone()),
-                role: row.3.clone(),
+                subject: snapshot.subject.clone(),
+                email: snapshot.email.clone(),
+                name: snapshot
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| snapshot.email.clone()),
+                role: snapshot.role.clone(),
                 epoch,
-                active,
+                active: snapshot.active,
             })
-            .await?;
-        Ok(())
+            .await
+            .map(|_| ())
     }
-    .await;
-    record_target(
-        tenant_store,
-        workshop,
-        user,
-        "odoo",
-        epoch,
-        &odoo_result,
-        if active { "ready" } else { "disabled" },
-    )
-    .await?;
-    let paperless_result = if let Some(endpoint) = paperless_service {
-        let result = async {
-            let client = PaperlessClient::new(
-                &endpoint.base_url,
-                &resolve_service_secret(&endpoint.secret_reference)?,
-                Duration::from_secs(20),
-            )
-            .map_err(|_| IntegrationError::ContractDrift)?;
-            let groups = client.ensure_groups(paperless_group_names(&row.3)?).await?;
-            client
-                .reconcile_user(&row.2, &row.0, active, &groups, row.3 == "owner")
-                .await
-        }
-        .await;
-        record_target(
-            tenant_store,
-            workshop,
-            user,
-            "paperless",
-            epoch,
-            &result,
-            if active { "ready" } else { "disabled" },
+
+    async fn reconcile_paperless_membership(
+        &self,
+        snapshot: &control_persistence::worker_application::MembershipSnapshot,
+    ) -> Result<(), IntegrationError> {
+        let endpoint = snapshot
+            .paperless_service
+            .as_ref()
+            .ok_or(IntegrationError::ContractDrift)?;
+        let client = PaperlessClient::new(
+            &endpoint.base_url,
+            &self.secrets.resolve(&endpoint.secret_reference)?,
+            Duration::from_secs(20),
         )
-        .await?;
-        Some(result)
-    } else {
-        None
-    };
-    rauthy_result?;
-    odoo_result?;
-    if let Some(result) = paperless_result {
-        result?;
+        .map_err(|_| IntegrationError::ContractDrift)?;
+        let groups = client
+            .ensure_groups(control_worker::legacy_application::paperless_groups(
+                &snapshot.role,
+            )?)
+            .await?;
+        client
+            .reconcile_user(
+                &snapshot.subject,
+                &snapshot.email,
+                snapshot.active,
+                &groups,
+                snapshot.role == "owner",
+            )
+            .await
+            .map(|_| ())
     }
-    Ok(())
-}
 
-fn paperless_group_names(role: &str) -> Result<&'static [&'static str], IntegrationError> {
-    match role {
-        "viewer" => Ok(&["MakersBrain Viewer"]),
-        "artisan" => Ok(&["MakersBrain Artisan"]),
-        "accountant" => Ok(&["MakersBrain Accountant"]),
-        "studio_manager" | "owner" => Ok(&["MakersBrain Studio Manager"]),
-        _ => Err(IntegrationError::ContractDrift),
+    async fn apply_entitlement(
+        &self,
+        workshop: Uuid,
+        snapshot: &control_persistence::worker_application::EntitlementSnapshot,
+    ) -> Result<(), IntegrationError> {
+        let endpoint = &snapshot.odoo_service;
+        let client = OdooClient::new(
+            &endpoint.base_url,
+            &self.secrets.resolve(&endpoint.secret_reference)?,
+            endpoint.database_reference.as_deref(),
+            Duration::from_secs(20),
+        )
+        .map_err(|_| IntegrationError::ContractDrift)?;
+        client
+            .apply_entitlement(&EntitlementCommand {
+                operation_key: format!("entitlement:{workshop}:{}", snapshot.version),
+                workshop_id: workshop,
+                version: snapshot.version,
+                plan: snapshot.plan.clone(),
+                status: snapshot.status.clone(),
+                limits: snapshot.limits.clone(),
+                expires_at: snapshot.expires_at.map(|value| value.to_string()),
+                signature: snapshot.signature.clone(),
+            })
+            .await
+            .map(|_| ())
     }
 }
 
-async fn record_target(
-    tenant_store: &TenantStore,
-    workshop: Uuid,
-    user: Uuid,
-    target: &str,
-    epoch: i32,
-    result: &Result<(), IntegrationError>,
-    success: &str,
-) -> Result<(), IntegrationError> {
-    let (state, error) = match result {
-        Ok(()) => (success, None),
-        Err(error) => ("degraded", Some(error.failure_class())),
-    };
-    let mut tx = tenant_store
-        .begin(workshop)
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?;
-    sqlx::query("update control.membership_targets set applied_epoch=case when $5 is null then $4 else applied_epoch end,state=$6,safe_error_class=$5,observed_at=now() where workshop_id=$1 and user_id=$2 and target=$3 and desired_epoch=$4")
-        .bind(workshop).bind(user).bind(target).bind(epoch).bind(error).bind(state).execute(&mut *tx).await.map_err(|_|IntegrationError::Unavailable)?;
-    tx.commit()
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?;
-    Ok(())
-}
+#[async_trait::async_trait]
+impl control_worker::legacy_modules::WorkerApplicationEffects for RootWorkerRuntime {
+    async fn extraction_ready(&self) -> Result<(), IntegrationError> {
+        extraction_broker(&self.config)?.ready().await
+    }
 
-async fn entitlement(
-    tenant_store: &TenantStore,
-    workshop: Uuid,
-    _operation: &LeasedOperation,
-) -> Result<(), IntegrationError> {
-    let mut tx = tenant_store
-        .begin(workshop)
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?;
-    let row=sqlx::query_as::<_,(i64,String,String,Value,Option<time::OffsetDateTime>,String)>("select version,plan,status,limits,expires_at,signature from control.entitlements where workshop_id=$1").bind(workshop).fetch_optional(&mut *tx).await.map_err(|_|IntegrationError::Unavailable)?.ok_or(IntegrationError::NotFound)?;
-    let endpoint = scoped_service(&mut tx, "odoo").await?;
-    tx.commit()
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?;
-    let client = OdooClient::new(
-        &endpoint.base_url,
-        &resolve_service_secret(&endpoint.secret_reference)?,
-        endpoint.database_reference.as_deref(),
-        Duration::from_secs(20),
-    )
-    .map_err(|_| IntegrationError::ContractDrift)?;
-    client
-        .apply_entitlement(&EntitlementCommand {
-            operation_key: format!("entitlement:{workshop}:{}", row.0),
+    async fn vision_extraction_ready(&self) -> Result<(), IntegrationError> {
+        extraction_broker(&self.config)?.vision_ready().await
+    }
+
+    async fn enable_odoo_modules(
+        &self,
+        operation: &LeasedOperation,
+        workshop: Uuid,
+        module_key: &str,
+        modules: &[String],
+        endpoint: &control_persistence::service_instances::ServiceEndpoint,
+    ) -> Result<(), IntegrationError> {
+        OdooClient::new(
+            &endpoint.base_url,
+            &self.secrets.resolve(&endpoint.secret_reference)?,
+            endpoint.database_reference.as_deref(),
+            Duration::from_secs(120),
+        )
+        .map_err(|_| IntegrationError::ContractDrift)?
+        .enable_modules(&ModuleEnableCommand {
+            operation_key: format!("module-enable:{workshop}:{module_key}:{}", operation.id),
             workshop_id: workshop,
-            version: row.0,
-            plan: row.1,
-            status: row.2,
-            limits: row.3,
-            expires_at: row.4.map(|v| v.to_string()),
-            signature: row.5,
+            module_key: module_key.into(),
+            modules: modules.to_vec(),
         })
-        .await?;
-    Ok(())
+        .await
+        .map(|_| ())
+    }
+
+    async fn restrict_odoo_modules(
+        &self,
+        operation: &LeasedOperation,
+        workshop: Uuid,
+        module_key: &str,
+        modules: &[String],
+        reason: &str,
+        endpoint: &control_persistence::service_instances::ServiceEndpoint,
+    ) -> Result<Value, IntegrationError> {
+        OdooClient::new(
+            &endpoint.base_url,
+            &self.secrets.resolve(&endpoint.secret_reference)?,
+            endpoint.database_reference.as_deref(),
+            Duration::from_secs(120),
+        )
+        .map_err(|_| IntegrationError::ContractDrift)?
+        .restrict_modules(&ModuleRestrictCommand {
+            operation_key: format!("module-restrict:{workshop}:{module_key}:{}", operation.id),
+            workshop_id: workshop,
+            module_key: module_key.into(),
+            modules: modules.to_vec(),
+            reason: reason.into(),
+        })
+        .await
+    }
+
+    async fn tenant_driver(
+        &self,
+        operation: &LeasedOperation,
+        workshop: Uuid,
+        action: control_worker::legacy_modules::TenantAction,
+        payload: &Value,
+    ) -> Result<Value, IntegrationError> {
+        let action = match action {
+            control_worker::legacy_modules::TenantAction::Provision => {
+                TenantDriverAction::Provision
+            }
+            control_worker::legacy_modules::TenantAction::Reconcile => {
+                TenantDriverAction::Reconcile
+            }
+        };
+        driver_request(
+            operation,
+            workshop,
+            action,
+            payload,
+            deployment_driver(&self.config)?,
+        )
+        .await
+    }
+
+    async fn apply_route(
+        &self,
+        operation: &LeasedOperation,
+        workshop: Uuid,
+        key_prefix: &str,
+        projection: &control_persistence::route_projection::CommittedRouteProjection,
+    ) -> Result<control_worker::routes::ConfirmedRouteApplication, IntegrationError> {
+        crate::workers::routes::apply_worker(
+            operation,
+            workshop,
+            key_prefix,
+            projection,
+            deployment_driver(&self.config)?,
+        )
+        .await
+    }
+
+    fn trace_context(&self) -> control_persistence::W3cTraceContext {
+        crate::telemetry::current_trace_context()
+    }
 }
 
-pub(crate) async fn driver(
-    tenant_store: &TenantStore,
-    operation: &LeasedOperation,
-    action: &str,
-    tenant_domain: &str,
-    deployment_driver: &DeploymentDriverConfig,
-) -> Result<Value, IntegrationError> {
-    let driver_action = match action {
-        "provision" => TenantDriverAction::Provision,
-        "reconcile" => TenantDriverAction::Reconcile,
-        _ => return Err(IntegrationError::ContractDrift),
-    };
-    let workshop = operation
-        .workshop_id
-        .ok_or(IntegrationError::ContractDrift)?;
-    let value = driver_request(
-        operation,
-        workshop,
-        driver_action,
-        &operation.payload,
-        deployment_driver,
-    )
-    .await?;
-    let mut tx = tenant_store
-        .begin_repeatable_read(workshop)
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?;
-    crate::workers::routes::lock_authority(&mut tx, operation).await?;
-    let mut odoo_service_id = None;
-    for service_name in ["odoo", "paperless"] {
-        if let Some(service) = value.get(service_name) {
-            let service_id =
-                upsert_service_in_tx(&mut tx, workshop, service_name, service, &value).await?;
-            if service_name == "odoo" {
-                odoo_service_id = Some(service_id);
+#[async_trait::async_trait]
+impl control_worker::runner::WorkerRuntime for RootWorkerRuntime {
+    async fn register(
+        &self,
+        worker_id: &str,
+        queue: &str,
+    ) -> Result<(), crate::persistence::PersistenceError> {
+        self.store
+            .start_worker(worker_id, queue, self.config.release_id())
+            .await
+    }
+
+    async fn heartbeat(
+        &self,
+        worker_id: &str,
+        operation_id: Option<Uuid>,
+    ) -> Result<bool, crate::persistence::PersistenceError> {
+        self.store.heartbeat_worker(worker_id, operation_id).await
+    }
+
+    async fn lease(
+        &self,
+        queue: &str,
+        worker_id: &str,
+    ) -> Result<Option<LeasedOperation>, crate::persistence::PersistenceError> {
+        self.store.lease(queue, worker_id).await
+    }
+
+    async fn renew(
+        &self,
+        operation: &LeasedOperation,
+    ) -> Result<LeaseRenewal, OperationStoreError> {
+        self.store
+            .renew_lease(operation.id, &operation.leased_by, operation.attempt)
+            .await
+    }
+
+    async fn finish(
+        &self,
+        operation: &LeasedOperation,
+        outcome: crate::persistence::OperationOutcome,
+    ) -> Result<(), OperationStoreError> {
+        self.store.finish(operation, outcome).await
+    }
+
+    async fn periodic(
+        &self,
+        queue: &str,
+        worker_id: &str,
+        due: control_worker::runner::PeriodicDue,
+    ) -> Result<(), control_worker::runner::PeriodicError> {
+        if queue == "tenant-reconciliation" {
+            if let Some(admission) =
+                control_persistence::worker_application::admit_capability_restriction(
+                    &self.store,
+                    crate::telemetry::current_trace_context(),
+                )
+                .await
+                .map_err(|_| control_worker::runner::PeriodicError)?
+            {
+                tracing::info!(operation = %admission.operation_id, reason_class = control_worker::legacy_modules::restriction_reason_class(&admission.reason), "capability restriction admitted");
+            }
+            if due.domains {
+                let admitted = self
+                    .store
+                    .periodic_admission()
+                    .webshop_domains()
+                    .await
+                    .map_err(|_| control_worker::runner::PeriodicError)?;
+                tracing::info!(
+                    admitted,
+                    "admitted webshop domain reconciliation operations"
+                );
+            }
+            if due.email_domains {
+                let admitted = self
+                    .store
+                    .periodic_admission()
+                    .webshop_email_domains()
+                    .await
+                    .map_err(|_| control_worker::runner::PeriodicError)?;
+                tracing::info!(
+                    admitted,
+                    "admitted webshop email domain reconciliation operations"
+                );
+            }
+            if due.tenants {
+                let admitted = self
+                    .store
+                    .periodic_admission()
+                    .tenants(
+                        tenant_domain(&self.config)
+                            .map_err(|_| control_worker::runner::PeriodicError)?,
+                    )
+                    .await
+                    .map_err(|_| control_worker::runner::PeriodicError)?;
+                tracing::info!(
+                    admitted,
+                    "admitted periodic tenant reconciliation operations"
+                );
             }
         }
-    }
-    if action == "provision" {
-        let expected_ref = operation
-            .payload
-            .get("database_ref")
-            .and_then(Value::as_str)
-            .ok_or(IntegrationError::ContractDrift)?;
-        let expected_hostname = operation
-            .payload
-            .get("public_hostname")
-            .and_then(Value::as_str)
-            .ok_or(IntegrationError::ContractDrift)?;
-        let database = value
-            .get("odoo")
-            .and_then(|odoo| odoo.get("database"))
-            .ok_or(IntegrationError::ContractDrift)?;
-        if database.get("database_ref").and_then(Value::as_str) != Some(expected_ref)
-            || database.get("public_hostname").and_then(Value::as_str) != Some(expected_hostname)
-            || expected_hostname == expected_ref
-        {
-            return Err(IntegrationError::ContractDrift);
-        }
-        let service_id = odoo_service_id.ok_or(IntegrationError::ContractDrift)?;
-        let changed = sqlx::query("update control.odoo_databases set service_instance_id=$2,state='ready' where workshop_id=$1 and kind='primary' and database_ref=$3 and public_hostname=$4")
-            .bind(workshop).bind(service_id).bind(expected_ref).bind(expected_hostname).execute(&mut *tx).await.map_err(|_|IntegrationError::Unavailable)?;
-        if changed.rows_affected() != 1 {
-            return Err(IntegrationError::ContractDrift);
-        }
-        let release_id = value
-            .get("release_id")
-            .and_then(Value::as_str)
-            .ok_or(IntegrationError::ContractDrift)?;
-        let database_id = sqlx::query_scalar::<_, Uuid>(
-            "select id from control.odoo_databases where workshop_id=$1 and kind='primary' and database_ref=$2",
-        )
-        .bind(workshop)
-        .bind(expected_ref)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?;
-        sqlx::query("insert into control.tenant_release_adoptions(id,workshop_id,database_id,release_id,registry_version,state,operation_id,target_schema_epoch,started_at,verified_at,activated_at,evidence) select $1,$2,$3,r.id,(r.manifest->>'capability_registry_version')::integer,'active',$4,r.schema_epoch,now(),now(),now(),jsonb_build_object('source','tenant_provisioning','release_id',r.id,'registry_version',(r.manifest->>'capability_registry_version')::integer) from control.application_releases r join control.capability_registry_versions registry on registry.version=(r.manifest->>'capability_registry_version')::integer and registry.active where r.id=$5 and r.status='active' on conflict(workshop_id,database_id,release_id) do nothing")
-            .bind(Uuid::new_v4()).bind(workshop).bind(database_id).bind(operation.id).bind(release_id).execute(&mut *tx).await.map_err(|_|IntegrationError::Unavailable)?;
-        let adoption_recorded=sqlx::query_scalar::<_,bool>("select exists(select 1 from control.tenant_release_adoptions where workshop_id=$1 and database_id=$2 and release_id=$3 and state='active')")
-            .bind(workshop).bind(database_id).bind(release_id).fetch_one(&mut *tx).await.map_err(|_|IntegrationError::Unavailable)?;
-        if !adoption_recorded {
-            return Err(IntegrationError::ContractDrift);
-        }
-    }
-    let route =
-        crate::workers::routes::materialize(&mut tx, operation, tenant_domain, false).await?;
-    let route = crate::workers::routes::commit_projection(tx, route).await?;
-    tracing::info!(
-        %workshop,
-        operation=%operation.id,
-        action,
-        route_generation=route.generation,
-        projection_digest=%route.projection_digest,
-        "applying converged tenant route projection"
-    );
-    crate::workers::routes::apply(
-        operation,
-        workshop,
-        &format!("tenant-{action}:{}", operation.id),
-        &route,
-        deployment_driver,
-    )
-    .await?;
-    if action == "provision" {
-        let mut finalize = tenant_store
-            .begin(workshop)
-            .await
-            .map_err(|_| IntegrationError::Unavailable)?;
-        crate::workers::routes::lock_current_operation(&mut finalize, operation).await?;
-        let status = sqlx::query_scalar::<_, String>(
-            "select status from control.workshops where id=$1 for update",
-        )
-        .bind(workshop)
-        .fetch_optional(&mut *finalize)
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?
-        .ok_or(IntegrationError::NotFound)?;
-        if status == "provisioning" {
-            sqlx::query(
-                "update control.workshops set status='trial',version=version+1
-                 where id=$1 and status='provisioning'",
+        if due.privacy_cleanup {
+            let deleted = crate::workers::privacy::cleanup_export_artifacts(
+                &self.store,
+                worker_id,
+                self.config
+                    .privacy_crypto()
+                    .ok_or(control_worker::runner::PeriodicError)?,
             )
-            .bind(workshop)
-            .execute(&mut *finalize)
             .await
-            .map_err(|_| IntegrationError::Unavailable)?;
-        } else if status != "trial" {
-            return Err(IntegrationError::ContractDrift);
+            .map_err(|_| control_worker::runner::PeriodicError)?;
+            if deleted > 0 {
+                tracing::info!(
+                    deleted,
+                    "purged expired or consumed privacy export artifacts"
+                );
+            }
         }
-        let owner = sqlx::query_as::<_, (Uuid, i32)>(
-            "select user_id,authority_epoch from control.memberships
-             where workshop_id=$1 and role='owner' and status='active'",
-        )
-        .bind(workshop)
-        .fetch_optional(&mut *finalize)
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?
-        .ok_or(IntegrationError::ContractDrift)?;
-        seed_membership_targets(finalize.as_transaction(), workshop, owner.0, owner.1).await?;
-        let payload = json!({"active":true});
-        let key = format!("provision-owner:{workshop}:{}", owner.1);
-        Store::enqueue(
-            finalize.as_transaction(),
-            crate::persistence::NewOperation {
-                kind: crate::domain::OperationKind::MembershipReconcile,
-                workshop_id: Some(workshop),
-                target_user_id: Some(owner.0),
-                desired_epoch: Some(owner.1),
-                payload: &payload,
-                requested_by: Some(owner.0),
-                correlation_id: Uuid::new_v4(),
-                idempotency_key: &key,
-            },
-        )
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?;
-        finalize
-            .commit()
-            .await
-            .map_err(|_| IntegrationError::Unavailable)?;
+        Ok(())
     }
-    Ok(value)
-}
 
-async fn upsert_service_in_tx(
-    tx: &mut WorkshopTransaction<'_>,
-    workshop: Uuid,
-    service_name: &str,
-    service: &Value,
-    response: &Value,
-) -> Result<Uuid, IntegrationError> {
-    let base = service
-        .get("base_url")
-        .and_then(Value::as_str)
-        .ok_or(IntegrationError::ContractDrift)?;
-    let secret_ref = service
-        .get("secret_ref")
-        .and_then(Value::as_str)
-        .ok_or(IntegrationError::ContractDrift)?;
-    sqlx::query_scalar::<_, Uuid>("insert into control.service_instances(id,workshop_id,service,base_url,secret_ref,release_id,health,applied_epoch) values($1,$2,$3,$4,$5,$6,'ready',1) on conflict(workshop_id,service) do update set base_url=excluded.base_url,secret_ref=excluded.secret_ref,release_id=excluded.release_id,health='ready',last_observed_at=now() returning id")
-        .bind(Uuid::new_v4()).bind(workshop).bind(service_name).bind(base).bind(secret_ref).bind(response.get("release_id").and_then(Value::as_str)).fetch_one(&mut **tx).await.map_err(|_|IntegrationError::Unavailable)
-}
-
-async fn seed_membership_targets(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    workshop: Uuid,
-    user: Uuid,
-    epoch: i32,
-) -> Result<(), IntegrationError> {
-    sqlx::query("insert into control.membership_targets(workshop_id,user_id,target,desired_epoch)
-        select $1,$2,target,$3 from unnest(array['rauthy','odoo']) target
-        union all
-        select $1,$2,'paperless',$3 where exists (
-            select 1 from control.workshop_modules
-            where workshop_id=$1 and module_key='documents' and state='enabled'
+    fn attach_trace_parent(&self, span: &tracing::Span, operation: &LeasedOperation) -> bool {
+        crate::telemetry::attach_durable_trace_parent(
+            span,
+            operation.trace_parent.as_deref(),
+            operation.trace_state.as_deref(),
         )
-        on conflict(workshop_id,user_id,target) do update set desired_epoch=excluded.desired_epoch,state='pending',safe_error_class=null")
-        .bind(workshop).bind(user).bind(epoch).execute(&mut **tx).await.map_err(|_| IntegrationError::Unavailable)?;
-    Ok(())
+        .is_ok()
+    }
+
+    async fn unregister(
+        &self,
+        worker_id: &str,
+    ) -> Result<(), crate::persistence::PersistenceError> {
+        self.store.shutdown_worker(worker_id).await
+    }
+}
+
+#[async_trait::async_trait]
+impl control_worker::runner::TerminalHandlers for RootWorkerRuntime {
+    async fn lifecycle_failed(
+        &self,
+        workshop: Uuid,
+        operation: &LeasedOperation,
+    ) -> Result<(), OperationExecutionError> {
+        crate::workers::lifecycle::failed(&self.tenant_store, workshop, operation)
+            .await
+            .map_err(terminal_cleanup_error)
+    }
+    async fn release_failed(
+        &self,
+        operation: &LeasedOperation,
+    ) -> Result<(), OperationExecutionError> {
+        crate::workers::release::failed(&self.store, operation).await
+    }
+    async fn onboarding_failed(
+        &self,
+        operation: &LeasedOperation,
+    ) -> Result<(), OperationExecutionError> {
+        crate::workers::onboarding::failed(&self.store, operation)
+            .await
+            .map_err(terminal_cleanup_error)
+    }
+    async fn domain_failed(
+        &self,
+        workshop: Uuid,
+        operation: &LeasedOperation,
+    ) -> Result<(), OperationExecutionError> {
+        crate::workers::domains::failed(&self.tenant_store, workshop, operation)
+            .await
+            .map_err(terminal_cleanup_error)
+    }
+    async fn email_domain_failed(
+        &self,
+        operation: &LeasedOperation,
+    ) -> Result<(), OperationExecutionError> {
+        crate::workers::email_domains::failed(&self.tenant_store, operation)
+            .await
+            .map_err(terminal_cleanup_error)
+    }
+    async fn module_failed(
+        &self,
+        workshop: Uuid,
+        operation: &LeasedOperation,
+        module_key: &str,
+    ) -> Result<(), OperationExecutionError> {
+        control_persistence::worker_application::mark_module_activation_failed(
+            &self.store,
+            operation,
+            workshop,
+            module_key,
+        )
+        .await
+        .map_err(worker_application_error)
+    }
+}
+
+#[async_trait::async_trait]
+impl control_worker::runner::OperationHandlers for RootWorkerRuntime {
+    async fn membership(
+        &self,
+        workshop: Uuid,
+        operation: &LeasedOperation,
+    ) -> Result<(), OperationExecutionError> {
+        control_worker::legacy_application::reconcile_membership(
+            &self.tenant_store,
+            workshop,
+            operation,
+            self,
+        )
+        .await
+        .map_err(Into::into)
+    }
+    async fn entitlement(
+        &self,
+        workshop: Uuid,
+        operation: &LeasedOperation,
+    ) -> Result<(), OperationExecutionError> {
+        let _ = operation;
+        control_worker::legacy_application::apply_entitlement(&self.tenant_store, workshop, self)
+            .await
+            .map_err(Into::into)
+    }
+    async fn invoice(
+        &self,
+        _: Uuid,
+        operation: &LeasedOperation,
+    ) -> Result<(), OperationExecutionError> {
+        crate::workers::extraction::invoice(
+            &self.store,
+            operation,
+            tenant_domain(&self.config)?,
+            self.config
+                .invoice_extraction()
+                .ok_or(IntegrationError::ContractDrift)?,
+            extraction_broker(&self.config)?,
+        )
+        .await
+        .map_err(Into::into)
+    }
+    async fn inventory(
+        &self,
+        _: Uuid,
+        operation: &LeasedOperation,
+    ) -> Result<(), OperationExecutionError> {
+        crate::workers::extraction::inventory_capture(
+            &self.store,
+            operation,
+            self.config
+                .inventory_extraction()
+                .ok_or(IntegrationError::ContractDrift)?,
+            extraction_broker(&self.config)?,
+        )
+        .await
+    }
+    async fn provision(
+        &self,
+        _: Uuid,
+        operation: &LeasedOperation,
+    ) -> Result<(), OperationExecutionError> {
+        control_worker::legacy_modules::converge_tenant(
+            &self.tenant_store,
+            operation,
+            control_worker::legacy_modules::TenantAction::Provision,
+            tenant_domain(&self.config)?,
+            self,
+        )
+        .await
+        .map(|_| ())
+        .map_err(Into::into)
+    }
+    async fn reconcile(
+        &self,
+        _: Uuid,
+        operation: &LeasedOperation,
+    ) -> Result<(), OperationExecutionError> {
+        control_worker::legacy_modules::converge_tenant(
+            &self.tenant_store,
+            operation,
+            control_worker::legacy_modules::TenantAction::Reconcile,
+            tenant_domain(&self.config)?,
+            self,
+        )
+        .await
+        .map(|_| ())
+        .map_err(Into::into)
+    }
+    async fn lifecycle(
+        &self,
+        workshop: Uuid,
+        operation: &LeasedOperation,
+    ) -> Result<(), OperationExecutionError> {
+        crate::workers::lifecycle::run(
+            &self.tenant_store,
+            workshop,
+            operation,
+            deployment_driver(&self.config)?,
+            self.config
+                .privacy_crypto()
+                .ok_or(IntegrationError::ContractDrift)?,
+        )
+        .await
+        .map_err(Into::into)
+    }
+    async fn email(
+        &self,
+        workshop: Uuid,
+        operation: &LeasedOperation,
+    ) -> Result<(), OperationExecutionError> {
+        crate::workers::email::deliver(
+            &self.tenant_store,
+            workshop,
+            operation,
+            self.config
+                .email_delivery()
+                .ok_or(IntegrationError::ContractDrift)?,
+        )
+        .await
+        .map_err(Into::into)
+    }
+    async fn enable_module(
+        &self,
+        _: Uuid,
+        operation: &LeasedOperation,
+    ) -> Result<(), OperationExecutionError> {
+        control_worker::legacy_modules::enable_module(
+            &self.store,
+            &self.tenant_store,
+            operation,
+            tenant_domain(&self.config)?,
+            self,
+        )
+        .await
+        .map_err(Into::into)
+    }
+    async fn restrict_module(
+        &self,
+        _: Uuid,
+        operation: &LeasedOperation,
+    ) -> Result<(), OperationExecutionError> {
+        control_worker::legacy_modules::restrict_module(
+            &self.store,
+            &self.tenant_store,
+            operation,
+            tenant_domain(&self.config)?,
+            self,
+        )
+        .await
+        .map_err(Into::into)
+    }
+    async fn domain(
+        &self,
+        workshop: Uuid,
+        operation: &LeasedOperation,
+    ) -> Result<(), OperationExecutionError> {
+        crate::workers::domains::run(
+            &self.tenant_store,
+            workshop,
+            operation,
+            tenant_domain(&self.config)?,
+            deployment_driver(&self.config)?,
+            self.config
+                .custom_hostname_provider()
+                .ok_or(IntegrationError::ContractDrift)?,
+        )
+        .await
+        .map_err(Into::into)
+    }
+    async fn email_domain(
+        &self,
+        _: Uuid,
+        operation: &LeasedOperation,
+    ) -> Result<(), OperationExecutionError> {
+        crate::workers::email_domains::run(
+            &self.store,
+            &self.tenant_store,
+            operation,
+            self.config
+                .email_domain_provider()
+                .ok_or(IntegrationError::ContractDrift)?,
+        )
+        .await
+        .map_err(Into::into)
+    }
+    async fn onboarding(
+        &self,
+        _: Uuid,
+        operation: &LeasedOperation,
+    ) -> Result<(), OperationExecutionError> {
+        crate::workers::onboarding::run(&self.store, operation)
+            .await
+            .map_err(Into::into)
+    }
+    async fn release(&self, operation: &LeasedOperation) -> Result<(), OperationExecutionError> {
+        crate::workers::release::adopt(
+            &self.store,
+            operation,
+            deployment_driver(&self.config)?,
+            self.config
+                .release_provenance()
+                .ok_or(IntegrationError::ContractDrift)?,
+        )
+        .await
+    }
+    async fn privacy_retention(
+        &self,
+        operation: &LeasedOperation,
+    ) -> Result<(), OperationExecutionError> {
+        crate::workers::privacy::retention(&self.store, operation)
+            .await
+            .map_err(Into::into)
+    }
+    async fn privacy_request(
+        &self,
+        operation: &LeasedOperation,
+    ) -> Result<(), OperationExecutionError> {
+        crate::workers::privacy::data_subject_request(
+            &self.store,
+            &self.tenant_store,
+            operation,
+            self.config
+                .privacy_driver()
+                .ok_or(IntegrationError::ContractDrift)?,
+            self.config
+                .privacy_crypto()
+                .ok_or(IntegrationError::ContractDrift)?,
+        )
+        .await
+        .map_err(Into::into)
+    }
+}
+
+fn terminal_cleanup_error(error: IntegrationError) -> OperationExecutionError {
+    if matches!(error, IntegrationError::ContractDrift) {
+        IntegrationError::ContractDrift.into()
+    } else {
+        IntegrationError::UnknownOutcome.into()
+    }
+}
+
+fn worker_application_error(
+    error: control_persistence::worker_application::WorkerApplicationPersistenceError,
+) -> OperationExecutionError {
+    use control_persistence::worker_application::WorkerApplicationPersistenceError as Error;
+    match error {
+        Error::NotFound => IntegrationError::NotFound.into(),
+        Error::ContractDrift => IntegrationError::ContractDrift.into(),
+        Error::Rejected => IntegrationError::Rejected.into(),
+        Error::UnknownOutcome => IntegrationError::UnknownOutcome.into(),
+        Error::Persistence(_) => OperationExecutionError::Database,
+    }
+}
+
+pub async fn run(store: Store, queue: &str, config: WorkerConfig) -> anyhow::Result<()> {
+    let runtime = RootWorkerRuntime {
+        tenant_store: store.worker_tenant_scope(),
+        store,
+        config,
+        secrets: control_worker::service_secret::WorkerSecretResolver::new(),
+    };
+    control_worker::runner::run(&runtime, queue, async {
+        crate::shutdown_signal().await.map(|_| ()).map_err(|_| ())
+    })
+    .await
+    .map_err(anyhow::Error::from)
+}
+
+fn tenant_domain(config: &WorkerConfig) -> Result<&str, IntegrationError> {
+    config
+        .tenant_domain()
+        .ok_or(IntegrationError::ContractDrift)
 }
 
 fn deployment_driver(config: &WorkerConfig) -> Result<&DeploymentDriverConfig, IntegrationError> {
@@ -1720,14 +831,7 @@ fn extraction_broker(config: &WorkerConfig) -> Result<&ExtractionBrokerClient, I
         .ok_or(IntegrationError::ContractDrift)
 }
 
-fn restriction_reason_class(reason: &str) -> &'static str {
-    match reason {
-        "release_drift" => "release_drift",
-        "entitlement_inactive" => "entitlement_inactive",
-        _ => "unknown",
-    }
-}
-
+#[cfg(test)]
 fn operation_kind_class(kind: &str) -> &'static str {
     match kind {
         "tenant.provision" => "tenant.provision",
@@ -1750,71 +854,25 @@ fn operation_kind_class(kind: &str) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn release_failure_is_terminal(error: IntegrationError, attempt: i32, max_attempts: i32) -> bool {
     !matches!(error, IntegrationError::UnknownOutcome)
         && (!error.retryable() || attempt >= max_attempts)
 }
 
+#[cfg(test)]
 fn lifecycle_failure_is_terminal(error: IntegrationError, attempt: i32, max_attempts: i32) -> bool {
     !matches!(error, IntegrationError::UnknownOutcome)
         && (!error.retryable() || attempt >= max_attempts)
 }
 
+#[cfg(test)]
 fn domain_failure_is_terminal(error: IntegrationError, attempt: i32, max_attempts: i32) -> bool {
     !matches!(error, IntegrationError::UnknownOutcome)
         && (!error.retryable() || attempt >= max_attempts)
 }
 
-async fn mark_module_activation_failed(
-    store: &Store,
-    operation: &LeasedOperation,
-    workshop: Uuid,
-    module_key: &str,
-) -> Result<(), IntegrationError> {
-    let mut tx = store
-        .begin()
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?;
-    if !lock_current_operation_lease(&mut tx, operation)
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?
-    {
-        return Err(IntegrationError::UnknownOutcome);
-    }
-    let state = sqlx::query_scalar::<_, String>(
-        "select state from control.workshop_modules
-          where workshop_id=$1 and module_key=$2 and operation_id=$3
-          for update",
-    )
-    .bind(workshop)
-    .bind(module_key)
-    .bind(operation.id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|_| IntegrationError::Unavailable)?
-    .ok_or(IntegrationError::ContractDrift)?;
-    if matches!(state.as_str(), "requested" | "installing") {
-        let changed = sqlx::query(
-            "update control.workshop_modules set state='failed',version=version+1
-              where workshop_id=$1 and module_key=$2 and operation_id=$3
-                and state in ('requested','installing')",
-        )
-        .bind(workshop)
-        .bind(module_key)
-        .bind(operation.id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?
-        .rows_affected();
-        if changed != 1 {
-            return Err(IntegrationError::UnknownOutcome);
-        }
-    } else if state != "failed" {
-        return Err(IntegrationError::ContractDrift);
-    }
-    tx.commit().await.map_err(|_| IntegrationError::Unavailable)
-}
-
+#[cfg(test)]
 fn log_operation_result(operation: &LeasedOperation, result: &Result<(), OperationExecutionError>) {
     match result {
         Ok(()) => {
@@ -2154,9 +1212,14 @@ mod tests {
 
     #[test]
     fn restriction_log_reason_is_closed() {
-        assert_eq!(restriction_reason_class("release_drift"), "release_drift");
         assert_eq!(
-            restriction_reason_class("subject@example.test Bearer secret"),
+            control_worker::legacy_modules::restriction_reason_class("release_drift"),
+            "release_drift"
+        );
+        assert_eq!(
+            control_worker::legacy_modules::restriction_reason_class(
+                "subject@example.test Bearer secret"
+            ),
             "unknown"
         );
         assert_eq!(operation_kind_class("tenant.reconcile"), "tenant.reconcile");

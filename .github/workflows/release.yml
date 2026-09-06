@@ -37,10 +37,10 @@ env:
   REPOSITORY_PREFIX: ${{ vars.OCI_REPOSITORY_PREFIX }}
 
 jobs:
-  # Verify the suite that already ran for this commit rather than running it
-  # again. CI is a required status check on main, so a commit cannot be there
-  # without a green run, and re-running would spend a second full suite proving
-  # what main has already proven.
+  # Verify the suite that already ran for this exact commit rather than running
+  # it again. This applies equally to a branch dry-run and a main publication:
+  # workflow_dispatch resolves the selected branch/tag to GITHUB_SHA, and this
+  # gate refuses to continue unless CI succeeded for that resolved revision.
   verify-ci:
     runs-on: ubuntu-latest
     permissions:
@@ -61,13 +61,54 @@ jobs:
             --jq '[.workflow_runs[] | select(.name == "CI")] | first | .conclusion // "none"')
           echo "CI conclusion for $GITHUB_SHA: $conclusion"
           if [ "$conclusion" != "success" ]; then
-            echo "::error::No successful CI run for $GITHUB_SHA (found: $conclusion). Refusing to publish." >&2
+            echo "::error::No successful CI run for $GITHUB_SHA (found: $conclusion). Refusing release execution." >&2
             exit 1
           fi
 
+  # Deliberately separate from the release environment and publishing job.
+  # This lane is branch-capable, receives no OIDC/write permission, and its
+  # wrapper has no registry, artifact, release, provenance, or signing command.
+  release-dry-run:
+    needs: verify-ci
+    if: ${{ inputs.dry_run }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    env:
+      RELEASE_REVISION: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Confirm the reviewed revision
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          echo "Release dry-run revision: $GITHUB_SHA"
+      - name: Build and describe without publishing or signing
+        env:
+          # github.token is scoped by this job's read-only permissions and is
+          # used only as a BuildKit secret for the private browser dependency.
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_DRY_RUN_OUTPUT: ${{ runner.temp }}/control-plane-release-dry-run
+        run: tools/verify-release-dry-run.sh
+      - name: Inspect the component release record
+        env:
+          RELEASE_DRY_RUN_OUTPUT: ${{ runner.temp }}/control-plane-release-dry-run
+        run: |
+          {
+            echo '### Control plane release rehearsal (dry run)'
+            echo
+            echo "Revision: \`$GITHUB_SHA\`"
+            echo
+            echo '```json'
+            jq . "$RELEASE_DRY_RUN_OUTPUT/release-metadata.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
   build:
     needs: verify-ci
-    if: github.ref == 'refs/heads/main'
+    if: ${{ !inputs.dry_run && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     environment: release
     permissions:

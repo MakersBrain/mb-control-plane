@@ -4,27 +4,31 @@
 
 Implementation is active through the high-risk control-flow, contract,
 boundary, typestate, secret-state, shutdown, foundational-workspace, R0, and
-initial R1/R5 tranches as of 2026-09-05. The resolver-3 workspace owns
+initial R1/R5 tranches as of 2026-09-06. The resolver-3 workspace owns
 `control-domain`, `control-contracts`, `control-persistence`, and the sole unsafe
 authority `control-driver-os`. Compiling `control-worker`, `control-api`, and
-`control-driver` packages also exist; API and driver remain documented
-skeletons, while `control-worker` now owns operation parsing, durable error and
-disposition policy, queue capability policy, and its authenticated deployment-
-driver client. The compatibility root still owns the remaining application
-implementations and all twelve stable binary targets.
+`control-driver` packages also exist. `control-worker` owns its startup
+configuration, operation loop, queue policies, lifecycle, backup scheduling,
+and external clients. `control-api` owns the extracted domain, workshop,
+authentication, error, and initial platform workflows. `control-driver` owns
+filesystem generation plus typed orchestration boundaries, with production
+cutover still incomplete. The compatibility root retains the remaining API and
+driver implementation plus all twelve stable binary targets.
 
-The Rust-source inspection ratchet has fallen from 91 to 48 registered tests
-(91 literal Rust-source reads plus one dynamic manifest scan) and remains
+The Rust-source inspection ratchet has fallen from 91 to 33 registered tests
+(70 literal Rust-source reads and no dynamic manifest scan) and remains
 mandatory until each remaining test has a semantic replacement. Machine-
 checked ledgers now cover workspace edges, migrations, SQL and test ownership,
 compatibility shims, unsafe authority, worker queues, durable error classifiers,
-CLI surfaces, and the reproducible generated TypeScript API artifact. Four
-independent extraction/generation golden artifacts remain explicitly
-unsupported until file-backed fixtures replace their inline assertions.
+CLI surfaces, and reproducible compatibility artifacts. Extraction v1 plus the
+startup, route-set, and release generation families now have file-backed frozen
+fixtures, pinned SHA-256 values, and an independent specification-driven Python
+digest oracle; the generated TypeScript API artifact remains reproducible too.
 Consequently the global definition of done is still in progress. The complete
-local non-database architecture matrix and release build pass; PostgreSQL,
-Docker, Odoo bridge, and release-environment gates still require their external
-services. Runtime behavior, HTTP and durable protocols, SQL migrations, queue
+local non-database architecture matrix, the canonical PostgreSQL 17 wrapper,
+the real digest-pinned Odoo bridge suite, and the release build pass. Docker
+recovery and the exact-SHA release-environment dry-run remain outstanding.
+Runtime behavior, HTTP and durable protocols, SQL migrations, queue
 names, binary names, filesystem formats, and deployment topology remain
 compatible throughout.
 

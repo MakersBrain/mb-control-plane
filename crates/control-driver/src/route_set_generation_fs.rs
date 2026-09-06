@@ -2805,9 +2805,9 @@ mod tests {
             RouteSetGenerationIntent::new_startup(Uuid::new_v4(), Uuid::new_v4(), 1).unwrap();
         let mut generation = RouteSetGenerationDirectory::create_or_open(&root.0, intent).unwrap();
         let mut sealer = generation.begin_seal().unwrap();
-        for route in fixture.routes {
+        for route in &fixture.routes {
             let bytes = base64::engine::general_purpose::STANDARD
-                .decode(route.rendered_bytes_base64)
+                .decode(&route.rendered_bytes_base64)
                 .unwrap();
             let row = match route.disposition {
                 RouteDisposition::Present => sealer
@@ -2838,6 +2838,35 @@ mod tests {
             sealed.evidence().identity.route_set_digest,
             fixture.expected_digest
         );
+
+        let reversed_root = TestRoot::new();
+        let reversed_intent =
+            RouteSetGenerationIntent::new_startup(Uuid::new_v4(), Uuid::new_v4(), 1).unwrap();
+        let mut reversed =
+            RouteSetGenerationDirectory::create_or_open(&reversed_root.0, reversed_intent).unwrap();
+        let mut sealer = reversed.begin_seal().unwrap();
+        let mut results = fixture.routes.iter().rev().map(|route| {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&route.rendered_bytes_base64)
+                .unwrap();
+            match route.disposition {
+                RouteDisposition::Present => sealer.stage_startup_present(
+                    route.workshop_id,
+                    route.projection_generation,
+                    &route.projection_digest,
+                    route.applied_rendered_digest.as_deref(),
+                    &bytes,
+                ),
+                RouteDisposition::Absent => sealer.stage_startup_absent(
+                    route.workshop_id,
+                    route.projection_generation,
+                    &route.projection_digest,
+                    route.applied_rendered_digest.as_deref(),
+                ),
+            }
+        });
+        assert!(results.next().unwrap().is_ok());
+        assert!(results.next().unwrap().is_err());
     }
 
     trait HasStagingAuthority {}
@@ -4307,5 +4336,77 @@ mod tests {
         let live_fifo = root.0.join("generations/boot-live/trap.conf");
         control_driver_os::test_fixture::create_fifo(&live_fifo).unwrap();
         let (_generation, _) = seal_generation(generation);
+    }
+
+    #[test]
+    fn dormant_substrate_has_no_active_route_writer_callsite() {
+        let driver_root = include_str!("../../../src/docker_driver.rs");
+        assert_eq!(
+            driver_root.matches("mod route_set_generation_fs;").count(),
+            1
+        );
+        assert!(!driver_root.contains("use route_set_generation_fs"));
+        assert!(!driver_root.contains("route_set_generation_fs::"));
+        for active_source in [
+            include_str!("../../../src/docker_driver/startup.rs"),
+            include_str!("../../../src/docker_driver/release.rs"),
+            include_str!("../../../src/docker_driver/recovery.rs"),
+            include_str!("../../../src/docker_driver/gateway.rs"),
+        ] {
+            assert!(!active_source.contains("route_set_generation_fs"));
+        }
+        for active_source in [
+            include_str!("../../../src/docker_driver/startup.rs"),
+            include_str!("../../../src/docker_driver/release.rs"),
+            include_str!("../../../src/docker_driver/recovery.rs"),
+            include_str!("../../../src/docker_driver/gateway.rs"),
+            include_str!("../../../src/docker_driver/route_set_publication.rs"),
+        ] {
+            for recovery_api in [
+                "inspect_pre_start_candidate",
+                "dispose_pre_start_candidate",
+                "inspect_post_start_publication",
+                "resume_post_start_publication_forward",
+            ] {
+                assert!(!active_source.contains(recovery_api));
+            }
+        }
+        let forward_resume = include_str!("route_set_generation_fs.rs")
+            .split("pub fn resume_post_start_publication_forward")
+            .nth(1)
+            .expect("forward-resume function is present")
+            .split("pub fn observe_candidate_selector")
+            .next()
+            .expect("observation boundary follows forward resume");
+        assert!(!forward_resume.contains("SelectorExchange::Restore"));
+        assert!(!forward_resume.contains("restore_prior"));
+        let production = include_str!("route_set_generation_fs.rs")
+            .split("\nmod tests {")
+            .next()
+            .expect("production module precedes tests");
+        let production_without_docs = production
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("///"))
+            .collect::<String>();
+        assert_eq!(
+            production_without_docs
+                .matches("ExclusiveOriginalWriterResumeAuthority {")
+                .count(),
+            1,
+            "the dormant capability must have no production minting path"
+        );
+        for exposed_legacy_primitive in [
+            "pub(super) fn restore_prior",
+            "pub(crate) fn restore_prior",
+            "pub fn restore_prior",
+            "pub(super) fn recover_exchange_artifact",
+            "pub(crate) fn recover_exchange_artifact",
+            "pub fn recover_exchange_artifact",
+            "pub(super) enum SelectorExchange",
+            "pub(crate) enum SelectorExchange",
+            "pub enum SelectorExchange",
+        ] {
+            assert!(!production.contains(exposed_legacy_primitive));
+        }
     }
 }

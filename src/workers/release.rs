@@ -15,55 +15,41 @@ use crate::worker_config::DeploymentDriverConfig;
 
 use super::OperationExecutionError;
 
-pub(crate) fn validate_configuration() -> anyhow::Result<()> {
-    for name in [
-        "CONTROL_RELEASE_COSIGN_EXECUTABLE",
-        "CONTROL_RELEASE_COSIGN_OIDC_ISSUER",
-        "CONTROL_RELEASE_COSIGN_IDENTITY",
-        "CONTROL_RELEASE_COSIGN_REPOSITORY",
-        "CONTROL_RELEASE_ORAS_EXECUTABLE",
-        "CONTROL_DEPLOYMENT_DRIVER_URL",
-    ] {
-        crate::runtime_secret::configuration(name)
-            .map_err(anyhow::Error::msg)?
-            .filter(|value| !value.trim().is_empty())
-            .ok_or_else(|| anyhow::anyhow!("{name} is required for release adoption"))?;
-    }
-    crate::runtime_secret::required("CONTROL_DEPLOYMENT_DRIVER_TOKEN")
-        .map_err(anyhow::Error::msg)?;
-    Ok(())
-}
-
-struct ProcessReleaseVerifier;
+struct ProcessReleaseVerifier<'a>(&'a control_worker::config::ReleaseProvenanceInputs);
 
 #[async_trait]
-impl ReleaseVerifier for ProcessReleaseVerifier {
+impl ReleaseVerifier for ProcessReleaseVerifier<'_> {
     fn validate(&self, value: &Value) -> Result<Value, IntegrationError> {
-        let manifest: crate::release::ApplicationReleaseManifest =
-            serde_json::from_value(value.clone()).map_err(|_| IntegrationError::ContractDrift)?;
-        manifest
-            .validate()
-            .map_err(|_| IntegrationError::ContractDrift)?;
-        serde_json::to_value(manifest).map_err(|_| IntegrationError::ContractDrift)
+        validate_manifest(value)
     }
 
     async fn verify_provenance(&self, value: &Value) -> Result<(), IntegrationError> {
         let manifest: crate::release::ApplicationReleaseManifest =
             serde_json::from_value(value.clone()).map_err(|_| IntegrationError::ContractDrift)?;
-        verify_release_provenance(&manifest).await
+        verify_release_provenance(&manifest, self.0).await
     }
+}
+
+fn validate_manifest(value: &Value) -> Result<Value, IntegrationError> {
+    let manifest: crate::release::ApplicationReleaseManifest =
+        serde_json::from_value(value.clone()).map_err(|_| IntegrationError::ContractDrift)?;
+    manifest
+        .validate()
+        .map_err(|_| IntegrationError::ContractDrift)?;
+    serde_json::to_value(manifest).map_err(|_| IntegrationError::ContractDrift)
 }
 
 pub(crate) async fn adopt(
     store: &Store,
     operation: &LeasedOperation,
     deployment_driver: &DeploymentDriverConfig,
+    provenance: &control_worker::config::ReleaseProvenanceInputs,
 ) -> Result<(), OperationExecutionError> {
     control_worker::release::adopt(
         store,
         operation,
         deployment_driver,
-        &ProcessReleaseVerifier,
+        &ProcessReleaseVerifier(provenance),
         crate::integrations::deployment_driver::traced,
     )
     .await
@@ -91,22 +77,18 @@ pub(crate) async fn failed(
 
 async fn verify_release_provenance(
     manifest: &crate::release::ApplicationReleaseManifest,
+    provenance: &control_worker::config::ReleaseProvenanceInputs,
 ) -> Result<(), IntegrationError> {
-    let executable = required_release_setting("CONTROL_RELEASE_COSIGN_EXECUTABLE")?;
-    let issuer = required_release_setting("CONTROL_RELEASE_COSIGN_OIDC_ISSUER")?;
-    let identity = required_release_setting("CONTROL_RELEASE_COSIGN_IDENTITY")?;
-    let repository = required_release_setting("CONTROL_RELEASE_COSIGN_REPOSITORY")?;
-    let oras = required_release_setting("CONTROL_RELEASE_ORAS_EXECUTABLE")?;
     run_cosign(
-        &executable,
+        &provenance.cosign_executable,
         &[
             "verify",
             "--certificate-oidc-issuer",
-            &issuer,
+            &provenance.oidc_issuer,
             "--certificate-identity",
-            &identity,
+            &provenance.identity,
             "--certificate-github-workflow-repository",
-            &repository,
+            &provenance.repository,
             "--output=json",
             &manifest.extension_bundle.oci_ref,
         ],
@@ -124,7 +106,7 @@ async fn verify_release_provenance(
     }
     let mut admission_bundle = None;
     for item in evidence {
-        let bytes = fetch_evidence(&oras, item).await?;
+        let bytes = fetch_evidence(&provenance.oras_executable, item).await?;
         if std::ptr::eq(item, &manifest.admission_signature) {
             admission_bundle = Some(bytes);
         }
@@ -145,17 +127,17 @@ async fn verify_release_provenance(
     )
     .map_err(|_| IntegrationError::Unavailable)?;
     let verification = run_cosign(
-        &executable,
+        &provenance.cosign_executable,
         &[
             "verify-blob",
             "--bundle",
             path_text(&bundle)?,
             "--certificate-oidc-issuer",
-            &issuer,
+            &provenance.oidc_issuer,
             "--certificate-identity",
-            &identity,
+            &provenance.identity,
             "--certificate-github-workflow-repository",
-            &repository,
+            &provenance.repository,
             path_text(&payload)?,
         ],
     )
@@ -242,10 +224,6 @@ fn bounded_regular_files(root: &Path, maximum: u64) -> Result<Vec<PathBuf>, Inte
     Ok(files)
 }
 
-fn required_release_setting(name: &'static str) -> Result<String, IntegrationError> {
-    crate::runtime_secret::required_configuration(name).map_err(|_| IntegrationError::ContractDrift)
-}
-
 async fn run_cosign(executable: &str, arguments: &[&str]) -> Result<Vec<u8>, IntegrationError> {
     let output = tokio::time::timeout(
         Duration::from_secs(120),
@@ -270,11 +248,11 @@ mod tests {
     #[test]
     fn process_verifier_rejects_malformed_and_platformless_manifests_before_effects() {
         assert!(matches!(
-            ProcessReleaseVerifier.validate(&serde_json::json!({})),
+            validate_manifest(&serde_json::json!({})),
             Err(IntegrationError::ContractDrift)
         ));
         assert!(matches!(
-            ProcessReleaseVerifier.validate(&serde_json::json!({
+            validate_manifest(&serde_json::json!({
                 "release_id":"release",
                 "odoo_runtime":{"platforms":[]},
                 "extension_bundle":{"platforms":[]}

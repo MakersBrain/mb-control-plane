@@ -13,6 +13,24 @@ const EMPTY_RENDERED_DIGEST: &str =
 /// Opaque evidence that the driver accepted the exact selected projection.
 pub struct ConfirmedRouteApplication(Value);
 
+/// Opaque authority selecting the committed generation root for one route effect.
+///
+/// This witness can only borrow a persistence-minted committed projection, so
+/// neither an uncommitted projection nor an arbitrary payload can reach the
+/// route transport.
+///
+/// ```compile_fail
+/// use control_worker::routes::SelectedRouteRoot;
+/// let forged = SelectedRouteRoot(());
+/// ```
+pub struct SelectedRouteRoot<'a>(&'a CommittedRouteProjection);
+
+/// Selects the exact committed projection as the root of the next route effect.
+#[must_use]
+pub const fn select_root(committed: &CommittedRouteProjection) -> SelectedRouteRoot<'_> {
+    SelectedRouteRoot(committed)
+}
+
 impl ConfirmedRouteApplication {
     /// Returns the already validated route evidence payload.
     pub fn route_evidence(&self) -> &Value {
@@ -105,14 +123,14 @@ pub async fn apply(
     operation: &LeasedOperation,
     workshop_id: Uuid,
     key_prefix: &str,
-    committed: &CommittedRouteProjection,
+    selected: SelectedRouteRoot<'_>,
     driver: &impl RouteDriver,
 ) -> Result<ConfirmedRouteApplication, IntegrationError> {
     apply_projection(
         operation,
         workshop_id,
         key_prefix,
-        committed.projection(),
+        selected.0.projection(),
         driver,
     )
     .await

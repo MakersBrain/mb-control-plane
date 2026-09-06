@@ -146,7 +146,16 @@ impl AppState {
             config.oidc_audience.clone(),
             config.oidc_discovery_url.clone(),
         )?);
-        let invitation_verifier = Arc::new(InvitationVerifier::for_api_route_test());
+        let invitation_verifier = Arc::new(
+            InvitationVerifier::from_ed_pem(
+                "test-1".into(),
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/test-fixtures/invitation-public.pem"
+                )),
+            )
+            .expect("test invitation public key"),
+        );
         Self::new(store, tenant_store, config, auth, invitation_verifier)
     }
 
@@ -1450,24 +1459,6 @@ fn non_operator_can_retry_operation(role: Option<WorkshopRole>, kind: &str) -> b
             role.can_manage_members()
         }
     })
-}
-
-async fn seed_targets(
-    tx: &mut sqlx::postgres::PgConnection,
-    workshop: Uuid,
-    user: Uuid,
-    epoch: i32,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("insert into control.membership_targets(workshop_id,user_id,target,desired_epoch)
-        select $1,$2,target,$3 from unnest(array['rauthy','odoo']) target
-        union all
-        select $1,$2,'paperless',$3 where exists (
-            select 1 from control.workshop_modules
-            where workshop_id=$1 and module_key='documents' and state='enabled'
-        )
-        on conflict(workshop_id,user_id,target) do update set desired_epoch=excluded.desired_epoch,state='pending',safe_error_class=null")
-        .bind(workshop).bind(user).bind(epoch).execute(&mut *tx).await?;
-    Ok(())
 }
 
 async fn audit(
