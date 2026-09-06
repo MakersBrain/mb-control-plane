@@ -60,11 +60,11 @@ mod route_set_startup_publication_db;
 mod runtime_backend;
 mod services;
 mod startup;
-mod startup_generation_fs;
 mod startup_publication;
 mod task_supervisor;
 
 use control_driver::route_projection;
+use control_driver::startup_generation_fs;
 use docker_client::*;
 use gateway::*;
 use postgres::*;
