@@ -76,6 +76,12 @@ impl Store {
         control_persistence::api_platform::PlatformOverviewStore::new(self.0.clone())
     }
 
+    pub(crate) fn current_identity(
+        &self,
+    ) -> control_persistence::api_authentication::CurrentIdentityStore {
+        control_persistence::api_authentication::CurrentIdentityStore::new(self.0.clone())
+    }
+
     pub(crate) fn platform_mutations(
         &self,
         tenant_store: &TenantStore,

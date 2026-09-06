@@ -22,6 +22,8 @@ pub mod domains;
 pub mod email_domains;
 /// Stable bounded HTTP error projection.
 pub mod error;
+/// Current authenticated identity HTTP route.
+pub mod identity;
 /// Internal service contracts and durable workflows.
 pub mod internal;
 /// Signed invitation verification and opaque acceptance authority.

@@ -695,69 +695,16 @@ async fn live_metrics(
     ))
 }
 
-async fn me(
-    State(state): State<Arc<AppState>>,
-    Extension(who): Extension<Principal>,
-) -> ApiResult<Json<MeResponse>> {
-    let roles = platform_roles(&state, &who).await?;
-    Ok(Json(MeResponse {
-        id: who.user_id,
-        email: who.email,
-        subject: who.subject,
-        is_operator: !roles.is_empty(),
-        platform_roles: roles,
-        recent_strong_authentication: who.recent_strong_authentication,
-    }))
-}
-
 async fn platform_roles(state: &AppState, who: &Principal) -> ApiResult<Vec<String>> {
-    let roles = sqlx::query_scalar::<_, String>(
-        "select role from control.platform_role_assignments where user_id=$1 and revoked_at is null order by role",
-    )
-    .bind(who.user_id)
-    .fetch_all(state.store.pool())
-    .await?;
-    if !roles.is_empty() || !state.operator_emails.contains(&who.email) {
-        return Ok(roles);
-    }
-
     // CONTROL_OPERATOR_EMAILS is only a one-time bootstrap input. Once the
     // initial technical administrator is recorded, authorization is entirely
     // database-backed and changing the environment cannot grant authority.
-    let mut tx = state.store.begin().await?;
-    let bootstrapped = sqlx::query_scalar::<_, bool>(
-        "select initial_admin_bootstrapped from control.platform_authority_state where singleton for update",
-    )
-    .fetch_one(&mut *tx)
-    .await?;
-    if !bootstrapped {
-        sqlx::query("insert into control.platform_role_assignments(id,user_id,role,granted_by,grant_reason_code) values($1,$2,'technical_admin',$2,'initial_project_owner')")
-            .bind(Uuid::new_v4())
-            .bind(who.user_id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("update control.platform_authority_state set initial_admin_bootstrapped=true,bootstrapped_at=now() where singleton")
-            .execute(&mut *tx)
-            .await?;
-        audit(
-            &mut tx,
-            Some(who.user_id),
-            None,
-            "platform.authority.bootstrap",
-            "user",
-            who.user_id.to_string(),
-            Uuid::new_v4(),
-        )
-        .await?;
-    }
-    tx.commit().await?;
-    sqlx::query_scalar::<_, String>(
-        "select role from control.platform_role_assignments where user_id=$1 and revoked_at is null order by role",
-    )
-    .bind(who.user_id)
-    .fetch_all(state.store.pool())
-    .await
-    .map_err(ApiError::from)
+    state
+        .store
+        .current_identity()
+        .platform_roles(who.user_id, state.operator_emails.contains(&who.email))
+        .await
+        .map_err(ApiError::from)
 }
 
 async fn is_operator(state: &AppState, who: &Principal) -> ApiResult<bool> {
@@ -1439,20 +1386,6 @@ fn non_operator_can_retry_operation(role: Option<WorkshopRole>, kind: &str) -> b
             role.can_manage_members()
         }
     })
-}
-
-async fn audit(
-    tx: &mut sqlx::postgres::PgConnection,
-    actor: Option<Uuid>,
-    workshop: Option<Uuid>,
-    action: &str,
-    target_type: &str,
-    target_id: String,
-    correlation: Uuid,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("insert into control.audit_events(id,actor_audit_subject_id,workshop_id,action,target_type,target_id,correlation_id,outcome) values($1,(select audit_subject_id from control.users where id=$2),$3,$4,$5,$6,$7,'accepted')")
-        .bind(Uuid::new_v4()).bind(actor).bind(workshop).bind(action).bind(target_type).bind(target_id).bind(correlation).execute(&mut *tx).await?;
-    Ok(())
 }
 
 async fn audit_command(

@@ -5,6 +5,7 @@ crates/control-api/tests/api_internal.rs	control-api	A3	postgres	no
 crates/control-api/tests/api_platform.rs	control-api	A4	postgres	no
 crates/control-api/tests/api_workshops.rs	control-api	A3	postgres	no
 crates/control-contracts/tests/extraction_v1_fixtures.rs	control-contracts	R0	behavioral	no
+crates/control-persistence/tests/api_authentication_postgres.rs	control-persistence	A5	postgres	no
 crates/control-persistence/tests/driver_adapters_postgres.rs	control-persistence	D2	postgres	no
 crates/control-persistence/tests/driver_release_operation_postgres.rs	control-persistence	D6	postgres	no
 crates/control-worker/tests/bridge_compatibility.rs	control-worker	W8	behavioral	no

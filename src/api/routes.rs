@@ -270,6 +270,52 @@ where
 }
 
 #[derive(Clone)]
+struct CurrentIdentityAdapter {
+    lookup: Arc<dyn RouteAuthorizationLookup>,
+}
+
+#[async_trait]
+impl control_api::identity::CurrentIdentityCapability for CurrentIdentityAdapter {
+    async fn platform_roles(
+        &self,
+        principal: &Principal,
+    ) -> Result<Vec<String>, control_api::identity::CurrentIdentityError> {
+        self.lookup
+            .platform_roles(principal)
+            .await
+            .map_err(|error| match error {
+                ApiError::NotFound => control_api::identity::CurrentIdentityError::NotFound,
+                ApiError::Internal(error) => {
+                    let (classes, truncated) = crate::error_reporting::safe_anyhow_chain(&error);
+                    control_api::identity::CurrentIdentityError::Internal(
+                        control_api::error::BoundedInternalError::new(classes, truncated),
+                    )
+                }
+                _ => control_api::identity::CurrentIdentityError::Internal(
+                    control_api::error::BoundedInternalError::new(["internal"], false),
+                ),
+            })
+    }
+}
+
+fn current_identity_router<S>(lookup: Arc<dyn RouteAuthorizationLookup>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let spec = control_api::identity::me_route_spec();
+    control_api::identity::me_router::<S>(Arc::new(CurrentIdentityAdapter {
+        lookup: lookup.clone(),
+    }))
+    .route_layer(axum::middleware::from_fn_with_state(
+        RouteAuthorization {
+            lookup,
+            access: spec.access,
+        },
+        enforce_route_access,
+    ))
+}
+
+#[derive(Clone)]
 struct InternalRouteAuthorization {
     lookup: Arc<dyn InternalRouteAuthorizationLookup>,
     access: InternalRouteAccess,
@@ -365,7 +411,8 @@ macro_rules! route_access {
 macro_rules! public_routes {
     ($($path:literal => [$($method:ident($handler:path) => $access:ident $(($permission:ident))?),+ $(,)?];)+) => {
         pub(super) fn build(lookup: Arc<dyn RouteAuthorizationLookup>) -> Router<Arc<AppState>> {
-            let mut router = control_api::router::version_router::<Arc<AppState>>();
+            let mut router = control_api::router::version_router::<Arc<AppState>>()
+                .merge(current_identity_router(lookup.clone()));
             $(
                 let mut methods = MethodRouter::<Arc<AppState>>::new();
                 $(
@@ -381,7 +428,10 @@ macro_rules! public_routes {
         }
 
         pub(crate) fn specs() -> Vec<PublicRouteSpec> {
-            let mut specs = vec![control_api::router::version_route_spec()];
+            let mut specs = vec![
+                control_api::router::version_route_spec(),
+                control_api::identity::me_route_spec(),
+            ];
             specs.extend([
                 $($(
                     PublicRouteSpec {
@@ -398,7 +448,6 @@ macro_rules! public_routes {
 }
 
 public_routes! {
-    "/v1/me" => [get(me) => Authenticated];
     "/v1/platform/overview" => [get(platform::platform_overview) => Platform(ViewPlatform)];
     "/v1/platform/workshops" => [get(platform::platform_workshops) => Platform(ViewPlatform)];
     "/v1/platform/workshops/{id}" => [get(platform::platform_workshop) => Platform(ViewPlatform)];
@@ -543,6 +592,7 @@ mod tests {
         principal: Principal,
         authority: Option<WorkshopAuthority>,
         platform_roles: Vec<String>,
+        platform_failure: bool,
         platform_role_lookups: Arc<AtomicUsize>,
     }
 
@@ -584,7 +634,13 @@ mod tests {
 
         async fn platform_roles(&self, _principal: &Principal) -> ApiResult<Vec<String>> {
             self.platform_role_lookups.fetch_add(1, Ordering::SeqCst);
-            Ok(self.platform_roles.clone())
+            if self.platform_failure {
+                Err(ApiError::Internal(anyhow::anyhow!(
+                    "sensitive-current-identity-failure"
+                )))
+            } else {
+                Ok(self.platform_roles.clone())
+            }
         }
     }
 
@@ -716,6 +772,7 @@ mod tests {
                 principal: principal.clone(),
                 authority,
                 platform_roles: Vec::new(),
+                platform_failure: false,
                 platform_role_lookups: Arc::new(AtomicUsize::new(0)),
             }),
             principal,
@@ -791,6 +848,114 @@ mod tests {
                 route.path
             );
         }
+    }
+
+    #[tokio::test]
+    async fn composed_current_identity_route_preserves_auth_errors_and_success() {
+        let principal = Principal {
+            user_id: Uuid::new_v4(),
+            issuer: "https://auth.example.test".into(),
+            subject: "current-identity-subject".into(),
+            email: "current-identity@example.test".into(),
+            recent_strong_authentication: false,
+        };
+
+        let unauthenticated_lookups = Arc::new(AtomicUsize::new(0));
+        let unauthenticated: Arc<dyn RouteAuthorizationLookup> = Arc::new(FakeLookup {
+            principal: principal.clone(),
+            authority: None,
+            platform_roles: vec!["privacy_reviewer".into()],
+            platform_failure: false,
+            platform_role_lookups: unauthenticated_lookups.clone(),
+        });
+        let response = current_identity_router::<()>(unauthenticated)
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/me")
+                    .body(Body::empty())
+                    .expect("unauthenticated current-identity request"),
+            )
+            .await
+            .expect("unauthenticated current-identity response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response.headers().get(header::WWW_AUTHENTICATE),
+            Some(&HeaderValue::from_static("Bearer"))
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .expect("unauthenticated response body");
+        assert_eq!(body.as_ref(), br#"{"error":"unauthenticated"}"#);
+        assert_eq!(unauthenticated_lookups.load(Ordering::SeqCst), 0);
+
+        let failure_lookups = Arc::new(AtomicUsize::new(0));
+        let failure: Arc<dyn RouteAuthorizationLookup> = Arc::new(FakeLookup {
+            principal: principal.clone(),
+            authority: None,
+            platform_roles: Vec::new(),
+            platform_failure: true,
+            platform_role_lookups: failure_lookups.clone(),
+        });
+        let response = current_identity_router::<()>(failure)
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/me")
+                    .header(header::AUTHORIZATION, "Bearer current-identity-test")
+                    .body(Body::empty())
+                    .expect("failing current-identity request"),
+            )
+            .await
+            .expect("failing current-identity response");
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL),
+            Some(&HeaderValue::from_static("no-store"))
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .expect("bounded failure response body");
+        assert_eq!(body.as_ref(), br#"{"error":"internal"}"#);
+        assert!(
+            !body
+                .windows("sensitive".len())
+                .any(|value| value == b"sensitive")
+        );
+        assert_eq!(failure_lookups.load(Ordering::SeqCst), 1);
+
+        let success_lookups = Arc::new(AtomicUsize::new(0));
+        let success: Arc<dyn RouteAuthorizationLookup> = Arc::new(FakeLookup {
+            principal: principal.clone(),
+            authority: None,
+            platform_roles: vec!["privacy_reviewer".into()],
+            platform_failure: false,
+            platform_role_lookups: success_lookups.clone(),
+        });
+        let response = current_identity_router::<()>(success)
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/me")
+                    .header(header::AUTHORIZATION, "Bearer current-identity-test")
+                    .body(Body::empty())
+                    .expect("successful current-identity request"),
+            )
+            .await
+            .expect("successful current-identity response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("successful current-identity response body");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).expect("current-identity JSON"),
+            json!({
+                "id": principal.user_id,
+                "email": principal.email,
+                "subject": principal.subject,
+                "is_operator": true,
+                "platform_roles": ["privacy_reviewer"],
+                "recent_strong_authentication": false
+            })
+        );
+        assert_eq!(success_lookups.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -1431,6 +1596,7 @@ mod tests {
             principal: principal.clone(),
             authority: None,
             platform_roles: Vec::new(),
+            platform_failure: false,
             platform_role_lookups: Arc::new(AtomicUsize::new(0)),
         });
         let slug = format!("trace-{}", Uuid::new_v4().simple());
@@ -1775,6 +1941,7 @@ mod tests {
             principal: principal.clone(),
             authority: None,
             platform_roles: vec!["release_operator".into()],
+            platform_failure: false,
             platform_role_lookups: role_lookups.clone(),
         });
         let state = Arc::new(PlatformProbeState {
