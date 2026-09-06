@@ -15,17 +15,28 @@ const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 /// receipt has been finalized. Dropping the future while it is waiting drops
 /// its file descriptor; dropping the returned guard releases the advisory
 /// lock, including during unwinding.
-#[derive(Debug)]
-pub(super) struct SharedOdooHostGuard {
+pub struct SharedOdooHostGuard {
     lock: DescriptorRelativeHostLock,
 }
 
 impl SharedOdooHostGuard {
-    pub(super) fn prepare(route_root: &Path) -> io::Result<()> {
+    /// Creates or validates the private host-lock directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the route root or lock directory violates the
+    /// descriptor-relative ownership, mode, type, or link-count invariants.
+    pub fn prepare(route_root: &Path) -> io::Result<()> {
         DescriptorRelativeHostLock::prepare(route_root, LOCK_DIRECTORY)
     }
 
-    pub(super) async fn acquire(route_root: &Path) -> io::Result<Self> {
+    /// Waits asynchronously for exclusive shared-Odoo host authority.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the lock cannot be opened, acquired, or
+    /// revalidated against its named filesystem identity.
+    pub async fn acquire(route_root: &Path) -> io::Result<Self> {
         let lock = DescriptorRelativeHostLock::open(route_root, LOCK_DIRECTORY, SHARED_ODOO_LOCK)?;
         loop {
             match lock.try_lock() {
@@ -43,7 +54,10 @@ impl SharedOdooHostGuard {
 
     /// Duplicate both descriptors so an asynchronous cleanup task can retain
     /// the same advisory-lock open file description after its caller drops.
-    pub(super) fn try_clone(&self) -> io::Result<Self> {
+    /// # Errors
+    ///
+    /// Returns an I/O error when either retained descriptor cannot be cloned.
+    pub fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
             lock: self.lock.try_clone()?,
         })
@@ -118,7 +132,7 @@ mod tests {
         let waiter = tokio::spawn(async move { SharedOdooHostGuard::acquire(&waiting_root).await });
         tokio::time::sleep(Duration::from_millis(100)).await;
         waiter.abort();
-        waiter.await.unwrap_err();
+        assert!(waiter.await.is_err());
         drop(first);
         tokio::time::timeout(Duration::from_secs(1), SharedOdooHostGuard::acquire(&root))
             .await
@@ -158,7 +172,7 @@ mod tests {
             .args([
                 "--ignored",
                 "--exact",
-                "docker_driver::host_guard::tests::process_lock_holder",
+                "host_guard::tests::process_lock_holder",
             ])
             .env("MB_HOST_GUARD_TEST_ROOT", &root)
             .env("MB_HOST_GUARD_TEST_READY", &ready)

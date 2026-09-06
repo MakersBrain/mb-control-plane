@@ -25,6 +25,7 @@ use uuid::Uuid;
 use crate::integrations::odoo::{ErasureReplayCommand, OdooClient, TenantBootstrapCommand};
 use crate::integrations::paperless::PaperlessClient;
 use control_domain::IntegrationError;
+use control_driver::host_guard;
 use control_driver::runtime::RuntimeBackendKind as DriverBackendKind;
 use control_persistence::{Store, TenantStore};
 
@@ -33,7 +34,6 @@ mod executor_quiescence;
 mod fleet_reconciliation;
 mod gateway;
 mod generation_retention_scheduler;
-mod host_guard;
 mod postgres;
 mod privacy;
 mod recovery;

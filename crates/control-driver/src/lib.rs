@@ -8,6 +8,8 @@ pub mod application;
 pub mod executor_quiescence;
 /// Observation-only fleet reconciliation policy.
 pub mod fleet_reconciliation;
+/// Cross-process authority for effects on the shared Odoo runtime.
+pub mod host_guard;
 /// Physical database identity derivation before privileged provisioning effects.
 pub mod provisioning;
 /// Authorized recovery and maintenance orchestration.
