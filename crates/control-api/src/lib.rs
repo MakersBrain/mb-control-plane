@@ -26,6 +26,8 @@ pub mod error;
 pub mod internal;
 /// Signed invitation verification and opaque acceptance authority.
 pub mod invitation;
+/// Stable OpenAPI document construction from executable route metadata.
+pub mod openapi;
 /// Platform administration application workflows.
 pub mod platform;
 /// Signed application-release manifest contracts and validation.
