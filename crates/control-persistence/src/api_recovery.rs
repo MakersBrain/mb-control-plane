@@ -5,14 +5,17 @@ use std::str::FromStr as _;
 use control_domain::{OperationKind, WorkshopPermission, WorkshopRole, opaque_database_ref};
 use serde_json::{Value, json};
 use thiserror::Error;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::api_commands::{
     CommandAdmission, CommandError, CommandResult, CommandTransaction as _, NewCommand,
 };
-use crate::{NewOperation, PersistenceError, Store, TenantStore, W3cTraceContext};
+use crate::{
+    NewOperation, PersistenceError, Store, TenantStore, W3cTraceContext, WorkshopTransaction,
+};
 
-/// Middleware authority facts that are revalidated under the mutation lock.
+/// Middleware authority facts revalidated inside a tenant transaction.
 #[derive(Clone, Copy)]
 pub struct RecoveryAuthority {
     /// Authorized workshop.
@@ -49,6 +52,91 @@ pub struct RecoveryMutationOutcome {
     pub status: u16,
     /// Stable response body.
     pub body: Value,
+}
+
+/// Database and recovery-point read model for one workshop.
+pub struct DatabaseProjection {
+    /// Current locked membership role used for capability projection.
+    pub current_role: WorkshopRole,
+    /// Current primary database, when provisioned.
+    pub primary: Option<PrimaryDatabaseProjection>,
+    /// Non-deleted duplicate databases in reverse creation order.
+    pub duplicates: Vec<DuplicateDatabaseProjection>,
+    /// Non-deleted recovery points in reverse creation order.
+    pub recovery_points: Vec<RecoveryPointProjection>,
+}
+
+/// Persistence-owned primary database projection.
+pub struct PrimaryDatabaseProjection {
+    /// Stable database identity.
+    pub id: Uuid,
+    /// Publicly routable hostname.
+    pub public_hostname: String,
+    /// Current lifecycle state.
+    pub state: String,
+    /// Creation timestamp.
+    pub created_at: OffsetDateTime,
+    /// Most recent successful restore timestamp.
+    pub last_restored_at: Option<OffsetDateTime>,
+}
+
+/// Persistence-owned duplicate database projection.
+pub struct DuplicateDatabaseProjection {
+    /// Stable database identity.
+    pub id: Uuid,
+    /// Human-readable label.
+    pub label: String,
+    /// Current lifecycle state.
+    pub state: String,
+    /// Creation timestamp.
+    pub created_at: OffsetDateTime,
+}
+
+/// Persistence-owned recovery-point projection.
+#[derive(sqlx::FromRow)]
+pub struct RecoveryPointProjection {
+    /// Stable recovery-point identity.
+    pub id: Uuid,
+    /// Recovery kind.
+    pub kind: String,
+    /// Human-readable label.
+    pub label: String,
+    /// Current lifecycle state.
+    pub state: String,
+    /// Logical recovery size.
+    pub size_bytes: Option<i64>,
+    /// Creation timestamp.
+    pub created_at: OffsetDateTime,
+    /// Ready timestamp.
+    pub ready_at: Option<OffsetDateTime>,
+    /// Producing operation identity.
+    pub operation_id: Option<Uuid>,
+    /// Producing operation state.
+    pub operation_state: Option<String>,
+    /// Included processor components.
+    pub component_scope: Vec<String>,
+    /// Recovery format version.
+    pub format_version: String,
+    /// Storage location class.
+    pub storage_location: String,
+    /// Verification timestamp.
+    pub verified_at: Option<OffsetDateTime>,
+    /// Current archive verification state.
+    pub verification_state: String,
+    /// Expiry timestamp.
+    pub expires_at: Option<OffsetDateTime>,
+    /// Producing operation progress percentage.
+    pub progress_percent: i16,
+    /// Producing operation progress phase.
+    pub progress_phase: Option<String>,
+    /// Producing operation progress message.
+    pub progress_message: Option<String>,
+    /// Producing operation progress timestamp.
+    pub progress_updated_at: Option<OffsetDateTime>,
+    /// Portable archive size when materialized.
+    pub archive_size_bytes: Option<i64>,
+    /// Whether the portable archive has a driver-readable object key.
+    pub archive_object_key_present: bool,
 }
 
 /// Bounded database-recovery workflow failure.
@@ -94,6 +182,79 @@ impl RecoveryPersistence {
         }
     }
 
+    /// Loads the database and recovery-point projection for one tenant.
+    pub async fn database_projection(
+        &self,
+        authority: RecoveryAuthority,
+    ) -> Result<DatabaseProjection, RecoveryPersistenceError> {
+        let mut transaction = self.tenant_store.begin(authority.workshop_id).await?;
+        let current_role = revalidate_authority(
+            &mut transaction,
+            authority,
+            WorkshopPermission::ViewWorkshop,
+        )
+        .await?;
+        let primary =
+            sqlx::query_as::<_, (Uuid, String, String, OffsetDateTime, Option<OffsetDateTime>)>(
+                "select id,public_hostname,state,created_at,last_restored_at
+             from control.odoo_databases
+             where workshop_id=$1 and kind='primary' and deleted_at is null",
+            )
+            .bind(authority.workshop_id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(PersistenceError::from)?
+            .map(|row| PrimaryDatabaseProjection {
+                id: row.0,
+                public_hostname: row.1,
+                state: row.2,
+                created_at: row.3,
+                last_restored_at: row.4,
+            });
+        let duplicates = sqlx::query_as::<_, (Uuid, String, String, OffsetDateTime)>(
+            "select id,label,state,created_at from control.odoo_databases
+             where workshop_id=$1 and kind='duplicate' and deleted_at is null
+             order by created_at desc",
+        )
+        .bind(authority.workshop_id)
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(PersistenceError::from)?
+        .into_iter()
+        .map(|row| DuplicateDatabaseProjection {
+            id: row.0,
+            label: row.1,
+            state: row.2,
+            created_at: row.3,
+        })
+        .collect();
+        let recovery_points = sqlx::query_as::<_, RecoveryPointProjection>(
+            "select r.id,r.kind,r.label,r.state,r.size_bytes,r.created_at,r.ready_at,
+                    r.operation_id,o.state as operation_state,r.component_scope,r.format_version,
+                    r.storage_location,r.verified_at,r.verification_state,r.expires_at,
+                    coalesce(o.progress_percent,0::smallint) as progress_percent,
+                    o.progress_phase,o.progress_message,
+                    o.progress_updated_at,r.archive_size_bytes,
+                    (r.archive_object_key is not null) as archive_object_key_present
+             from control.workshop_recovery_points r
+             left join control.operations o
+               on o.id=r.operation_id and o.workshop_id=r.workshop_id
+             where r.workshop_id=$1 and r.state<>'deleted'
+             order by r.created_at desc",
+        )
+        .bind(authority.workshop_id)
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(PersistenceError::from)?;
+        transaction.commit().await?;
+        Ok(DatabaseProjection {
+            current_role,
+            primary,
+            duplicates,
+            recovery_points,
+        })
+    }
+
     /// Checks an exact destructive confirmation without exposing the slug.
     pub async fn confirmation_matches(
         &self,
@@ -120,24 +281,12 @@ impl RecoveryPersistence {
             "confirmation": command.confirmation,
         });
         let mut transaction = self.tenant_store.begin(authority.workshop_id).await?;
-        let current = sqlx::query_as::<_, (String, i32)>(
-            "select role,authority_epoch from control.memberships
-             where workshop_id=$1 and user_id=$2 and status='active' for share",
+        revalidate_authority(
+            &mut transaction,
+            authority,
+            WorkshopPermission::ManageDatabase,
         )
-        .bind(authority.workshop_id)
-        .bind(authority.principal_id)
-        .fetch_optional(&mut *transaction)
-        .await
-        .map_err(PersistenceError::from)?
-        .ok_or(RecoveryPersistenceError::NotFound)?;
-        let current_role = WorkshopRole::from_str(&current.0)
-            .map_err(|_| RecoveryPersistenceError::ContractDrift)?;
-        if current_role != authority.role
-            || current.1 != authority.authority_epoch
-            || !current_role.allows(WorkshopPermission::ManageDatabase)
-        {
-            return Err(RecoveryPersistenceError::Forbidden);
-        }
+        .await?;
         let confirmation_matches = sqlx::query_scalar::<_, bool>(
             "select slug=$2 from control.workshops where id=$1 for share",
         )
@@ -260,4 +409,30 @@ impl RecoveryPersistence {
         transaction.commit().await?;
         Ok(RecoveryMutationOutcome { status: 202, body })
     }
+}
+
+async fn revalidate_authority(
+    transaction: &mut WorkshopTransaction<'_>,
+    authority: RecoveryAuthority,
+    permission: WorkshopPermission,
+) -> Result<WorkshopRole, RecoveryPersistenceError> {
+    let current = sqlx::query_as::<_, (String, i32)>(
+        "select role,authority_epoch from control.memberships
+         where workshop_id=$1 and user_id=$2 and status='active' for share",
+    )
+    .bind(authority.workshop_id)
+    .bind(authority.principal_id)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(PersistenceError::from)?
+    .ok_or(RecoveryPersistenceError::NotFound)?;
+    let current_role =
+        WorkshopRole::from_str(&current.0).map_err(|_| RecoveryPersistenceError::ContractDrift)?;
+    if current_role != authority.role
+        || current.1 != authority.authority_epoch
+        || !current_role.allows(permission)
+    {
+        return Err(RecoveryPersistenceError::Forbidden);
+    }
+    Ok(current_role)
 }

@@ -35,6 +35,7 @@ fn recovery_error(error: control_api::recovery::RecoveryError) -> ApiError {
         RecoveryError::Conflict(message) => ApiError::Conflict(message),
         RecoveryError::Command(error) => command_error(error),
         RecoveryError::Persistence(error) => error.into(),
+        RecoveryError::Timestamp(error) => ApiError::Internal(error.into()),
         RecoveryError::ContractDrift => {
             ApiError::Internal(anyhow::anyhow!("recovery persistence contract drift"))
         }
@@ -45,121 +46,10 @@ pub(super) async fn database(
     State(state): State<Arc<AppState>>,
     Extension(scope): Extension<WorkshopScope>,
 ) -> ApiResult<Json<DatabaseResponse>> {
-    let workshop = scope.workshop_id;
-    let mut tx = state.tenant_store.begin(workshop).await?;
-    let primary =
-        sqlx::query_as::<_, (Uuid, String, String, OffsetDateTime, Option<OffsetDateTime>)>(
-            "select id,public_hostname,state,created_at,last_restored_at
-         from control.odoo_databases
-         where workshop_id=$1 and kind='primary' and deleted_at is null",
-        )
-        .bind(workshop)
-        .fetch_optional(&mut *tx)
-        .await?;
-    let duplicates = sqlx::query_as::<_, (Uuid, String, String, OffsetDateTime)>(
-        "select id,label,state,created_at from control.odoo_databases
-         where workshop_id=$1 and kind='duplicate' and deleted_at is null
-         order by created_at desc",
-    )
-    .bind(workshop)
-    .fetch_all(&mut *tx)
-    .await?;
-    let recovery = sqlx::query_as::<_, RecoveryPointRow>(
-        "select r.id,r.kind,r.label,r.state,r.size_bytes,r.created_at,r.ready_at,
-                r.operation_id,o.state as operation_state,r.component_scope,r.format_version,
-                r.storage_location,r.verified_at,r.expires_at,
-                coalesce(o.progress_percent,0::smallint) as progress_percent,
-                o.progress_phase,o.progress_message,
-                o.progress_updated_at,r.archive_size_bytes
-         from control.workshop_recovery_points r
-         left join control.operations o on o.id=r.operation_id
-         where r.workshop_id=$1 and r.state<>'deleted'
-         order by r.created_at desc",
-    )
-    .bind(workshop)
-    .fetch_all(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(Json(DatabaseResponse {
-        can_manage: scope.role.can_manage_database(),
-        primary: primary
-            .map(|row| -> ApiResult<_> {
-                Ok(PrimaryDatabaseResponse {
-                    id: row.0,
-                    public_hostname: row.1,
-                    state: row.2,
-                    created_at: api_timestamp(row.3)?,
-                    last_restored_at: row.4.map(api_timestamp).transpose()?,
-                })
-            })
-            .transpose()?,
-        duplicates: duplicates
-            .into_iter()
-            .map(|row| {
-                Ok(DuplicateDatabaseResponse {
-                    id: row.0,
-                    label: row.1,
-                    state: row.2,
-                    routable: false,
-                    created_at: api_timestamp(row.3)?,
-                })
-            })
-            .collect::<ApiResult<Vec<_>>>()?,
-        recovery_points: recovery
-            .into_iter()
-            .map(|row| {
-                let downloadable = row.kind == "backup"
-                    && row.state == "ready"
-                    && row.verified_at.is_some()
-                    && row.archive_size_bytes.is_some();
-                Ok(RecoveryPointResponse {
-                    id: row.id,
-                    kind: row.kind,
-                    label: row.label,
-                    state: row.state,
-                    size_bytes: row.size_bytes,
-                    created_at: api_timestamp(row.created_at)?,
-                    ready_at: row.ready_at.map(api_timestamp).transpose()?,
-                    operation_id: row.operation_id,
-                    operation_state: row.operation_state,
-                    component_scope: row.component_scope,
-                    format_version: row.format_version,
-                    storage_location: row.storage_location,
-                    verified_at: row.verified_at.map(api_timestamp).transpose()?,
-                    expires_at: row.expires_at.map(api_timestamp).transpose()?,
-                    progress_percent: row.progress_percent,
-                    progress_phase: row.progress_phase,
-                    progress_message: row.progress_message,
-                    progress_updated_at: row.progress_updated_at.map(api_timestamp).transpose()?,
-                    archive_size_bytes: row.archive_size_bytes,
-                    downloadable,
-                })
-            })
-            .collect::<ApiResult<Vec<_>>>()?,
-    }))
-}
-
-#[derive(sqlx::FromRow)]
-struct RecoveryPointRow {
-    id: Uuid,
-    kind: String,
-    label: String,
-    state: String,
-    size_bytes: Option<i64>,
-    created_at: OffsetDateTime,
-    ready_at: Option<OffsetDateTime>,
-    operation_id: Option<Uuid>,
-    operation_state: Option<String>,
-    component_scope: Vec<String>,
-    format_version: String,
-    storage_location: String,
-    verified_at: Option<OffsetDateTime>,
-    expires_at: Option<OffsetDateTime>,
-    progress_percent: i16,
-    progress_phase: Option<String>,
-    progress_message: Option<String>,
-    progress_updated_at: Option<OffsetDateTime>,
-    archive_size_bytes: Option<i64>,
+    control_api::recovery::database_overview(&recovery_persistence(&state), recovery_scope(&scope))
+        .await
+        .map(Json)
+        .map_err(recovery_error)
 }
 
 pub(super) async fn download_backup(

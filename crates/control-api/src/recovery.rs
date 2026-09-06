@@ -4,13 +4,19 @@ use axum::http::StatusCode;
 use control_domain::{WorkshopPermission, WorkshopRole};
 use control_persistence::W3cTraceContext;
 use control_persistence::api_recovery::{
-    DuplicateDatabaseCommand, RecoveryAuthority, RecoveryPersistence, RecoveryPersistenceError,
+    DatabaseProjection, DuplicateDatabaseCommand, RecoveryAuthority, RecoveryPersistence,
+    RecoveryPersistenceError,
 };
 use serde::Deserialize;
 use serde_json::Value;
 use thiserror::Error;
 use utoipa::ToSchema;
 use uuid::Uuid;
+
+use crate::contracts::{
+    DatabaseResponse, DuplicateDatabaseResponse, PrimaryDatabaseResponse, RecoveryPointResponse,
+};
+use crate::timestamp::{TimestampError, format_api_timestamp};
 
 /// Authorization evidence inserted by workshop route middleware.
 #[derive(Clone, Copy)]
@@ -78,6 +84,108 @@ pub enum RecoveryError {
     /// Durable persistence failed.
     #[error(transparent)]
     Persistence(#[from] control_persistence::PersistenceError),
+    /// A persisted timestamp is outside the supported wire representation.
+    #[error(transparent)]
+    Timestamp(#[from] TimestampError),
+}
+
+/// Loads and renders the database overview for an authorized workshop route.
+pub async fn database_overview(
+    persistence: &RecoveryPersistence,
+    scope: RecoveryScope,
+) -> Result<DatabaseResponse, RecoveryError> {
+    if scope.permission != WorkshopPermission::ViewWorkshop
+        || !scope.role.allows(WorkshopPermission::ViewWorkshop)
+    {
+        return Err(RecoveryError::Forbidden);
+    }
+    let projection = persistence
+        .database_projection(persistence_authority(scope))
+        .await
+        .map_err(map_persistence_error)?;
+    Ok(render_database(projection)?)
+}
+
+fn render_database(projection: DatabaseProjection) -> Result<DatabaseResponse, TimestampError> {
+    let can_manage = projection.current_role.can_manage_database();
+    Ok(DatabaseResponse {
+        can_manage,
+        primary: projection
+            .primary
+            .map(|row| {
+                Ok(PrimaryDatabaseResponse {
+                    id: row.id,
+                    public_hostname: row.public_hostname,
+                    state: row.state,
+                    created_at: format_api_timestamp(row.created_at)?,
+                    last_restored_at: row.last_restored_at.map(format_api_timestamp).transpose()?,
+                })
+            })
+            .transpose()?,
+        duplicates: projection
+            .duplicates
+            .into_iter()
+            .map(|row| {
+                Ok(DuplicateDatabaseResponse {
+                    id: row.id,
+                    label: row.label,
+                    state: row.state,
+                    routable: false,
+                    created_at: format_api_timestamp(row.created_at)?,
+                })
+            })
+            .collect::<Result<_, TimestampError>>()?,
+        recovery_points: projection
+            .recovery_points
+            .into_iter()
+            .map(|row| {
+                let downloadable = backup_is_downloadable(&row);
+                Ok(RecoveryPointResponse {
+                    id: row.id,
+                    kind: row.kind,
+                    label: row.label,
+                    state: row.state,
+                    size_bytes: row.size_bytes,
+                    created_at: format_api_timestamp(row.created_at)?,
+                    ready_at: row.ready_at.map(format_api_timestamp).transpose()?,
+                    operation_id: row.operation_id,
+                    operation_state: row.operation_state,
+                    component_scope: row.component_scope,
+                    format_version: row.format_version,
+                    storage_location: row.storage_location,
+                    verified_at: row.verified_at.map(format_api_timestamp).transpose()?,
+                    expires_at: row.expires_at.map(format_api_timestamp).transpose()?,
+                    progress_percent: row.progress_percent,
+                    progress_phase: row.progress_phase,
+                    progress_message: row.progress_message,
+                    progress_updated_at: row
+                        .progress_updated_at
+                        .map(format_api_timestamp)
+                        .transpose()?,
+                    archive_size_bytes: row.archive_size_bytes,
+                    downloadable,
+                })
+            })
+            .collect::<Result<_, TimestampError>>()?,
+    })
+}
+
+fn backup_is_downloadable(
+    row: &control_persistence::api_recovery::RecoveryPointProjection,
+) -> bool {
+    row.kind == "backup"
+        && row.state == "ready"
+        && row.verification_state == "verified"
+        && row.archive_object_key_present
+}
+
+fn persistence_authority(scope: RecoveryScope) -> RecoveryAuthority {
+    RecoveryAuthority {
+        workshop_id: scope.workshop_id,
+        principal_id: scope.principal_id,
+        role: scope.role,
+        authority_epoch: scope.authority_epoch,
+    }
 }
 
 fn map_persistence_error(error: RecoveryPersistenceError) -> RecoveryError {
@@ -142,12 +250,7 @@ pub async fn duplicate_database(
 ) -> Result<RecoveryReply, RecoveryError> {
     let outcome = persistence
         .duplicate_database(DuplicateDatabaseCommand {
-            authority: RecoveryAuthority {
-                workshop_id: duplicate.scope.workshop_id,
-                principal_id: duplicate.scope.principal_id,
-                role: duplicate.scope.role,
-                authority_epoch: duplicate.scope.authority_epoch,
-            },
+            authority: persistence_authority(duplicate.scope),
             label: &duplicate.label,
             confirmation: &duplicate.confirmation,
             idempotency_key,

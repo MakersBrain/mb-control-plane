@@ -1,5 +1,6 @@
 use control_api::recovery::{
-    DuplicateBody, RecoveryError, RecoveryScope, duplicate_database, validate_duplicate,
+    DuplicateBody, RecoveryError, RecoveryScope, database_overview, duplicate_database,
+    validate_duplicate,
 };
 use control_domain::{WorkshopPermission, WorkshopRole, opaque_database_ref};
 use control_persistence::api_recovery::RecoveryPersistence;
@@ -72,6 +73,245 @@ async fn fixture() -> Fixture {
         admin,
         database_name,
     }
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn database_overview_preserves_permission_order_and_downloadability_projection() {
+    let fixture = fixture().await;
+    let actor = Uuid::new_v4();
+    let guardian = Uuid::new_v4();
+    let workshop = Uuid::new_v4();
+    let other_workshop = Uuid::new_v4();
+    let cross_tenant_operation = Uuid::new_v4();
+    let primary = Uuid::new_v4();
+    let older_duplicate = Uuid::new_v4();
+    let newer_duplicate = Uuid::new_v4();
+    let downloadable_backup = Uuid::new_v4();
+    let missing_object_backup = Uuid::new_v4();
+    let queued_snapshot = Uuid::new_v4();
+    let deleted_backup = Uuid::new_v4();
+    let slug = format!("overview-{}", workshop.simple());
+    sqlx::query("insert into control.users(id,email) values($1,$2)")
+        .bind(actor)
+        .bind(format!("overview-{actor}@example.test"))
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert overview actor");
+    sqlx::query("insert into control.users(id,email) values($1,$2)")
+        .bind(guardian)
+        .bind(format!("overview-guardian-{guardian}@example.test"))
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert overview guardian");
+    sqlx::query("insert into control.workshops(id,slug,display_name,time_zone) values($1,$2,'Recovery overview','Europe/Paris')")
+        .bind(workshop).bind(&slug).execute(fixture.store.pool()).await
+        .expect("insert overview workshop");
+    sqlx::query("insert into control.workshops(id,slug,display_name,time_zone) values($1,$2,'Other recovery overview','Europe/Paris')")
+        .bind(other_workshop).bind(format!("other-{}", other_workshop.simple()))
+        .execute(fixture.store.pool()).await
+        .expect("insert other overview workshop");
+    sqlx::query("insert into control.memberships(workshop_id,user_id,role,status,authority_epoch) values($1,$2,'owner','active',1)")
+        .bind(workshop).bind(actor).execute(fixture.store.pool()).await
+        .expect("insert overview membership");
+    sqlx::query("insert into control.memberships(workshop_id,user_id,role,status,authority_epoch) values($1,$2,'owner','active',1)")
+        .bind(workshop).bind(guardian).execute(fixture.store.pool()).await
+        .expect("insert overview guardian membership");
+    sqlx::query("insert into control.odoo_databases(id,workshop_id,kind,database_ref,public_hostname,label,state,routable,created_at,last_restored_at) values($1,$2,'primary',$3,$4,'Primary','ready',true,'2026-01-01T10:00:00Z','2026-01-02T10:00:00Z')")
+        .bind(primary).bind(workshop).bind(opaque_database_ref(primary))
+        .bind(format!("{slug}.example.test")).execute(fixture.store.pool()).await
+        .expect("insert overview primary database");
+    for (id, label, created_at) in [
+        (older_duplicate, "Older", "2026-01-03T10:00:00Z"),
+        (newer_duplicate, "Newer", "2026-01-04T10:00:00Z"),
+    ] {
+        sqlx::query("insert into control.odoo_databases(id,workshop_id,kind,database_ref,label,state,source_database_id,routable,created_at) values($1,$2,'duplicate',$3,$4,'ready',$5,false,$6::timestamptz)")
+            .bind(id).bind(workshop).bind(opaque_database_ref(id)).bind(label).bind(primary)
+            .bind(created_at).execute(fixture.store.pool()).await
+            .expect("insert overview duplicate database");
+    }
+    sqlx::query("insert into control.operations(id,kind,queue,workshop_id,payload,requested_by,correlation_id,idempotency_key,state,progress_percent,progress_phase,progress_message,progress_updated_at) values($1,'tenant.lifecycle','tenant-lifecycle',$2,'{}',$3,$4,$5,'succeeded',73,'restore','cross-tenant evidence',now())")
+        .bind(cross_tenant_operation).bind(other_workshop).bind(actor).bind(Uuid::new_v4())
+        .bind(format!("cross-tenant-{cross_tenant_operation}"))
+        .execute(fixture.store.pool()).await.expect("insert cross-tenant operation");
+    sqlx::query("insert into control.workshop_recovery_points(id,workshop_id,database_id,kind,label,state,size_bytes,requested_by,created_at,ready_at,verification_state,verified_at,archive_object_key,archive_size_bytes) values($1,$2,$3,'backup','Portable','ready',41,$4,'2026-01-06T10:00:00Z','2026-01-06T11:00:00Z','verified','2026-01-06T11:01:00Z','archives/portable.tar',42)")
+        .bind(downloadable_backup).bind(workshop).bind(primary).bind(actor)
+        .execute(fixture.store.pool()).await.expect("insert downloadable backup");
+    sqlx::query("insert into control.workshop_recovery_points(id,workshop_id,database_id,kind,label,state,requested_by,created_at,ready_at,verification_state,verified_at,archive_size_bytes) values($1,$2,$3,'backup','Missing object','ready',$4,'2026-01-05T12:00:00Z','2026-01-05T13:00:00Z','verified','2026-01-05T13:01:00Z',77)")
+        .bind(missing_object_backup).bind(workshop).bind(primary).bind(actor)
+        .execute(fixture.store.pool()).await.expect("insert backup without archive object");
+    sqlx::query("insert into control.workshop_recovery_points(id,workshop_id,database_id,operation_id,kind,label,state,requested_by,created_at) values($1,$2,$3,$4,'snapshot','Queued','queued',$5,'2026-01-05T10:00:00Z')")
+        .bind(queued_snapshot).bind(workshop).bind(primary).bind(cross_tenant_operation).bind(actor)
+        .execute(fixture.store.pool()).await.expect("insert queued snapshot");
+    sqlx::query("insert into control.workshop_recovery_points(id,workshop_id,database_id,kind,label,state,requested_by,created_at) values($1,$2,$3,'backup','Deleted','deleted',$4,'2026-01-07T10:00:00Z')")
+        .bind(deleted_backup).bind(workshop).bind(primary).bind(actor)
+        .execute(fixture.store.pool()).await.expect("insert deleted backup");
+
+    let persistence = RecoveryPersistence::new(fixture.store.clone(), fixture.tenant_store.clone());
+    assert!(matches!(
+        database_overview(
+            &persistence,
+            RecoveryScope {
+                workshop_id: workshop,
+                principal_id: actor,
+                role: WorkshopRole::Owner,
+                authority_epoch: 1,
+                permission: WorkshopPermission::ManageDatabase,
+            },
+        )
+        .await,
+        Err(RecoveryError::Forbidden)
+    ));
+    let response = database_overview(
+        &persistence,
+        RecoveryScope {
+            workshop_id: workshop,
+            principal_id: actor,
+            role: WorkshopRole::Owner,
+            authority_epoch: 1,
+            permission: WorkshopPermission::ViewWorkshop,
+        },
+    )
+    .await
+    .expect("load database overview");
+    let response = serde_json::to_value(response).expect("serialize database overview");
+    assert_eq!(
+        response,
+        serde_json::json!({
+            "can_manage": true,
+            "primary": {
+                "id": primary,
+                "public_hostname": format!("{slug}.example.test"),
+                "state": "ready",
+                "created_at": "2026-01-01T10:00:00Z",
+                "last_restored_at": "2026-01-02T10:00:00Z"
+            },
+            "duplicates": [
+                {"id": newer_duplicate, "label": "Newer", "state": "ready", "routable": false, "created_at": "2026-01-04T10:00:00Z"},
+                {"id": older_duplicate, "label": "Older", "state": "ready", "routable": false, "created_at": "2026-01-03T10:00:00Z"}
+            ],
+            "recovery_points": [
+                {
+                    "id": downloadable_backup, "kind": "backup", "label": "Portable", "state": "ready",
+                    "size_bytes": 41, "created_at": "2026-01-06T10:00:00Z", "ready_at": "2026-01-06T11:00:00Z",
+                    "operation_id": null, "operation_state": null, "component_scope": ["odoo"],
+                    "format_version": "mb-workshop-recovery-v2", "storage_location": "local",
+                    "verified_at": "2026-01-06T11:01:00Z", "expires_at": null, "progress_percent": 0,
+                    "progress_phase": null, "progress_message": null, "progress_updated_at": null,
+                    "archive_size_bytes": 42, "downloadable": true
+                },
+                {
+                    "id": missing_object_backup, "kind": "backup", "label": "Missing object", "state": "ready",
+                    "size_bytes": null, "created_at": "2026-01-05T12:00:00Z", "ready_at": "2026-01-05T13:00:00Z",
+                    "operation_id": null, "operation_state": null, "component_scope": ["odoo"],
+                    "format_version": "mb-workshop-recovery-v2", "storage_location": "local",
+                    "verified_at": "2026-01-05T13:01:00Z", "expires_at": null, "progress_percent": 0,
+                    "progress_phase": null, "progress_message": null, "progress_updated_at": null,
+                    "archive_size_bytes": 77, "downloadable": false
+                },
+                {
+                    "id": queued_snapshot, "kind": "snapshot", "label": "Queued", "state": "queued",
+                    "size_bytes": null, "created_at": "2026-01-05T10:00:00Z", "ready_at": null,
+                    "operation_id": cross_tenant_operation, "operation_state": null, "component_scope": ["odoo"],
+                    "format_version": "mb-workshop-recovery-v2", "storage_location": "local",
+                    "verified_at": null, "expires_at": null, "progress_percent": 0,
+                    "progress_phase": null, "progress_message": null, "progress_updated_at": null,
+                    "archive_size_bytes": null, "downloadable": false
+                }
+            ]
+        })
+    );
+
+    sqlx::query(
+        "update control.memberships set authority_epoch=2 where workshop_id=$1 and user_id=$2",
+    )
+    .bind(workshop)
+    .bind(actor)
+    .execute(fixture.store.pool())
+    .await
+    .expect("rotate overview authority");
+    assert!(matches!(
+        database_overview(
+            &persistence,
+            RecoveryScope {
+                workshop_id: workshop,
+                principal_id: actor,
+                role: WorkshopRole::Owner,
+                authority_epoch: 1,
+                permission: WorkshopPermission::ViewWorkshop,
+            },
+        )
+        .await,
+        Err(RecoveryError::Forbidden)
+    ));
+    sqlx::query("update control.memberships set role='viewer',authority_epoch=3 where workshop_id=$1 and user_id=$2")
+        .bind(workshop).bind(actor).execute(fixture.store.pool()).await
+        .expect("demote overview authority");
+    assert!(matches!(
+        database_overview(
+            &persistence,
+            RecoveryScope {
+                workshop_id: workshop,
+                principal_id: actor,
+                role: WorkshopRole::Owner,
+                authority_epoch: 3,
+                permission: WorkshopPermission::ViewWorkshop,
+            },
+        )
+        .await,
+        Err(RecoveryError::Forbidden)
+    ));
+    let demoted = database_overview(
+        &persistence,
+        RecoveryScope {
+            workshop_id: workshop,
+            principal_id: actor,
+            role: WorkshopRole::Viewer,
+            authority_epoch: 3,
+            permission: WorkshopPermission::ViewWorkshop,
+        },
+    )
+    .await
+    .expect("load overview with current demoted role");
+    assert!(!demoted.can_manage);
+    sqlx::query("update control.memberships set status='revoked',revoked_at=now(),authority_epoch=4 where workshop_id=$1 and user_id=$2")
+        .bind(workshop).bind(actor).execute(fixture.store.pool()).await
+        .expect("revoke overview authority");
+    assert!(matches!(
+        database_overview(
+            &persistence,
+            RecoveryScope {
+                workshop_id: workshop,
+                principal_id: actor,
+                role: WorkshopRole::Viewer,
+                authority_epoch: 4,
+                permission: WorkshopPermission::ViewWorkshop,
+            },
+        )
+        .await,
+        Err(RecoveryError::NotFound)
+    ));
+    sqlx::query("delete from control.memberships where workshop_id=$1 and user_id=$2")
+        .bind(workshop)
+        .bind(actor)
+        .execute(fixture.store.pool())
+        .await
+        .expect("delete overview authority");
+    assert!(matches!(
+        database_overview(
+            &persistence,
+            RecoveryScope {
+                workshop_id: workshop,
+                principal_id: actor,
+                role: WorkshopRole::Viewer,
+                authority_epoch: 4,
+                permission: WorkshopPermission::ViewWorkshop,
+            },
+        )
+        .await,
+        Err(RecoveryError::NotFound)
+    ));
+    fixture.cleanup().await;
 }
 
 #[tokio::test]
