@@ -32,7 +32,7 @@ use crate::command::{
 };
 use crate::config::ApiStateConfig;
 use crate::integrations::extraction::ExtractionBrokerClient;
-use crate::invitation::InvitationVerifier;
+use control_api::invitation::InvitationVerifier;
 use control_domain::{OperationKind, WorkshopRole, normalize_email};
 use control_persistence::{NewOperation, Store, TenantStore};
 

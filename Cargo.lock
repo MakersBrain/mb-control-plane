@@ -666,6 +666,7 @@ dependencies = [
  "control-persistence",
  "control-runtime-secrets",
  "futures-util",
+ "jsonwebtoken",
  "reqwest",
  "serde",
  "serde_jcs",

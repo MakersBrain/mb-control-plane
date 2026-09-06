@@ -24,6 +24,7 @@ pub mod email_domains;
 pub mod extraction;
 /// Versioned extraction broker client and wire validation.
 pub mod extraction_client;
+mod invitation_signing;
 /// Membership and entitlement application orchestration.
 pub mod legacy_application;
 /// Module activation, restriction, and tenant convergence orchestration.

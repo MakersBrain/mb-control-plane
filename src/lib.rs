@@ -11,7 +11,6 @@ pub mod error_reporting;
 pub mod extraction_broker;
 pub mod integrations;
 pub mod inventory_label;
-pub mod invitation;
 pub mod invoice;
 pub mod invoice_cli;
 pub mod invoice_input;

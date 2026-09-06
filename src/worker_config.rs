@@ -4,9 +4,9 @@ use std::time::Duration;
 use url::Url;
 
 use control_worker::config::{
-    AuthenticatedEndpointInputs, EmailDeliveryInputs, RauthyInputs, ReleaseProvenanceInputs,
-    WorkerRuntimeInputs,
+    AuthenticatedEndpointInputs, RauthyInputs, ReleaseProvenanceInputs, WorkerRuntimeInputs,
 };
+use control_worker::email_delivery::{EmailDeliveryConfig, EmailDeliveryConfigError};
 #[cfg(test)]
 use control_worker::queue_policy::{
     requires_custom_hostname_provider, requires_deployment_driver, requires_rauthy,
@@ -16,8 +16,6 @@ use control_worker::queue_policy::{
 use crate::config::ConfigError;
 use crate::integrations::extraction::ExtractionBrokerClient;
 use crate::integrations::rauthy::RauthyClient;
-use crate::invitation::InvitationSigner;
-use crate::outbound_http::internal_service_builder;
 use control_worker::domains::CloudflareCustomHostnameClient;
 
 pub use control_worker::deployment_driver::DeploymentDriverConfig;
@@ -53,19 +51,6 @@ pub struct InventoryExtractionConfig {
     azure_monthly_image_limit: i64,
     ai_monthly_image_limit: i64,
     azure_min_interval: Duration,
-}
-
-/// Immutable email-delivery settings and process-scoped transport.
-///
-/// This type deliberately does not implement `Debug`: it owns the mail gateway
-/// bearer and the validated location of the private invitation signing ring.
-pub struct EmailDeliveryConfig {
-    webhook_url: Url,
-    authorization: reqwest::header::HeaderValue,
-    client: reqwest::Client,
-    invitation_accept_url: Url,
-    invitation_signing_key_id: String,
-    invitation_signing_keys_file: PathBuf,
 }
 
 /// Privacy processor transport settings. This type intentionally does not
@@ -113,7 +98,8 @@ impl WorkerConfig {
             extraction_broker: extraction_broker.map(build_extraction_broker).transpose()?,
             email_delivery: email_delivery
                 .map(EmailDeliveryConfig::from_inputs)
-                .transpose()?,
+                .transpose()
+                .map_err(map_email_delivery_config)?,
             deployment_driver: deployment_driver.map(build_deployment_driver).transpose()?,
             privacy_driver: privacy_driver
                 .map(PrivacyDriverConfig::from_inputs)
@@ -192,9 +178,10 @@ impl WorkerConfig {
                 })
             })
             .transpose()?;
-        let email_delivery = requires_email_delivery(queue)
-            .then(|| EmailDeliveryConfig::load(configuration, secret))
-            .transpose()?;
+        // The test-only root loader does not reconstruct package-owned mail
+        // capabilities. Their startup parsing and construction are exercised
+        // in `control-worker`.
+        let email_delivery = None;
         let deployment_driver = requires_deployment_driver(queue)
             .then(|| deployment_driver_config(configuration, secret))
             .transpose()?;
@@ -266,7 +253,7 @@ impl WorkerConfig {
         self.extraction_broker.as_ref()
     }
 
-    pub fn email_delivery(&self) -> Option<&EmailDeliveryConfig> {
+    pub(crate) fn email_delivery(&self) -> Option<&EmailDeliveryConfig> {
         self.email_delivery.as_ref()
     }
 
@@ -313,128 +300,20 @@ fn build_rauthy(inputs: RauthyInputs) -> Result<RauthyClient, ConfigError> {
     })
 }
 
-impl EmailDeliveryConfig {
-    fn from_inputs(inputs: EmailDeliveryInputs) -> Result<Self, ConfigError> {
-        let authorization = sensitive_bearer(
-            "CONTROL_MAIL_WEBHOOK_TOKEN",
-            inputs.token.expose_for_construction(),
-        )?;
-        InvitationSigner::from_json_file(
-            inputs.invitation_signing_key_id.clone(),
-            &inputs.invitation_signing_keys_file,
-        )
-        .map_err(|_| ConfigError::Invalid {
+fn map_email_delivery_config(error: EmailDeliveryConfigError) -> ConfigError {
+    match error {
+        EmailDeliveryConfigError::Authorization => ConfigError::Invalid {
+            name: "CONTROL_MAIL_WEBHOOK_TOKEN",
+            reason: "must be valid as an HTTP bearer credential".into(),
+        },
+        EmailDeliveryConfigError::Signing => ConfigError::Invalid {
             name: "CONTROL_INVITATION_SIGNING_KEYS_FILE",
             reason: "must contain a valid signing key ring including the current key ID".into(),
-        })?;
-        let client = internal_service_builder("mb-control-worker/email")
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|error| ConfigError::Invalid {
-                name: "CONTROL_MAIL_WEBHOOK_URL",
-                reason: format!("could not initialize the mail gateway transport: {error}"),
-            })?;
-        Ok(Self {
-            webhook_url: inputs.webhook_url,
-            authorization,
-            client,
-            invitation_accept_url: inputs.invitation_accept_url,
-            invitation_signing_key_id: inputs.invitation_signing_key_id,
-            invitation_signing_keys_file: inputs.invitation_signing_keys_file,
-        })
-    }
-
-    #[cfg(test)]
-    fn load(
-        configuration: &dyn Fn(&'static str) -> Result<Option<String>, ConfigError>,
-        secret: &dyn Fn(&'static str) -> Result<Option<String>, ConfigError>,
-    ) -> Result<Self, ConfigError> {
-        let webhook_url = exact_http_route(
-            "CONTROL_MAIL_WEBHOOK_URL",
-            &required(configuration, "CONTROL_MAIL_WEBHOOK_URL")?,
-            "/v1/mail",
-        )?;
-        let authorization = sensitive_bearer(
-            "CONTROL_MAIL_WEBHOOK_TOKEN",
-            required(secret, "CONTROL_MAIL_WEBHOOK_TOKEN")?,
-        )?;
-        let public_origin = trusted_root_origin(
-            "CONTROL_PUBLIC_ORIGIN",
-            &required(configuration, "CONTROL_PUBLIC_ORIGIN")?,
-        )?;
-        let invitation_accept_url =
-            public_origin
-                .join("invitations/accept")
-                .map_err(|error| ConfigError::Invalid {
-                    name: "CONTROL_PUBLIC_ORIGIN",
-                    reason: format!("cannot construct the invitation acceptance route: {error}"),
-                })?;
-        let signing_key_id = required(configuration, "CONTROL_INVITATION_SIGNING_KEY_ID")?;
-        validate_key_id(&signing_key_id)?;
-        let signing_keys_file = PathBuf::from(required(
-            configuration,
-            "CONTROL_INVITATION_SIGNING_KEYS_FILE",
-        )?);
-        if !signing_keys_file.is_absolute() {
-            return Err(ConfigError::Invalid {
-                name: "CONTROL_INVITATION_SIGNING_KEYS_FILE",
-                reason: "must be an absolute path".into(),
-            });
-        }
-        // Read and validate the ring before telemetry or database I/O. Delivery
-        // reloads this same validated path so an atomic secret-file rotation can
-        // add a new current key while retaining keys named by queued outbox rows.
-        InvitationSigner::from_json_file(signing_key_id.clone(), &signing_keys_file).map_err(
-            |_| ConfigError::Invalid {
-                name: "CONTROL_INVITATION_SIGNING_KEYS_FILE",
-                reason: "must contain a valid signing key ring including the current key ID".into(),
-            },
-        )?;
-        let client = internal_service_builder("mb-control-worker/email")
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|error| ConfigError::Invalid {
-                name: "CONTROL_MAIL_WEBHOOK_URL",
-                reason: format!("could not initialize the mail gateway transport: {error}"),
-            })?;
-        Ok(Self {
-            webhook_url,
-            authorization,
-            client,
-            invitation_accept_url,
-            invitation_signing_key_id: signing_key_id,
-            invitation_signing_keys_file: signing_keys_file,
-        })
-    }
-
-    pub fn webhook_url(&self) -> &Url {
-        &self.webhook_url
-    }
-
-    pub fn authorization(&self) -> &reqwest::header::HeaderValue {
-        &self.authorization
-    }
-
-    pub fn client(&self) -> &reqwest::Client {
-        &self.client
-    }
-
-    pub fn invitation_accept_url(&self) -> &Url {
-        &self.invitation_accept_url
-    }
-
-    /// Reloads the key ring from its startup-validated absolute path.
-    ///
-    /// Key files are deployed by atomic replacement. Reloading at the delivery
-    /// boundary preserves online rotation and lets a queued invitation select
-    /// its generation-pinned retained key rather than only the current key.
-    pub fn load_invitation_signer(
-        &self,
-    ) -> Result<InvitationSigner, crate::invitation::InvitationTokenError> {
-        InvitationSigner::from_json_file(
-            self.invitation_signing_key_id.clone(),
-            &self.invitation_signing_keys_file,
-        )
+        },
+        EmailDeliveryConfigError::Transport => ConfigError::Invalid {
+            name: "CONTROL_MAIL_WEBHOOK_URL",
+            reason: "could not initialize the mail gateway transport".into(),
+        },
     }
 }
 
@@ -778,53 +657,6 @@ fn absolute_http_url(name: &'static str, value: &str) -> Result<Url, ConfigError
 }
 
 #[cfg(test)]
-fn exact_http_route(
-    name: &'static str,
-    value: &str,
-    expected_path: &str,
-) -> Result<Url, ConfigError> {
-    let url = absolute_http_url(name, value)?;
-    if url.path() != expected_path {
-        return Err(ConfigError::Invalid {
-            name,
-            reason: format!("must select the exact {expected_path} route"),
-        });
-    }
-    Ok(url)
-}
-
-#[cfg(test)]
-fn trusted_root_origin(name: &'static str, value: &str) -> Result<Url, ConfigError> {
-    let url = absolute_http_url(name, value)?;
-    let loopback_http = url.scheme() == "http"
-        && url.host_str().is_some_and(|host| {
-            matches!(host, "localhost" | "127.0.0.1" | "::1") || host.ends_with(".localhost")
-        });
-    if (url.scheme() != "https" && !loopback_http) || url.path() != "/" {
-        return Err(ConfigError::Invalid {
-            name,
-            reason: "must be a root HTTPS origin (HTTP is allowed only on loopback)".into(),
-        });
-    }
-    Ok(url)
-}
-
-#[cfg(test)]
-fn validate_key_id(value: &str) -> Result<(), ConfigError> {
-    if !(1..=100).contains(&value.len())
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
-    {
-        return Err(ConfigError::Invalid {
-            name: "CONTROL_INVITATION_SIGNING_KEY_ID",
-            reason: "must be 1-100 ASCII letters, digits, '.', ':', '_' or '-'".into(),
-        });
-    }
-    Ok(())
-}
-
-#[cfg(test)]
 fn validate_release_id(value: &str) -> Result<(), ConfigError> {
     if !(1..=200).contains(&value.len()) || !value.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Err(ConfigError::Invalid {
@@ -838,8 +670,6 @@ fn validate_release_id(value: &str) -> Result<(), ConfigError> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-
-    use base64::Engine as _;
 
     use super::*;
 
@@ -1129,141 +959,6 @@ mod tests {
                 "{name} must be validated at startup"
             );
         }
-    }
-
-    fn signing_key_file() -> PathBuf {
-        let private_key = pem::parse(include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/test-fixtures/invitation-private.pem"
-        )))
-        .unwrap();
-        let encoded = base64::engine::general_purpose::STANDARD.encode(private_key.contents());
-        let path = std::env::temp_dir().join(format!(
-            "mb-control-worker-invitation-{}.json",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::write(
-            &path,
-            serde_json::json!({"keys":{"current-1":encoded}}).to_string(),
-        )
-        .unwrap();
-        path
-    }
-
-    fn load_email(
-        overrides: &[(&'static str, &str)],
-    ) -> Result<(WorkerConfig, PathBuf), ConfigError> {
-        let signing_keys_file = signing_key_file();
-        let mut values = HashMap::from([
-            (
-                "CONTROL_DATABASE_URL",
-                "postgresql://worker:secret@db/control".to_owned(),
-            ),
-            ("CONTROL_RELEASE_ID", "release-1".to_owned()),
-            (
-                "CONTROL_MAIL_WEBHOOK_URL",
-                "http://mail-gateway:8080/v1/mail".to_owned(),
-            ),
-            ("CONTROL_MAIL_WEBHOOK_TOKEN", "private-token".to_owned()),
-            (
-                "CONTROL_PUBLIC_ORIGIN",
-                "https://control.makersbrain.test/".to_owned(),
-            ),
-            ("CONTROL_INVITATION_SIGNING_KEY_ID", "current-1".to_owned()),
-            (
-                "CONTROL_INVITATION_SIGNING_KEYS_FILE",
-                signing_keys_file.to_string_lossy().into_owned(),
-            ),
-        ]);
-        for (name, value) in overrides {
-            values.insert(*name, (*value).to_owned());
-        }
-        let loaded = WorkerConfig::from_lookup(
-            "email-delivery",
-            &|name| Ok(values.get(name).cloned()),
-            &|name| Ok(values.get(name).cloned()),
-        );
-        loaded.map(|config| (config, signing_keys_file))
-    }
-
-    #[test]
-    fn email_delivery_configuration_is_strict_and_initialized_once() {
-        let (config, signing_keys_file) = load_email(&[]).unwrap();
-        let email = config.email_delivery().unwrap();
-        assert_eq!(
-            email.webhook_url().as_str(),
-            "http://mail-gateway:8080/v1/mail"
-        );
-        assert!(email.authorization().is_sensitive());
-        assert_eq!(
-            email.invitation_accept_url().as_str(),
-            "https://control.makersbrain.test/invitations/accept"
-        );
-        assert_eq!(
-            email.load_invitation_signer().unwrap().key_id(),
-            "current-1"
-        );
-        assert!(std::ptr::eq(email.client(), email.client()));
-        std::fs::remove_file(signing_keys_file).unwrap();
-    }
-
-    #[test]
-    fn email_delivery_reloads_an_atomically_rotated_retained_key_ring() {
-        let (config, signing_keys_file) = load_email(&[]).unwrap();
-        let encoded = serde_json::from_slice::<serde_json::Value>(
-            &std::fs::read(&signing_keys_file).unwrap(),
-        )
-        .unwrap()["keys"]["current-1"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        std::fs::write(
-            &signing_keys_file,
-            serde_json::json!({"keys":{"retained-0":encoded,"current-1":encoded}}).to_string(),
-        )
-        .unwrap();
-
-        let signer = config
-            .email_delivery()
-            .unwrap()
-            .load_invitation_signer()
-            .unwrap();
-        let issued = time::OffsetDateTime::now_utc();
-        signer
-            .sign_with_key_id(
-                "retained-0",
-                uuid::Uuid::new_v4(),
-                1,
-                issued,
-                issued + time::Duration::hours(1),
-            )
-            .unwrap();
-        std::fs::remove_file(signing_keys_file).unwrap();
-    }
-
-    #[test]
-    fn email_delivery_rejects_unsafe_routes_origins_and_key_locations() {
-        for (name, value) in [
-            (
-                "CONTROL_MAIL_WEBHOOK_URL",
-                "http://mail-gateway:8080/v1/other",
-            ),
-            (
-                "CONTROL_MAIL_WEBHOOK_URL",
-                "http://mail-gateway:8080/v1/mail?forward=other",
-            ),
-            ("CONTROL_PUBLIC_ORIGIN", "http://control.example.test/"),
-            (
-                "CONTROL_PUBLIC_ORIGIN",
-                "https://control.example.test/application/",
-            ),
-            ("CONTROL_INVITATION_SIGNING_KEY_ID", "bad key id"),
-            ("CONTROL_INVITATION_SIGNING_KEYS_FILE", "relative.json"),
-            ("CONTROL_MAIL_WEBHOOK_TOKEN", "token\nheader"),
-        ] {
-            assert!(load_email(&[(name, value)]).is_err(), "{name}={value}");
-        }
-        assert!(load_email(&[("CONTROL_PUBLIC_ORIGIN", "http://localhost:4175/")]).is_ok());
     }
 
     #[test]

@@ -14,6 +14,7 @@ control-domain = { path = "../control-domain" }
 control-persistence = { path = "../control-persistence" }
 control-runtime-secrets = { path = "../control-runtime-secrets" }
 futures-util = "0.3"
+jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -1110,4 +1110,83 @@ mod tests {
             ));
         }
     }
+
+    fn email_inputs(
+        overrides: &[(&'static str, &str)],
+    ) -> Result<EmailDeliveryInputs, WorkerConfigError> {
+        let mut configuration = HashMap::from([
+            ("CONTROL_RELEASE_ID", "release-1".to_owned()),
+            (
+                "CONTROL_MAIL_WEBHOOK_URL",
+                "http://mail:8080/v1/mail".to_owned(),
+            ),
+            (
+                "CONTROL_PUBLIC_ORIGIN",
+                "https://control.example.test/".to_owned(),
+            ),
+            ("CONTROL_INVITATION_SIGNING_KEY_ID", "current-1".to_owned()),
+            (
+                "CONTROL_INVITATION_SIGNING_KEYS_FILE",
+                "/run/secrets/invitation.json".to_owned(),
+            ),
+        ]);
+        let mut secrets = HashMap::from([
+            (
+                "CONTROL_DATABASE_URL",
+                "postgres://worker:secret@db/control".to_owned(),
+            ),
+            ("CONTROL_MAIL_WEBHOOK_TOKEN", "private-token".to_owned()),
+        ]);
+        for (name, value) in overrides {
+            if *name == "CONTROL_MAIL_WEBHOOK_TOKEN" {
+                secrets.insert(*name, (*value).to_owned());
+            } else {
+                configuration.insert(*name, (*value).to_owned());
+            }
+        }
+        let inputs = WorkerStartupInputs::from_lookups(
+            "email-delivery",
+            &|name| Ok(configuration.get(name).cloned()),
+            &|name| Ok(secrets.get(name).cloned().map(SecretString::new)),
+        )?;
+        Ok(inputs
+            .runtime
+            .into_components()
+            .4
+            .expect("email queue owns email inputs"))
+    }
+
+    #[test]
+    fn email_delivery_inputs_are_exact_and_fail_closed() {
+        let inputs = email_inputs(&[]).unwrap();
+        assert_eq!(inputs.webhook_url.as_str(), "http://mail:8080/v1/mail");
+        assert_eq!(
+            inputs.invitation_accept_url.as_str(),
+            "https://control.example.test/invitations/accept"
+        );
+        assert_eq!(inputs.invitation_signing_key_id, "current-1");
+        assert_eq!(
+            inputs.invitation_signing_keys_file,
+            std::path::Path::new("/run/secrets/invitation.json")
+        );
+
+        for (name, value) in [
+            ("CONTROL_MAIL_WEBHOOK_URL", "http://mail:8080/v1/other"),
+            (
+                "CONTROL_MAIL_WEBHOOK_URL",
+                "http://mail:8080/v1/mail?forward=other",
+            ),
+            ("CONTROL_PUBLIC_ORIGIN", "http://control.example.test/"),
+            (
+                "CONTROL_PUBLIC_ORIGIN",
+                "https://control.example.test/application/",
+            ),
+            ("CONTROL_INVITATION_SIGNING_KEY_ID", "bad key id"),
+            ("CONTROL_INVITATION_SIGNING_KEYS_FILE", "relative.json"),
+            ("CONTROL_MAIL_WEBHOOK_TOKEN", "token\nheader"),
+        ] {
+            assert!(email_inputs(&[(name, value)]).is_err(), "{name}={value}");
+        }
+        assert!(email_inputs(&[("CONTROL_PUBLIC_ORIGIN", "http://localhost:4175/")]).is_ok());
+    }
 }

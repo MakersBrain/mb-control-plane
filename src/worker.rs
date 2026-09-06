@@ -660,13 +660,14 @@ impl control_worker::runner::OperationHandlers for RootWorkerRuntime {
         workshop: Uuid,
         operation: &LeasedOperation,
     ) -> Result<(), OperationExecutionError> {
-        crate::workers::email::deliver(
+        control_worker::email_delivery::deliver_with_gateway(
             &self.tenant_store,
             workshop,
             operation,
             self.config
                 .email_delivery()
                 .ok_or(IntegrationError::ContractDrift)?,
+            &crate::telemetry::current_trace_context(),
         )
         .await
         .map_err(Into::into)
