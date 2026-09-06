@@ -187,6 +187,76 @@ pub struct ApplicationRelease {
     pub odoo_subject_digest: String,
 }
 
+/// Inputs for one immutable fleet activation-publication intent.
+pub struct NewActivationIntent<'a> {
+    /// Fresh durable intent identity.
+    pub id: Uuid,
+    /// Selected inactive runtime slot.
+    pub target_slot: &'a str,
+    /// Odoo runtime subject identity.
+    pub odoo_subject_digest: &'a str,
+    /// Extension bundle subject identity.
+    pub extension_subject_digest: &'a str,
+    /// Qualified runtime/bundle pair identity.
+    pub pair_qualification_digest: &'a str,
+    /// Canonical prepared-tenant evidence.
+    pub prepared_tenants: &'a Value,
+    /// Exact gateway configuration to publish.
+    pub gateway_configuration_digest: &'a str,
+    /// Idempotent external publication action identity.
+    pub driver_action_id: Uuid,
+}
+
+/// Durable activation-publication authority minted under a live release lease.
+pub struct ActivationIntent {
+    id: Uuid,
+    fleet_run_id: Uuid,
+    gateway_configuration_digest: String,
+    driver_action_id: Uuid,
+    prepared_tenants: Value,
+    driver_fence_token: Option<i64>,
+    target_slot: String,
+    gateway_identity_version: Option<i16>,
+}
+
+impl ActivationIntent {
+    /// Exact gateway configuration to publish.
+    #[must_use]
+    pub fn gateway_configuration_digest(&self) -> &str {
+        &self.gateway_configuration_digest
+    }
+
+    /// Idempotent external publication action identity.
+    #[must_use]
+    pub const fn driver_action_id(&self) -> Uuid {
+        self.driver_action_id
+    }
+
+    /// Canonical prepared-tenant evidence.
+    #[must_use]
+    pub const fn prepared_tenants(&self) -> &Value {
+        &self.prepared_tenants
+    }
+
+    /// Durable release fence bound to the intent.
+    #[must_use]
+    pub const fn driver_fence_token(&self) -> Option<i64> {
+        self.driver_fence_token
+    }
+
+    /// Selected runtime slot.
+    #[must_use]
+    pub fn target_slot(&self) -> &str {
+        &self.target_slot
+    }
+
+    /// Closed gateway identity protocol version.
+    #[must_use]
+    pub const fn gateway_identity_version(&self) -> Option<i16> {
+        self.gateway_identity_version
+    }
+}
+
 /// Admits a release and mints authority only for an exact acquired response.
 ///
 /// # Errors
@@ -594,6 +664,186 @@ pub async fn begin_activation(
     .map_err(mutation_error)
 }
 
+type ActivationIntentRow = (Uuid, String, Uuid, Value, Option<i64>, String, Option<i16>);
+
+fn activation_intent_from_row(fleet_run_id: Uuid, row: ActivationIntentRow) -> ActivationIntent {
+    ActivationIntent {
+        id: row.0,
+        fleet_run_id,
+        gateway_configuration_digest: row.1,
+        driver_action_id: row.2,
+        prepared_tenants: row.3,
+        driver_fence_token: row.4,
+        target_slot: row.5,
+        gateway_identity_version: row.6,
+    }
+}
+
+/// Reads the un-abandoned publication intent for an exact live fleet release.
+pub async fn activation_intent(
+    store: &Store,
+    lease: &Lease,
+    run: &FleetRun,
+) -> Result<Option<ActivationIntent>, ReleaseOperationError> {
+    if lease.fleet_run_id != Some(run.fleet_run_id) {
+        return Err(ReleaseOperationError::InvalidRequest);
+    }
+    sqlx::query_as::<_, ActivationIntentRow>(
+        "select intent.id,intent.gateway_configuration_digest,intent.driver_action_id,
+                intent.prepared_tenants,intent.driver_fence_token,intent.target_slot,
+                intent.gateway_identity_version
+           from control.fleet_activation_intents intent
+           join control.release_fleet_runs fleet on fleet.id=intent.fleet_run_id
+           join control.operations operation on operation.id=fleet.operation_id
+           join control.deployment_driver_operations driver
+             on driver.id=$2 and driver.control_operation_id=operation.id
+           join control.deployment_driver_resource_leases resource
+             on resource.resource_key='runtime/shared-odoo'
+            and resource.driver_operation_id=driver.id
+          where intent.fleet_run_id=$1 and intent.abandoned_at is null
+            and fleet.release_id=$3 and fleet.driver_fence_token=$10
+            and operation.id=$4 and operation.state='in_flight'
+            and operation.attempt=$5 and operation.leased_by=$6
+            and operation.lease_expires_at>now()
+            and driver.state='in_progress' and driver.control_operation_attempt=$5
+            and driver.control_operation_lease_owner=$6
+            and driver.execution_token=$8 and driver.lease_expires_at>now()
+            and resource.state='held' and resource.authority_kind='release'
+            and resource.lease_owner=$7 and resource.lease_token=$9
+            and resource.fence_token=$10 and resource.lease_expires_at>now()",
+    )
+    .bind(run.fleet_run_id)
+    .bind(lease.driver_operation_id)
+    .bind(&run.release_id)
+    .bind(lease.control_operation_id)
+    .bind(lease.control_operation_attempt)
+    .bind(lease.control_operation_owner.as_str())
+    .bind(lease.instance_owner)
+    .bind(lease.execution_token)
+    .bind(lease.resource_lease_token)
+    .bind(lease.fence_token)
+    .fetch_optional(store.pool())
+    .await
+    .map(|row| row.map(|row| activation_intent_from_row(run.fleet_run_id, row)))
+    .map_err(|error| ReleaseOperationError::Persistence(PersistenceError::from(error)))
+}
+
+/// Creates an immutable publication intent under exact live fleet authority.
+pub async fn create_activation_intent(
+    store: &Store,
+    lease: &Lease,
+    run: &FleetRun,
+    request: &NewActivationIntent<'_>,
+) -> Result<Option<ActivationIntent>, ReleaseOperationError> {
+    if lease.fleet_run_id != Some(run.fleet_run_id) {
+        return Err(ReleaseOperationError::InvalidRequest);
+    }
+    sqlx::query_as::<_, ActivationIntentRow>(
+        "insert into control.fleet_activation_intents(
+             id,fleet_run_id,release_id,runtime_key,target_slot,odoo_subject_digest,
+             extension_subject_digest,pair_qualification_digest,prepared_tenants,
+             gateway_configuration_digest,driver_action_id,driver_fence_token,
+             gateway_identity_version)
+         select $1,fleet.id,fleet.release_id,'shared-odoo',$3,$4,$5,$6,$7,$8,$9,$10,1
+           from control.release_fleet_runs fleet
+           join control.operations operation on operation.id=fleet.operation_id
+           join control.deployment_driver_operations driver
+             on driver.id=$11 and driver.control_operation_id=operation.id
+           join control.deployment_driver_resource_leases resource
+             on resource.resource_key='runtime/shared-odoo'
+            and resource.driver_operation_id=driver.id
+          where fleet.id=$2 and fleet.release_id=$12 and fleet.state='activating'
+            and fleet.driver_fence_token=$10
+            and operation.id=$13 and operation.state='in_flight'
+            and operation.attempt=$14 and operation.leased_by=$15
+            and operation.lease_expires_at>now()
+            and driver.state='in_progress' and driver.control_operation_attempt=$14
+            and driver.control_operation_lease_owner=$15
+            and driver.execution_token=$17 and driver.lease_expires_at>now()
+            and resource.state='held' and resource.authority_kind='release'
+            and resource.lease_owner=$16 and resource.lease_token=$18
+            and resource.fence_token=$10 and resource.lease_expires_at>now()
+         returning id,gateway_configuration_digest,driver_action_id,prepared_tenants,
+                   driver_fence_token,target_slot,gateway_identity_version",
+    )
+    .bind(request.id)
+    .bind(run.fleet_run_id)
+    .bind(request.target_slot)
+    .bind(request.odoo_subject_digest)
+    .bind(request.extension_subject_digest)
+    .bind(request.pair_qualification_digest)
+    .bind(request.prepared_tenants)
+    .bind(request.gateway_configuration_digest)
+    .bind(request.driver_action_id)
+    .bind(lease.fence_token)
+    .bind(lease.driver_operation_id)
+    .bind(&run.release_id)
+    .bind(lease.control_operation_id)
+    .bind(lease.control_operation_attempt)
+    .bind(lease.control_operation_owner.as_str())
+    .bind(lease.instance_owner)
+    .bind(lease.execution_token)
+    .bind(lease.resource_lease_token)
+    .fetch_optional(store.pool())
+    .await
+    .map(|row| row.map(|row| activation_intent_from_row(run.fleet_run_id, row)))
+    .map_err(mutation_error)
+}
+
+/// Marks the exact publication intent observed after the gateway generation runs.
+pub async fn observe_activation_intent(
+    store: &Store,
+    lease: &Lease,
+    intent: &ActivationIntent,
+) -> Result<bool, ReleaseOperationError> {
+    if lease.fleet_run_id != Some(intent.fleet_run_id) {
+        return Err(ReleaseOperationError::InvalidRequest);
+    }
+    sqlx::query(
+        "update control.fleet_activation_intents
+            set observed_configuration_digest=$2,activated_at=coalesce(activated_at,now())
+           from control.release_fleet_runs fleet,
+                control.operations operation,
+                control.deployment_driver_operations driver,
+                control.deployment_driver_resource_leases resource
+          where fleet_activation_intents.id=$1
+            and fleet_activation_intents.fleet_run_id=$3
+            and fleet_activation_intents.gateway_configuration_digest=$2
+            and fleet_activation_intents.driver_fence_token=$4
+            and fleet_activation_intents.gateway_identity_version=1
+            and fleet_activation_intents.abandoned_at is null
+            and fleet.id=fleet_activation_intents.fleet_run_id
+            and fleet.operation_id=operation.id and fleet.driver_fence_token=$4
+            and operation.id=$6 and operation.state='in_flight'
+            and operation.attempt=$7 and operation.leased_by=$8
+            and operation.lease_expires_at>now()
+            and driver.id=$5 and driver.control_operation_id=operation.id
+            and driver.state='in_progress' and driver.control_operation_attempt=$7
+            and driver.control_operation_lease_owner=$8
+            and driver.execution_token=$10 and driver.lease_expires_at>now()
+            and resource.resource_key='runtime/shared-odoo'
+            and resource.driver_operation_id=driver.id and resource.state='held'
+            and resource.authority_kind='release' and resource.lease_owner=$9
+            and resource.lease_token=$11 and resource.fence_token=$4
+            and resource.lease_expires_at>now()",
+    )
+    .bind(intent.id)
+    .bind(&intent.gateway_configuration_digest)
+    .bind(intent.fleet_run_id)
+    .bind(lease.fence_token)
+    .bind(lease.driver_operation_id)
+    .bind(lease.control_operation_id)
+    .bind(lease.control_operation_attempt)
+    .bind(lease.control_operation_owner.as_str())
+    .bind(lease.instance_owner)
+    .bind(lease.execution_token)
+    .bind(lease.resource_lease_token)
+    .execute(store.pool())
+    .await
+    .map(|result| result.rows_affected() == 1)
+    .map_err(mutation_error)
+}
+
 async fn finish(
     store: &Store,
     lease: &Lease,
@@ -667,3 +917,14 @@ pub struct LeaseCannotBeForged;
 /// evidence: json!({}) };
 /// ```
 pub struct FleetRunCannotBeForged;
+
+/// ```compile_fail
+/// use control_persistence::driver_release_operation::ActivationIntent;
+/// # use serde_json::json;
+/// # use uuid::Uuid;
+/// let _forged = ActivationIntent { id: Uuid::nil(), fleet_run_id: Uuid::nil(),
+/// gateway_configuration_digest: String::new(), driver_action_id: Uuid::nil(),
+/// prepared_tenants: json!([]), driver_fence_token: Some(1), target_slot: "blue".into(),
+/// gateway_identity_version: Some(1) };
+/// ```
+pub struct ActivationIntentCannotBeForged;

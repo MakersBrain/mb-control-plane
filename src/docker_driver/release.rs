@@ -228,70 +228,52 @@ pub(super) async fn release_fleet(
         .await?;
     }
     let prepared_tenants = release_tenant_evidence(&tenants);
-    let existing_intent = sqlx::query_as::<
-        _,
-        (
-            String,
-            Uuid,
-            Option<String>,
-            Value,
-            Option<i64>,
-            String,
-            Option<i16>,
-        ),
-    >(
-        "select gateway_configuration_digest,driver_action_id,
-                observed_configuration_digest,prepared_tenants,driver_fence_token,
-                target_slot,gateway_identity_version
-         from control.fleet_activation_intents
-         where fleet_run_id=$1 and abandoned_at is null",
+    let existing_intent = control_persistence::driver_release_operation::activation_intent(
+        &state.store,
+        &lease.authority,
+        &run,
     )
-    .bind(fleet_run)
-    .fetch_optional(&state.ledger)
     .await
     .map_err(DriverError::internal)?;
-    let (gateway_digest, action_id) = if let Some(existing) = existing_intent {
-        if existing.3 != prepared_tenants
-            || existing.4 != Some(lease.authority.fence_token())
-            || existing.5 != target_slot
+    let intent = if let Some(existing) = existing_intent {
+        if existing.prepared_tenants() != &prepared_tenants
+            || existing.driver_fence_token() != Some(lease.authority.fence_token())
+            || existing.target_slot() != target_slot
         {
             return Err(DriverError::internal(
                 "stored fleet activation intent tenant set drifted",
             ));
         }
-        if existing.6 != Some(1) {
+        if existing.gateway_identity_version() != Some(1) {
             return Err(DriverError::internal(
                 "legacy fleet activation intent requires reconciliation",
             ));
         }
-        (existing.0, existing.1)
+        existing
     } else {
         let digest = planned_release_route_digest(state, &runtime_container, &tenants)?;
         let action_id = Uuid::new_v4();
-        sqlx::query(
-            "insert into control.fleet_activation_intents(
-           id,fleet_run_id,release_id,runtime_key,target_slot,odoo_subject_digest,
-           extension_subject_digest,pair_qualification_digest,prepared_tenants,
-           gateway_configuration_digest,driver_action_id,driver_fence_token,
-           gateway_identity_version
-         ) values($1,$2,$3,'shared-odoo',$4,$5,$6,$7,$8,$9,$10,$11,1)",
+        control_persistence::driver_release_operation::create_activation_intent(
+            &state.store,
+            &lease.authority,
+            &run,
+            &control_persistence::driver_release_operation::NewActivationIntent {
+                id: Uuid::new_v4(),
+                target_slot,
+                odoo_subject_digest: &manifest.odoo_runtime.subject_digest,
+                extension_subject_digest: &manifest.extension_bundle.subject_digest,
+                pair_qualification_digest: &pair_qualification.qualification_digest,
+                prepared_tenants: &prepared_tenants,
+                gateway_configuration_digest: &digest,
+                driver_action_id: action_id,
+            },
         )
-        .bind(Uuid::new_v4())
-        .bind(fleet_run)
-        .bind(release_id)
-        .bind(target_slot)
-        .bind(&manifest.odoo_runtime.subject_digest)
-        .bind(&manifest.extension_bundle.subject_digest)
-        .bind(&pair_qualification.qualification_digest)
-        .bind(&prepared_tenants)
-        .bind(&digest)
-        .bind(action_id)
-        .bind(lease.authority.fence_token())
-        .execute(&state.ledger)
         .await
-        .map_err(DriverError::internal)?;
-        (digest, action_id)
+        .map_err(DriverError::internal)?
+        .ok_or_else(|| DriverError::internal("release activation authority was lost"))?
     };
+    let gateway_digest = intent.gateway_configuration_digest().to_owned();
+    let action_id = intent.driver_action_id();
     let gateway_identity = ReleaseGatewayGenerationIdentity::new(
         fleet_run,
         action_id,
@@ -320,21 +302,14 @@ pub(super) async fn release_fleet(
     }
     observe_running_release_gateway_generation(state, &gateway_identity).await?;
     remove_release_route_backups(state, lease, &tenants).await?;
-    let changed = sqlx::query(
-        "update control.fleet_activation_intents
-         set observed_configuration_digest=$2,activated_at=coalesce(activated_at,now())
-         where fleet_run_id=$1 and gateway_configuration_digest=$2
-           and driver_fence_token=$3 and gateway_identity_version=1
-           and abandoned_at is null",
+    let changed = control_persistence::driver_release_operation::observe_activation_intent(
+        &state.store,
+        &lease.authority,
+        &intent,
     )
-    .bind(fleet_run)
-    .bind(&gateway_digest)
-    .bind(lease.authority.fence_token())
-    .execute(&state.ledger)
     .await
-    .map_err(DriverError::internal)?
-    .rows_affected();
-    if changed != 1 {
+    .map_err(DriverError::internal)?;
+    if !changed {
         return Err(DriverError::internal(
             "fleet activation intent observation lost its compare-and-set",
         ));
@@ -2401,6 +2376,21 @@ mod tests {
                 "missing release effect boundary {effect}"
             );
         }
+        let intent_read = fleet.find("::activation_intent(").unwrap();
+        let intent_create = fleet.find("::create_activation_intent(").unwrap();
+        let route_publish = fleet.find("activate_release_routes(").unwrap();
+        let intent_observed = fleet.find("::observe_activation_intent(").unwrap();
+        let retained_stop = fleet
+            .find("docker_stop_container(state, &old_container)")
+            .unwrap();
+        assert!(intent_read < intent_create);
+        assert!(intent_create < route_publish);
+        assert!(route_publish < intent_observed);
+        assert!(intent_observed < retained_stop);
+        assert!(
+            !fleet.contains("control.fleet_activation_intents"),
+            "activation publication persistence must remain package-owned"
+        );
         let tenant = source
             .split("async fn prepare_release_tenant(")
             .nth(1)

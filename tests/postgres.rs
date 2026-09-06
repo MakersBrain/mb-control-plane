@@ -5512,6 +5512,164 @@ async fn fleet_release_reserves_its_snapshot_and_excludes_route_applications() {
         .unwrap()
     );
 
+    let prepared_tenants = json!([{"workshop_id": first_workshop}]);
+    let gateway_digest = format!("sha256:{}", "a".repeat(64));
+    let odoo_subject_digest = format!("sha256:{}", "b".repeat(64));
+    let extension_subject_digest = format!("sha256:{}", "c".repeat(64));
+    let pair_qualification_digest = format!("sha256:{}", "d".repeat(64));
+    let driver_action_id = Uuid::new_v4();
+    let new_intent = control_persistence::driver_release_operation::NewActivationIntent {
+        id: Uuid::new_v4(),
+        target_slot: "blue",
+        odoo_subject_digest: &odoo_subject_digest,
+        extension_subject_digest: &extension_subject_digest,
+        pair_qualification_digest: &pair_qualification_digest,
+        prepared_tenants: &prepared_tenants,
+        gateway_configuration_digest: &gateway_digest,
+        driver_action_id,
+    };
+
+    let substituted_execution = Uuid::new_v4();
+    sqlx::query("update control.deployment_driver_operations set execution_token=$2 where id=$1")
+        .bind(driver_operation)
+        .bind(substituted_execution)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    assert!(
+        control_persistence::driver_release_operation::activation_intent(
+            &store,
+            &authority,
+            &durable_run,
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        control_persistence::driver_release_operation::create_activation_intent(
+            &store,
+            &authority,
+            &durable_run,
+            &new_intent,
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from control.fleet_activation_intents where fleet_run_id=$1",
+        )
+        .bind(fleet_run)
+        .fetch_one(store.pool())
+        .await
+        .unwrap(),
+        0
+    );
+    sqlx::query("update control.deployment_driver_operations set execution_token=$2 where id=$1")
+        .bind(driver_operation)
+        .bind(authority.execution_token())
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+    let activation_intent =
+        control_persistence::driver_release_operation::create_activation_intent(
+            &store,
+            &authority,
+            &durable_run,
+            &new_intent,
+        )
+        .await
+        .unwrap()
+        .expect("live release authority creates activation intent");
+    assert_eq!(
+        (
+            activation_intent.gateway_configuration_digest(),
+            activation_intent.driver_action_id(),
+            activation_intent.prepared_tenants(),
+            activation_intent.driver_fence_token(),
+            activation_intent.target_slot(),
+            activation_intent.gateway_identity_version(),
+        ),
+        (
+            gateway_digest.as_str(),
+            driver_action_id,
+            &prepared_tenants,
+            Some(driver_fence),
+            "blue",
+            Some(1),
+        )
+    );
+    let replayed_intent = control_persistence::driver_release_operation::activation_intent(
+        &store,
+        &authority,
+        &durable_run,
+    )
+    .await
+    .unwrap()
+    .expect("activation intent replay");
+    assert_eq!(replayed_intent.driver_action_id(), driver_action_id);
+
+    let substituted_resource_token = Uuid::new_v4();
+    sqlx::query(
+        "update control.deployment_driver_resource_leases set lease_token=$1
+          where resource_key='runtime/shared-odoo'",
+    )
+    .bind(substituted_resource_token)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    assert!(
+        !control_persistence::driver_release_operation::observe_activation_intent(
+            &store,
+            &authority,
+            &activation_intent,
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        sqlx::query_scalar::<_, Option<String>>(
+            "select observed_configuration_digest from control.fleet_activation_intents
+              where fleet_run_id=$1",
+        )
+        .bind(fleet_run)
+        .fetch_one(store.pool())
+        .await
+        .unwrap()
+        .is_none()
+    );
+    sqlx::query(
+        "update control.deployment_driver_resource_leases set lease_token=$1
+          where resource_key='runtime/shared-odoo'",
+    )
+    .bind(authority.resource_lease_token())
+    .execute(store.pool())
+    .await
+    .unwrap();
+    assert!(
+        control_persistence::driver_release_operation::observe_activation_intent(
+            &store,
+            &authority,
+            &activation_intent,
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, Option<String>>(
+            "select observed_configuration_digest from control.fleet_activation_intents
+              where fleet_run_id=$1",
+        )
+        .bind(fleet_run)
+        .fetch_one(store.pool())
+        .await
+        .unwrap(),
+        Some(gateway_digest)
+    );
+
     // This integration target intentionally reuses one database across tests.
     // Leave neither singleton release authority nor an unfinished fleet run
     // behind for the following replica/quarantine state-machine tests.
