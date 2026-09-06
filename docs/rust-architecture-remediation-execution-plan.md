@@ -27,6 +27,88 @@ the remaining driver implementation, the final 33 semantic scan replacements,
 compatibility-root removal, Docker recovery, and the remote exact-SHA release
 workflow status.
 
+## Consolidated remaining-work plan
+
+This section is the authoritative progress snapshot. The phase descriptions
+below retain the full acceptance criteria, but their original baseline counts
+must not be read as current counts.
+
+Current measured state:
+
+- The latest production checkpoint is `a39a756` (`refactor: consolidate release
+  database rollback`). This plan update follows it as documentation only; no
+  partial follow-on vertical is included.
+- The last clean full local Rust architecture run passed at `b4153a4`. Every
+  later commit has focused evidence, but the full wrapper must run again at the
+  current checkpoint.
+- The source-inspection registry contains 33 tests and 70 literal source reads;
+  the baseline was 48 tests and 91 literal reads plus one dynamic scan.
+- The compatibility-artifact checker recognizes 15 tracked artifacts and zero
+  unsupported artifacts. The four required independent golden-artifact
+  families are complete.
+- The compatibility shim ledger still has 32 entries, including all 12 stable
+  executable names.
+- Compatibility-source SQL inventory currently contains 17 lexical query
+  constructors in `src/worker.rs`, 79 across `src/api.rs` and `src/api/**`, and
+  191 across `src/docker_driver.rs` and `src/docker_driver/**`. These are mixed
+  production and inline-test counts, not a claim that every occurrence is a
+  production query. After the current rollback extraction, root
+  `src/docker_driver/release.rs` retains 11 sites.
+
+Execute the remaining work in this order:
+
+1. **Finish the rollback consolidation.** Keep one opaque, persistence-minted
+   rollback capability; authenticate the exact adoption, database, recovery
+   point, and prior runtime before restore; retain locks across restore; apply
+   privilege changes atomically; reject expired/unverified recovery points;
+   reauthorize after external effects; and prove that no legacy, public,
+   failed, or unrelated runtime role retains access. Do not add another lexical
+   source-order assertion. Add the missing semantic root effect-order proof as
+   a separate test tranche if it cannot be expressed without a test-only
+   production seam.
+2. **Finish the API by vertical, not by scaffolding.** Complete processor-task
+   acknowledgement first (one atomic platform workflow), then move the
+   remaining platform/governance/recovery SQL and handlers. Finish route-state,
+   router, authentication/error, OpenAPI, application-startup, and binary-facade
+   ownership only after their named persistence capabilities exist. Each commit
+   must remove the old implementation and duplicate request/response types;
+   partial destination-only skeletons are not accepted.
+3. **Finish the worker boundary.** Move the remaining worker loop,
+   configuration, provider adapters, and the 17 mixed root SQL occurrences into
+   `control-worker` plus named persistence capabilities. Preserve the stable
+   worker and scheduler binaries and keep `sqlx`/`anyhow` out of the application
+   crate.
+4. **Finish driver production cutover.** After the 11 release sites, move the
+   release-route workflows, recovery, startup, route-set publication/recovery,
+   retention, runtime observation, task supervision, application startup, and
+   both driver binary facades. Dormant route-set modules must be activated,
+   feature-isolated outside the default graph, or deleted; merely wrapping them
+   is not completion.
+5. **Retire the 33 source-inspection tests with semantic evidence.** Delete each
+   allowlist row in the same commit as its executable PostgreSQL, filesystem,
+   recording-port, compile-fail, graph, activation, or deletion proof. Never
+   broaden a target list or replace a scan with differently spelled source
+   inspection. End with `check_rust_source_scans.py --require-zero`.
+6. **Remove compatibility implementation.** Migrate every known consumer,
+   create the dedicated worker/API/driver binary composition packages, preserve
+   exact CLI behavior for all 12 executable names, and remove each of the 32
+   shim rows only when repository search proves its consumer set empty. Then
+   enforce the final dependency graph and lint policy.
+7. **Run external gates on the exact reviewed SHA.** Re-run PostgreSQL 17, the
+   real digest-pinned Odoo bridge, managed disposable-workspace Docker recovery,
+   and the non-publishing five-image release dry-run. The managed recovery lane
+   requires a separately registered disposable workspace and its
+   exporter-owned `current` generation; a developer Infisical login alone is
+   insufficient. Remote Odoo/release jobs also require their documented service
+   inputs and must report the same `GITHUB_SHA` as the reviewed revision.
+8. **Run the final same-revision matrix.** Run every local and external command
+   in the final verification sequence, require all five named CI statuses for
+   that SHA, and finish with a genuinely clean tracked and untracked worktree.
+
+Do not begin a new vertical while the current one is partially implemented.
+Every checkpoint must compile, have focused semantic evidence, update affected
+ledgers, pass diff hygiene, and remain independently revertible.
+
 ## Current baseline
 
 The workspace currently contains:
@@ -605,7 +687,11 @@ python3 tools/check_rust_architecture_ledgers.py
 python3 tools/check_rust_cli_compatibility.py
 ```
 
-## Phase 4 / continuous lane S: eliminate all 48 Rust-source inspection tests
+## Phase 4 / continuous lane S: eliminate Rust-source inspection tests
+
+The original baseline contained 48 tests. The current remaining inventory is
+the exact allowlist count reported in the consolidated status above (33 at this
+checkpoint).
 
 This lane starts in Phase 0 and gates every production move in Phases 1–3; it
 is not deferred until after driver extraction. The registry stores current file
@@ -1076,7 +1162,8 @@ dry-run. All statuses must refer to that exact SHA.
 - [ ] The compatibility root contains no domain, contract, persistence, worker,
   API, or driver implementation.
 - [ ] All twelve binary names and their CLI/deployment behavior are unchanged.
-- [ ] All 48 remaining Rust-source inspection tests have semantic replacements.
+- [ ] All 33 currently remaining Rust-source inspection tests (48 at baseline)
+  have semantic replacements.
 - [ ] The source checker passes permanently with `--require-zero`.
 - [x] Extraction v1 and all three generation digest families have independent,
   SHA-pinned file-backed fixtures, explicit preimage specifications, and a
