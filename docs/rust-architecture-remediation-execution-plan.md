@@ -15,8 +15,9 @@ database, Docker, Odoo, or release check.
 ## Checkpoint status (2026-09-06)
 
 The worker extraction, authentication/error boundary, domain and workshop API
-verticals, initial platform workflows, and typed driver orchestration tranche
-are implemented and independently reviewed. The source-inspection registry is
+verticals, initial platform workflows, processor-task acknowledgement, hosted
+email-domain provider cutover, and typed driver orchestration tranche are
+implemented and independently reviewed. The source-inspection registry is
 down to 33 tests (70 literal reads, zero dynamic scans), and all four required
 golden-artifact families have independent checked-in evidence. The full local
 workspace test and strict Clippy gates pass. The canonical PostgreSQL 17 wrapper,
@@ -35,9 +36,9 @@ must not be read as current counts.
 
 Current measured state:
 
-- The latest production checkpoint is `a39a756` (`refactor: consolidate release
-  database rollback`). This plan update follows it as documentation only; no
-  partial follow-on vertical is included.
+- The latest production checkpoint is `2e5eff4` (`refactor: extract processor
+  task acknowledgement`). The immediately preceding `9508062` checkpoint
+  removed the root email-domain provider and worker forwarding modules.
 - The last clean full local Rust architecture run passed at `b4153a4`. Every
   later commit has focused evidence, but the full wrapper must run again at the
   current checkpoint.
@@ -46,10 +47,11 @@ Current measured state:
 - The compatibility-artifact checker recognizes 15 tracked artifacts and zero
   unsupported artifacts. The four required independent golden-artifact
   families are complete.
-- The compatibility shim ledger still has 32 entries, including all 12 stable
-  executable names.
+- The compatibility shim ledger has 20 data rows: eight internal root surfaces
+  and all 12 stable executable names. Earlier prose counted 32 before the first
+  ten internal rows were retired; the checked TSV is authoritative.
 - Compatibility-source SQL inventory currently contains 17 lexical query
-  constructors in `src/worker.rs`, 79 across `src/api.rs` and `src/api/**`, and
+  constructors in `src/worker.rs`, 78 across `src/api.rs` and `src/api/**`, and
   191 across `src/docker_driver.rs` and `src/docker_driver/**`. These are mixed
   production and inline-test counts, not a claim that every occurrence is a
   production query. After the current rollback extraction, root
@@ -91,7 +93,7 @@ Execute the remaining work in this order:
    inspection. End with `check_rust_source_scans.py --require-zero`.
 6. **Remove compatibility implementation.** Migrate every known consumer,
    create the dedicated worker/API/driver binary composition packages, preserve
-   exact CLI behavior for all 12 executable names, and remove each of the 32
+   exact CLI behavior for all 12 executable names, and remove each of the 20
    shim rows only when repository search proves its consumer set empty. Then
    enforce the final dependency graph and lint policy.
 7. **Run external gates on the exact reviewed SHA.** Re-run PostgreSQL 17, the
