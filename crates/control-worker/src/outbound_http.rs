@@ -48,6 +48,29 @@ pub(crate) fn inject_trace_context(
     }
 }
 
+pub(crate) fn inject_reported_trace_context(
+    request: reqwest::RequestBuilder,
+    trace: &W3cTraceContext,
+) -> reqwest::RequestBuilder {
+    let injection = inject_trace_context(request, trace);
+    match injection.failure {
+        Some(TraceInjectionFailure::Parent) => tracing::warn!(
+            error_class = "outbound_trace_parent_invalid",
+            "outbound trace context was not injected"
+        ),
+        Some(TraceInjectionFailure::State) => tracing::warn!(
+            error_class = "outbound_trace_state_invalid",
+            "outbound trace state was not injected"
+        ),
+        None => {}
+    }
+    tracing::trace!(
+        trace_parent_injected = injection.parent_injected,
+        "outbound HTTP trace context prepared"
+    );
+    injection.request
+}
+
 fn valid_trace_parent(value: &str) -> bool {
     let bytes = value.as_bytes();
     if bytes.len() < 55 || bytes[2] != b'-' {

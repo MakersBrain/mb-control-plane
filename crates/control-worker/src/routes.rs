@@ -146,23 +146,7 @@ fn with_route_trace_context(
     request: reqwest::RequestBuilder,
     trace: &W3cTraceContext,
 ) -> reqwest::RequestBuilder {
-    let injection = crate::outbound_http::inject_trace_context(request, trace);
-    match injection.failure {
-        Some(crate::outbound_http::TraceInjectionFailure::Parent) => tracing::warn!(
-            error_class = "outbound_trace_parent_invalid",
-            "outbound trace context was not injected"
-        ),
-        Some(crate::outbound_http::TraceInjectionFailure::State) => tracing::warn!(
-            error_class = "outbound_trace_state_invalid",
-            "outbound trace state was not injected"
-        ),
-        None => {}
-    }
-    tracing::trace!(
-        trace_parent_injected = injection.parent_injected,
-        "outbound HTTP trace context prepared"
-    );
-    injection.request
+    crate::outbound_http::inject_reported_trace_context(request, trace)
 }
 
 #[async_trait]

@@ -14,11 +14,11 @@ use control_worker::queue_policy::{
 };
 
 use crate::config::ConfigError;
-use crate::integrations::cloudflare::CloudflareCustomHostnameClient;
 use crate::integrations::extraction::ExtractionBrokerClient;
 use crate::integrations::rauthy::RauthyClient;
 use crate::invitation::InvitationSigner;
 use crate::outbound_http::internal_service_builder;
+use control_worker::domains::CloudflareCustomHostnameClient;
 
 pub use control_worker::deployment_driver::DeploymentDriverConfig;
 
