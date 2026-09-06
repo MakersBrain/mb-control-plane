@@ -388,170 +388,19 @@ pub(super) async fn platform_privacy_requests(
 
 pub(super) async fn platform_privacy_overview(
     State(state): State<state::PlatformState>,
-    Extension(_scope): Extension<PlatformScope>,
+    Extension(scope): Extension<PlatformScope>,
 ) -> ApiResult<Json<PrivacyOverviewResponse>> {
-    let platform = sqlx::query_as::<_, (Option<String>,Option<String>,bool,Option<i32>,Option<i32>,Option<String>,i64,OffsetDateTime)>(
-        "select controller_ref,dpo_ref,production_personal_data_allowed,approved_retention_policy_version,approved_processing_register_version,dpia_approval_ref,version,updated_at from control.privacy_platform_state where singleton",
+    let authority = control_api::platform::authorize(
+        &state.store().platform_overview(),
+        scope.principal(),
+        control_api::authentication::PlatformPermission::ViewPlatform,
     )
-    .fetch_one(state.store().pool())
-    .await?;
-    let policies = sqlx::query_as::<_, (i32,String,String,Option<String>,Option<OffsetDateTime>,OffsetDateTime)>(
-        "select version,status,policy_digest,approval_ref,approved_at,created_at from control.retention_policy_versions order by version desc",
-    ).fetch_all(state.store().pool()).await?;
-    let registers = sqlx::query_as::<_, (i32,String,String,Option<String>,Option<OffsetDateTime>,OffsetDateTime)>(
-        "select version,status,register_digest,approval_ref,approved_at,created_at from control.processing_register_versions order by version desc",
-    ).fetch_all(state.store().pool()).await?;
-    let processors = sqlx::query_as::<_, (String,String,String,bool,String,Option<OffsetDateTime>)>(
-        "select provider_key,purpose_key,region,eea,status,valid_until from control.processor_approvals order by provider_key,purpose_key",
-    ).fetch_all(state.store().pool()).await?;
-    let retention_runs = sqlx::query_as::<_, (Uuid,Option<i32>,bool,String,Value,OffsetDateTime,Option<OffsetDateTime>)>(
-        "select id,policy_version,dry_run,state,evidence,created_at,completed_at from control.retention_runs order by created_at desc,id desc limit 25",
-    ).fetch_all(state.store().pool()).await?;
-    let incidents = sqlx::query_as::<_, (Uuid,OffsetDateTime,Option<OffsetDateTime>,Option<OffsetDateTime>,String,Option<String>,Option<bool>,i64)>(
-        "select id,discovered_at,controller_awareness_at,authority_deadline_at,containment_state,risk_level,notification_required,version from control.privacy_incidents order by discovered_at desc,id desc limit 50",
-    ).fetch_all(state.store().pool()).await?;
-    let processor_tasks=sqlx::query_as::<_,(Uuid,Uuid,String,String,String,Option<String>,Option<String>,i64,OffsetDateTime)>("select id,data_subject_request_id,processor_key,action,state,acknowledgement_ref,safe_error_class,version,updated_at from control.data_subject_processor_tasks order by updated_at desc,id desc limit 200")
-        .fetch_all(state.store().pool()).await?;
-    let legal_holds=sqlx::query_as::<_,(Uuid,Value,String,String,OffsetDateTime,OffsetDateTime,Option<OffsetDateTime>,Option<String>,i64)>("select id,scope,reason_code,approval_ref,imposed_at,expires_at,released_at,release_reason_code,version from control.legal_holds order by imposed_at desc,id desc limit 100")
-        .fetch_all(state.store().pool()).await?;
-    let erasure_restore_replays=sqlx::query_as::<_,(Uuid,Uuid,Uuid,Uuid,Vec<String>,Vec<String>,String,Option<String>,Option<OffsetDateTime>,Option<OffsetDateTime>,OffsetDateTime)>("select id,tombstone_id,recovery_point_id,operation_id,required_locations,completed_locations,state,safe_error_class,started_at,completed_at,created_at from control.erasure_restore_replays order by created_at desc,id desc limit 200")
-        .fetch_all(state.store().pool()).await?;
-    let legal_holds = legal_holds
-        .into_iter()
-        .map(|row| {
-            let scope =
-                serde_json::from_value(row.1).map_err(|error| ApiError::Internal(error.into()))?;
-            Ok(LegalHoldResponse {
-                id: row.0,
-                scope,
-                reason_code: row.2,
-                approval_ref: row.3,
-                imposed_at: api_timestamp(row.4)?,
-                expires_at: api_timestamp(row.5)?,
-                released_at: row.6.map(api_timestamp).transpose()?,
-                release_reason_code: row.7,
-                version: row.8,
-                etag: format!("\"privacy-legal-hold-{}-v{}\"", row.0, row.8),
-            })
-        })
-        .collect::<ApiResult<Vec<_>>>()?;
-    Ok(Json(PrivacyOverviewResponse {
-        state: PrivacyPlatformStateResponse {
-            controller_ref: platform.0,
-            dpo_ref: platform.1,
-            production_personal_data_allowed: platform.2,
-            approved_retention_policy_version: platform.3,
-            approved_processing_register_version: platform.4,
-            dpia_approval_ref: platform.5,
-            version: platform.6,
-            updated_at: api_timestamp(platform.7)?,
-        },
-        retention_policies: policies
-            .into_iter()
-            .map(|row| {
-                Ok(PrivacyPolicyVersionResponse {
-                    version: row.0,
-                    status: row.1,
-                    digest: row.2,
-                    approval_ref: row.3,
-                    approved_at: row.4.map(api_timestamp).transpose()?,
-                    created_at: api_timestamp(row.5)?,
-                })
-            })
-            .collect::<ApiResult<Vec<_>>>()?,
-        processing_registers: registers
-            .into_iter()
-            .map(|row| {
-                Ok(PrivacyPolicyVersionResponse {
-                    version: row.0,
-                    status: row.1,
-                    digest: row.2,
-                    approval_ref: row.3,
-                    approved_at: row.4.map(api_timestamp).transpose()?,
-                    created_at: api_timestamp(row.5)?,
-                })
-            })
-            .collect::<ApiResult<Vec<_>>>()?,
-        processors: processors
-            .into_iter()
-            .map(|row| {
-                Ok(ProcessorApprovalResponse {
-                    provider_key: row.0,
-                    purpose_key: row.1,
-                    region: row.2,
-                    eea: row.3,
-                    status: row.4,
-                    valid_until: row.5.map(api_timestamp).transpose()?,
-                })
-            })
-            .collect::<ApiResult<Vec<_>>>()?,
-        retention_runs: retention_runs
-            .into_iter()
-            .map(|row| {
-                Ok(RetentionRunResponse {
-                    id: row.0,
-                    policy_version: row.1,
-                    dry_run: row.2,
-                    state: row.3,
-                    evidence: row.4,
-                    created_at: api_timestamp(row.5)?,
-                    completed_at: row.6.map(api_timestamp).transpose()?,
-                })
-            })
-            .collect::<ApiResult<Vec<_>>>()?,
-        incidents: incidents
-            .into_iter()
-            .map(|row| {
-                Ok(PrivacyIncidentResponse {
-                    id: row.0,
-                    discovered_at: api_timestamp(row.1)?,
-                    controller_awareness_at: row.2.map(api_timestamp).transpose()?,
-                    authority_deadline_at: row.3.map(api_timestamp).transpose()?,
-                    containment_state: row.4,
-                    risk_level: row.5,
-                    notification_required: row.6,
-                    version: row.7,
-                    etag: format!("\"privacy-incident-{}-v{}\"", row.0, row.7),
-                })
-            })
-            .collect::<ApiResult<Vec<_>>>()?,
-        processor_tasks: processor_tasks
-            .into_iter()
-            .map(|row| {
-                Ok(ProcessorTaskResponse {
-                    id: row.0,
-                    data_subject_request_id: row.1,
-                    processor_key: row.2,
-                    action: row.3,
-                    state: row.4,
-                    acknowledgement_ref: row.5,
-                    safe_error_class: row.6,
-                    version: row.7,
-                    updated_at: api_timestamp(row.8)?,
-                    etag: format!("\"privacy-processor-task-{}-v{}\"", row.0, row.7),
-                })
-            })
-            .collect::<ApiResult<Vec<_>>>()?,
-        legal_holds,
-        erasure_restore_replays: erasure_restore_replays
-            .into_iter()
-            .map(|row| {
-                Ok(ErasureRestoreReplayResponse {
-                    id: row.0,
-                    tombstone_id: row.1,
-                    recovery_point_id: row.2,
-                    operation_id: row.3,
-                    required_locations: row.4,
-                    completed_locations: row.5,
-                    state: row.6,
-                    safe_error_class: row.7,
-                    started_at: row.8.map(api_timestamp).transpose()?,
-                    completed_at: row.9.map(api_timestamp).transpose()?,
-                    created_at: api_timestamp(row.10)?,
-                })
-            })
-            .collect::<ApiResult<Vec<_>>>()?,
-    }))
+    .await
+    .map_err(super::platform::platform_error)?;
+    control_api::platform::privacy_overview(&state.store().platform_overview(), &authority)
+        .await
+        .map(Json)
+        .map_err(super::platform::platform_error)
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]

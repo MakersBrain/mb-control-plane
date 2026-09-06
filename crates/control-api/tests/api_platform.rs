@@ -5,8 +5,8 @@ use control_api::platform::{
     PlatformRoleRevokeCommand, PlatformServiceOrigins, ReleaseAdoptionCommand,
     ReleasePreflightCommand, ReleasePublicationCommand, WorkshopDeletionCommand, adopt_release,
     audit_events, authorize, confirm_release_adoption, confirm_workshop_deletion, email_deliveries,
-    grant_platform_role, operations, overview, platform_roles, preflight_release, publish_release,
-    reconcile_workshop, release, release_tenants, releases, retry_failed_release,
+    grant_platform_role, operations, overview, platform_roles, preflight_release, privacy_overview,
+    publish_release, reconcile_workshop, release, release_tenants, releases, retry_failed_release,
     revoke_platform_role, schedule_workshop_deletion, status, users, validate_platform_role_grant,
     validate_platform_role_revoke, workshop_detail, workshops,
 };
@@ -767,6 +767,137 @@ async fn platform_role_list_and_revoke_are_authorized_atomic_and_replayable() {
     .await
     .expect("verify rejected revocations had no durable effects");
     assert_eq!(untouched, (1, 1, 1));
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn platform_privacy_overview_is_exactly_authorized_and_preserves_projection() {
+    let fixture = fixture().await;
+    let principal = Principal {
+        user_id: Uuid::new_v4(),
+        issuer: "https://identity.example.test".into(),
+        subject: "privacy-overview-admin".into(),
+        email: "privacy-overview-admin@example.test".into(),
+        recent_strong_authentication: true,
+    };
+    sqlx::query("insert into control.users(id,email) values($1,$2)")
+        .bind(principal.user_id)
+        .bind(&principal.email)
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert privacy overview principal");
+    sqlx::query("insert into control.platform_role_assignments(id,user_id,role,granted_by,grant_reason_code) values($1,$2,'technical_admin',$2,'test')")
+        .bind(Uuid::new_v4())
+        .bind(principal.user_id)
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert privacy overview authority");
+    sqlx::query("insert into control.retention_policy_versions(version,status,policy,policy_digest,controller_ref,created_at) values(7,'draft','{}',concat('sha256:',repeat('7',64)),'controller:test','2026-09-06T10:00:00Z')")
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert retention policy projection");
+    sqlx::query("insert into control.processing_register_versions(version,status,activities,register_digest,controller_ref,created_at) values(8,'draft','[]',concat('sha256:',repeat('8',64)),'controller:test','2026-09-06T10:01:00Z')")
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert processing register projection");
+    sqlx::query("insert into control.processor_approvals(id,processing_register_version,provider_key,purpose_key,region,eea,article_28_terms_ref,status) values($1,8,'mail_vendor','transactional_mail','eu-west',true,'terms:test','pending')")
+        .bind(Uuid::new_v4())
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert processor projection");
+    let incident_id = Uuid::new_v4();
+    sqlx::query("insert into control.privacy_incidents(id,discovered_at,affected_categories,containment_state,risk_level,version,created_by) values($1,'2026-09-06T10:02:00Z',array['contact'],'investigating','undetermined',3,$2)")
+        .bind(incident_id)
+        .bind(principal.user_id)
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert incident projection");
+    let hold_id = Uuid::new_v4();
+    sqlx::query("insert into control.legal_holds(id,scope,reason_code,approval_ref,imposed_by,imposed_at,expires_at,version) values($1,$2,'legal_claim','approval:test',$3,'2026-09-06T10:03:00Z','2026-10-06T10:03:00Z',4)")
+        .bind(hold_id)
+        .bind(serde_json::json!({"datasets":["audit"],"workshop_ids":[],"subject_user_ids":[]}))
+        .bind(principal.user_id)
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert legal hold projection");
+    sqlx::query("update control.privacy_platform_state set controller_ref='controller:test',dpo_ref='dpo:test',dpia_approval_ref='dpia:test',version=version+1 where singleton")
+        .execute(fixture.store.pool())
+        .await
+        .expect("update privacy platform state");
+
+    let overview_store = PlatformOverviewStore::new(fixture.store.clone());
+    let administer = authorize(
+        &overview_store,
+        &principal,
+        PlatformPermission::AdministerPlatform,
+    )
+    .await
+    .expect("mint non-view authority");
+    assert!(matches!(
+        privacy_overview(&overview_store, &administer).await,
+        Err(PlatformError::Forbidden)
+    ));
+    let view = authorize(
+        &overview_store,
+        &principal,
+        PlatformPermission::ViewPlatform,
+    )
+    .await
+    .expect("mint privacy view authority");
+    let response = privacy_overview(&overview_store, &view)
+        .await
+        .expect("read privacy overview through package workflow");
+
+    assert_eq!(
+        response.state.controller_ref.as_deref(),
+        Some("controller:test")
+    );
+    assert_eq!(response.state.dpo_ref.as_deref(), Some("dpo:test"));
+    assert_eq!(
+        response.state.dpia_approval_ref.as_deref(),
+        Some("dpia:test")
+    );
+    assert_eq!(response.state.version, 2);
+    assert!(
+        time::OffsetDateTime::parse(
+            &response.state.updated_at,
+            &time::format_description::well_known::Rfc3339,
+        )
+        .is_ok()
+    );
+    assert_eq!(response.retention_policies.len(), 1);
+    assert_eq!(response.retention_policies[0].version, 7);
+    assert_eq!(
+        response.retention_policies[0].created_at,
+        "2026-09-06T10:00:00Z"
+    );
+    assert_eq!(response.processing_registers.len(), 1);
+    assert_eq!(response.processing_registers[0].version, 8);
+    assert_eq!(
+        response.processing_registers[0].created_at,
+        "2026-09-06T10:01:00Z"
+    );
+    assert_eq!(response.processors.len(), 1);
+    assert_eq!(response.processors[0].provider_key, "mail_vendor");
+    assert_eq!(response.processors[0].valid_until, None);
+    assert!(response.retention_runs.is_empty());
+    assert_eq!(response.incidents.len(), 1);
+    assert_eq!(response.incidents[0].id, incident_id);
+    assert_eq!(response.incidents[0].discovered_at, "2026-09-06T10:02:00Z");
+    assert_eq!(
+        response.incidents[0].etag,
+        format!("\"privacy-incident-{incident_id}-v3\"")
+    );
+    assert!(response.processor_tasks.is_empty());
+    assert_eq!(response.legal_holds.len(), 1);
+    assert_eq!(response.legal_holds[0].scope.datasets, ["audit"]);
+    assert_eq!(response.legal_holds[0].imposed_at, "2026-09-06T10:03:00Z");
+    assert_eq!(
+        response.legal_holds[0].etag,
+        format!("\"privacy-legal-hold-{hold_id}-v4\"")
+    );
+    assert!(response.erasure_restore_replays.is_empty());
     fixture.cleanup().await;
 }
 

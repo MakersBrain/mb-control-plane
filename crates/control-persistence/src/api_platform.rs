@@ -172,6 +172,188 @@ pub struct PlatformRoleRow {
     pub version: i64,
 }
 
+/// Durable privacy platform policy state.
+pub struct PrivacyPlatformStateRow {
+    /// Controller policy reference.
+    pub controller_ref: Option<String>,
+    /// Data-protection officer reference.
+    pub dpo_ref: Option<String>,
+    /// Whether production personal-data processing is approved.
+    pub production_personal_data_allowed: bool,
+    /// Approved retention-policy version.
+    pub approved_retention_policy_version: Option<i32>,
+    /// Approved processing-register version.
+    pub approved_processing_register_version: Option<i32>,
+    /// DPIA approval reference.
+    pub dpia_approval_ref: Option<String>,
+    /// Optimistic-concurrency version.
+    pub version: i64,
+    /// Last update timestamp.
+    pub updated_at: OffsetDateTime,
+}
+
+/// One retention-policy or processing-register version.
+pub struct PrivacyPolicyVersionRow {
+    /// Policy version.
+    pub version: i32,
+    /// Approval state.
+    pub status: String,
+    /// Canonical policy digest.
+    pub digest: String,
+    /// Approval reference, when approved.
+    pub approval_ref: Option<String>,
+    /// Approval timestamp, when approved.
+    pub approved_at: Option<OffsetDateTime>,
+    /// Creation timestamp.
+    pub created_at: OffsetDateTime,
+}
+
+/// One approved or proposed subprocessor purpose.
+pub struct ProcessorApprovalRow {
+    /// Provider key.
+    pub provider_key: String,
+    /// Processing purpose key.
+    pub purpose_key: String,
+    /// Processing region.
+    pub region: String,
+    /// Whether processing stays in the EEA.
+    pub eea: bool,
+    /// Approval state.
+    pub status: String,
+    /// Approval expiry, when bounded.
+    pub valid_until: Option<OffsetDateTime>,
+}
+
+/// One recent retention execution.
+pub struct PrivacyRetentionRunRow {
+    /// Run identifier.
+    pub id: Uuid,
+    /// Applied policy version.
+    pub policy_version: Option<i32>,
+    /// Whether the run was non-mutating.
+    pub dry_run: bool,
+    /// Durable run state.
+    pub state: String,
+    /// Structured run evidence.
+    pub evidence: Value,
+    /// Creation timestamp.
+    pub created_at: OffsetDateTime,
+    /// Completion timestamp, when complete.
+    pub completed_at: Option<OffsetDateTime>,
+}
+
+/// One recent privacy incident.
+pub struct PrivacyIncidentRow {
+    /// Incident identifier.
+    pub id: Uuid,
+    /// Discovery timestamp.
+    pub discovered_at: OffsetDateTime,
+    /// Controller-awareness timestamp.
+    pub controller_awareness_at: Option<OffsetDateTime>,
+    /// Notification deadline.
+    pub authority_deadline_at: Option<OffsetDateTime>,
+    /// Containment state.
+    pub containment_state: String,
+    /// Assessed risk level.
+    pub risk_level: Option<String>,
+    /// Whether notification is required.
+    pub notification_required: Option<bool>,
+    /// Optimistic-concurrency version.
+    pub version: i64,
+}
+
+/// One recent data-subject processor task.
+pub struct PrivacyProcessorTaskRow {
+    /// Task identifier.
+    pub id: Uuid,
+    /// Owning data-subject request.
+    pub data_subject_request_id: Uuid,
+    /// Processor key.
+    pub processor_key: String,
+    /// Requested action.
+    pub action: String,
+    /// Durable task state.
+    pub state: String,
+    /// Processor acknowledgement reference.
+    pub acknowledgement_ref: Option<String>,
+    /// Bounded safe failure class.
+    pub safe_error_class: Option<String>,
+    /// Optimistic-concurrency version.
+    pub version: i64,
+    /// Last update timestamp.
+    pub updated_at: OffsetDateTime,
+}
+
+/// One recent legal hold.
+pub struct PrivacyLegalHoldRow {
+    /// Hold identifier.
+    pub id: Uuid,
+    /// Structured hold scope.
+    pub scope: Value,
+    /// Imposition reason code.
+    pub reason_code: String,
+    /// Approval reference.
+    pub approval_ref: String,
+    /// Imposition timestamp.
+    pub imposed_at: OffsetDateTime,
+    /// Expiry timestamp.
+    pub expires_at: OffsetDateTime,
+    /// Release timestamp, when released.
+    pub released_at: Option<OffsetDateTime>,
+    /// Release reason code, when released.
+    pub release_reason_code: Option<String>,
+    /// Optimistic-concurrency version.
+    pub version: i64,
+}
+
+/// One recent erasure restore replay.
+pub struct ErasureRestoreReplayRow {
+    /// Replay identifier.
+    pub id: Uuid,
+    /// Erasure tombstone identifier.
+    pub tombstone_id: Uuid,
+    /// Recovery point identifier.
+    pub recovery_point_id: Uuid,
+    /// Recovery operation identifier.
+    pub operation_id: Uuid,
+    /// Locations required for completion.
+    pub required_locations: Vec<String>,
+    /// Locations already completed.
+    pub completed_locations: Vec<String>,
+    /// Durable replay state.
+    pub state: String,
+    /// Bounded safe failure class.
+    pub safe_error_class: Option<String>,
+    /// Start timestamp, when started.
+    pub started_at: Option<OffsetDateTime>,
+    /// Completion timestamp, when complete.
+    pub completed_at: Option<OffsetDateTime>,
+    /// Creation timestamp.
+    pub created_at: OffsetDateTime,
+}
+
+/// Complete bounded privacy overview projection.
+pub struct PrivacyOverviewSnapshot {
+    /// Platform privacy policy state.
+    pub state: PrivacyPlatformStateRow,
+    /// Retention-policy history.
+    pub retention_policies: Vec<PrivacyPolicyVersionRow>,
+    /// Processing-register history.
+    pub processing_registers: Vec<PrivacyPolicyVersionRow>,
+    /// Processor approvals.
+    pub processors: Vec<ProcessorApprovalRow>,
+    /// Newest retention runs.
+    pub retention_runs: Vec<PrivacyRetentionRunRow>,
+    /// Newest privacy incidents.
+    pub incidents: Vec<PrivacyIncidentRow>,
+    /// Newest processor tasks.
+    pub processor_tasks: Vec<PrivacyProcessorTaskRow>,
+    /// Newest legal holds.
+    pub legal_holds: Vec<PrivacyLegalHoldRow>,
+    /// Newest erasure restore replays.
+    pub erasure_restore_replays: Vec<ErasureRestoreReplayRow>,
+}
+
 /// One application release in the platform release listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplicationReleaseRow {
@@ -1975,6 +2157,148 @@ impl PlatformOverviewStore {
                     version: row.9,
                 })
                 .collect()
+        })
+    }
+
+    /// Reads the complete bounded platform privacy overview in established query order.
+    pub async fn privacy_overview(&self) -> Result<PrivacyOverviewSnapshot, PersistenceError> {
+        let platform = sqlx::query_as::<_, (Option<String>,Option<String>,bool,Option<i32>,Option<i32>,Option<String>,i64,OffsetDateTime)>(
+            "select controller_ref,dpo_ref,production_personal_data_allowed,approved_retention_policy_version,approved_processing_register_version,dpia_approval_ref,version,updated_at from control.privacy_platform_state where singleton",
+        ).fetch_one(self.store.pool()).await.map_err(PersistenceError::from)?;
+        let policies = sqlx::query_as::<_, (i32,String,String,Option<String>,Option<OffsetDateTime>,OffsetDateTime)>(
+            "select version,status,policy_digest,approval_ref,approved_at,created_at from control.retention_policy_versions order by version desc",
+        ).fetch_all(self.store.pool()).await.map_err(PersistenceError::from)?;
+        let registers = sqlx::query_as::<_, (i32,String,String,Option<String>,Option<OffsetDateTime>,OffsetDateTime)>(
+            "select version,status,register_digest,approval_ref,approved_at,created_at from control.processing_register_versions order by version desc",
+        ).fetch_all(self.store.pool()).await.map_err(PersistenceError::from)?;
+        let processors = sqlx::query_as::<_, (String,String,String,bool,String,Option<OffsetDateTime>)>(
+            "select provider_key,purpose_key,region,eea,status,valid_until from control.processor_approvals order by provider_key,purpose_key",
+        ).fetch_all(self.store.pool()).await.map_err(PersistenceError::from)?;
+        let retention_runs = sqlx::query_as::<_, (Uuid,Option<i32>,bool,String,Value,OffsetDateTime,Option<OffsetDateTime>)>(
+            "select id,policy_version,dry_run,state,evidence,created_at,completed_at from control.retention_runs order by created_at desc,id desc limit 25",
+        ).fetch_all(self.store.pool()).await.map_err(PersistenceError::from)?;
+        let incidents = sqlx::query_as::<_, (Uuid,OffsetDateTime,Option<OffsetDateTime>,Option<OffsetDateTime>,String,Option<String>,Option<bool>,i64)>(
+            "select id,discovered_at,controller_awareness_at,authority_deadline_at,containment_state,risk_level,notification_required,version from control.privacy_incidents order by discovered_at desc,id desc limit 50",
+        ).fetch_all(self.store.pool()).await.map_err(PersistenceError::from)?;
+        let processor_tasks=sqlx::query_as::<_,(Uuid,Uuid,String,String,String,Option<String>,Option<String>,i64,OffsetDateTime)>("select id,data_subject_request_id,processor_key,action,state,acknowledgement_ref,safe_error_class,version,updated_at from control.data_subject_processor_tasks order by updated_at desc,id desc limit 200")
+            .fetch_all(self.store.pool()).await.map_err(PersistenceError::from)?;
+        let legal_holds=sqlx::query_as::<_,(Uuid,Value,String,String,OffsetDateTime,OffsetDateTime,Option<OffsetDateTime>,Option<String>,i64)>("select id,scope,reason_code,approval_ref,imposed_at,expires_at,released_at,release_reason_code,version from control.legal_holds order by imposed_at desc,id desc limit 100")
+            .fetch_all(self.store.pool()).await.map_err(PersistenceError::from)?;
+        let erasure_restore_replays=sqlx::query_as::<_,(Uuid,Uuid,Uuid,Uuid,Vec<String>,Vec<String>,String,Option<String>,Option<OffsetDateTime>,Option<OffsetDateTime>,OffsetDateTime)>("select id,tombstone_id,recovery_point_id,operation_id,required_locations,completed_locations,state,safe_error_class,started_at,completed_at,created_at from control.erasure_restore_replays order by created_at desc,id desc limit 200")
+            .fetch_all(self.store.pool()).await.map_err(PersistenceError::from)?;
+        Ok(PrivacyOverviewSnapshot {
+            state: PrivacyPlatformStateRow {
+                controller_ref: platform.0,
+                dpo_ref: platform.1,
+                production_personal_data_allowed: platform.2,
+                approved_retention_policy_version: platform.3,
+                approved_processing_register_version: platform.4,
+                dpia_approval_ref: platform.5,
+                version: platform.6,
+                updated_at: platform.7,
+            },
+            retention_policies: policies
+                .into_iter()
+                .map(|row| PrivacyPolicyVersionRow {
+                    version: row.0,
+                    status: row.1,
+                    digest: row.2,
+                    approval_ref: row.3,
+                    approved_at: row.4,
+                    created_at: row.5,
+                })
+                .collect(),
+            processing_registers: registers
+                .into_iter()
+                .map(|row| PrivacyPolicyVersionRow {
+                    version: row.0,
+                    status: row.1,
+                    digest: row.2,
+                    approval_ref: row.3,
+                    approved_at: row.4,
+                    created_at: row.5,
+                })
+                .collect(),
+            processors: processors
+                .into_iter()
+                .map(|row| ProcessorApprovalRow {
+                    provider_key: row.0,
+                    purpose_key: row.1,
+                    region: row.2,
+                    eea: row.3,
+                    status: row.4,
+                    valid_until: row.5,
+                })
+                .collect(),
+            retention_runs: retention_runs
+                .into_iter()
+                .map(|row| PrivacyRetentionRunRow {
+                    id: row.0,
+                    policy_version: row.1,
+                    dry_run: row.2,
+                    state: row.3,
+                    evidence: row.4,
+                    created_at: row.5,
+                    completed_at: row.6,
+                })
+                .collect(),
+            incidents: incidents
+                .into_iter()
+                .map(|row| PrivacyIncidentRow {
+                    id: row.0,
+                    discovered_at: row.1,
+                    controller_awareness_at: row.2,
+                    authority_deadline_at: row.3,
+                    containment_state: row.4,
+                    risk_level: row.5,
+                    notification_required: row.6,
+                    version: row.7,
+                })
+                .collect(),
+            processor_tasks: processor_tasks
+                .into_iter()
+                .map(|row| PrivacyProcessorTaskRow {
+                    id: row.0,
+                    data_subject_request_id: row.1,
+                    processor_key: row.2,
+                    action: row.3,
+                    state: row.4,
+                    acknowledgement_ref: row.5,
+                    safe_error_class: row.6,
+                    version: row.7,
+                    updated_at: row.8,
+                })
+                .collect(),
+            legal_holds: legal_holds
+                .into_iter()
+                .map(|row| PrivacyLegalHoldRow {
+                    id: row.0,
+                    scope: row.1,
+                    reason_code: row.2,
+                    approval_ref: row.3,
+                    imposed_at: row.4,
+                    expires_at: row.5,
+                    released_at: row.6,
+                    release_reason_code: row.7,
+                    version: row.8,
+                })
+                .collect(),
+            erasure_restore_replays: erasure_restore_replays
+                .into_iter()
+                .map(|row| ErasureRestoreReplayRow {
+                    id: row.0,
+                    tombstone_id: row.1,
+                    recovery_point_id: row.2,
+                    operation_id: row.3,
+                    required_locations: row.4,
+                    completed_locations: row.5,
+                    state: row.6,
+                    safe_error_class: row.7,
+                    started_at: row.8,
+                    completed_at: row.9,
+                    created_at: row.10,
+                })
+                .collect(),
         })
     }
 

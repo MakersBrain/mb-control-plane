@@ -14,11 +14,14 @@ use crate::authentication::{PlatformAuthority, PlatformPermission, Principal};
 use crate::contracts::{
     ApplicationReleaseDetailResponse, ApplicationReleaseResponse, AttentionOperationResponse,
     AuditEventResponse, BackupStatusResponse, CountDisabledResponse, CountHealthResponse,
-    CountOperationsResponse, EmailDeliveryResponse, EntitlementResponse, PlatformMemberResponse,
+    CountOperationsResponse, EmailDeliveryResponse, EntitlementResponse,
+    ErasureRestoreReplayResponse, LegalHoldResponse, PlatformMemberResponse,
     PlatformOperationResponse, PlatformOverviewResponse, PlatformReleaseIdentityResponse,
     PlatformRoleResponse, PlatformServiceInstanceResponse, PlatformStatusResponse,
     PlatformUserResponse, PlatformWorkshopDetailResponse, PlatformWorkshopResponse,
-    QueueStatusResponse, RehearsalStatusResponse, RuntimeReleaseSlotResponse,
+    PrivacyIncidentResponse, PrivacyOverviewResponse, PrivacyPlatformStateResponse,
+    PrivacyPolicyVersionResponse, ProcessorApprovalResponse, ProcessorTaskResponse,
+    QueueStatusResponse, RehearsalStatusResponse, RetentionRunResponse, RuntimeReleaseSlotResponse,
     ServiceStatusResponse, TenantReleaseAdoptionResponse, UsageCounterResponse,
     WorkerStatusResponse, WorkshopDeletionResponse,
 };
@@ -762,6 +765,208 @@ pub async fn platform_roles(
             })
         })
         .collect()
+}
+
+/// Projects the complete bounded privacy overview after exact platform-view authorization.
+pub async fn privacy_overview(
+    store: &PlatformOverviewStore,
+    scope: &PlatformAuthority,
+) -> Result<PrivacyOverviewResponse, PlatformError> {
+    require_permission(scope, PlatformPermission::ViewPlatform)?;
+    let snapshot = store
+        .privacy_overview()
+        .await
+        .map_err(PlatformError::Persistence)?;
+    let legal_holds = snapshot
+        .legal_holds
+        .into_iter()
+        .map(|row| {
+            Ok(LegalHoldResponse {
+                id: row.id,
+                scope: serde_json::from_value(row.scope)
+                    .map_err(|_| PlatformError::StoredContract)?,
+                reason_code: row.reason_code,
+                approval_ref: row.approval_ref,
+                imposed_at: crate::timestamp::format_api_timestamp(row.imposed_at)
+                    .map_err(|_| PlatformError::Timestamp)?,
+                expires_at: crate::timestamp::format_api_timestamp(row.expires_at)
+                    .map_err(|_| PlatformError::Timestamp)?,
+                released_at: row
+                    .released_at
+                    .map(crate::timestamp::format_api_timestamp)
+                    .transpose()
+                    .map_err(|_| PlatformError::Timestamp)?,
+                release_reason_code: row.release_reason_code,
+                version: row.version,
+                etag: format!("\"privacy-legal-hold-{}-v{}\"", row.id, row.version),
+            })
+        })
+        .collect::<Result<Vec<_>, PlatformError>>()?;
+    Ok(PrivacyOverviewResponse {
+        state: PrivacyPlatformStateResponse {
+            controller_ref: snapshot.state.controller_ref,
+            dpo_ref: snapshot.state.dpo_ref,
+            production_personal_data_allowed: snapshot.state.production_personal_data_allowed,
+            approved_retention_policy_version: snapshot.state.approved_retention_policy_version,
+            approved_processing_register_version: snapshot
+                .state
+                .approved_processing_register_version,
+            dpia_approval_ref: snapshot.state.dpia_approval_ref,
+            version: snapshot.state.version,
+            updated_at: crate::timestamp::format_api_timestamp(snapshot.state.updated_at)
+                .map_err(|_| PlatformError::Timestamp)?,
+        },
+        retention_policies: snapshot
+            .retention_policies
+            .into_iter()
+            .map(|row| {
+                Ok(PrivacyPolicyVersionResponse {
+                    version: row.version,
+                    status: row.status,
+                    digest: row.digest,
+                    approval_ref: row.approval_ref,
+                    approved_at: row
+                        .approved_at
+                        .map(crate::timestamp::format_api_timestamp)
+                        .transpose()
+                        .map_err(|_| PlatformError::Timestamp)?,
+                    created_at: crate::timestamp::format_api_timestamp(row.created_at)
+                        .map_err(|_| PlatformError::Timestamp)?,
+                })
+            })
+            .collect::<Result<Vec<_>, PlatformError>>()?,
+        processing_registers: snapshot
+            .processing_registers
+            .into_iter()
+            .map(|row| {
+                Ok(PrivacyPolicyVersionResponse {
+                    version: row.version,
+                    status: row.status,
+                    digest: row.digest,
+                    approval_ref: row.approval_ref,
+                    approved_at: row
+                        .approved_at
+                        .map(crate::timestamp::format_api_timestamp)
+                        .transpose()
+                        .map_err(|_| PlatformError::Timestamp)?,
+                    created_at: crate::timestamp::format_api_timestamp(row.created_at)
+                        .map_err(|_| PlatformError::Timestamp)?,
+                })
+            })
+            .collect::<Result<Vec<_>, PlatformError>>()?,
+        processors: snapshot
+            .processors
+            .into_iter()
+            .map(|row| {
+                Ok(ProcessorApprovalResponse {
+                    provider_key: row.provider_key,
+                    purpose_key: row.purpose_key,
+                    region: row.region,
+                    eea: row.eea,
+                    status: row.status,
+                    valid_until: row
+                        .valid_until
+                        .map(crate::timestamp::format_api_timestamp)
+                        .transpose()
+                        .map_err(|_| PlatformError::Timestamp)?,
+                })
+            })
+            .collect::<Result<Vec<_>, PlatformError>>()?,
+        retention_runs: snapshot
+            .retention_runs
+            .into_iter()
+            .map(|row| {
+                Ok(RetentionRunResponse {
+                    id: row.id,
+                    policy_version: row.policy_version,
+                    dry_run: row.dry_run,
+                    state: row.state,
+                    evidence: row.evidence,
+                    created_at: crate::timestamp::format_api_timestamp(row.created_at)
+                        .map_err(|_| PlatformError::Timestamp)?,
+                    completed_at: row
+                        .completed_at
+                        .map(crate::timestamp::format_api_timestamp)
+                        .transpose()
+                        .map_err(|_| PlatformError::Timestamp)?,
+                })
+            })
+            .collect::<Result<Vec<_>, PlatformError>>()?,
+        incidents: snapshot
+            .incidents
+            .into_iter()
+            .map(|row| {
+                Ok(PrivacyIncidentResponse {
+                    id: row.id,
+                    discovered_at: crate::timestamp::format_api_timestamp(row.discovered_at)
+                        .map_err(|_| PlatformError::Timestamp)?,
+                    controller_awareness_at: row
+                        .controller_awareness_at
+                        .map(crate::timestamp::format_api_timestamp)
+                        .transpose()
+                        .map_err(|_| PlatformError::Timestamp)?,
+                    authority_deadline_at: row
+                        .authority_deadline_at
+                        .map(crate::timestamp::format_api_timestamp)
+                        .transpose()
+                        .map_err(|_| PlatformError::Timestamp)?,
+                    containment_state: row.containment_state,
+                    risk_level: row.risk_level,
+                    notification_required: row.notification_required,
+                    version: row.version,
+                    etag: format!("\"privacy-incident-{}-v{}\"", row.id, row.version),
+                })
+            })
+            .collect::<Result<Vec<_>, PlatformError>>()?,
+        processor_tasks: snapshot
+            .processor_tasks
+            .into_iter()
+            .map(|row| {
+                Ok(ProcessorTaskResponse {
+                    id: row.id,
+                    data_subject_request_id: row.data_subject_request_id,
+                    processor_key: row.processor_key,
+                    action: row.action,
+                    state: row.state,
+                    acknowledgement_ref: row.acknowledgement_ref,
+                    safe_error_class: row.safe_error_class,
+                    version: row.version,
+                    updated_at: crate::timestamp::format_api_timestamp(row.updated_at)
+                        .map_err(|_| PlatformError::Timestamp)?,
+                    etag: format!("\"privacy-processor-task-{}-v{}\"", row.id, row.version),
+                })
+            })
+            .collect::<Result<Vec<_>, PlatformError>>()?,
+        legal_holds,
+        erasure_restore_replays: snapshot
+            .erasure_restore_replays
+            .into_iter()
+            .map(|row| {
+                Ok(ErasureRestoreReplayResponse {
+                    id: row.id,
+                    tombstone_id: row.tombstone_id,
+                    recovery_point_id: row.recovery_point_id,
+                    operation_id: row.operation_id,
+                    required_locations: row.required_locations,
+                    completed_locations: row.completed_locations,
+                    state: row.state,
+                    safe_error_class: row.safe_error_class,
+                    started_at: row
+                        .started_at
+                        .map(crate::timestamp::format_api_timestamp)
+                        .transpose()
+                        .map_err(|_| PlatformError::Timestamp)?,
+                    completed_at: row
+                        .completed_at
+                        .map(crate::timestamp::format_api_timestamp)
+                        .transpose()
+                        .map_err(|_| PlatformError::Timestamp)?,
+                    created_at: crate::timestamp::format_api_timestamp(row.created_at)
+                        .map_err(|_| PlatformError::Timestamp)?,
+                })
+            })
+            .collect::<Result<Vec<_>, PlatformError>>()?,
+    })
 }
 
 /// Checks step-up evidence and role-revocation semantics before header validation.
