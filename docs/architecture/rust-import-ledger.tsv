@@ -8,8 +8,8 @@ control-worker	error_reporting	control-worker	R1	production	application-integrat
 control-worker	integrations	control-worker	R1	production	application-integration-adapter
 control-worker	invitation	control-contracts	R1	production	wire-contract
 control-worker	invoice	control-domain	R1	production	foundational-policy
+control-worker	modules	control-domain	R1	development-only	test-infrastructure
 control-worker	outbound_http	control-worker	R1	production	application-integration-adapter
-control-worker	persistence	control-persistence	R1	production	persistence-capability
 control-worker	privacy_crypto	control-worker	R1	production	application-integration-adapter
 control-worker	release	control-domain	R1	production	foundational-policy
 control-worker	shutdown_signal	worker-binary-composition	R1	temporary	process-composition
@@ -29,7 +29,6 @@ control-api	invitation	control-contracts	R2	production	wire-contract
 control-api	modules	control-domain	R2	production	foundational-policy
 control-api	openapi	control-api	R2	production	application-integration-adapter
 control-api	outbound_http	control-api	R2	production	application-integration-adapter
-control-api	persistence	control-persistence	R2	production	persistence-capability
 control-api	privacy_crypto	control-api	R2	production	application-integration-adapter
 control-api	runtime_secret	control-runtime-secrets	R2	production	foundational-capability
 control-api	telemetry	control-api	R2	production	application-integration-adapter
@@ -37,8 +36,8 @@ control-api	test_tracing	control-api	R2	development-only	test-infrastructure
 control-driver	docker_driver	control-driver	R3	production	process-composition
 control-driver	error_reporting	control-driver	R3	production	application-integration-adapter
 control-driver	integrations	control-driver	R3	production	application-integration-adapter
+control-driver	modules	control-domain	R3	development-only	test-infrastructure
 control-driver	outbound_http	control-driver	R3	production	application-integration-adapter
-control-driver	persistence	control-persistence	R3	production	persistence-capability
 control-driver	privacy_crypto	control-driver	R3	production	application-integration-adapter
 control-driver	release	control-domain	R3	production	foundational-policy
 control-driver	runtime_secret	control-runtime-secrets	R3	production	foundational-capability

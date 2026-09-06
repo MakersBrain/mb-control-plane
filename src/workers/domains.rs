@@ -16,9 +16,9 @@ use crate::integrations::cloudflare::{
     CustomHostnameObservation as CloudflareObservation,
 };
 use crate::integrations::odoo::{OdooClient, WebshopDomainCommand};
-use crate::persistence::{LeasedOperation, TenantStore};
 use crate::worker_config::DeploymentDriverConfig;
 use control_domain::IntegrationError;
+use control_persistence::{LeasedOperation, TenantStore};
 
 fn observation(value: CloudflareObservation) -> CustomHostnameObservation {
     CustomHostnameObservation {

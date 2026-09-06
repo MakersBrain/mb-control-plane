@@ -10,7 +10,7 @@ const MAX_ERROR_CHAIN_DEPTH: usize = 8;
 pub fn safe_error_class(error: &(dyn std::error::Error + 'static)) -> &'static str {
     if let Some(error) = error.downcast_ref::<control_domain::IntegrationError>() {
         error.failure_class()
-    } else if error.is::<crate::persistence::PersistenceError>() || error.is::<sqlx::Error>() {
+    } else if error.is::<control_persistence::PersistenceError>() || error.is::<sqlx::Error>() {
         "database"
     } else if error.is::<reqwest::Error>() {
         "http_transport"
@@ -46,7 +46,7 @@ mod tests {
             sqlx::Error::Protocol("subject@example.test Bearer secret /run/secrets/key".into());
         assert_eq!(safe_error_class(&database), "database");
         assert_eq!(
-            safe_error_class(&crate::persistence::PersistenceError::Unavailable),
+            safe_error_class(&control_persistence::PersistenceError::Unavailable),
             "database"
         );
         assert_eq!(

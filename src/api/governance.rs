@@ -5,13 +5,13 @@ pub(super) async fn platform_roles_list(
     Extension(scope): Extension<PlatformScope>,
 ) -> ApiResult<Json<Vec<PlatformRoleResponse>>> {
     let authority = control_api::platform::authorize(
-        &state.store().platform_overview(),
+        &platform_overview_store(state.store()),
         scope.principal(),
         control_api::authentication::PlatformPermission::ViewPlatform,
     )
     .await
     .map_err(super::platform::platform_error)?;
-    control_api::platform::platform_roles(&state.store().platform_overview(), &authority)
+    control_api::platform::platform_roles(&platform_overview_store(state.store()), &authority)
         .await
         .map(Json)
         .map_err(super::platform::platform_error)
@@ -30,14 +30,14 @@ pub(super) async fn platform_role_grant(
         .map_err(super::platform::platform_error)?;
     let key = idempotency(&headers)?.to_owned();
     let authority = control_api::platform::authorize(
-        &state.store().platform_overview(),
+        &platform_overview_store(state.store()),
         who,
         control_api::authentication::PlatformPermission::AdministerPlatform,
     )
     .await
     .map_err(super::platform::platform_error)?;
     let outcome = control_api::platform::grant_platform_role(
-        &state.store().platform_mutations(state.tenant_store()),
+        &platform_mutation_store(state.store(), state.tenant_store()),
         &authority,
         grant,
         control_api::platform::PlatformRoleGrantCommand {
@@ -70,14 +70,14 @@ pub(super) async fn platform_role_revoke(
     let expected = expected_version(&headers, &resource)?;
     let key = idempotency(&headers)?.to_owned();
     let authority = control_api::platform::authorize(
-        &state.store().platform_overview(),
+        &platform_overview_store(state.store()),
         who,
         control_api::authentication::PlatformPermission::AdministerPlatform,
     )
     .await
     .map_err(super::platform::platform_error)?;
     let outcome = control_api::platform::revoke_platform_role(
-        &state.store().platform_mutations(state.tenant_store()),
+        &platform_mutation_store(state.store(), state.tenant_store()),
         &authority,
         revoke,
         control_api::platform::PlatformRoleRevokeCommand {
@@ -376,7 +376,7 @@ pub(super) async fn privacy_requests(
     State(state): State<state::PlatformState>,
     Extension(who): Extension<Principal>,
 ) -> ApiResult<Json<Vec<PrivacyRequestResponse>>> {
-    control_api::platform::subject_privacy_requests(&state.store().platform_overview(), &who)
+    control_api::platform::subject_privacy_requests(&platform_overview_store(state.store()), &who)
         .await
         .map(Json)
         .map_err(super::platform::platform_error)
@@ -387,16 +387,19 @@ pub(super) async fn platform_privacy_requests(
     Extension(scope): Extension<PlatformScope>,
 ) -> ApiResult<Json<Vec<PrivacyRequestResponse>>> {
     let authority = control_api::platform::authorize(
-        &state.store().platform_overview(),
+        &platform_overview_store(state.store()),
         scope.principal(),
         control_api::authentication::PlatformPermission::ViewPlatform,
     )
     .await
     .map_err(super::platform::platform_error)?;
-    control_api::platform::platform_privacy_requests(&state.store().platform_overview(), &authority)
-        .await
-        .map(Json)
-        .map_err(super::platform::platform_error)
+    control_api::platform::platform_privacy_requests(
+        &platform_overview_store(state.store()),
+        &authority,
+    )
+    .await
+    .map(Json)
+    .map_err(super::platform::platform_error)
 }
 
 pub(super) async fn platform_privacy_overview(
@@ -404,13 +407,13 @@ pub(super) async fn platform_privacy_overview(
     Extension(scope): Extension<PlatformScope>,
 ) -> ApiResult<Json<PrivacyOverviewResponse>> {
     let authority = control_api::platform::authorize(
-        &state.store().platform_overview(),
+        &platform_overview_store(state.store()),
         scope.principal(),
         control_api::authentication::PlatformPermission::ViewPlatform,
     )
     .await
     .map_err(super::platform::platform_error)?;
-    control_api::platform::privacy_overview(&state.store().platform_overview(), &authority)
+    control_api::platform::privacy_overview(&platform_overview_store(state.store()), &authority)
         .await
         .map(Json)
         .map_err(super::platform::platform_error)
@@ -513,6 +516,7 @@ pub(super) async fn platform_privacy_retention_run(
             correlation_id: correlation,
             idempotency_key: &format!("command:{command_id}"),
         },
+        crate::telemetry::current_trace_context(),
     )
     .await?;
     sqlx::query("insert into control.retention_runs(id,policy_version,operation_id,dry_run) values($1,$2,$3,$4)").bind(run_id).bind(body.policy_version).bind(operation_id).bind(body.dry_run).execute(&mut *tx).await?;
@@ -647,7 +651,7 @@ pub(super) async fn privacy_request(
     Path(id): Path<Uuid>,
 ) -> ApiResult<(HeaderMap, Json<PrivacyRequestResponse>)> {
     let row = control_api::platform::subject_privacy_request(
-        &state.store().platform_overview(),
+        &platform_overview_store(state.store()),
         &who,
         id,
     )
@@ -668,7 +672,7 @@ pub(super) async fn platform_privacy_request_decision(
 ) -> ApiResult<(StatusCode, HeaderMap, Json<Value>)> {
     let who = scope.principal();
     let decision = control_api::platform::validate_privacy_decision(
-        &state.store().platform_overview(),
+        &platform_overview_store(state.store()),
         who,
         id,
         body,
@@ -679,14 +683,14 @@ pub(super) async fn platform_privacy_request_decision(
     let expected = expected_version(&headers, &resource)?;
     let key = idempotency(&headers)?.to_owned();
     let authority = control_api::platform::authorize(
-        &state.store().platform_overview(),
+        &platform_overview_store(state.store()),
         who,
         control_api::authentication::PlatformPermission::ReviewPrivacy,
     )
     .await
     .map_err(super::platform::platform_error)?;
     let outcome = control_api::platform::decide_privacy_request(
-        &state.store().platform_mutations(state.tenant_store()),
+        &platform_mutation_store(state.store(), state.tenant_store()),
         &authority,
         decision,
         control_api::platform::PrivacyDecisionCommand {

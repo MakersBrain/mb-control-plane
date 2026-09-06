@@ -13,9 +13,6 @@ use control_worker::operation_policy::{OperationDisposition, operation_dispositi
 use crate::integrations::deployment_driver::{TenantDriverAction, driver_request};
 use crate::integrations::extraction::ExtractionBrokerClient;
 use crate::integrations::paperless::PaperlessClient;
-#[cfg(test)]
-use crate::persistence::lock_current_operation_lease;
-use crate::persistence::{LeaseRenewal, LeasedOperation, OperationStoreError, Store, TenantStore};
 use crate::worker_config::{DeploymentDriverConfig, WorkerConfig};
 use crate::workers::OperationExecutionError;
 use control_domain::IntegrationError;
@@ -23,6 +20,9 @@ use control_domain::IntegrationError;
 use control_domain::OperationExecutionScope;
 #[cfg(test)]
 use control_domain::OperationKind;
+#[cfg(test)]
+use control_persistence::lock_current_operation_lease;
+use control_persistence::{LeaseRenewal, LeasedOperation, OperationStoreError, Store, TenantStore};
 use control_worker::odoo::{
     EntitlementCommand, MembershipCommand, ModuleEnableCommand, ModuleRestrictCommand, OdooClient,
 };
@@ -351,7 +351,7 @@ impl control_worker::runner::WorkerRuntime for RootWorkerRuntime {
         &self,
         worker_id: &str,
         queue: &str,
-    ) -> Result<(), crate::persistence::PersistenceError> {
+    ) -> Result<(), control_persistence::PersistenceError> {
         self.store
             .start_worker(worker_id, queue, self.config.release_id())
             .await
@@ -361,7 +361,7 @@ impl control_worker::runner::WorkerRuntime for RootWorkerRuntime {
         &self,
         worker_id: &str,
         operation_id: Option<Uuid>,
-    ) -> Result<bool, crate::persistence::PersistenceError> {
+    ) -> Result<bool, control_persistence::PersistenceError> {
         self.store.heartbeat_worker(worker_id, operation_id).await
     }
 
@@ -369,7 +369,7 @@ impl control_worker::runner::WorkerRuntime for RootWorkerRuntime {
         &self,
         queue: &str,
         worker_id: &str,
-    ) -> Result<Option<LeasedOperation>, crate::persistence::PersistenceError> {
+    ) -> Result<Option<LeasedOperation>, control_persistence::PersistenceError> {
         self.store.lease(queue, worker_id).await
     }
 
@@ -385,7 +385,7 @@ impl control_worker::runner::WorkerRuntime for RootWorkerRuntime {
     async fn finish(
         &self,
         operation: &LeasedOperation,
-        outcome: crate::persistence::OperationOutcome,
+        outcome: control_persistence::OperationOutcome,
     ) -> Result<(), OperationStoreError> {
         self.store.finish(operation, outcome).await
     }
@@ -411,7 +411,7 @@ impl control_worker::runner::WorkerRuntime for RootWorkerRuntime {
                 let admitted = self
                     .store
                     .periodic_admission()
-                    .webshop_domains()
+                    .webshop_domains(crate::telemetry::current_trace_context())
                     .await
                     .map_err(|_| control_worker::runner::PeriodicError)?;
                 tracing::info!(
@@ -423,7 +423,7 @@ impl control_worker::runner::WorkerRuntime for RootWorkerRuntime {
                 let admitted = self
                     .store
                     .periodic_admission()
-                    .webshop_email_domains()
+                    .webshop_email_domains(crate::telemetry::current_trace_context())
                     .await
                     .map_err(|_| control_worker::runner::PeriodicError)?;
                 tracing::info!(
@@ -438,6 +438,7 @@ impl control_worker::runner::WorkerRuntime for RootWorkerRuntime {
                     .tenants(
                         tenant_domain(&self.config)
                             .map_err(|_| control_worker::runner::PeriodicError)?,
+                        crate::telemetry::current_trace_context(),
                     )
                     .await
                     .map_err(|_| control_worker::runner::PeriodicError)?;
@@ -479,7 +480,7 @@ impl control_worker::runner::WorkerRuntime for RootWorkerRuntime {
     async fn unregister(
         &self,
         worker_id: &str,
-    ) -> Result<(), crate::persistence::PersistenceError> {
+    ) -> Result<(), control_persistence::PersistenceError> {
         self.store.shutdown_worker(worker_id).await
     }
 }
@@ -929,7 +930,7 @@ mod tests {
     use crate::integrations::deployment_driver::{
         classify_driver_response, driver_request_with_key,
     };
-    use crate::persistence::{CheckpointSaveError, OperationOutcome};
+    use control_persistence::{CheckpointSaveError, OperationOutcome};
 
     use super::*;
 
@@ -1074,7 +1075,7 @@ mod tests {
     #[test]
     fn every_persistence_error_preserves_its_dispatcher_class() {
         for error in [
-            OperationStoreError::Database(crate::persistence::PersistenceError::NotFound),
+            OperationStoreError::Database(control_persistence::PersistenceError::NotFound),
             OperationStoreError::LeaseLost,
         ] {
             let expected_database = matches!(&error, OperationStoreError::Database(_));
@@ -1088,7 +1089,7 @@ mod tests {
 
         assert!(matches!(
             operation_disposition(Err(OperationExecutionError::from(
-                CheckpointSaveError::Database(crate::persistence::PersistenceError::NotFound)
+                CheckpointSaveError::Database(control_persistence::PersistenceError::NotFound)
             ))),
             OperationDisposition::Database
         ));
@@ -1364,7 +1365,9 @@ mod tests {
         let url = std::env::var("CONTROL_TEST_DATABASE_URL")
             .expect("CONTROL_TEST_DATABASE_URL for disposable PostgreSQL");
         let store = Store::connect(&url).await.expect("connect test PostgreSQL");
-        store.migrate().await.expect("migrate test PostgreSQL");
+        crate::modules::migrate_embedded_registry(&store)
+            .await
+            .expect("migrate test PostgreSQL");
         let operation = Uuid::new_v4();
         let owner = format!("lease-expiry-test-{}", Uuid::new_v4());
         sqlx::query(
@@ -1487,7 +1490,9 @@ mod tests {
         let url = std::env::var("CONTROL_TEST_DATABASE_URL")
             .expect("CONTROL_TEST_DATABASE_URL for disposable PostgreSQL");
         let store = Store::connect(&url).await.expect("connect test PostgreSQL");
-        store.migrate().await.expect("migrate test PostgreSQL");
+        crate::modules::migrate_embedded_registry(&store)
+            .await
+            .expect("migrate test PostgreSQL");
         let operation_id = Uuid::new_v4();
         let owner = format!("checkpoint-race-owner-{}", Uuid::new_v4());
         sqlx::query(
@@ -1538,7 +1543,9 @@ mod tests {
         let url = std::env::var("CONTROL_TEST_DATABASE_URL")
             .expect("CONTROL_TEST_DATABASE_URL for disposable PostgreSQL");
         let store = Store::connect(&url).await.expect("connect test PostgreSQL");
-        store.migrate().await.expect("migrate test PostgreSQL");
+        crate::modules::migrate_embedded_registry(&store)
+            .await
+            .expect("migrate test PostgreSQL");
         let operation_id = Uuid::new_v4();
         let queue = format!("lease-cleanup-race-{operation_id}");
         let stale_owner = format!("lease-cleanup-owner-{}", Uuid::new_v4());
@@ -1640,7 +1647,9 @@ mod tests {
         let url = std::env::var("CONTROL_TEST_DATABASE_URL")
             .expect("CONTROL_TEST_DATABASE_URL for disposable PostgreSQL");
         let store = Store::connect(&url).await.expect("connect test PostgreSQL");
-        store.migrate().await.expect("migrate test PostgreSQL");
+        crate::modules::migrate_embedded_registry(&store)
+            .await
+            .expect("migrate test PostgreSQL");
         let user = Uuid::new_v4();
         let workshop = Uuid::new_v4();
         let domain = Uuid::new_v4();
@@ -1668,7 +1677,11 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            store.periodic_admission().webshop_domains().await.unwrap(),
+            store
+                .periodic_admission()
+                .webshop_domains(crate::telemetry::current_trace_context())
+                .await
+                .unwrap(),
             1
         );
         let admitted = sqlx::query_as::<_, (String, String, Value)>(
@@ -1698,7 +1711,9 @@ mod tests {
         let url = std::env::var("CONTROL_TEST_DATABASE_URL")
             .expect("CONTROL_TEST_DATABASE_URL for disposable PostgreSQL");
         let store = Store::connect(&url).await.expect("connect test PostgreSQL");
-        store.migrate().await.expect("migrate test PostgreSQL");
+        crate::modules::migrate_embedded_registry(&store)
+            .await
+            .expect("migrate test PostgreSQL");
         let user = Uuid::new_v4();
         let workshop = Uuid::new_v4();
         let domain = Uuid::new_v4();
@@ -1726,7 +1741,7 @@ mod tests {
         assert_eq!(
             store
                 .periodic_admission()
-                .webshop_email_domains()
+                .webshop_email_domains(crate::telemetry::current_trace_context())
                 .await
                 .unwrap(),
             1

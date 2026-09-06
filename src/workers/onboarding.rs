@@ -4,8 +4,8 @@ use control_runtime_secrets::SecretString;
 use control_worker::onboarding::{OnboardingObservation, OnboardingReadinessProbe};
 
 use crate::integrations::odoo::{OdooClient, WebshopStatusCommand};
-use crate::persistence::{LeasedOperation, Store, service_instances::ServiceEndpoint};
 use control_domain::IntegrationError;
+use control_persistence::{LeasedOperation, Store, service_instances::ServiceEndpoint};
 
 struct OdooReadinessProbe;
 

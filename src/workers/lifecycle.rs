@@ -11,9 +11,9 @@ use uuid::Uuid;
 use crate::integrations::deployment_driver::{
     driver_request_with_key, enter_route_maintenance, exit_route_maintenance,
 };
-use crate::persistence::{LeasedOperation, TenantStore};
 use crate::worker_config::DeploymentDriverConfig;
 use control_domain::IntegrationError;
+use control_persistence::{LeasedOperation, TenantStore};
 
 struct ProductionLifecycleEffects<'a> {
     driver: &'a DeploymentDriverConfig,

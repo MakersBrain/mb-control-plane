@@ -2828,10 +2828,12 @@ mod tests {
     async fn duplicate_target_resolution_rejects_cross_workshop_database_ids() {
         let database_url =
             std::env::var("CONTROL_TEST_DATABASE_URL").expect("CONTROL_TEST_DATABASE_URL");
-        let store = crate::persistence::Store::connect(&database_url)
+        let store = control_persistence::Store::connect(&database_url)
             .await
             .unwrap();
-        store.migrate().await.unwrap();
+        crate::modules::migrate_embedded_registry(&store)
+            .await
+            .unwrap();
         let first = Uuid::new_v4();
         let second = Uuid::new_v4();
         for workshop in [first, second] {
@@ -2892,10 +2894,12 @@ mod tests {
     async fn database_ref_resolution_rejects_cross_workshop_database_ids() {
         let database_url =
             std::env::var("CONTROL_TEST_DATABASE_URL").expect("CONTROL_TEST_DATABASE_URL");
-        let store = crate::persistence::Store::connect(&database_url)
+        let store = control_persistence::Store::connect(&database_url)
             .await
             .unwrap();
-        store.migrate().await.unwrap();
+        crate::modules::migrate_embedded_registry(&store)
+            .await
+            .unwrap();
         let first = Uuid::new_v4();
         let second = Uuid::new_v4();
         for workshop in [first, second] {

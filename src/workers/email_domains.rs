@@ -4,8 +4,8 @@ use control_worker::email_domains::{EmailDomainObservation, EmailDomainProvider}
 use uuid::Uuid;
 
 use crate::integrations::scaleway_tem::ScalewayTemDomainClient;
-use crate::persistence::{LeasedOperation, Store, TenantStore};
 use control_domain::IntegrationError;
+use control_persistence::{LeasedOperation, Store, TenantStore};
 
 pub(crate) struct ScalewayEmailDomains {
     client: ScalewayTemDomainClient,

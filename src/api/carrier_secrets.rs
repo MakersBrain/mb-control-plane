@@ -508,7 +508,7 @@ pub(super) async fn resolve(
         body.provider.clone(),
     )
     .ok_or(ApiError::Validation("carrier secret scope is invalid"))?;
-    let resolver = CarrierSecretResolver::new((*state.store).clone());
+    let resolver = CarrierSecretResolver::new(state.store.clone());
     let reference = resolver
         .resolve_reference(&query)
         .await?

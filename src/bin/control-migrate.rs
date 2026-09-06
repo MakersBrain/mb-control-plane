@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 
+use control_persistence::{EMBEDDED_SCHEMA_RELEASE, Store};
 use mb_control_plane::config::MigrationConfig;
-use mb_control_plane::persistence::{EMBEDDED_SCHEMA_RELEASE, Store};
 
 fn startup_failure(error_class: &'static str) -> ExitCode {
     eprintln!(
@@ -30,6 +30,7 @@ async fn main() -> ExitCode {
     let store = match Store::connect(config.database_url()).await {
         Ok(store) => store,
         Err(error) => {
+            let error = anyhow::Error::new(error);
             let (error_classes, error_chain_truncated) =
                 mb_control_plane::error_reporting::safe_anyhow_chain(&error);
             tracing::error!(
@@ -40,7 +41,7 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if let Err(error) = store.migrate().await {
+    if let Err(error) = mb_control_plane::modules::migrate_embedded_registry(&store).await {
         let (error_classes, error_chain_truncated) =
             mb_control_plane::error_reporting::safe_anyhow_chain(&error);
         tracing::error!(

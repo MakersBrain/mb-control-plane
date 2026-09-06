@@ -33,8 +33,8 @@ use crate::command::{
 use crate::config::ApiStateConfig;
 use crate::integrations::extraction::ExtractionBrokerClient;
 use crate::invitation::InvitationVerifier;
-use crate::persistence::{NewOperation, Store, TenantStore};
 use control_domain::{OperationKind, WorkshopRole, normalize_email, opaque_database_ref};
+use control_persistence::{NewOperation, Store, TenantStore};
 
 use control_api::request_id::{REQUEST_ID_HEADER, RequestId as HttpRequestId, ensure_request_id};
 use control_api::trace_context::remote_trace_context;
@@ -131,11 +131,27 @@ pub struct AppState {
     extraction_broker: ExtractionBrokerClient,
 }
 
+fn platform_overview_store(
+    store: &Store,
+) -> control_persistence::api_platform::PlatformOverviewStore {
+    control_persistence::api_platform::PlatformOverviewStore::new(store.clone())
+}
+
+fn platform_mutation_store(
+    store: &Store,
+    tenant_store: &TenantStore,
+) -> control_persistence::api_platform::PlatformMutationStore {
+    control_persistence::api_platform::PlatformMutationStore::new(
+        store.clone(),
+        tenant_store.clone(),
+    )
+}
+
 impl AppState {
     #[cfg(test)]
     async fn for_route_test(database_url: &str) -> anyhow::Result<Self> {
         let store = Store::connect(database_url).await?;
-        store.migrate().await?;
+        crate::modules::migrate_embedded_registry(&store).await?;
         let tenant_store = TenantStore::connect(database_url).await?;
         let config = crate::Config::for_api_route_test(database_url.to_owned())
             .into_api_bootstrap_parts()
@@ -699,9 +715,7 @@ async fn platform_roles(state: &AppState, who: &Principal) -> ApiResult<Vec<Stri
     // CONTROL_OPERATOR_EMAILS is only a one-time bootstrap input. Once the
     // initial technical administrator is recorded, authorization is entirely
     // database-backed and changing the environment cannot grant authority.
-    state
-        .store
-        .current_identity()
+    control_persistence::api_authentication::CurrentIdentityStore::new(state.store.clone())
         .platform_roles(who.user_id, state.operator_emails.contains(&who.email))
         .await
         .map_err(ApiError::from)
@@ -1186,6 +1200,7 @@ async fn enable_module(
             correlation_id: correlation,
             idempotency_key: &format!("command:{command_id}"),
         },
+        crate::telemetry::current_trace_context(),
     )
     .await?;
     let changed = sqlx::query(

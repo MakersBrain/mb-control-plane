@@ -20,7 +20,6 @@ pub mod mail_gateway;
 pub mod modules;
 pub mod openapi;
 pub(crate) mod outbound_http;
-pub mod persistence;
 pub(crate) mod privacy_crypto;
 pub mod release;
 pub mod runtime_secret;

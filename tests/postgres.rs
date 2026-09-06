@@ -2,11 +2,11 @@ use control_domain::OperationKind;
 use control_persistence::driver_fleet_reconciliation::{
     InitialReconciliationAdmission, admit_initial,
 };
+use control_persistence::{NewOperation, Store};
 use mb_control_plane::command::{
     CommandAdmission, CommandError, CommandResult, CommandTransaction, NewCommand,
 };
 use mb_control_plane::modules::{CATALOG, REGISTRY_VERSION};
-use mb_control_plane::persistence::{NewOperation, Store};
 use opentelemetry::trace::TracerProvider as _;
 use serde_json::{Value, json};
 use sqlx::AssertSqlSafe;
@@ -43,7 +43,9 @@ async fn store() -> Store {
     .execute(store.pool())
     .await
     .expect("prepare production runtime roles before migrations");
-    store.migrate().await.expect("migrate test PostgreSQL");
+    mb_control_plane::modules::migrate_embedded_registry(&store)
+        .await
+        .expect("migrate test PostgreSQL");
     store
 }
 
@@ -1661,6 +1663,12 @@ async fn enqueue_persists_the_http_trace_context() {
                 correlation_id: Uuid::new_v4(),
                 idempotency_key: &key,
             },
+            control_persistence::W3cTraceContext {
+                trace_parent: Some(
+                    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_owned(),
+                ),
+                trace_state: Some("vendor=value".to_owned()),
+            },
         )
         .await
         .unwrap();
@@ -1709,6 +1717,7 @@ async fn enqueue_replays_only_an_identical_idempotent_operation() {
             correlation_id: correlation,
             idempotency_key: &key,
         },
+        control_persistence::W3cTraceContext::default(),
     )
     .await
     .unwrap();
@@ -1727,6 +1736,7 @@ async fn enqueue_replays_only_an_identical_idempotent_operation() {
             correlation_id: correlation,
             idempotency_key: &key,
         },
+        control_persistence::W3cTraceContext::default(),
     )
     .await
     .unwrap();
@@ -1768,7 +1778,8 @@ async fn enqueue_replays_only_an_identical_idempotent_operation() {
                 requested_by: None,
                 correlation_id: correlation,
                 idempotency_key: &key,
-            }
+            },
+            control_persistence::W3cTraceContext::default(),
         )
         .await
         .is_err()
@@ -6083,7 +6094,9 @@ async fn named_release_operation_preserves_outcomes_receipts_fences_and_quaranti
     let mut test_url = url::Url::parse(&shared_url).unwrap();
     test_url.set_path(&database);
     let store = Store::connect(test_url.as_str()).await.unwrap();
-    store.migrate().await.unwrap();
+    mb_control_plane::modules::migrate_embedded_registry(&store)
+        .await
+        .unwrap();
 
     let first = insert_leased_release_operation(store.pool(), "named-release-a").await;
     let mut whitespace = first.clone();
@@ -6199,7 +6212,9 @@ async fn release_driver_lease_serializes_replicas_replays_and_quarantines_expiry
     test_url.set_path(&database);
     let database_url = test_url.to_string();
     let store = Store::connect(&database_url).await.unwrap();
-    store.migrate().await.unwrap();
+    mb_control_plane::modules::migrate_embedded_registry(&store)
+        .await
+        .unwrap();
     let first_pool = PgPoolOptions::new()
         .max_connections(1)
         .connect(&database_url)

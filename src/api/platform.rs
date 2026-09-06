@@ -5,7 +5,7 @@ async fn application_authority(
     scope: &PlatformScope,
 ) -> ApiResult<control_api::authentication::PlatformAuthority> {
     control_api::platform::authorize(
-        &state.store.platform_overview(),
+        &platform_overview_store(&state.store),
         scope.principal(),
         scope.permission(),
     )
@@ -37,7 +37,7 @@ pub(super) async fn platform_overview(
     Extension(scope): Extension<PlatformScope>,
 ) -> ApiResult<Json<PlatformOverviewResponse>> {
     let authority = application_authority(&state, &scope).await?;
-    control_api::platform::overview(&state.store.platform_overview(), &authority)
+    control_api::platform::overview(&platform_overview_store(&state.store), &authority)
         .await
         .map(Json)
         .map_err(|error| match error {
@@ -51,7 +51,7 @@ pub(super) async fn platform_workshops(
     Extension(scope): Extension<PlatformScope>,
 ) -> ApiResult<Json<Vec<PlatformWorkshopResponse>>> {
     let authority = application_authority(&state, &scope).await?;
-    control_api::platform::workshops(&state.store.platform_overview(), &authority)
+    control_api::platform::workshops(&platform_overview_store(&state.store), &authority)
         .await
         .map(Json)
         .map_err(|error| match error {
@@ -72,7 +72,7 @@ pub(super) async fn platform_workshop(
         tenant_public_port: state.tenant_public_port,
     };
     control_api::platform::workshop_detail(
-        &state.store.platform_overview(),
+        &platform_overview_store(&state.store),
         &authority,
         id,
         &origins,
@@ -91,7 +91,7 @@ pub(super) async fn platform_delete_workshop(
     Path(id): Path<Uuid>,
     Json(body): Json<DeleteWorkshopBody>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let mutations = state.store.platform_mutations(&state.tenant_store);
+    let mutations = platform_mutation_store(&state.store, &state.tenant_store);
     let confirmed =
         control_api::platform::confirm_workshop_deletion(&mutations, scope.principal(), id, body)
             .await
@@ -128,7 +128,7 @@ pub(super) async fn platform_reconcile_workshop(
     let key = idempotency(&headers)?.to_owned();
     let authority = application_authority(&state, &scope).await?;
     let outcome = control_api::platform::reconcile_workshop(
-        &state.store.platform_mutations(&state.tenant_store),
+        &platform_mutation_store(&state.store, &state.tenant_store),
         &authority,
         id,
         &key,
@@ -150,7 +150,7 @@ pub(super) async fn platform_operations(
     Query(query): Query<control_api::platform::PlatformOperationQuery>,
 ) -> ApiResult<Json<Vec<PlatformOperationResponse>>> {
     let authority = application_authority(&state, &scope).await?;
-    control_api::platform::operations(&state.store.platform_overview(), &authority, query)
+    control_api::platform::operations(&platform_overview_store(&state.store), &authority, query)
         .await
         .map(Json)
         .map_err(|error| match error {
@@ -167,7 +167,7 @@ pub(super) async fn platform_users(
     Extension(scope): Extension<PlatformScope>,
 ) -> ApiResult<Json<Vec<PlatformUserResponse>>> {
     let authority = application_authority(&state, &scope).await?;
-    control_api::platform::users(&state.store.platform_overview(), &authority)
+    control_api::platform::users(&platform_overview_store(&state.store), &authority)
         .await
         .map(Json)
         .map_err(|error| match error {
@@ -182,10 +182,10 @@ pub(super) async fn platform_status(
 ) -> ApiResult<Json<PlatformStatusResponse>> {
     let authority = application_authority(&state, &scope).await?;
     control_api::platform::status(
-        &state.store.platform_overview(),
+        &platform_overview_store(&state.store),
         &authority,
         env!("CARGO_PKG_VERSION"),
-        crate::persistence::EMBEDDED_SCHEMA_RELEASE,
+        control_persistence::EMBEDDED_SCHEMA_RELEASE,
     )
     .await
     .map(Json)
@@ -197,7 +197,7 @@ pub(super) async fn platform_releases(
     Extension(scope): Extension<PlatformScope>,
 ) -> ApiResult<Json<Vec<ApplicationReleaseResponse>>> {
     let authority = application_authority(&state, &scope).await?;
-    control_api::platform::releases(&state.store.platform_overview(), &authority)
+    control_api::platform::releases(&platform_overview_store(&state.store), &authority)
         .await
         .map(Json)
         .map_err(|error| match error {
@@ -214,7 +214,7 @@ pub(super) async fn publish_release(
     release_publisher(&state, &headers)?;
     let key = idempotency(&headers)?.to_owned();
     let outcome = control_api::platform::publish_release(
-        &state.store.platform_mutations(&state.tenant_store),
+        &platform_mutation_store(&state.store, &state.tenant_store),
         manifest_value,
         control_api::platform::ReleasePublicationCommand {
             idempotency_key: key,
@@ -244,7 +244,7 @@ pub(super) async fn platform_release(
 ) -> ApiResult<(HeaderMap, Json<ApplicationReleaseDetailResponse>)> {
     let authority = application_authority(&state, &scope).await?;
     let response =
-        control_api::platform::release(&state.store.platform_overview(), &authority, &id)
+        control_api::platform::release(&platform_overview_store(&state.store), &authority, &id)
             .await
             .map_err(platform_error)?;
     let version = response.version;
@@ -257,7 +257,7 @@ pub(super) async fn platform_release_tenants(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Vec<TenantReleaseAdoptionResponse>>> {
     let authority = application_authority(&state, &scope).await?;
-    control_api::platform::release_tenants(&state.store.platform_overview(), &authority, &id)
+    control_api::platform::release_tenants(&platform_overview_store(&state.store), &authority, &id)
         .await
         .map(Json)
         .map_err(platform_error)
@@ -274,7 +274,7 @@ pub(super) async fn platform_release_preflight(
     let expected = expected_version(&headers, &resource)?;
     let authority = application_authority(&state, &scope).await?;
     let outcome = control_api::platform::preflight_release(
-        &state.store.platform_mutations(&state.tenant_store),
+        &platform_mutation_store(&state.store, &state.tenant_store),
         &authority,
         &id,
         control_api::platform::ReleasePreflightCommand {
@@ -310,7 +310,7 @@ pub(super) async fn platform_release_adopt(
     let expected = expected_version(&headers, &resource)?;
     let authority = application_authority(&state, &scope).await?;
     let outcome = control_api::platform::adopt_release(
-        &state.store.platform_mutations(&state.tenant_store),
+        &platform_mutation_store(&state.store, &state.tenant_store),
         &authority,
         confirmed,
         control_api::platform::ReleaseAdoptionCommand {
@@ -342,7 +342,7 @@ pub(super) async fn platform_release_retry_failed(
     let _ = expected_version(&headers, &resource)?;
     let authority = application_authority(&state, &scope).await?;
     control_api::platform::retry_failed_release(
-        &state.store.platform_mutations(&state.tenant_store),
+        &platform_mutation_store(&state.store, &state.tenant_store),
         &authority,
         &id,
     )
@@ -358,7 +358,7 @@ pub(super) async fn platform_email_deliveries(
     Extension(scope): Extension<PlatformScope>,
 ) -> ApiResult<Json<Vec<EmailDeliveryResponse>>> {
     let authority = application_authority(&state, &scope).await?;
-    control_api::platform::email_deliveries(&state.store.platform_overview(), &authority)
+    control_api::platform::email_deliveries(&platform_overview_store(&state.store), &authority)
         .await
         .map(Json)
         .map_err(|error| match error {
@@ -373,7 +373,7 @@ pub(super) async fn platform_audit_events(
     Query(query): Query<control_api::platform::PlatformAuditQuery>,
 ) -> ApiResult<Json<Vec<AuditEventResponse>>> {
     let authority = application_authority(&state, &scope).await?;
-    control_api::platform::audit_events(&state.store.platform_overview(), &authority, query)
+    control_api::platform::audit_events(&platform_overview_store(&state.store), &authority, query)
         .await
         .map(Json)
         .map_err(platform_error)

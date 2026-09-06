@@ -1,8 +1,7 @@
-use control_persistence::MigrationError;
-use mb_control_plane::{
-    modules::CATALOG,
-    persistence::{InitialReleaseActivationError, Store, activate_initial_release},
+use control_persistence::{
+    InitialReleaseActivationError, MigrationError, Store, activate_initial_release,
 };
+use mb_control_plane::modules::CATALOG;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -435,7 +434,9 @@ async fn blank_database_migrates_and_second_startup_is_a_no_op() {
         .await
         .expect("connect disposable database");
 
-    store.migrate().await.expect("apply fresh baseline");
+    mb_control_plane::modules::migrate_embedded_registry(&store)
+        .await
+        .expect("apply fresh baseline");
     let first = sqlx::query_as::<_, (i64, i64, i64)>(
         "select
             (select count(*) from public._sqlx_migrations),
@@ -449,7 +450,9 @@ async fn blank_database_migrates_and_second_startup_is_a_no_op() {
     assert_eq!(first.1, 1);
     assert_eq!(first.2, i64::try_from(CATALOG.len()).unwrap());
 
-    store.migrate().await.expect("second migration startup");
+    mb_control_plane::modules::migrate_embedded_registry(&store)
+        .await
+        .expect("second migration startup");
     let second: i64 = sqlx::query_scalar("select count(*) from public._sqlx_migrations")
         .fetch_one(store.pool())
         .await
@@ -647,7 +650,9 @@ async fn interrupted_release_runtime_receipt_review_acl_is_role_separated() {
     let store = Store::connect(&database_url(&admin_url, &database))
         .await
         .unwrap();
-    store.migrate().await.unwrap();
+    mb_control_plane::modules::migrate_embedded_registry(&store)
+        .await
+        .unwrap();
 
     let invalid_observation: String = sqlx::query_scalar(
         "select outcome from control.record_interrupted_immutable_release_runtime_observation(
@@ -713,7 +718,9 @@ async fn interrupted_release_runtime_expectation_has_only_the_driver_capability(
     let store = Store::connect(&database_url(&admin_url, &database))
         .await
         .unwrap();
-    store.migrate().await.unwrap();
+    mb_control_plane::modules::migrate_embedded_registry(&store)
+        .await
+        .unwrap();
 
     let invalid: String = sqlx::query_scalar(
         "select outcome from control.read_interrupted_immutable_release_runtime_expectation(
@@ -752,7 +759,9 @@ async fn interrupted_release_snapshot_reader_has_only_the_driver_capability() {
     let store = Store::connect(&database_url(&admin_url, &database))
         .await
         .unwrap();
-    store.migrate().await.unwrap();
+    mb_control_plane::modules::migrate_embedded_registry(&store)
+        .await
+        .unwrap();
 
     let invalid: String = sqlx::query_scalar(
         "select outcome from control.read_interrupted_immutable_release_route_snapshot_batch(
@@ -793,7 +802,9 @@ async fn release_generation_retention_schema_is_null_strict_and_function_only() 
     let store = Store::connect(&database_url(&admin_url, &database))
         .await
         .unwrap();
-    store.migrate().await.unwrap();
+    mb_control_plane::modules::migrate_embedded_registry(&store)
+        .await
+        .unwrap();
 
     let invalid_claim: String = sqlx::query_scalar(
         "select outcome from control.claim_fleet_release_generation_retention(
@@ -1215,7 +1226,9 @@ async fn route_set_publication_admission_is_dormant_and_function_only() {
     let store = Store::connect(&database_url(&admin_url, &database))
         .await
         .unwrap();
-    store.migrate().await.unwrap();
+    mb_control_plane::modules::migrate_embedded_registry(&store)
+        .await
+        .unwrap();
     let gate: (String, bool, bool, bool, bool) = sqlx::query_as(
         "select mode,normal_ready,recovery_ready,startup_ready,release_ready
          from control.route_set_publication_protocol_state where singleton",
@@ -4445,7 +4458,9 @@ async fn fleet_release_reconciliation_is_function_only_and_protocol_fenced() {
     let store = Store::connect(&database_url(&admin_url, &database))
         .await
         .unwrap();
-    store.migrate().await.unwrap();
+    mb_control_plane::modules::migrate_embedded_registry(&store)
+        .await
+        .unwrap();
 
     let driver_acl = sqlx::query_as::<_, (bool, bool, bool, bool, bool, bool)>(
         "select
@@ -4542,7 +4557,9 @@ async fn release_route_snapshot_v2_is_function_only_and_rolling_compatible() {
     let store = Store::connect(&database_url(&admin_url, &database))
         .await
         .unwrap();
-    store.migrate().await.unwrap();
+    mb_control_plane::modules::migrate_embedded_registry(&store)
+        .await
+        .unwrap();
 
     let acl = sqlx::query_as::<_, (bool, bool, bool, bool, bool, bool)>(
         "select
@@ -4621,7 +4638,9 @@ async fn fleet_release_reconciliation_refuses_legacy_and_finishes_only_exact_for
     let legacy_store = Store::connect(&database_url(&admin_url, &legacy_database))
         .await
         .unwrap();
-    legacy_store.migrate().await.unwrap();
+    mb_control_plane::modules::migrate_embedded_registry(&legacy_store)
+        .await
+        .unwrap();
     let legacy = insert_fleet_reconciliation_fixture(&legacy_store, None).await;
     let legacy_outcome: String = sqlx::query_scalar(
         "select outcome from control.admit_fleet_release_reconciliation(
@@ -4650,7 +4669,9 @@ async fn fleet_release_reconciliation_refuses_legacy_and_finishes_only_exact_for
     let store = Store::connect(&database_url(&admin_url, &database))
         .await
         .unwrap();
-    store.migrate().await.unwrap();
+    mb_control_plane::modules::migrate_embedded_registry(&store)
+        .await
+        .unwrap();
     let fixture = insert_fleet_reconciliation_fixture(&store, Some(1)).await;
     let claim_owner = Uuid::new_v4();
     let claim_token = Uuid::new_v4();
@@ -5070,8 +5091,7 @@ async fn old_epoch_ledger_fails_closed_without_modification() {
     pool.close().await;
 
     let store = Store::connect(&url).await.unwrap();
-    let error = store
-        .migrate()
+    let error = mb_control_plane::modules::migrate_embedded_registry(&store)
         .await
         .expect_err("old epoch must fail closed");
     assert!(matches!(
@@ -5113,7 +5133,9 @@ async fn flat_writer_guardrails_are_protocol_first_and_runtime_closed() {
     let store = Store::connect(&database_url(&admin_url, &database))
         .await
         .unwrap();
-    store.migrate().await.unwrap();
+    mb_control_plane::modules::migrate_embedded_registry(&store)
+        .await
+        .unwrap();
     let dormant_gate: (String, bool, bool, bool, bool, i64, bool) = sqlx::query_as(
         "select mode,normal_ready,recovery_ready,startup_ready,release_ready,
                 activation_epoch,activated_at is null
@@ -5444,7 +5466,9 @@ async fn recovery_route_set_publication_entry_restore_and_replay_are_exact() {
     let store = Store::connect(&database_url(&admin_url, &database))
         .await
         .unwrap();
-    store.migrate().await.unwrap();
+    mb_control_plane::modules::migrate_embedded_registry(&store)
+        .await
+        .unwrap();
     sqlx::query(
         "update control.route_set_publication_protocol_state set mode='generation_v1',
          normal_ready=true,recovery_ready=true,startup_ready=true,release_ready=true,
@@ -6066,7 +6090,9 @@ async fn startup_route_set_publication_is_exact_replayable_and_terminally_recove
     let store = Store::connect(&database_url(&admin_url, &database))
         .await
         .unwrap();
-    store.migrate().await.unwrap();
+    mb_control_plane::modules::migrate_embedded_registry(&store)
+        .await
+        .unwrap();
 
     let boot = Uuid::new_v4();
     let inactive: String = sqlx::query_scalar(
@@ -7549,7 +7575,9 @@ async fn fresh_catalog_matches_the_curated_baseline_manifest() {
     let store = Store::connect(&database_url(&admin_url, &database))
         .await
         .unwrap();
-    store.migrate().await.unwrap();
+    mb_control_plane::modules::migrate_embedded_registry(&store)
+        .await
+        .unwrap();
     let server_major: i32 =
         sqlx::query_scalar("select current_setting('server_version_num')::integer / 10000")
             .fetch_one(store.pool())
@@ -7700,7 +7728,9 @@ async fn empty_fleet_activation_succeeds_replays_and_refuses_invalid_slots() {
     let store = Store::connect(&database_url(&admin_url, &database))
         .await
         .unwrap();
-    store.migrate().await.unwrap();
+    mb_control_plane::modules::migrate_embedded_registry(&store)
+        .await
+        .unwrap();
     let (release, image, manifest) = insert_prepared_release(&store, 1).await;
 
     let mut tx = store.begin().await.unwrap();
@@ -7776,7 +7806,9 @@ async fn empty_fleet_activation_refuses_nonempty_or_mismatched_state() {
     let store = Store::connect(&database_url(&admin_url, &database))
         .await
         .unwrap();
-    store.migrate().await.unwrap();
+    mb_control_plane::modules::migrate_embedded_registry(&store)
+        .await
+        .unwrap();
     let (release, image, manifest) = insert_prepared_release(&store, 1).await;
     insert_runtime_slot(&store, &release, &image, &manifest, "prepared", true, true).await;
     let workshop = Uuid::new_v4();

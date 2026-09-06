@@ -1,4 +1,4 @@
-use mb_control_plane::persistence::{OperationOutcome, Store, TenantStore};
+use control_persistence::{OperationOutcome, Store, TenantStore};
 use sqlx::Acquire as _;
 use sqlx::AssertSqlSafe;
 use sqlx::postgres::PgPoolOptions;
@@ -1089,7 +1089,7 @@ async fn create_runtime_roles(admin: &sqlx::PgPool) {
 }
 
 async fn claim_webshop_domain(
-    tx: &mut mb_control_plane::persistence::WorkshopTransaction<'_>,
+    tx: &mut control_persistence::WorkshopTransaction<'_>,
     domain_id: Uuid,
     workshop: Uuid,
     hostname: &str,
@@ -5080,7 +5080,9 @@ async fn runtime_role_cross_tenant_surface_is_characterized() {
     let store = Store::connect(&database_url(&admin_url, &database))
         .await
         .unwrap();
-    store.migrate().await.unwrap();
+    mb_control_plane::modules::migrate_embedded_registry(&store)
+        .await
+        .unwrap();
 
     let role_attributes = sqlx::query_as::<_, (String, bool, bool)>(
         "select rolname,rolsuper,rolbypassrls from pg_roles where rolname=any($1) order by rolname",

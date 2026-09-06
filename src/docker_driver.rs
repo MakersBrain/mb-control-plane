@@ -24,9 +24,9 @@ use uuid::Uuid;
 
 use crate::integrations::odoo::{ErasureReplayCommand, OdooClient, TenantBootstrapCommand};
 use crate::integrations::paperless::PaperlessClient;
-use crate::persistence::{Store, TenantStore};
 use control_domain::IntegrationError;
 use control_driver::runtime::RuntimeBackendKind as DriverBackendKind;
+use control_persistence::{Store, TenantStore};
 
 mod docker_client;
 mod executor_quiescence;
@@ -4042,10 +4042,12 @@ mod tests {
     async fn tenant_driver_effects_require_the_exact_live_control_lease() {
         let database_url =
             std::env::var("CONTROL_TEST_DATABASE_URL").expect("CONTROL_TEST_DATABASE_URL");
-        let store = crate::persistence::Store::connect(&database_url)
+        let store = control_persistence::Store::connect(&database_url)
             .await
             .unwrap();
-        store.migrate().await.unwrap();
+        crate::modules::migrate_embedded_registry(&store)
+            .await
+            .unwrap();
         let workshop = Uuid::new_v4();
         sqlx::query("insert into control.workshops(id,slug,display_name,time_zone) values($1,$2,'Driver lease fixture','Europe/Paris')")
             .bind(workshop)
@@ -4108,10 +4110,12 @@ mod tests {
     async fn tenant_driver_idempotency_is_atomic_and_scoped_by_workshop_and_action() {
         let database_url =
             std::env::var("CONTROL_TEST_DATABASE_URL").expect("CONTROL_TEST_DATABASE_URL");
-        let store = crate::persistence::Store::connect(&database_url)
+        let store = control_persistence::Store::connect(&database_url)
             .await
             .unwrap();
-        store.migrate().await.unwrap();
+        crate::modules::migrate_embedded_registry(&store)
+            .await
+            .unwrap();
         let first = Uuid::new_v4();
         let second = Uuid::new_v4();
         for workshop in [first, second] {

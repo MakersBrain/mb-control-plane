@@ -7,7 +7,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::api_error::ApiError;
-use crate::persistence::Store;
+use control_persistence::Store;
 
 pub(crate) use control_api::authentication::PlatformPermission;
 pub use control_api::authentication::{Principal, VerifiedIdToken, VerifiedToken};
@@ -41,7 +41,7 @@ impl Authenticator {
         headers: &HeaderMap,
         store: &Store,
     ) -> Result<Principal, ApiError> {
-        let authentication = AuthenticationStore::new((**store).clone());
+        let authentication = AuthenticationStore::new(store.clone());
         self.0
             .authenticate(headers, &authentication)
             .await

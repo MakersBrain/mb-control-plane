@@ -1,4 +1,4 @@
-use mb_control_plane::persistence::Store;
+use control_persistence::Store;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -6,7 +6,9 @@ use uuid::Uuid;
 async fn store() -> Store {
     let url = std::env::var("CONTROL_TEST_DATABASE_URL").expect("CONTROL_TEST_DATABASE_URL");
     let store = Store::connect(&url).await.expect("connect test PostgreSQL");
-    store.migrate().await.expect("migrate test PostgreSQL");
+    mb_control_plane::modules::migrate_embedded_registry(&store)
+        .await
+        .expect("migrate test PostgreSQL");
     store
 }
 

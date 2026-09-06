@@ -6,7 +6,7 @@ use axum::extract::FromRef;
 
 use super::AppState;
 use crate::auth::Authenticator;
-use crate::persistence::{Store, TenantStore};
+use control_persistence::{Store, TenantStore};
 
 #[derive(Clone)]
 pub struct PlatformState {

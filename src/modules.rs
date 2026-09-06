@@ -42,6 +42,33 @@ pub(crate) fn embedded_registry_digest() -> String {
     format!("sha256:{:x}", Sha256::digest(EMBEDDED_REGISTRY))
 }
 
+/// Applies the embedded capability registry and schema migrations to a store.
+///
+/// The root composition layer owns the embedded deployment registry; the
+/// persistence crate owns migration execution and receives both inputs
+/// explicitly.
+pub async fn migrate_embedded_registry(store: &control_persistence::Store) -> anyhow::Result<()> {
+    let embedded = embedded_registry()?;
+    let registry = control_persistence::CapabilityRegistry {
+        version: embedded.version,
+        minimum_application_release: embedded.minimum_application_release,
+        capabilities: embedded
+            .capabilities
+            .into_iter()
+            .map(|entry| control_persistence::CapabilityRegistryEntry {
+                key: entry.key,
+                dependencies: entry.dependencies,
+                odoo_modules: entry.odoo_modules,
+                service: entry.service,
+            })
+            .collect(),
+    };
+    store
+        .migrate(&registry, &embedded_registry_digest())
+        .await
+        .map_err(anyhow::Error::new)
+}
+
 pub const CATALOG: &[ModuleBundle] = &[
     ModuleBundle {
         key: "ceramics-production",

@@ -12,7 +12,7 @@ async fn dashboard(
     workshop: Uuid,
     can_manage: bool,
 ) -> ApiResult<WebshopDashboardResponse> {
-    let snapshot = crate::persistence::api_webshop::load_dashboard(state.tenant_store(), workshop)
+    let snapshot = control_persistence::api_webshop::load_dashboard(state.tenant_store(), workshop)
         .await?
         .ok_or(ApiError::NotFound)?;
     let odoo_url = state.odoo_external_url(snapshot.route.public_hostname.as_deref());
@@ -52,11 +52,11 @@ pub(super) async fn refresh(
     let correlation = Uuid::new_v4();
     let mut tx = state.tenant_store().begin(scope.workshop_id).await?;
     revalidate_workshop_scope(&mut tx, &scope).await?;
-    let enabled = crate::persistence::api_webshop::webshop_enabled(&mut tx, workshop).await?;
+    let enabled = control_persistence::api_webshop::webshop_enabled(&mut tx, workshop).await?;
     if !enabled {
         return Err(ApiError::Conflict("The webshop must be enabled first"));
     }
-    crate::persistence::api_webshop::ensure_onboarding(&mut tx, workshop).await?;
+    control_persistence::api_webshop::ensure_onboarding(&mut tx, workshop).await?;
     let command_id = match tx
         .admit_command(NewCommand {
             actor_user_id: scope.principal_id,
@@ -97,7 +97,7 @@ pub(super) async fn refresh(
         }
     };
     let version =
-        crate::persistence::api_webshop::lock_onboarding_version(&mut tx, workshop).await?;
+        control_persistence::api_webshop::lock_onboarding_version(&mut tx, workshop).await?;
     if version != expected {
         return Err(ApiError::PreconditionFailed("If-Match is stale"));
     }
@@ -113,9 +113,10 @@ pub(super) async fn refresh(
             correlation_id: correlation,
             idempotency_key: &format!("command:{command_id}"),
         },
+        crate::telemetry::current_trace_context(),
     )
     .await?;
-    crate::persistence::api_webshop::mark_refresh_started(&mut tx, workshop, operation).await?;
+    control_persistence::api_webshop::mark_refresh_started(&mut tx, workshop, operation).await?;
     let next = version + 1;
     let response = json!({"operation_id":operation,"state":"in_progress","version":next});
     audit_command(
@@ -201,7 +202,7 @@ pub(super) async fn complete(
             ));
         }
     };
-    let current = crate::persistence::api_webshop::load_completion_readiness(&mut tx, workshop)
+    let current = control_persistence::api_webshop::load_completion_readiness(&mut tx, workshop)
         .await?
         .ok_or(ApiError::Conflict("Run the readiness check first"))?;
     if current.version != expected {
@@ -212,7 +213,7 @@ pub(super) async fn complete(
             "Resolve every readiness check and operational issue first",
         ));
     }
-    crate::persistence::api_webshop::mark_completed(&mut tx, workshop).await?;
+    control_persistence::api_webshop::mark_completed(&mut tx, workshop).await?;
     let next = current.version + 1;
     let response = json!({"state":"completed","version":next});
     audit_command(
@@ -303,7 +304,7 @@ pub(super) async fn deactivate(
     };
     lock_lifecycle(&mut tx, workshop).await?;
     ensure_lifecycle_idle(&mut tx, workshop).await?;
-    let current = crate::persistence::api_webshop::load_deactivation_state(&mut tx, workshop)
+    let current = control_persistence::api_webshop::load_deactivation_state(&mut tx, workshop)
         .await?
         .ok_or(ApiError::Conflict(
             "Enable the webshop before deactivating it",
@@ -350,9 +351,10 @@ pub(super) async fn deactivate(
             correlation_id: correlation,
             idempotency_key: &format!("command:{command_id}"),
         },
+        crate::telemetry::current_trace_context(),
     )
     .await?;
-    if !crate::persistence::api_webshop::mark_restricting(&mut tx, workshop, operation, expected)
+    if !control_persistence::api_webshop::mark_restricting(&mut tx, workshop, operation, expected)
         .await?
     {
         return Err(ApiError::PreconditionFailed("If-Match is stale"));

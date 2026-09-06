@@ -4,9 +4,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::outbound_http::TraceRequestBuilderExt as _;
-use crate::persistence::{LeasedOperation, TenantStore};
 use crate::worker_config::EmailDeliveryConfig;
 use control_domain::IntegrationError;
+use control_persistence::{LeasedOperation, TenantStore};
 
 struct MailGateway<'a>(&'a EmailDeliveryConfig);
 

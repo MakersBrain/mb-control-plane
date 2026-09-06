@@ -14,9 +14,9 @@ use uuid::Uuid;
 use crate::integrations::extraction::ExtractionBrokerClient;
 use crate::integrations::odoo::OdooClient;
 use crate::integrations::paperless::PaperlessClient;
-use crate::persistence::{LeasedOperation, Store, service_instances};
 use crate::worker_config::{InventoryExtractionConfig, InvoiceExtractionConfig};
 use control_domain::IntegrationError;
+use control_persistence::{LeasedOperation, Store, service_instances};
 
 use super::{OperationExecutionError, resolve_service_secret};
 

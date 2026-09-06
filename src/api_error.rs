@@ -52,10 +52,10 @@ impl From<sqlx::Error> for ApiError {
     }
 }
 
-impl From<crate::persistence::PersistenceError> for ApiError {
-    fn from(error: crate::persistence::PersistenceError) -> Self {
+impl From<control_persistence::PersistenceError> for ApiError {
+    fn from(error: control_persistence::PersistenceError) -> Self {
         match error {
-            crate::persistence::PersistenceError::NotFound => Self::NotFound,
+            control_persistence::PersistenceError::NotFound => Self::NotFound,
             error => Self::Internal(error.into()),
         }
     }

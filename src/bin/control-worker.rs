@@ -13,7 +13,7 @@ struct RootApplicationFactory {
 
 #[async_trait::async_trait]
 impl WorkerApplicationFactory for RootApplicationFactory {
-    type Store = mb_control_plane::persistence::Store;
+    type Store = control_persistence::Store;
     type Runtime = (WorkerConfig, mb_control_plane::telemetry::TelemetryGuard);
 
     async fn construct(
@@ -26,10 +26,9 @@ impl WorkerApplicationFactory for RootApplicationFactory {
             .map_err(|_| WorkerConfigError::RuntimeAdapter)?;
         let telemetry = mb_control_plane::telemetry::init(self.service_name)
             .map_err(|_| WorkerConfigError::Telemetry)?;
-        let store =
-            mb_control_plane::persistence::Store::connect(&database_url.expose_for_construction())
-                .await
-                .map_err(|_| WorkerConfigError::DatabaseAdapter)?;
+        let store = control_persistence::Store::connect(&database_url.expose_for_construction())
+            .await
+            .map_err(|_| WorkerConfigError::DatabaseAdapter)?;
         Ok((store, (config, telemetry)))
     }
 }

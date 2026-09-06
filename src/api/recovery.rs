@@ -286,6 +286,7 @@ async fn create_recovery_point(
             correlation_id: correlation,
             idempotency_key: &format!("command:{command_id}"),
         },
+        crate::telemetry::current_trace_context(),
     )
     .await?;
     sqlx::query("insert into control.workshop_recovery_points(id,workshop_id,database_id,operation_id,kind,label,requested_by,component_scope,format_version) values($1,$2,$3,$4,$5,$6,$7,$8,'mb-workshop-recovery-v2')")
@@ -431,6 +432,7 @@ pub(super) async fn restore_database(
             correlation_id: correlation,
             idempotency_key: &format!("command:{command_id}"),
         },
+        crate::telemetry::current_trace_context(),
     )
     .await?;
     for (tombstone_id, required_locations, _) in &tombstones {
@@ -580,6 +582,7 @@ pub(super) async fn duplicate_database(
             correlation_id: correlation,
             idempotency_key: &format!("command:{command_id}"),
         },
+        crate::telemetry::current_trace_context(),
     )
     .await?;
     audit_command(
