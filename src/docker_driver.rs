@@ -26,6 +26,7 @@ use crate::integrations::odoo::{ErasureReplayCommand, OdooClient, TenantBootstra
 use crate::integrations::paperless::PaperlessClient;
 use control_domain::IntegrationError;
 use control_driver::host_guard;
+use control_driver::release_generation_fs;
 use control_driver::runtime::RuntimeBackendKind as DriverBackendKind;
 use control_persistence::{Store, TenantStore};
 
@@ -38,7 +39,6 @@ mod postgres;
 mod privacy;
 mod recovery;
 mod release;
-mod release_generation_fs;
 mod release_route_publication_db;
 mod release_route_recovery;
 mod release_route_recovery_db;
