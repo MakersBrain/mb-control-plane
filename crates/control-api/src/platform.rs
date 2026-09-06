@@ -198,6 +198,35 @@ pub struct PlatformRoleRevokeCommand {
     pub correlation_id: Uuid,
 }
 
+/// Request body for a privacy-request review decision.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct PrivacyDecision {
+    /// Requested state transition (`review`, `approve`, or `refuse`).
+    pub decision: String,
+    /// Bounded governance reason required for terminal decisions.
+    pub decision_code: Option<String>,
+}
+
+/// Opaque proof that privacy-decision validation, step-up, and controller
+/// policy checks preceded HTTP precondition parsing.
+pub struct ValidatedPrivacyDecision {
+    request_id: Uuid,
+    decision: String,
+    decision_code: Option<String>,
+}
+
+/// Trusted metadata supplied by the privacy-decision HTTP boundary.
+pub struct PrivacyDecisionCommand {
+    /// Validated command idempotency key.
+    pub idempotency_key: String,
+    /// Parsed positive request `If-Match` version.
+    pub expected_version: i64,
+    /// Request correlation identity.
+    pub correlation_id: Uuid,
+    /// Validated current trace context for approval work.
+    pub trace_context: control_persistence::W3cTraceContext,
+}
+
 /// Optional filters for the platform operation listing.
 #[derive(Debug, Deserialize)]
 pub struct PlatformOperationQuery {
@@ -1108,6 +1137,78 @@ pub async fn revoke_platform_role(
                 idempotency_key: &command.idempotency_key,
                 expected_version: command.expected_version,
                 correlation_id: command.correlation_id,
+            },
+        )
+        .await
+        .map_err(map_mutation_error)
+}
+
+/// Validates privacy-decision semantics and policy prerequisites before HTTP
+/// precondition headers are inspected.
+pub async fn validate_privacy_decision(
+    store: &PlatformOverviewStore,
+    principal: &Principal,
+    request_id: Uuid,
+    body: PrivacyDecision,
+) -> Result<ValidatedPrivacyDecision, PlatformError> {
+    if !matches!(body.decision.as_str(), "review" | "approve" | "refuse") {
+        return Err(PlatformError::Validation(
+            "decision must be review, approve or refuse",
+        ));
+    }
+    if body.decision != "review"
+        && body
+            .decision_code
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty() || value.len() > 100)
+    {
+        return Err(PlatformError::Validation(
+            "a bounded decision_code is required",
+        ));
+    }
+    if body.decision != "review" {
+        if !principal.recent_strong_authentication {
+            return Err(PlatformError::Precondition(
+                "recent multi-factor or phishing-resistant authentication is required",
+            ));
+        }
+        if !store
+            .privacy_controller_is_recorded()
+            .await
+            .map_err(PlatformError::Persistence)?
+        {
+            return Err(PlatformError::Conflict(
+                "a data controller must be formally recorded before a request can be approved or refused",
+            ));
+        }
+    }
+    Ok(ValidatedPrivacyDecision {
+        request_id,
+        decision: body.decision,
+        decision_code: body.decision_code,
+    })
+}
+
+/// Applies a validated privacy decision through the atomic persistence-owned
+/// workflow.
+pub async fn decide_privacy_request(
+    store: &control_persistence::api_platform::PlatformMutationStore,
+    scope: &PlatformAuthority,
+    decision: ValidatedPrivacyDecision,
+    command: PrivacyDecisionCommand,
+) -> Result<control_persistence::api_platform::VersionedPlatformMutationOutcome, PlatformError> {
+    require_permission(scope, PlatformPermission::ReviewPrivacy)?;
+    store
+        .decide_privacy_request(
+            control_persistence::api_platform::PrivacyRequestDecisionCommand {
+                actor: scope.principal().user_id,
+                request_id: decision.request_id,
+                decision: &decision.decision,
+                decision_code: decision.decision_code.as_deref(),
+                idempotency_key: &command.idempotency_key,
+                expected_version: command.expected_version,
+                correlation_id: command.correlation_id,
+                trace_context: command.trace_context,
             },
         )
         .await

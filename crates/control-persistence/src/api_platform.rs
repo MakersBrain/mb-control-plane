@@ -975,6 +975,26 @@ pub struct PlatformRoleRevokeCommand<'a> {
     pub correlation_id: Uuid,
 }
 
+/// Trusted inputs for one atomic privacy-request decision workflow.
+pub struct PrivacyRequestDecisionCommand<'a> {
+    /// Current privacy reviewer whose durable role must be revalidated.
+    pub actor: Uuid,
+    /// Data-subject request being reviewed.
+    pub request_id: Uuid,
+    /// Validated transition name.
+    pub decision: &'a str,
+    /// Validated bounded decision reason, required for terminal decisions.
+    pub decision_code: Option<&'a str>,
+    /// Validated command idempotency key.
+    pub idempotency_key: &'a str,
+    /// Optimistic request version supplied by the caller.
+    pub expected_version: i64,
+    /// Request correlation identity.
+    pub correlation_id: Uuid,
+    /// Validated current trace context for an approval operation.
+    pub trace_context: W3cTraceContext,
+}
+
 /// Failure from an atomic platform mutation workflow.
 #[derive(Debug, Error)]
 pub enum PlatformMutationError {
@@ -1305,6 +1325,188 @@ impl PlatformMutationStore {
             .map_err(|_| PersistenceError::AmbiguousCommit)?;
         Ok(VersionedPlatformMutationOutcome {
             status: 200,
+            version,
+            body,
+        })
+    }
+
+    /// Atomically admits, transitions, fans out, audits, and completes a
+    /// privacy-request decision.
+    pub async fn decide_privacy_request(
+        &self,
+        command: PrivacyRequestDecisionCommand<'_>,
+    ) -> Result<VersionedPlatformMutationOutcome, PlatformMutationError> {
+        let semantic = json!({
+            "decision": command.decision,
+            "decision_code": command.decision_code,
+        });
+        let command_scope = format!("platform:privacy-request:{}", command.request_id);
+        let mut tx = self.store.begin().await?;
+        let roles = sqlx::query_scalar::<_, String>(
+            "select role from control.platform_role_assignments where user_id=$1 and revoked_at is null order by role for share",
+        )
+        .bind(command.actor)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?;
+        if !roles.iter().any(|role| role == "privacy_reviewer") {
+            return Err(PlatformMutationError::Forbidden);
+        }
+        let command_id = match tx
+            .admit_command(NewCommand {
+                actor_user_id: command.actor,
+                scope: &command_scope,
+                command_kind: "privacy.request.decision",
+                idempotency_key: command.idempotency_key,
+                semantic_request: &semantic,
+                expected_version: Some(command.expected_version),
+            })
+            .await?
+        {
+            CommandAdmission::New { command_id } => command_id,
+            CommandAdmission::Replay {
+                response_status,
+                response_body,
+                ..
+            } => {
+                let body = response_body.unwrap_or_else(|| json!({"replayed":true}));
+                let version = body["version"].as_i64().unwrap_or(command.expected_version);
+                tx.commit()
+                    .await
+                    .map_err(|_| PersistenceError::AmbiguousCommit)?;
+                return Ok(VersionedPlatformMutationOutcome {
+                    status: response_status,
+                    version,
+                    body,
+                });
+            }
+            CommandAdmission::InProgress {
+                command_id,
+                operation_id,
+            } => {
+                tx.commit()
+                    .await
+                    .map_err(|_| PersistenceError::AmbiguousCommit)?;
+                return Ok(VersionedPlatformMutationOutcome {
+                    status: 202,
+                    version: command.expected_version,
+                    body: json!({"command_id":command_id,"operation_id":operation_id,"in_progress":true}),
+                });
+            }
+        };
+        let current = sqlx::query_as::<_, (String, String, Uuid, i64)>(
+            "select status,request_type,subject_user_id,version from control.data_subject_requests where id=$1 for update",
+        )
+        .bind(command.request_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?
+        .ok_or(PlatformMutationError::NotFound)?;
+        if current.3 != command.expected_version {
+            return Err(PlatformMutationError::PreconditionFailed(
+                "If-Match is stale",
+            ));
+        }
+        let (from, to) = match command.decision {
+            "review" if matches!(current.0.as_str(), "received" | "identity_verification") => {
+                (current.0.as_str(), "controller_review")
+            }
+            "approve" if current.0 == "controller_review" => ("controller_review", "approved"),
+            "refuse"
+                if matches!(
+                    current.0.as_str(),
+                    "identity_verification" | "controller_review"
+                ) =>
+            {
+                (current.0.as_str(), "refused")
+            }
+            _ => {
+                return Err(PlatformMutationError::Conflict(
+                    "decision is not legal in the current request state",
+                ));
+            }
+        };
+        let changed = sqlx::query(
+            "update control.data_subject_requests set status=$3,decision_code=case when $3 in ('approved','refused') then $4 else decision_code end,approver_user_id=case when $3 in ('approved','refused') then $5 else approver_user_id end,decided_at=case when $3 in ('approved','refused') then now() else decided_at end,version=version+1 where id=$1 and status=$2 and version=$6",
+        )
+        .bind(command.request_id)
+        .bind(from)
+        .bind(to)
+        .bind(command.decision_code)
+        .bind(command.actor)
+        .bind(command.expected_version)
+        .execute(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?
+        .rows_affected();
+        if changed != 1 {
+            return Err(PlatformMutationError::PreconditionFailed(
+                "If-Match is stale",
+            ));
+        }
+        let mut operation_id = None;
+        if to == "approved" {
+            let action = match current.1.as_str() {
+                "access" | "portability" => "export",
+                "rectification" => "rectify",
+                "erasure" => "erase",
+                "restriction" => "restrict",
+                "objection" => "object",
+                _ => return Err(PlatformMutationError::Validation("unknown request type")),
+            };
+            sqlx::query("insert into control.data_subject_processor_tasks(id,data_subject_request_id,processor_key,action) values($1,$2,'control',$3) on conflict do nothing")
+                .bind(Uuid::new_v4()).bind(command.request_id).bind(action)
+                .execute(&mut *tx).await.map_err(PersistenceError::from)?;
+            let processors = sqlx::query_scalar::<_, String>("select distinct p.provider_key from control.processor_approvals p join control.privacy_platform_state s on s.approved_processing_register_version=p.processing_register_version where s.singleton and p.status='approved' and p.valid_from<=now() and (p.valid_until is null or p.valid_until>now()) order by p.provider_key")
+                .fetch_all(&mut *tx).await.map_err(PersistenceError::from)?;
+            for processor in processors {
+                sqlx::query("insert into control.data_subject_processor_tasks(id,data_subject_request_id,processor_key,action) values($1,$2,$3,$4) on conflict do nothing")
+                    .bind(Uuid::new_v4()).bind(command.request_id).bind(processor).bind(action)
+                    .execute(&mut *tx).await.map_err(PersistenceError::from)?;
+            }
+            let payload = json!({"request_id":command.request_id});
+            let idempotency_key = format!("command:{command_id}");
+            let op = Store::enqueue(
+                &mut tx,
+                NewOperation {
+                    kind: OperationKind::PrivacyDataSubjectRequest,
+                    workshop_id: None,
+                    target_user_id: Some(current.2),
+                    desired_epoch: None,
+                    payload: &payload,
+                    requested_by: Some(command.actor),
+                    correlation_id: command.correlation_id,
+                    idempotency_key: &idempotency_key,
+                },
+                command.trace_context,
+            )
+            .await?;
+            sqlx::query("update control.data_subject_requests set operation_id=$2,version=version+1 where id=$1 and status='approved'")
+                .bind(command.request_id).bind(op).execute(&mut *tx).await
+                .map_err(PersistenceError::from)?;
+            operation_id = Some(op);
+        }
+        let version = command.expected_version + if to == "approved" { 2 } else { 1 };
+        sqlx::query("insert into control.audit_events(id,actor_audit_subject_id,workshop_id,action,target_type,target_id,correlation_id,outcome,detail) select $1,(select audit_subject_id from control.users where id=$2),null,'privacy.request.decision','data_subject_request',$3,$4,'accepted',jsonb_build_object('command_id',$5,'request_digest',encode(c.request_digest,'hex'),'result_class','accepted') from control.commands c where c.id=$5")
+            .bind(Uuid::new_v4()).bind(command.actor).bind(command.request_id.to_string())
+            .bind(command.correlation_id).bind(command_id).execute(&mut *tx).await
+            .map_err(PersistenceError::from)?;
+        let body = json!({"id":command.request_id,"status":to,"version":version,"operation_id":operation_id});
+        tx.complete_command(
+            command_id,
+            CommandResult {
+                operation_id,
+                response_status: if operation_id.is_some() { 202 } else { 200 },
+                response_body: Some(&body),
+                result_ref: None,
+            },
+        )
+        .await?;
+        tx.commit()
+            .await
+            .map_err(|_| PersistenceError::AmbiguousCommit)?;
+        Ok(VersionedPlatformMutationOutcome {
+            status: if operation_id.is_some() { 202 } else { 200 },
             version,
             body,
         })
@@ -2031,6 +2233,16 @@ impl PlatformOverviewStore {
         .await
         .map_err(PersistenceError::from)?;
         Ok(CurrentPlatformRoles { roles })
+    }
+
+    /// Returns whether a formal data-controller reference is currently stored.
+    pub async fn privacy_controller_is_recorded(&self) -> Result<bool, PersistenceError> {
+        sqlx::query_scalar(
+            "select controller_ref is not null and btrim(controller_ref)<>'' from control.privacy_platform_state where singleton",
+        )
+        .fetch_one(self.store.pool())
+        .await
+        .map_err(PersistenceError::from)
     }
 
     /// Reads the platform overview using the established query order.

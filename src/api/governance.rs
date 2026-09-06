@@ -657,11 +657,7 @@ pub(super) async fn privacy_request(
     Ok((etag(&format!("privacy-request-{id}"), version)?, Json(row)))
 }
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub(crate) struct PrivacyDecision {
-    decision: String,
-    decision_code: Option<String>,
-}
+pub(crate) use control_api::platform::PrivacyDecision;
 
 pub(super) async fn platform_privacy_request_decision(
     State(state): State<state::PlatformState>,
@@ -671,182 +667,41 @@ pub(super) async fn platform_privacy_request_decision(
     Json(body): Json<PrivacyDecision>,
 ) -> ApiResult<(StatusCode, HeaderMap, Json<Value>)> {
     let who = scope.principal();
-    if !matches!(body.decision.as_str(), "review" | "approve" | "refuse") {
-        return Err(ApiError::Validation(
-            "decision must be review, approve or refuse",
-        ));
-    }
-    if body.decision != "review"
-        && body
-            .decision_code
-            .as_deref()
-            .is_none_or(|value| value.trim().is_empty() || value.len() > 100)
-    {
-        return Err(ApiError::Validation("a bounded decision_code is required"));
-    }
-    if body.decision != "review" {
-        require_step_up(who)?;
-        let controller_recorded = sqlx::query_scalar::<_, bool>(
-            "select controller_ref is not null and btrim(controller_ref)<>'' from control.privacy_platform_state where singleton",
-        )
-        .fetch_one(state.store().pool())
-        .await?;
-        if !controller_recorded {
-            return Err(ApiError::Conflict(
-                "a data controller must be formally recorded before a request can be approved or refused",
-            ));
-        }
-    }
+    let decision = control_api::platform::validate_privacy_decision(
+        &state.store().platform_overview(),
+        who,
+        id,
+        body,
+    )
+    .await
+    .map_err(super::platform::platform_error)?;
     let resource = format!("privacy-request-{id}");
     let expected = expected_version(&headers, &resource)?;
     let key = idempotency(&headers)?.to_owned();
-    let semantic = json!({"decision":body.decision,"decision_code":body.decision_code});
-    let correlation = Uuid::new_v4();
-    let mut tx = state.store().begin().await?;
-    revalidate_platform_scope(&mut tx, &scope).await?;
-    let command_id = match tx
-        .admit_command(NewCommand {
-            actor_user_id: who.user_id,
-            scope: &format!("platform:privacy-request:{id}"),
-            command_kind: "privacy.request.decision",
-            idempotency_key: &key,
-            semantic_request: &semantic,
-            expected_version: Some(expected),
-        })
-        .await
-        .map_err(command_error)?
-    {
-        CommandAdmission::New { command_id } => command_id,
-        CommandAdmission::Replay {
-            response_status,
-            response_body,
-            ..
-        } => {
-            let response = response_body.unwrap_or_else(|| json!({"replayed":true}));
-            let version = response["version"].as_i64().unwrap_or(expected);
-            tx.commit().await?;
-            return Ok((
-                StatusCode::from_u16(response_status).unwrap_or(StatusCode::OK),
-                etag(&resource, version)?,
-                Json(response),
-            ));
-        }
-        CommandAdmission::InProgress {
-            command_id,
-            operation_id,
-        } => {
-            tx.commit().await?;
-            return Ok((
-                StatusCode::ACCEPTED,
-                etag(&resource, expected)?,
-                Json(
-                    json!({"command_id":command_id,"operation_id":operation_id,"in_progress":true}),
-                ),
-            ));
-        }
-    };
-    let current=sqlx::query_as::<_,(String,String,Uuid,i64)>("select status,request_type,subject_user_id,version from control.data_subject_requests where id=$1 for update")
-        .bind(id).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
-    if current.3 != expected {
-        return Err(ApiError::PreconditionFailed("If-Match is stale"));
-    }
-    let (from, to) = match body.decision.as_str() {
-        "review" if matches!(current.0.as_str(), "received" | "identity_verification") => {
-            (current.0.as_str(), "controller_review")
-        }
-        "approve" if current.0 == "controller_review" => ("controller_review", "approved"),
-        "refuse"
-            if matches!(
-                current.0.as_str(),
-                "identity_verification" | "controller_review"
-            ) =>
-        {
-            (current.0.as_str(), "refused")
-        }
-        _ => {
-            return Err(ApiError::Conflict(
-                "decision is not legal in the current request state",
-            ));
-        }
-    };
-    let changed=sqlx::query("update control.data_subject_requests set status=$3,decision_code=case when $3 in ('approved','refused') then $4 else decision_code end,approver_user_id=case when $3 in ('approved','refused') then $5 else approver_user_id end,decided_at=case when $3 in ('approved','refused') then now() else decided_at end,version=version+1 where id=$1 and status=$2 and version=$6")
-        .bind(id).bind(from).bind(to).bind(&body.decision_code).bind(who.user_id).bind(expected).execute(&mut *tx).await?.rows_affected();
-    if changed != 1 {
-        return Err(ApiError::PreconditionFailed("If-Match is stale"));
-    }
-    let mut operation_id = None;
-    if to == "approved" {
-        let action = match current.1.as_str() {
-            "access" | "portability" => "export",
-            "rectification" => "rectify",
-            "erasure" => "erase",
-            "restriction" => "restrict",
-            "objection" => "object",
-            _ => return Err(ApiError::Validation("unknown request type")),
-        };
-        sqlx::query("insert into control.data_subject_processor_tasks(id,data_subject_request_id,processor_key,action) values($1,$2,'control',$3) on conflict do nothing")
-            .bind(Uuid::new_v4()).bind(id).bind(action).execute(&mut *tx).await?;
-        let processors=sqlx::query_scalar::<_,String>("select distinct p.provider_key from control.processor_approvals p join control.privacy_platform_state s on s.approved_processing_register_version=p.processing_register_version where s.singleton and p.status='approved' and p.valid_from<=now() and (p.valid_until is null or p.valid_until>now()) order by p.provider_key")
-            .fetch_all(&mut *tx).await?;
-        for processor in processors {
-            sqlx::query("insert into control.data_subject_processor_tasks(id,data_subject_request_id,processor_key,action) values($1,$2,$3,$4) on conflict do nothing")
-                .bind(Uuid::new_v4()).bind(id).bind(processor).bind(action).execute(&mut *tx).await?;
-        }
-        let payload = json!({"request_id":id});
-        let op = Store::enqueue(
-            &mut tx,
-            NewOperation {
-                kind: OperationKind::PrivacyDataSubjectRequest,
-                workshop_id: None,
-                target_user_id: Some(current.2),
-                desired_epoch: None,
-                payload: &payload,
-                requested_by: Some(who.user_id),
-                correlation_id: correlation,
-                idempotency_key: &format!("command:{command_id}"),
-            },
-        )
-        .await?;
-        sqlx::query("update control.data_subject_requests set operation_id=$2,version=version+1 where id=$1 and status='approved'").bind(id).bind(op).execute(&mut *tx).await?;
-        operation_id = Some(op);
-    }
-    let version = expected + if to == "approved" { 2 } else { 1 };
-    audit_command(
-        &mut tx,
-        (Some(who.user_id), None),
-        "privacy.request.decision",
-        "data_subject_request",
-        id.to_string(),
-        correlation,
-        command_id,
+    let authority = control_api::platform::authorize(
+        &state.store().platform_overview(),
+        who,
+        control_api::authentication::PlatformPermission::ReviewPrivacy,
     )
-    .await?;
-    let response = json!({"id":id,"status":to,"version":version,"operation_id":operation_id});
-    let result_ref = id.to_string();
-    tx.complete_command(
-        command_id,
-        CommandResult {
-            operation_id,
-            response_status: if operation_id.is_some() {
-                StatusCode::ACCEPTED.as_u16()
-            } else {
-                StatusCode::OK.as_u16()
-            },
-            response_body: Some(&response),
-            result_ref: Some(&result_ref),
+    .await
+    .map_err(super::platform::platform_error)?;
+    let outcome = control_api::platform::decide_privacy_request(
+        &state.store().platform_mutations(state.tenant_store()),
+        &authority,
+        decision,
+        control_api::platform::PrivacyDecisionCommand {
+            idempotency_key: key,
+            expected_version: expected,
+            correlation_id: Uuid::new_v4(),
+            trace_context: crate::telemetry::current_trace_context(),
         },
     )
     .await
-    .map_err(command_error)?;
-    tx.commit().await?;
+    .map_err(super::platform::platform_error)?;
     Ok((
-        if operation_id.is_some() {
-            StatusCode::ACCEPTED
-        } else {
-            StatusCode::OK
-        },
-        etag(&resource, version)?,
-        Json(response),
+        StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::OK),
+        etag(&resource, outcome.version)?,
+        Json(outcome.body),
     ))
 }
 

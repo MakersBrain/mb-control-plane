@@ -2,14 +2,15 @@ use control_api::authentication::{PlatformPermission, Principal};
 use control_api::platform::{
     AdoptReleaseBody, DeleteWorkshopBody, PlatformAuditQuery, PlatformError,
     PlatformOperationQuery, PlatformRoleGrant, PlatformRoleGrantCommand, PlatformRoleRevoke,
-    PlatformRoleRevokeCommand, PlatformServiceOrigins, ReleaseAdoptionCommand,
-    ReleasePreflightCommand, ReleasePublicationCommand, WorkshopDeletionCommand, adopt_release,
-    audit_events, authorize, confirm_release_adoption, confirm_workshop_deletion, email_deliveries,
-    grant_platform_role, operations, overview, platform_privacy_requests, platform_roles,
-    preflight_release, privacy_overview, publish_release, reconcile_workshop, release,
-    release_tenants, releases, retry_failed_release, revoke_platform_role,
-    schedule_workshop_deletion, status, subject_privacy_request, subject_privacy_requests, users,
-    validate_platform_role_grant, validate_platform_role_revoke, workshop_detail, workshops,
+    PlatformRoleRevokeCommand, PlatformServiceOrigins, PrivacyDecision, PrivacyDecisionCommand,
+    ReleaseAdoptionCommand, ReleasePreflightCommand, ReleasePublicationCommand,
+    WorkshopDeletionCommand, adopt_release, audit_events, authorize, confirm_release_adoption,
+    confirm_workshop_deletion, decide_privacy_request, email_deliveries, grant_platform_role,
+    operations, overview, platform_privacy_requests, platform_roles, preflight_release,
+    privacy_overview, publish_release, reconcile_workshop, release, release_tenants, releases,
+    retry_failed_release, revoke_platform_role, schedule_workshop_deletion, status,
+    subject_privacy_request, subject_privacy_requests, users, validate_platform_role_grant,
+    validate_platform_role_revoke, validate_privacy_decision, workshop_detail, workshops,
 };
 use control_persistence::Store;
 use control_persistence::api_platform::PlatformOverviewStore;
@@ -22,6 +23,383 @@ struct Fixture {
     tenant_store: control_persistence::TenantStore,
     admin: sqlx::PgPool,
     database_name: String,
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn privacy_decision_is_atomic_replayable_and_revalidates_authority() {
+    let fixture = fixture().await;
+    let overview = PlatformOverviewStore::new(fixture.store.clone());
+    let mutations = control_persistence::api_platform::PlatformMutationStore::new(
+        fixture.store.clone(),
+        fixture.tenant_store.clone(),
+    );
+    let reviewer_id = Uuid::new_v4();
+    let subject_id = Uuid::new_v4();
+    let reviewer = Principal {
+        user_id: reviewer_id,
+        issuer: "https://identity.example.test".into(),
+        subject: "privacy-reviewer".into(),
+        email: "privacy-reviewer@example.test".into(),
+        recent_strong_authentication: true,
+    };
+    for (id, email) in [
+        (reviewer_id, reviewer.email.as_str()),
+        (subject_id, "privacy-subject@example.test"),
+    ] {
+        sqlx::query("insert into control.users(id,email) values($1,$2)")
+            .bind(id)
+            .bind(email)
+            .execute(fixture.store.pool())
+            .await
+            .expect("insert privacy decision user");
+    }
+    sqlx::query("insert into control.platform_role_assignments(id,user_id,role,granted_by,grant_reason_code) values($1,$2,'technical_admin',$2,'test')")
+        .bind(Uuid::new_v4()).bind(reviewer_id).execute(fixture.store.pool()).await
+        .expect("insert required technical administrator");
+    let role_id = Uuid::new_v4();
+    sqlx::query("insert into control.platform_role_assignments(id,user_id,role,granted_by,grant_reason_code) values($1,$2,'privacy_reviewer',$2,'test')")
+        .bind(role_id).bind(reviewer_id).execute(fixture.store.pool()).await
+        .expect("insert privacy reviewer authority");
+
+    assert!(matches!(
+        validate_privacy_decision(
+            &overview,
+            &reviewer,
+            Uuid::new_v4(),
+            PrivacyDecision {
+                decision: "invalid".into(),
+                decision_code: None
+            },
+        )
+        .await,
+        Err(PlatformError::Validation(
+            "decision must be review, approve or refuse"
+        ))
+    ));
+    let weak = Principal {
+        recent_strong_authentication: false,
+        ..reviewer.clone()
+    };
+    assert!(matches!(
+        validate_privacy_decision(
+            &overview,
+            &weak,
+            Uuid::new_v4(),
+            PrivacyDecision {
+                decision: "approve".into(),
+                decision_code: Some("verified".into())
+            },
+        )
+        .await,
+        Err(PlatformError::Precondition(
+            "recent multi-factor or phishing-resistant authentication is required"
+        ))
+    ));
+    assert!(matches!(
+        validate_privacy_decision(
+            &overview,
+            &reviewer,
+            Uuid::new_v4(),
+            PrivacyDecision {
+                decision: "approve".into(),
+                decision_code: Some("verified".into())
+            },
+        )
+        .await,
+        Err(PlatformError::Conflict(
+            "a data controller must be formally recorded before a request can be approved or refused"
+        ))
+    ));
+
+    sqlx::query("insert into control.processing_register_versions(version,status,activities,register_digest,controller_ref) values(8,'draft','[]',concat('sha256:',repeat('8',64)),'controller:test')")
+        .execute(fixture.store.pool()).await.expect("insert privacy processing register");
+    sqlx::query("insert into control.processor_approvals(id,processing_register_version,provider_key,purpose_key,region,eea,article_28_terms_ref,status,valid_from) values($1,8,'mail_vendor','transactional_mail','eu-west',true,'terms:test','approved',now() - interval '1 day')")
+        .bind(Uuid::new_v4()).execute(fixture.store.pool()).await.expect("insert approved processor");
+    sqlx::query("update control.privacy_platform_state set controller_ref='controller:test',approved_processing_register_version=8,version=version+1 where singleton")
+        .execute(fixture.store.pool()).await.expect("record privacy controller");
+    let request_id = Uuid::new_v4();
+    sqlx::query("insert into control.data_subject_requests(id,subject_user_id,request_type,status,requested_at,due_at,version) values($1,$2,'access','received',now(),now()+interval '30 days',4)")
+        .bind(request_id).bind(subject_id).execute(fixture.store.pool()).await.expect("insert privacy request");
+
+    let authority = authorize(&overview, &reviewer, PlatformPermission::ReviewPrivacy)
+        .await
+        .expect("mint privacy authority");
+    let view = authorize(&overview, &reviewer, PlatformPermission::ViewPlatform)
+        .await
+        .expect("mint substituted authority");
+    let review = validate_privacy_decision(
+        &overview,
+        &reviewer,
+        request_id,
+        PrivacyDecision {
+            decision: "review".into(),
+            decision_code: None,
+        },
+    )
+    .await
+    .expect("validate review");
+    assert!(matches!(
+        decide_privacy_request(
+            &mutations,
+            &view,
+            review,
+            PrivacyDecisionCommand {
+                idempotency_key: "privacy-review-substituted".into(),
+                expected_version: 4,
+                correlation_id: Uuid::new_v4(),
+                trace_context: control_persistence::W3cTraceContext::default(),
+            },
+        )
+        .await,
+        Err(PlatformError::Forbidden)
+    ));
+    let review = validate_privacy_decision(
+        &overview,
+        &reviewer,
+        request_id,
+        PrivacyDecision {
+            decision: "review".into(),
+            decision_code: None,
+        },
+    )
+    .await
+    .expect("validate review");
+    let reviewed = decide_privacy_request(
+        &mutations,
+        &authority,
+        review,
+        PrivacyDecisionCommand {
+            idempotency_key: "privacy-review".into(),
+            expected_version: 4,
+            correlation_id: Uuid::new_v4(),
+            trace_context: control_persistence::W3cTraceContext::default(),
+        },
+    )
+    .await
+    .expect("review privacy request");
+    assert_eq!((reviewed.status, reviewed.version), (200, 5));
+    assert_eq!(reviewed.body["status"], "controller_review");
+
+    let approved = validate_privacy_decision(
+        &overview,
+        &reviewer,
+        request_id,
+        PrivacyDecision {
+            decision: "approve".into(),
+            decision_code: Some("verified".into()),
+        },
+    )
+    .await
+    .expect("validate approval");
+    let approval_key = format!("privacy-approve-{request_id}");
+    let outcome = decide_privacy_request(
+        &mutations,
+        &authority,
+        approved,
+        PrivacyDecisionCommand {
+            idempotency_key: approval_key.clone(),
+            expected_version: 5,
+            correlation_id: Uuid::new_v4(),
+            trace_context: control_persistence::W3cTraceContext::default(),
+        },
+    )
+    .await
+    .expect("approve privacy request");
+    assert_eq!((outcome.status, outcome.version), (202, 7));
+    let operation_id = outcome.body["operation_id"].as_str().expect("operation id");
+    let stored = sqlx::query_as::<_, (String, Option<String>, i64, Option<Uuid>)>(
+        "select status,decision_code,version,operation_id from control.data_subject_requests where id=$1",
+    ).bind(request_id).fetch_one(fixture.store.pool()).await.expect("read decided request");
+    assert_eq!(
+        stored,
+        (
+            "approved".into(),
+            Some("verified".into()),
+            7,
+            Some(Uuid::parse_str(operation_id).expect("valid operation id"))
+        )
+    );
+    let tasks = sqlx::query_as::<_, (String, String)>("select processor_key,action from control.data_subject_processor_tasks where data_subject_request_id=$1 order by processor_key")
+        .bind(request_id).fetch_all(fixture.store.pool()).await.expect("read processor tasks");
+    assert_eq!(
+        tasks,
+        vec![
+            ("control".into(), "export".into()),
+            ("mail_vendor".into(), "export".into())
+        ]
+    );
+    let counts = sqlx::query_as::<_, (i64, i64, i64, i64)>("select (select count(*) from control.commands where scope=$1),(select count(*) from control.operations where kind='privacy.data_subject_request'),(select count(*) from control.audit_events where action='privacy.request.decision'),(select count(*) from control.data_subject_processor_tasks where data_subject_request_id=$2)")
+        .bind(format!("platform:privacy-request:{request_id}")).bind(request_id)
+        .fetch_one(fixture.store.pool()).await.expect("read privacy decision counts");
+    assert_eq!(counts, (2, 1, 2, 2));
+
+    let replay = validate_privacy_decision(
+        &overview,
+        &reviewer,
+        request_id,
+        PrivacyDecision {
+            decision: "approve".into(),
+            decision_code: Some("verified".into()),
+        },
+    )
+    .await
+    .expect("validate replay");
+    let replayed = decide_privacy_request(
+        &mutations,
+        &authority,
+        replay,
+        PrivacyDecisionCommand {
+            idempotency_key: approval_key.clone(),
+            expected_version: 5,
+            correlation_id: Uuid::new_v4(),
+            trace_context: control_persistence::W3cTraceContext::default(),
+        },
+    )
+    .await
+    .expect("replay approval");
+    assert_eq!(
+        (replayed.status, replayed.version, replayed.body),
+        (outcome.status, outcome.version, outcome.body)
+    );
+    let replay_counts = sqlx::query_as::<_, (i64, i64, i64, i64)>("select (select count(*) from control.commands where scope=$1),(select count(*) from control.operations where kind='privacy.data_subject_request'),(select count(*) from control.audit_events where action='privacy.request.decision'),(select count(*) from control.data_subject_processor_tasks where data_subject_request_id=$2)")
+        .bind(format!("platform:privacy-request:{request_id}")).bind(request_id)
+        .fetch_one(fixture.store.pool()).await.expect("read replay counts");
+    assert_eq!(replay_counts, counts);
+    let substitute = validate_privacy_decision(
+        &overview,
+        &reviewer,
+        request_id,
+        PrivacyDecision {
+            decision: "approve".into(),
+            decision_code: Some("different".into()),
+        },
+    )
+    .await
+    .expect("validate substitution");
+    assert!(matches!(
+        decide_privacy_request(
+            &mutations,
+            &authority,
+            substitute,
+            PrivacyDecisionCommand {
+                idempotency_key: approval_key,
+                expected_version: 5,
+                correlation_id: Uuid::new_v4(),
+                trace_context: control_persistence::W3cTraceContext::default()
+            }
+        )
+        .await,
+        Err(PlatformError::Conflict(
+            "Idempotency-Key was already used for another request"
+        ))
+    ));
+    assert_eq!(sqlx::query_as::<_, (i64, i64, i64, i64)>("select (select count(*) from control.commands where scope=$1),(select count(*) from control.operations where kind='privacy.data_subject_request'),(select count(*) from control.audit_events where action='privacy.request.decision'),(select count(*) from control.data_subject_processor_tasks where data_subject_request_id=$2)")
+        .bind(format!("platform:privacy-request:{request_id}")).bind(request_id).fetch_one(fixture.store.pool()).await.expect("read substitution counts"), counts);
+
+    let denied_id = Uuid::new_v4();
+    sqlx::query("insert into control.data_subject_requests(id,subject_user_id,request_type,status,requested_at,due_at,version) values($1,$2,'erasure','received',now(),now()+interval '30 days',1)")
+        .bind(denied_id).bind(subject_id).execute(fixture.store.pool()).await.expect("insert denied request");
+    let denied = validate_privacy_decision(
+        &overview,
+        &reviewer,
+        denied_id,
+        PrivacyDecision {
+            decision: "review".into(),
+            decision_code: None,
+        },
+    )
+    .await
+    .expect("validate denied review");
+    let command_count = sqlx::query_scalar::<_, i64>("select count(*) from control.commands")
+        .fetch_one(fixture.store.pool())
+        .await
+        .expect("count commands before rollback cases");
+    let stale = validate_privacy_decision(
+        &overview,
+        &reviewer,
+        denied_id,
+        PrivacyDecision {
+            decision: "review".into(),
+            decision_code: None,
+        },
+    )
+    .await
+    .expect("validate stale review");
+    assert!(matches!(
+        decide_privacy_request(
+            &mutations,
+            &authority,
+            stale,
+            PrivacyDecisionCommand {
+                idempotency_key: "privacy-stale".into(),
+                expected_version: 2,
+                correlation_id: Uuid::new_v4(),
+                trace_context: control_persistence::W3cTraceContext::default()
+            }
+        )
+        .await,
+        Err(PlatformError::PreconditionFailed("If-Match is stale"))
+    ));
+    let missing = validate_privacy_decision(
+        &overview,
+        &reviewer,
+        Uuid::new_v4(),
+        PrivacyDecision {
+            decision: "review".into(),
+            decision_code: None,
+        },
+    )
+    .await
+    .expect("validate missing review");
+    assert!(matches!(
+        decide_privacy_request(
+            &mutations,
+            &authority,
+            missing,
+            PrivacyDecisionCommand {
+                idempotency_key: "privacy-missing".into(),
+                expected_version: 1,
+                correlation_id: Uuid::new_v4(),
+                trace_context: control_persistence::W3cTraceContext::default()
+            }
+        )
+        .await,
+        Err(PlatformError::NotFound)
+    ));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from control.commands")
+            .fetch_one(fixture.store.pool())
+            .await
+            .expect("count commands after rollback cases"),
+        command_count
+    );
+    sqlx::query("update control.platform_role_assignments set revoked_at=now(),revoked_by=$2,revoke_reason_code='test',version=version+1 where id=$1")
+        .bind(role_id).bind(reviewer_id).execute(fixture.store.pool()).await.expect("revoke reviewer after minting");
+    assert!(matches!(
+        decide_privacy_request(
+            &mutations,
+            &authority,
+            denied,
+            PrivacyDecisionCommand {
+                idempotency_key: "privacy-denied".into(),
+                expected_version: 1,
+                correlation_id: Uuid::new_v4(),
+                trace_context: control_persistence::W3cTraceContext::default()
+            }
+        )
+        .await,
+        Err(PlatformError::Forbidden)
+    ));
+    let denied_state = sqlx::query_as::<_, (String, i64)>(
+        "select status,version from control.data_subject_requests where id=$1",
+    )
+    .bind(denied_id)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("read denied state");
+    assert_eq!(denied_state, ("received".into(), 1));
+    fixture.cleanup().await;
 }
 
 #[derive(sqlx::FromRow)]
