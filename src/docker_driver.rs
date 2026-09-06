@@ -47,8 +47,6 @@ mod release_route_retention;
 mod release_route_retention_db;
 mod release_runtime_observation;
 mod route_generation_fs;
-// Compatibility facade for immutable route projection policy.
-mod route_projection;
 mod route_set_generation_fs;
 mod route_set_prior;
 mod route_set_publication;
@@ -66,6 +64,7 @@ mod startup_generation_fs;
 mod startup_publication;
 mod task_supervisor;
 
+use control_driver::route_projection;
 use docker_client::*;
 use gateway::*;
 use postgres::*;
