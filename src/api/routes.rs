@@ -4,38 +4,12 @@ use async_trait::async_trait;
 use axum::extract::rejection::RawPathParamsRejection;
 use axum::extract::{RawPathParams, Request as AxumRequest};
 use axum::routing::MethodRouter;
+use control_api::router::{PublicRouteSpec, RouteAccess};
 
 use crate::auth::{
     PlatformPermission, PlatformScope, Principal, VerifiedToken, WorkshopAuthority, WorkshopScope,
 };
 use crate::domain::WorkshopPermission;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RouteAccess {
-    Public,
-    VerifiedBearer,
-    Authenticated,
-    Workshop(WorkshopPermission),
-    Platform(PlatformPermission),
-}
-
-impl RouteAccess {
-    pub(crate) fn security_scheme(self) -> Option<&'static str> {
-        match self {
-            Self::Public => None,
-            Self::VerifiedBearer | Self::Authenticated | Self::Workshop(_) => Some("rauthy"),
-            Self::Platform(_) => Some("rauthyOperator"),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PublicRouteSpec {
-    pub path: &'static str,
-    pub method: &'static str,
-    pub handler: &'static str,
-    pub access: RouteAccess,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum InternalRouteAccess {
@@ -950,6 +924,12 @@ mod tests {
     #[test]
     fn internal_route_credential_domains_and_body_exception_are_explicit() {
         let specs = internal_specs();
+        let publication = specs
+            .iter()
+            .find(|route| route.path == "/internal/v1/application-releases")
+            .expect("release publication route is registered");
+        assert_eq!(publication.method, "post");
+        assert_eq!(publication.access, InternalRouteAccess::ReleasePublisher);
         for route in &specs {
             assert!(route.path.starts_with("/internal/"));
             if route.access == InternalRouteAccess::TenantBridgePath {

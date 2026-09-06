@@ -15,7 +15,7 @@ use opentelemetry::trace::TraceContextExt as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::Digest;
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use time::OffsetDateTime;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::cors::CorsLayer;
 use tower_http::limit::RequestBodyLimitLayer;

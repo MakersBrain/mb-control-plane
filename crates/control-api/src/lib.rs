@@ -28,6 +28,8 @@ pub mod internal;
 pub mod invitation;
 /// Platform administration application workflows.
 pub mod platform;
+/// Signed application-release manifest contracts and validation.
+pub mod release;
 
 /// Fallible API timestamp conversion.
 pub mod timestamp;
@@ -43,6 +45,9 @@ pub mod workshops;
 
 /// Request ID validation and propagation middleware.
 pub mod request_id;
+
+/// Public route metadata shared by executable routing and OpenAPI emission.
+pub mod router;
 
 /// Webshop SMTP configuration workflows and public contracts.
 pub mod smtp;

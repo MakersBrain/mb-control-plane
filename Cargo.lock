@@ -562,6 +562,7 @@ dependencies = [
  "rand 0.9.5",
  "reqwest",
  "serde",
+ "serde_jcs",
  "serde_json",
  "sha2 0.10.9",
  "sqlx",

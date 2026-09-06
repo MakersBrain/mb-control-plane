@@ -18,6 +18,7 @@ rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_jcs.workspace = true
 sha2 = "0.10"
 thiserror.workspace = true
 time = { version = "0.3", features = ["serde-human-readable", "serde-well-known", "macros"] }

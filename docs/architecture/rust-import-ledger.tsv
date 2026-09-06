@@ -33,7 +33,6 @@ control-api	openapi	control-api	R2	production	application-integration-adapter
 control-api	outbound_http	control-api	R2	production	application-integration-adapter
 control-api	persistence	control-persistence	R2	production	persistence-capability
 control-api	privacy_crypto	control-api	R2	production	application-integration-adapter
-control-api	release	control-domain	R2	production	foundational-policy
 control-api	runtime_secret	control-runtime-secrets	R2	production	foundational-capability
 control-api	telemetry	control-api	R2	production	application-integration-adapter
 control-api	test_tracing	control-api	R2	development-only	test-infrastructure

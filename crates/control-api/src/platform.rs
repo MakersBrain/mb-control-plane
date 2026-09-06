@@ -3,7 +3,10 @@
 use control_persistence::PersistenceError;
 use control_persistence::api_platform::PlatformOverviewStore;
 use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use thiserror::Error;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -102,6 +105,43 @@ pub struct ReleasePreflightCommand {
     pub trace_context: control_persistence::W3cTraceContext,
 }
 
+/// Trusted metadata supplied by the authenticated release-publisher boundary.
+pub struct ReleasePublicationCommand {
+    /// Validated publication idempotency key.
+    pub idempotency_key: String,
+    /// Request correlation identity.
+    pub correlation_id: Uuid,
+}
+
+/// Explicit confirmation body for fleet release adoption.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct AdoptReleaseBody {
+    /// Exact release identity being adopted.
+    pub confirmation: String,
+}
+
+/// Opaque proof that step-up and exact release confirmation preceded headers.
+pub struct ConfirmedReleaseAdoption {
+    release_id: String,
+    confirmation: String,
+}
+
+/// Trusted metadata supplied by the fleet-adoption HTTP boundary.
+pub struct ReleaseAdoptionCommand {
+    /// Validated command idempotency key.
+    pub idempotency_key: String,
+    /// Parsed positive release `If-Match` version.
+    pub expected_version: i64,
+    /// Fleet-operation identity allocated for a new command.
+    pub operation_id: Uuid,
+    /// Fleet-run identity allocated for a new command.
+    pub fleet_run_id: Uuid,
+    /// Request correlation identity.
+    pub correlation_id: Uuid,
+    /// Validated current trace context.
+    pub trace_context: control_persistence::W3cTraceContext,
+}
+
 /// Optional filters for the platform operation listing.
 #[derive(Debug, Deserialize)]
 pub struct PlatformOperationQuery {
@@ -161,6 +201,46 @@ fn require_permission(
     (scope.permission() == required)
         .then_some(())
         .ok_or(PlatformError::Forbidden)
+}
+
+fn map_mutation_error(
+    error: control_persistence::api_platform::PlatformMutationError,
+) -> PlatformError {
+    match error {
+        control_persistence::api_platform::PlatformMutationError::Forbidden => {
+            PlatformError::Forbidden
+        }
+        control_persistence::api_platform::PlatformMutationError::NotFound => {
+            PlatformError::NotFound
+        }
+        control_persistence::api_platform::PlatformMutationError::PreconditionFailed(message) => {
+            PlatformError::PreconditionFailed(message)
+        }
+        control_persistence::api_platform::PlatformMutationError::Validation(message) => {
+            PlatformError::Validation(message)
+        }
+        control_persistence::api_platform::PlatformMutationError::Conflict(message) => {
+            PlatformError::Conflict(message)
+        }
+        control_persistence::api_platform::PlatformMutationError::StoredContract => {
+            PlatformError::StoredContract
+        }
+        control_persistence::api_platform::PlatformMutationError::Command(
+            control_persistence::api_commands::CommandError::PayloadMismatch,
+        ) => PlatformError::Conflict("Idempotency-Key was already used for another request"),
+        control_persistence::api_platform::PlatformMutationError::Command(
+            control_persistence::api_commands::CommandError::InvalidIdempotencyKey,
+        ) => PlatformError::Validation("Idempotency-Key contains invalid characters"),
+        control_persistence::api_platform::PlatformMutationError::Command(
+            control_persistence::api_commands::CommandError::Persistence(error),
+        )
+        | control_persistence::api_platform::PlatformMutationError::Persistence(error) => {
+            PlatformError::Persistence(error)
+        }
+        control_persistence::api_platform::PlatformMutationError::Command(_) => {
+            PlatformError::StoredContract
+        }
+    }
 }
 
 /// Revalidates the principal's current durable platform roles and mints an
@@ -447,6 +527,148 @@ pub async fn reconcile_workshop(
                 PlatformError::StoredContract
             }
         })
+}
+
+/// Validates and atomically publishes an application-release manifest.
+pub async fn publish_release(
+    store: &control_persistence::api_platform::PlatformMutationStore,
+    manifest_value: Value,
+    command: ReleasePublicationCommand,
+) -> Result<control_persistence::api_platform::VersionedPlatformMutationOutcome, PlatformError> {
+    let manifest: crate::release::ApplicationReleaseManifest =
+        serde_json::from_value(manifest_value)
+            .map_err(|_| PlatformError::Validation("application release manifest is invalid"))?;
+    manifest
+        .validate()
+        .map_err(|_| PlatformError::Validation("application release manifest is invalid"))?;
+    let registry_version = i32::try_from(manifest.capability_registry_version)
+        .map_err(|_| PlatformError::Validation("capability registry version is too large"))?;
+    let registry_modules = store
+        .release_registry_modules(registry_version)
+        .await
+        .map_err(PlatformError::Persistence)?;
+    if registry_modules.is_empty() {
+        return Err(PlatformError::Validation(
+            "application release names an unknown capability registry version",
+        ));
+    }
+    if registry_modules
+        .iter()
+        .flatten()
+        .any(|module| !manifest.addons.contains_key(module))
+    {
+        return Err(PlatformError::Validation(
+            "application release does not contain every registry Odoo module",
+        ));
+    }
+    let canonical = serde_jcs::to_vec(&manifest).map_err(|_| PlatformError::StoredContract)?;
+    let manifest_digest = format!("sha256:{:x}", Sha256::digest(&canonical));
+    let semantic = serde_json::to_value(&manifest).map_err(|_| PlatformError::StoredContract)?;
+    let request_digest = control_persistence::api_commands::request_digest(&semantic)
+        .map_err(|_| PlatformError::StoredContract)?;
+    let published_at = OffsetDateTime::parse(&manifest.built_at, &Rfc3339)
+        .map_err(|_| PlatformError::Validation("built_at must be an RFC 3339 timestamp"))?;
+    let change_class = match manifest.change_class {
+        crate::release::ChangeClass::A => "A",
+        crate::release::ChangeClass::B => "B",
+        crate::release::ChangeClass::C => "C",
+    };
+    let compatibility = json!({"upgradeable_from":&manifest.upgradeable_from,"database_runtime_compatibility":&manifest.database_runtime_compatibility});
+    let postconditions = serde_json::to_value(&manifest.required_postconditions)
+        .map_err(|_| PlatformError::StoredContract)?;
+    let addons =
+        serde_json::to_value(&manifest.addons).map_err(|_| PlatformError::StoredContract)?;
+    let schema_epoch = i64::try_from(manifest.schema_epoch)
+        .map_err(|_| PlatformError::Validation("schema_epoch is too large"))?;
+    let extension_signature_ref = manifest.extension_bundle.platforms[0]
+        .signature
+        .reference
+        .clone();
+    let sbom_ref = manifest.odoo_runtime.platforms[0]
+        .evidence
+        .sbom
+        .reference
+        .clone();
+    let release = control_persistence::api_platform::NewApplicationRelease {
+        id: manifest.release_id,
+        source_commit: manifest.source_commit,
+        odoo_version: manifest.odoo_runtime.version.clone(),
+        odoo_subject_digest: manifest.odoo_runtime.subject_digest.clone(),
+        extension_subject_digest: manifest.extension_bundle.subject_digest.clone(),
+        odoo_runtime: serde_json::to_value(&manifest.odoo_runtime)
+            .map_err(|_| PlatformError::StoredContract)?,
+        extension_bundle: serde_json::to_value(&manifest.extension_bundle)
+            .map_err(|_| PlatformError::StoredContract)?,
+        pair_qualifications: serde_json::to_value(&manifest.pair_qualifications)
+            .map_err(|_| PlatformError::StoredContract)?,
+        manifest_digest,
+        addon_versions: addons,
+        compatibility,
+        bridge_contract: manifest.bridge_contract,
+        schema_epoch,
+        change_class: change_class.into(),
+        required_postconditions: postconditions,
+        manifest: semantic,
+        signature_bundle_ref: manifest.admission_signature.reference,
+        extension_signature_ref,
+        sbom_ref,
+        published_at,
+        idempotency_key: command.idempotency_key,
+        request_digest,
+        correlation_id: command.correlation_id,
+    };
+    store
+        .publish_release(release)
+        .await
+        .map_err(map_mutation_error)
+}
+
+/// Checks step-up evidence and exact release confirmation before header
+/// validation, preserving the established rejection precedence.
+pub fn confirm_release_adoption(
+    principal: &Principal,
+    release_id: String,
+    body: AdoptReleaseBody,
+) -> Result<ConfirmedReleaseAdoption, PlatformError> {
+    if !principal.recent_strong_authentication {
+        return Err(PlatformError::Precondition(
+            "recent multi-factor or phishing-resistant authentication is required",
+        ));
+    }
+    if body.confirmation != release_id {
+        return Err(PlatformError::Validation(
+            "confirmation must exactly match the release id",
+        ));
+    }
+    Ok(ConfirmedReleaseAdoption {
+        release_id,
+        confirmation: body.confirmation,
+    })
+}
+
+/// Adopts a prepared release through the atomic persistence-owned workflow.
+pub async fn adopt_release(
+    store: &control_persistence::api_platform::PlatformMutationStore,
+    scope: &PlatformAuthority,
+    confirmed: ConfirmedReleaseAdoption,
+    command: ReleaseAdoptionCommand,
+) -> Result<control_persistence::api_platform::VersionedPlatformMutationOutcome, PlatformError> {
+    require_permission(scope, PlatformPermission::OperateFleet)?;
+    store
+        .adopt_release(control_persistence::api_platform::ReleaseAdoptionCommand {
+            actor: scope.principal().user_id,
+            release_id: &confirmed.release_id,
+            confirmation: &confirmed.confirmation,
+            idempotency_key: &command.idempotency_key,
+            expected_version: command.expected_version,
+            max_fleet_tenants: crate::release::MAX_FLEET_TENANTS,
+            operation_id: command.operation_id,
+            fleet_run_id: command.fleet_run_id,
+            correlation_id: command.correlation_id,
+            trace_context: command.trace_context,
+        })
+        .await
+        .map_err(map_mutation_error)
 }
 
 /// Starts release preflight through the atomic persistence-owned command workflow.

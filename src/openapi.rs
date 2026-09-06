@@ -1,3 +1,4 @@
+use control_api::router::{operation_id, success_statuses};
 use serde_json::{Map, Value, json};
 use utoipa::OpenApi;
 
@@ -176,58 +177,6 @@ use crate::api::{
     WebshopOnboardingCommandResponse
 )))]
 struct PublicSchemas;
-
-fn operation_id(method: &str, path: &str) -> String {
-    let mut result = method.to_owned();
-    let mut uppercase = true;
-    for character in path.chars() {
-        if character.is_ascii_alphanumeric() {
-            if uppercase {
-                result.extend(character.to_uppercase());
-                uppercase = false;
-            } else {
-                result.push(character);
-            }
-        } else {
-            uppercase = true;
-        }
-    }
-    result
-}
-
-fn success_statuses(path: &str, method: &str) -> &'static [&'static str] {
-    if method == "get" {
-        return &["200"];
-    }
-    match (path, method) {
-        ("/v1/privacy/requests/{id}/export", "post")
-        | ("/v1/workshops/{id}/database/backups/{recovery_id}/download", "post")
-        | ("/v1/invitations/validate", "post")
-        | ("/v1/workshops/{id}/email/smtp", "post")
-        | ("/v1/workshops/{id}/email/smtp", "delete") => &["200"],
-        ("/v1/invitations/{id}", "delete") => &["202", "204"],
-        ("/v1/platform/releases/{id}/retry-failed-tenants", "post") => &[],
-        ("/v1/identity/link", "post") => &["200", "201", "202"],
-        ("/v1/platform/roles", "post")
-        | ("/v1/privacy/requests", "post")
-        | ("/v1/platform/privacy/incidents", "post")
-        | ("/v1/platform/privacy/legal-holds", "post")
-        | ("/v1/workshops/{id}/domains", "post") => &["201", "202"],
-        ("/v1/platform/roles/{id}", "delete")
-        | ("/v1/platform/privacy/requests/{id}/decision", "post")
-        | ("/v1/platform/privacy/processor-tasks/{id}/acknowledge", "post")
-        | ("/v1/platform/privacy/incidents/{id}/assessment", "post")
-        | ("/v1/platform/privacy/legal-holds/{id}/release", "post")
-        | ("/v1/workshops/{id}/modules/{module_key}/enable", "post")
-        | ("/v1/ownership-transfers/{id}/accept", "post")
-        | ("/v1/workshops/{id}/webshop/onboarding/complete", "post")
-        | ("/v1/workshops/{id}/webshop/deactivate", "post")
-        | ("/v1/workshops/{id}/carrier-secrets", "post")
-        | ("/v1/workshops/{id}/carrier-secrets/{secret_id}", "delete")
-        | ("/v1/workshops/{id}/domains/{domain_id}/verify", "post") => &["200", "202"],
-        _ => &["202"],
-    }
-}
 
 /// The public contract is emitted from the executable so deployments and
 /// generated clients can inspect the exact route release they are running.
