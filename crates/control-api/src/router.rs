@@ -88,6 +88,16 @@ const READY_ROUTE: OperationalRouteSpec = OperationalRouteSpec {
     include_in_openapi: false,
 };
 
+const OPENAPI_ROUTE: OperationalRouteSpec = OperationalRouteSpec {
+    path: "/openapi.json",
+    method: "get",
+    handler: "openapi",
+    access: RouteAccess::Public,
+    success_statuses: &["200"],
+    error_statuses: &[],
+    include_in_openapi: false,
+};
+
 /// Least-capability probes used by the process-readiness policy.
 #[async_trait]
 pub trait ReadinessCapability: Send + Sync {
@@ -149,6 +159,23 @@ pub const fn readiness_route_spec() -> OperationalRouteSpec {
     READY_ROUTE
 }
 
+/// Builds the OpenAPI document route around a minimal synchronous document supplier.
+pub fn openapi_router<S, F>(document: F) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+    F: Fn() -> serde_json::Value + Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(OPENAPI_ROUTE.path, get(openapi::<F>))
+        .layer(axum::Extension(document))
+}
+
+/// Returns authoritative metadata for the operational OpenAPI document route.
+#[must_use]
+pub const fn openapi_route_spec() -> OperationalRouteSpec {
+    OPENAPI_ROUTE
+}
+
 async fn version() -> Json<serde_json::Value> {
     Json(json!({
         "name": "mb-control-plane",
@@ -171,6 +198,13 @@ async fn ready(
             Json(json!({"status": "unavailable"})),
         )
     }
+}
+
+async fn openapi<F>(axum::Extension(document): axum::Extension<F>) -> Json<serde_json::Value>
+where
+    F: Fn() -> serde_json::Value + Clone + Send + Sync + 'static,
+{
+    Json(document())
 }
 
 /// Derives the stable generated-client operation identifier.
@@ -401,6 +435,54 @@ mod tests {
             }
         );
         assert_eq!(READY_ROUTE.access.security_scheme(), None);
+    }
+
+    #[tokio::test]
+    async fn openapi_family_owns_wire_response_and_operational_metadata() {
+        let expected = json!({
+            "openapi": "3.1.0",
+            "paths": {"/v1/example": {"get": {"responses": {"200": {}}}}}
+        });
+        let supplied = expected.clone();
+        let response = openapi_router::<(), _>(move || supplied.clone())
+            .oneshot(
+                Request::builder()
+                    .uri(OPENAPI_ROUTE.path)
+                    .body(Body::empty())
+                    .expect("OpenAPI request"),
+            )
+            .await
+            .expect("OpenAPI response");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(axum::http::header::CONTENT_TYPE),
+            Some(&axum::http::HeaderValue::from_static("application/json"))
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("OpenAPI response body");
+        assert_eq!(
+            body.as_ref(),
+            serde_json::to_vec(&expected)
+                .expect("serialize expected OpenAPI response")
+                .as_slice()
+        );
+        let payload: Value = serde_json::from_slice(&body).expect("OpenAPI JSON response");
+        assert_eq!(payload, expected);
+        assert_eq!(
+            openapi_route_spec(),
+            OperationalRouteSpec {
+                path: "/openapi.json",
+                method: "get",
+                handler: "openapi",
+                access: RouteAccess::Public,
+                success_statuses: &["200"],
+                error_statuses: &[],
+                include_in_openapi: false,
+            }
+        );
+        assert_eq!(OPENAPI_ROUTE.access.security_scheme(), None);
     }
 
     #[test]

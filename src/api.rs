@@ -9,7 +9,6 @@ use axum::http::Request;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
 use axum::{Extension, Json, Router};
 use opentelemetry::trace::TraceContextExt as _;
 use serde::Deserialize;
@@ -253,7 +252,9 @@ fn app_with_route_lookup(
         .merge(control_api::router::readiness_router::<Arc<AppState>>(
             Arc::new(state::ReadinessAdapterState::from_ref(&state)),
         ))
-        .route("/openapi.json", get(openapi))
+        .merge(control_api::router::openapi_router::<Arc<AppState>, _>(
+            crate::openapi::document,
+        ))
         .layer(
             CorsLayer::new()
                 .allow_origin(origin)
@@ -582,10 +583,6 @@ async fn tenant_bridge(state: &AppState, headers: &HeaderMap, workshop: Uuid) ->
         return Err(ApiError::Unauthenticated);
     }
     Ok(())
-}
-
-async fn openapi() -> impl IntoResponse {
-    Json(crate::openapi::document())
 }
 
 async fn metrics(
