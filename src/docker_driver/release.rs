@@ -759,16 +759,7 @@ pub(super) fn initial_runtime_inspection_matches(
             })
 }
 
-#[derive(Debug, sqlx::FromRow)]
-struct ReleaseTenant {
-    id: Uuid,
-    workshop_id: Uuid,
-    database_id: Uuid,
-    database_ref: String,
-    public_hostname: String,
-    backup_recovery_id: Uuid,
-    component_scope: Vec<String>,
-}
+type ReleaseTenant = control_persistence::driver_release_operation::ReleaseTenant;
 
 async fn release_tenants(
     state: &DriverState,
@@ -776,21 +767,12 @@ async fn release_tenants(
     fleet_run: Uuid,
     release_id: &str,
 ) -> Result<Vec<ReleaseTenant>, DriverError> {
-    sqlx::query_as::<_, ReleaseTenant>(
-        "select * from control.read_release_driver_tenants(
-            $1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+    control_persistence::driver_release_operation::tenants(
+        &state.store,
+        &lease.authority,
+        fleet_run,
+        release_id,
     )
-    .bind(fleet_run)
-    .bind(release_id)
-    .bind(lease.authority.driver_operation_id())
-    .bind(lease.authority.control_operation_id())
-    .bind(lease.authority.control_operation_attempt())
-    .bind(lease.authority.control_operation_owner())
-    .bind(lease.authority.instance_owner())
-    .bind(lease.authority.execution_token())
-    .bind(lease.authority.resource_lease_token())
-    .bind(lease.authority.fence_token())
-    .fetch_all(&state.ledger)
     .await
     .map_err(DriverError::internal)
 }
@@ -2316,7 +2298,6 @@ mod tests {
     fn release_adoption_reads_and_mutations_use_composite_tenant_identity() {
         let source = include_str!("release.rs");
 
-        assert!(source.contains("control.read_release_driver_tenants("));
         assert!(!source.contains(&["join control.", "workshop_recovery_points"].concat()));
         assert!(source.contains(
             "select state from control.tenant_release_adoptions where id=$1 and workshop_id=$2"

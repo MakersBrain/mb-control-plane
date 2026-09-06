@@ -90,6 +90,18 @@ pub struct WorkshopDeletionCommand {
     pub trace_context: control_persistence::W3cTraceContext,
 }
 
+/// Trusted command metadata supplied by the release-preflight HTTP boundary.
+pub struct ReleasePreflightCommand {
+    /// Validated idempotency key.
+    pub idempotency_key: String,
+    /// Parsed positive `If-Match` release version.
+    pub expected_version: i64,
+    /// Request correlation identity.
+    pub correlation_id: Uuid,
+    /// Validated current trace context.
+    pub trace_context: control_persistence::W3cTraceContext,
+}
+
 /// Optional filters for the platform operation listing.
 #[derive(Debug, Deserialize)]
 pub struct PlatformOperationQuery {
@@ -432,6 +444,61 @@ pub async fn reconcile_workshop(
                 PlatformError::Conflict(message)
             }
             control_persistence::api_platform::PlatformMutationError::StoredContract => {
+                PlatformError::StoredContract
+            }
+        })
+}
+
+/// Starts release preflight through the atomic persistence-owned command workflow.
+pub async fn preflight_release(
+    store: &control_persistence::api_platform::PlatformMutationStore,
+    scope: &PlatformAuthority,
+    release_id: &str,
+    command: ReleasePreflightCommand,
+) -> Result<control_persistence::api_platform::VersionedPlatformMutationOutcome, PlatformError> {
+    require_permission(scope, PlatformPermission::OperateFleet)?;
+    store
+        .preflight_release(
+            scope.principal().user_id,
+            release_id,
+            &command.idempotency_key,
+            command.expected_version,
+            command.correlation_id,
+            command.trace_context,
+        )
+        .await
+        .map_err(|error| match error {
+            control_persistence::api_platform::PlatformMutationError::Forbidden => {
+                PlatformError::Forbidden
+            }
+            control_persistence::api_platform::PlatformMutationError::NotFound => {
+                PlatformError::NotFound
+            }
+            control_persistence::api_platform::PlatformMutationError::PreconditionFailed(
+                message,
+            ) => PlatformError::PreconditionFailed(message),
+            control_persistence::api_platform::PlatformMutationError::Validation(message) => {
+                PlatformError::Validation(message)
+            }
+            control_persistence::api_platform::PlatformMutationError::Conflict(message) => {
+                PlatformError::Conflict(message)
+            }
+            control_persistence::api_platform::PlatformMutationError::StoredContract => {
+                PlatformError::StoredContract
+            }
+            control_persistence::api_platform::PlatformMutationError::Command(
+                control_persistence::api_commands::CommandError::PayloadMismatch,
+            ) => PlatformError::Conflict("Idempotency-Key was already used for another request"),
+            control_persistence::api_platform::PlatformMutationError::Command(
+                control_persistence::api_commands::CommandError::InvalidIdempotencyKey,
+            ) => PlatformError::Validation("Idempotency-Key contains invalid characters"),
+            control_persistence::api_platform::PlatformMutationError::Command(
+                control_persistence::api_commands::CommandError::Persistence(error),
+            )
+            | control_persistence::api_platform::PlatformMutationError::Persistence(error) => {
+                PlatformError::Persistence(error)
+            }
+            control_persistence::api_platform::PlatformMutationError::Command(_) => {
                 PlatformError::StoredContract
             }
         })

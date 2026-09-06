@@ -1,6 +1,7 @@
 //! Durable shared-runtime release operation authority.
 
 use serde_json::Value;
+use sqlx::FromRow;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -120,6 +121,25 @@ impl Lease {
     }
 }
 
+/// One tenant frozen into an admitted fleet release snapshot.
+#[derive(Debug, FromRow)]
+pub struct ReleaseTenant {
+    /// Tenant release-adoption identity.
+    pub id: Uuid,
+    /// Owning workshop.
+    pub workshop_id: Uuid,
+    /// Durable database identity.
+    pub database_id: Uuid,
+    /// Physical database identifier.
+    pub database_ref: String,
+    /// Public Odoo hostname.
+    pub public_hostname: String,
+    /// Recovery point reserved by release preparation.
+    pub backup_recovery_id: Uuid,
+    /// Closed component scope.
+    pub component_scope: Vec<String>,
+}
+
 /// Admits a release and mints authority only for an exact acquired response.
 ///
 /// # Errors
@@ -204,6 +224,37 @@ pub async fn renew(
         .fetch_one(store.pool())
         .await
         .map_err(mutation_error)
+}
+
+/// Reads the fleet tenant snapshot under exact admitted release authority.
+///
+/// # Errors
+///
+/// Returns a deterministic persistence failure when durable authority or fleet
+/// identity no longer matches.
+pub async fn tenants(
+    store: &Store,
+    lease: &Lease,
+    fleet_run_id: Uuid,
+    release_id: &str,
+) -> Result<Vec<ReleaseTenant>, ReleaseOperationError> {
+    sqlx::query_as(
+        "select * from control.read_release_driver_tenants(
+            $1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+    )
+    .bind(fleet_run_id)
+    .bind(release_id)
+    .bind(lease.driver_operation_id)
+    .bind(lease.control_operation_id)
+    .bind(lease.control_operation_attempt)
+    .bind(lease.control_operation_owner.as_str())
+    .bind(lease.instance_owner)
+    .bind(lease.execution_token)
+    .bind(lease.resource_lease_token)
+    .bind(lease.fence_token)
+    .fetch_all(store.pool())
+    .await
+    .map_err(|error| ReleaseOperationError::Persistence(PersistenceError::from(error)))
 }
 
 async fn finish(

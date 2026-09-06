@@ -5463,10 +5463,15 @@ async fn driver_recovery_read_capabilities_require_exact_live_authority() {
     }
     setup.commit().await.unwrap();
 
-    let admission = admit_release_driver_lease(store.pool(), &release).await;
-    assert_eq!(admission.0, "acquired");
-    let driver_operation = admission.1.unwrap();
-    let fence = admission.2.unwrap();
+    let release_admission = release.named_admission();
+    let admission =
+        control_persistence::driver_release_operation::admit(&store, &release_admission)
+            .await
+            .unwrap();
+    assert_eq!(admission.outcome, "acquired");
+    let authority = admission.into_authority().expect("exact release authority");
+    let driver_operation = authority.driver_operation_id();
+    let fence = authority.fence_token();
     assert_eq!(
         sqlx::query(
             "update control.release_fleet_runs set driver_fence_token=$2,updated_at=now()
@@ -5480,6 +5485,16 @@ async fn driver_recovery_read_capabilities_require_exact_live_authority() {
         .rows_affected(),
         1
     );
+
+    let named_rows = control_persistence::driver_release_operation::tenants(
+        &store,
+        &authority,
+        fleet_run,
+        &release_id,
+    )
+    .await
+    .expect("read frozen fleet tenants through production capability");
+    assert_eq!(named_rows.len(), workshops.len());
 
     let mut role_tx = store.pool().begin().await.unwrap();
     sqlx::query("set local role control_driver_ledger")

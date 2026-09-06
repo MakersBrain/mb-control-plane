@@ -377,117 +377,27 @@ pub(super) async fn platform_release_preflight(
     Extension(scope): Extension<PlatformScope>,
     Path(id): Path<String>,
 ) -> ApiResult<(StatusCode, HeaderMap, Json<Value>)> {
-    let who = scope.principal();
     let key = idempotency(&headers)?.to_owned();
     let resource = format!("release-{id}");
     let expected = expected_version(&headers, &resource)?;
-    let semantic = json!({"release_id":id,"phase":"preflight"});
-    let correlation = Uuid::new_v4();
-    let mut tx = state.store.begin().await?;
-    revalidate_platform_scope(&mut tx, &scope).await?;
-    let command_id = match tx
-        .admit_command(NewCommand {
-            actor_user_id: who.user_id,
-            scope: &format!("platform:release:{id}"),
-            command_kind: "release.preflight",
-            idempotency_key: &key,
-            semantic_request: &semantic,
-            expected_version: Some(expected),
-        })
-        .await
-        .map_err(command_error)?
-    {
-        CommandAdmission::New { command_id } => command_id,
-        CommandAdmission::Replay {
-            response_status,
-            response_body,
-            ..
-        } => {
-            let response = response_body.unwrap_or_else(|| json!({"replayed":true}));
-            let version = response["version"].as_i64().unwrap_or(expected);
-            tx.commit().await?;
-            return Ok((
-                StatusCode::from_u16(response_status).unwrap_or(StatusCode::ACCEPTED),
-                etag(&resource, version)?,
-                Json(response),
-            ));
-        }
-        CommandAdmission::InProgress {
-            command_id,
-            operation_id,
-        } => {
-            tx.commit().await?;
-            return Ok((
-                StatusCode::ACCEPTED,
-                etag(&resource, expected)?,
-                Json(
-                    json!({"command_id":command_id,"operation_id":operation_id,"in_progress":true}),
-                ),
-            ));
-        }
-    };
-    let release = sqlx::query_as::<_, (String, i64)>(
-        "select status,version from control.application_releases where id=$1 for update",
-    )
-    .bind(&id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(ApiError::NotFound)?;
-    if release.1 != expected {
-        return Err(ApiError::PreconditionFailed("If-Match is stale"));
-    }
-    if release.0 != "candidate" {
-        return Err(ApiError::Conflict(
-            "only a candidate release can be preflighted",
-        ));
-    }
-    let operation_id = Store::enqueue(
-        &mut tx,
-        NewOperation {
-            kind: OperationKind::OdooReleaseAdopt,
-            workshop_id: None,
-            target_user_id: None,
-            desired_epoch: None,
-            payload: &semantic,
-            requested_by: Some(who.user_id),
-            correlation_id: correlation,
-            idempotency_key: &format!("command:{command_id}"),
-        },
-    )
-    .await?;
-    let changed=sqlx::query("update control.application_releases set status='preflighting',version=version+1 where id=$1 and version=$2 and status='candidate'")
-        .bind(&id).bind(expected).execute(&mut *tx).await?.rows_affected();
-    if changed != 1 {
-        return Err(ApiError::PreconditionFailed("If-Match is stale"));
-    }
-    let version = expected + 1;
-    audit_command(
-        &mut tx,
-        (Some(who.user_id), None),
-        "release.preflight",
-        "application_release",
-        id.clone(),
-        correlation,
-        command_id,
-    )
-    .await?;
-    let response = json!({"operation_id":operation_id,"status":"preflighting","version":version});
-    tx.complete_command(
-        command_id,
-        CommandResult {
-            operation_id: Some(operation_id),
-            response_status: StatusCode::ACCEPTED.as_u16(),
-            response_body: Some(&response),
-            result_ref: Some(&id),
+    let authority = application_authority(&state, &scope).await?;
+    let outcome = control_api::platform::preflight_release(
+        &state.store.platform_mutations(&state.tenant_store),
+        &authority,
+        &id,
+        control_api::platform::ReleasePreflightCommand {
+            idempotency_key: key,
+            expected_version: expected,
+            correlation_id: Uuid::new_v4(),
+            trace_context: crate::telemetry::current_trace_context(),
         },
     )
     .await
-    .map_err(command_error)?;
-    tx.commit().await?;
+    .map_err(platform_error)?;
     Ok((
-        StatusCode::ACCEPTED,
-        etag(&resource, version)?,
-        Json(response),
+        StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::ACCEPTED),
+        etag(&resource, outcome.version)?,
+        Json(outcome.body),
     ))
 }
 

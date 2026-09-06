@@ -593,6 +593,16 @@ pub struct PlatformMutationOutcome {
     pub body: Value,
 }
 
+/// Exact durable HTTP result for a versioned platform resource.
+pub struct VersionedPlatformMutationOutcome {
+    /// Stored or newly selected HTTP status.
+    pub status: u16,
+    /// Resource version used to construct the response validator.
+    pub version: i64,
+    /// Stable response body.
+    pub body: Value,
+}
+
 /// Failure from an atomic platform mutation workflow.
 #[derive(Debug, Error)]
 pub enum PlatformMutationError {
@@ -644,6 +654,147 @@ impl PlatformMutationStore {
             .fetch_optional(self.store.pool())
             .await
             .map_err(PersistenceError::from)
+    }
+
+    /// Atomically admits a release-preflight command, queues its operation,
+    /// advances the release, records its audit event, and completes the command.
+    pub async fn preflight_release(
+        &self,
+        actor: Uuid,
+        release_id: &str,
+        idempotency_key: &str,
+        expected_version: i64,
+        correlation_id: Uuid,
+        trace_context: W3cTraceContext,
+    ) -> Result<VersionedPlatformMutationOutcome, PlatformMutationError> {
+        let semantic = json!({"release_id":release_id,"phase":"preflight"});
+        let command_scope = format!("platform:release:{release_id}");
+        let mut tx = self.store.begin().await?;
+        let roles = sqlx::query_scalar::<_, String>(
+            "select role from control.platform_role_assignments where user_id=$1 and revoked_at is null order by role for share",
+        )
+        .bind(actor)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?;
+        if !roles
+            .iter()
+            .any(|role| role == "technical_admin" || role == "release_operator")
+        {
+            return Err(PlatformMutationError::Forbidden);
+        }
+        let command_id = match tx
+            .admit_command(NewCommand {
+                actor_user_id: actor,
+                scope: &command_scope,
+                command_kind: "release.preflight",
+                idempotency_key,
+                semantic_request: &semantic,
+                expected_version: Some(expected_version),
+            })
+            .await?
+        {
+            CommandAdmission::New { command_id } => command_id,
+            CommandAdmission::Replay {
+                response_status,
+                response_body,
+                ..
+            } => {
+                let body = response_body.unwrap_or_else(|| json!({"replayed":true}));
+                let version = body["version"].as_i64().unwrap_or(expected_version);
+                tx.commit()
+                    .await
+                    .map_err(|_| PersistenceError::AmbiguousCommit)?;
+                return Ok(VersionedPlatformMutationOutcome {
+                    status: response_status,
+                    version,
+                    body,
+                });
+            }
+            CommandAdmission::InProgress {
+                command_id,
+                operation_id,
+            } => {
+                tx.commit()
+                    .await
+                    .map_err(|_| PersistenceError::AmbiguousCommit)?;
+                return Ok(VersionedPlatformMutationOutcome {
+                    status: 202,
+                    version: expected_version,
+                    body: json!({"command_id":command_id,"operation_id":operation_id,"in_progress":true}),
+                });
+            }
+        };
+        let release = sqlx::query_as::<_, (String, i64)>(
+            "select status,version from control.application_releases where id=$1 for update",
+        )
+        .bind(release_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?
+        .ok_or(PlatformMutationError::NotFound)?;
+        if release.1 != expected_version {
+            return Err(PlatformMutationError::PreconditionFailed(
+                "If-Match is stale",
+            ));
+        }
+        if release.0 != "candidate" {
+            return Err(PlatformMutationError::Conflict(
+                "only a candidate release can be preflighted",
+            ));
+        }
+        let operation_id = Store::enqueue(
+            &mut tx,
+            NewOperation {
+                kind: OperationKind::OdooReleaseAdopt,
+                workshop_id: None,
+                target_user_id: None,
+                desired_epoch: None,
+                payload: &semantic,
+                requested_by: Some(actor),
+                correlation_id,
+                idempotency_key: &format!("command:{command_id}"),
+            },
+            trace_context,
+        )
+        .await?;
+        let changed = sqlx::query(
+            "update control.application_releases set status='preflighting',version=version+1 where id=$1 and version=$2 and status='candidate'",
+        )
+        .bind(release_id)
+        .bind(expected_version)
+        .execute(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?
+        .rows_affected();
+        if changed != 1 {
+            return Err(PlatformMutationError::PreconditionFailed(
+                "If-Match is stale",
+            ));
+        }
+        let version = expected_version + 1;
+        sqlx::query("insert into control.audit_events(id,actor_audit_subject_id,workshop_id,action,target_type,target_id,correlation_id,outcome,detail) select $1,(select audit_subject_id from control.users where id=$2),null,'release.preflight','application_release',$3,$4,'accepted',jsonb_build_object('command_id',$5,'request_digest',encode(c.request_digest,'hex'),'result_class','accepted') from control.commands c where c.id=$5")
+            .bind(Uuid::new_v4()).bind(actor).bind(release_id).bind(correlation_id).bind(command_id)
+            .execute(&mut *tx).await.map_err(PersistenceError::from)?;
+        let body = json!({"operation_id":operation_id,"status":"preflighting","version":version});
+        tx.complete_command(
+            command_id,
+            CommandResult {
+                operation_id: Some(operation_id),
+                response_status: 202,
+                response_body: Some(&body),
+                result_ref: None,
+            },
+        )
+        .await?;
+        tx.commit()
+            .await
+            .map_err(|_| PersistenceError::AmbiguousCommit)?;
+        Ok(VersionedPlatformMutationOutcome {
+            status: 202,
+            version,
+            body,
+        })
     }
 
     /// Atomically schedules workshop deletion and its required final backup.

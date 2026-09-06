@@ -1,10 +1,10 @@
 use control_api::authentication::{PlatformPermission, Principal};
 use control_api::platform::{
     DeleteWorkshopBody, PlatformAuditQuery, PlatformError, PlatformOperationQuery,
-    PlatformServiceOrigins, WorkshopDeletionCommand, audit_events, authorize,
-    confirm_workshop_deletion, email_deliveries, operations, overview, reconcile_workshop, release,
-    release_tenants, releases, schedule_workshop_deletion, status, users, workshop_detail,
-    workshops,
+    PlatformServiceOrigins, ReleasePreflightCommand, WorkshopDeletionCommand, audit_events,
+    authorize, confirm_workshop_deletion, email_deliveries, operations, overview,
+    preflight_release, reconcile_workshop, release, release_tenants, releases,
+    schedule_workshop_deletion, status, users, workshop_detail, workshops,
 };
 use control_persistence::Store;
 use control_persistence::api_platform::PlatformOverviewStore;
@@ -651,5 +651,322 @@ async fn workshop_deletion_is_atomic_replayable_and_exactly_authorized() {
     .await
     .expect("count state after rejection cases");
     assert_eq!(after_rejections, before_rejections);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn release_preflight_is_atomic_replayable_and_exactly_authorized() {
+    let fixture = fixture().await;
+    let principal = Principal {
+        user_id: Uuid::new_v4(),
+        issuer: "https://identity.example.test".into(),
+        subject: "release-operator".into(),
+        email: "release-operator@example.test".into(),
+        recent_strong_authentication: true,
+    };
+    sqlx::query("insert into control.users(id,email) values($1,$2)")
+        .bind(principal.user_id)
+        .bind(&principal.email)
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert release operator");
+    let bootstrap_admin = Uuid::new_v4();
+    sqlx::query("insert into control.users(id,email) values($1,$2)")
+        .bind(bootstrap_admin)
+        .bind(format!(
+            "preflight-bootstrap-{bootstrap_admin}@example.test"
+        ))
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert bootstrap administrator");
+    sqlx::query("insert into control.platform_role_assignments(id,user_id,role,granted_by,grant_reason_code) values($1,$2,'technical_admin',$2,'test')")
+        .bind(Uuid::new_v4()).bind(bootstrap_admin).execute(fixture.store.pool()).await
+        .expect("insert bootstrap administrator role");
+    sqlx::query("insert into control.platform_role_assignments(id,user_id,role,granted_by,grant_reason_code) values($1,$2,'release_operator',$2,'test')")
+        .bind(Uuid::new_v4()).bind(principal.user_id).execute(fixture.store.pool()).await
+        .expect("insert release authority");
+    let suffix = Uuid::new_v4().simple().to_string();
+    let release_id = format!("odoo-2026.09.06-{}", &suffix[..12]);
+    let digest = |byte: char| format!("sha256:{}", byte.to_string().repeat(64));
+    sqlx::query("insert into control.application_releases(id,source_commit,odoo_version,odoo_subject_digest,extension_subject_digest,odoo_runtime,extension_bundle,pair_qualifications,manifest_digest,addon_versions,compatibility,bridge_contract,schema_epoch,change_class,required_postconditions,manifest,signature_bundle_ref,extension_signature_ref,sbom_ref,published_at,publication_idempotency_key,publication_request_digest) values($1,$2,'19.0',$3,$4,'{}','{}','[{}]',$5,'{}','{}','>=3.2.0,<4.0.0',1,'A','[]',$6,'oci://signature','oci://extension-signature','oci://sbom',now(),$7,$8)")
+        .bind(&release_id).bind("a".repeat(40)).bind(digest('b')).bind(digest('c'))
+        .bind(digest('d')).bind(serde_json::json!({"release_id":release_id}))
+        .bind(format!("publish-{release_id}")).bind(vec![9_u8; 32])
+        .execute(fixture.store.pool()).await.expect("insert candidate release");
+    let overview_store = PlatformOverviewStore::new(fixture.store.clone());
+    let mutations = control_persistence::api_platform::PlatformMutationStore::new(
+        fixture.store.clone(),
+        fixture.tenant_store.clone(),
+    );
+    let fleet = authorize(
+        &overview_store,
+        &principal,
+        PlatformPermission::OperateFleet,
+    )
+    .await
+    .expect("mint release authority");
+    let key = format!("preflight-{release_id}");
+    let correlation_id = Uuid::new_v4();
+    let trace_parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_owned();
+    let trace_state = "vendor=preflight".to_owned();
+    let first = preflight_release(
+        &mutations,
+        &fleet,
+        &release_id,
+        ReleasePreflightCommand {
+            idempotency_key: key.clone(),
+            expected_version: 1,
+            correlation_id,
+            trace_context: control_persistence::W3cTraceContext {
+                trace_parent: Some(trace_parent.clone()),
+                trace_state: Some(trace_state.clone()),
+            },
+        },
+    )
+    .await
+    .expect("start release preflight");
+    assert_eq!(first.status, 202);
+    assert_eq!(first.version, 2);
+    assert_eq!(first.body["status"], "preflighting");
+    assert_eq!(first.body["version"], 2);
+    let operation_id = Uuid::parse_str(
+        first.body["operation_id"]
+            .as_str()
+            .expect("operation id response"),
+    )
+    .expect("valid operation id response");
+
+    let replay = preflight_release(
+        &mutations,
+        &fleet,
+        &release_id,
+        ReleasePreflightCommand {
+            idempotency_key: key.clone(),
+            expected_version: 1,
+            correlation_id: Uuid::new_v4(),
+            trace_context: control_persistence::W3cTraceContext::default(),
+        },
+    )
+    .await
+    .expect("replay release preflight");
+    assert_eq!(replay.status, first.status);
+    assert_eq!(replay.version, first.version);
+    assert_eq!(replay.body, first.body);
+
+    let durable: (String, i64, i64, i64, i64, serde_json::Value) = sqlx::query_as(
+        "select r.status,r.version,
+                (select count(*) from control.commands where scope=$2 and command_kind='release.preflight'),
+                (select count(*) from control.operations where id=$3 and kind='odoo.release.adopt'),
+                (select count(*) from control.audit_events where target_id=$1 and action='release.preflight'),
+                (select payload from control.operations where id=$3)
+           from control.application_releases r where r.id=$1",
+    )
+    .bind(&release_id)
+    .bind(format!("platform:release:{release_id}"))
+    .bind(operation_id)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("read preflight durable state");
+    assert_eq!(durable.0, "preflighting");
+    assert_eq!(durable.1, 2);
+    assert_eq!((durable.2, durable.3, durable.4), (1, 1, 1));
+    assert_eq!(
+        durable.5,
+        serde_json::json!({"release_id":release_id,"phase":"preflight"})
+    );
+    let command: (
+        Uuid,
+        String,
+        Option<Uuid>,
+        Option<i32>,
+        Option<serde_json::Value>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "select id,state,operation_id,response_status,response_body,result_ref
+           from control.commands
+          where scope=$1 and command_kind='release.preflight'",
+    )
+    .bind(format!("platform:release:{release_id}"))
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("read completed preflight command");
+    assert_eq!(command.1, "completed");
+    assert_eq!(command.2, Some(operation_id));
+    assert_eq!(command.3, Some(202));
+    assert_eq!(command.4.as_ref(), Some(&first.body));
+    assert_eq!(command.5, None);
+    let operation: (
+        String,
+        Option<Uuid>,
+        Uuid,
+        String,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "select queue,requested_by,correlation_id,idempotency_key,trace_parent,trace_state
+           from control.operations where id=$1",
+    )
+    .bind(operation_id)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("read preflight operation identity");
+    assert_eq!(operation.0, "release-adoption");
+    assert_eq!(operation.1, Some(principal.user_id));
+    assert_eq!(operation.2, correlation_id);
+    assert_eq!(operation.3, format!("command:{}", command.0));
+    assert_eq!(operation.4.as_deref(), Some(trace_parent.as_str()));
+    assert_eq!(operation.5.as_deref(), Some(trace_state.as_str()));
+    let audit: (Option<Uuid>, Uuid, serde_json::Value) = sqlx::query_as(
+        "select actor_audit_subject_id,correlation_id,detail
+           from control.audit_events where target_id=$1 and action='release.preflight'",
+    )
+    .bind(&release_id)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("read preflight audit identity");
+    assert!(audit.0.is_some());
+    assert_eq!(audit.1, correlation_id);
+    assert_eq!(audit.2["command_id"], command.0.to_string());
+    assert_eq!(audit.2["result_class"], "accepted");
+
+    async fn durable_counts(store: &Store) -> (i64, i64, i64) {
+        (
+            sqlx::query_scalar("select count(*) from control.commands")
+                .fetch_one(store.pool())
+                .await
+                .expect("count commands"),
+            sqlx::query_scalar("select count(*) from control.operations")
+                .fetch_one(store.pool())
+                .await
+                .expect("count operations"),
+            sqlx::query_scalar("select count(*) from control.audit_events")
+                .fetch_one(store.pool())
+                .await
+                .expect("count audits"),
+        )
+    }
+    let accepted_counts = durable_counts(&fixture.store).await;
+    assert!(matches!(
+        preflight_release(
+            &mutations,
+            &fleet,
+            "odoo-2026.09.06-fffffff",
+            ReleasePreflightCommand {
+                idempotency_key: "missing-release".into(),
+                expected_version: 1,
+                correlation_id: Uuid::new_v4(),
+                trace_context: control_persistence::W3cTraceContext::default(),
+            }
+        )
+        .await,
+        Err(PlatformError::NotFound)
+    ));
+    assert_eq!(durable_counts(&fixture.store).await, accepted_counts);
+    assert!(matches!(
+        preflight_release(
+            &mutations,
+            &fleet,
+            &release_id,
+            ReleasePreflightCommand {
+                idempotency_key: key,
+                expected_version: 2,
+                correlation_id: Uuid::new_v4(),
+                trace_context: control_persistence::W3cTraceContext::default(),
+            }
+        )
+        .await,
+        Err(PlatformError::Conflict(
+            "Idempotency-Key was already used for another request"
+        ))
+    ));
+    assert_eq!(durable_counts(&fixture.store).await, accepted_counts);
+    assert!(matches!(
+        preflight_release(
+            &mutations,
+            &fleet,
+            &release_id,
+            ReleasePreflightCommand {
+                idempotency_key: "stale-preflight".into(),
+                expected_version: 1,
+                correlation_id: Uuid::new_v4(),
+                trace_context: control_persistence::W3cTraceContext::default(),
+            }
+        )
+        .await,
+        Err(PlatformError::PreconditionFailed("If-Match is stale"))
+    ));
+    assert_eq!(durable_counts(&fixture.store).await, accepted_counts);
+    assert!(matches!(
+        preflight_release(
+            &mutations,
+            &fleet,
+            &release_id,
+            ReleasePreflightCommand {
+                idempotency_key: "wrong-state-preflight".into(),
+                expected_version: 2,
+                correlation_id: Uuid::new_v4(),
+                trace_context: control_persistence::W3cTraceContext::default(),
+            }
+        )
+        .await,
+        Err(PlatformError::Conflict(
+            "only a candidate release can be preflighted"
+        ))
+    ));
+    assert_eq!(durable_counts(&fixture.store).await, accepted_counts);
+    let view = authorize(
+        &overview_store,
+        &principal,
+        PlatformPermission::ViewPlatform,
+    )
+    .await
+    .expect("mint view authority");
+    assert!(matches!(
+        preflight_release(
+            &mutations,
+            &view,
+            &release_id,
+            ReleasePreflightCommand {
+                idempotency_key: "substituted-authority".into(),
+                expected_version: 2,
+                correlation_id: Uuid::new_v4(),
+                trace_context: control_persistence::W3cTraceContext::default(),
+            }
+        )
+        .await,
+        Err(PlatformError::Forbidden)
+    ));
+    assert_eq!(durable_counts(&fixture.store).await, accepted_counts);
+
+    let backup_admin = Uuid::new_v4();
+    sqlx::query("insert into control.users(id,email) values($1,$2)")
+        .bind(backup_admin)
+        .bind(format!("preflight-backup-{backup_admin}@example.test"))
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert backup administrator");
+    sqlx::query("insert into control.platform_role_assignments(id,user_id,role,granted_by,grant_reason_code) values($1,$2,'technical_admin',$2,'test')")
+        .bind(Uuid::new_v4()).bind(backup_admin).execute(fixture.store.pool()).await
+        .expect("insert backup administrator role");
+    sqlx::query("update control.platform_role_assignments set revoked_at=now(),revoked_by=$1,revoke_reason_code='test',version=version+1 where user_id=$1 and role='release_operator' and revoked_at is null")
+        .bind(principal.user_id).execute(fixture.store.pool()).await
+        .expect("revoke release authority after minting");
+    assert!(matches!(
+        preflight_release(
+            &mutations,
+            &fleet,
+            &release_id,
+            ReleasePreflightCommand {
+                idempotency_key: "revoked-preflight".into(),
+                expected_version: 2,
+                correlation_id: Uuid::new_v4(),
+                trace_context: control_persistence::W3cTraceContext::default(),
+            }
+        )
+        .await,
+        Err(PlatformError::Forbidden)
+    ));
+    assert_eq!(durable_counts(&fixture.store).await, accepted_counts);
     fixture.cleanup().await;
 }
