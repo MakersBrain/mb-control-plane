@@ -32,6 +32,8 @@ pub mod invitation;
 pub mod openapi;
 /// Platform administration application workflows.
 pub mod platform;
+/// Workshop database-recovery application workflows.
+pub mod recovery;
 /// Signed application-release manifest contracts and validation.
 pub mod release;
 

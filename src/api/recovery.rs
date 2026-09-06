@@ -4,6 +4,43 @@ use axum::Extension;
 use crate::auth::WorkshopScope;
 use crate::outbound_http::TraceRequestBuilderExt as _;
 
+pub(crate) use control_api::recovery::DuplicateBody;
+
+fn recovery_persistence(
+    state: &AppState,
+) -> control_persistence::api_recovery::RecoveryPersistence {
+    control_persistence::api_recovery::RecoveryPersistence::new(
+        state.store.clone(),
+        state.tenant_store.clone(),
+    )
+}
+
+fn recovery_scope(scope: &WorkshopScope) -> control_api::recovery::RecoveryScope {
+    control_api::recovery::RecoveryScope {
+        workshop_id: scope.workshop_id,
+        principal_id: scope.principal_id,
+        role: scope.role,
+        authority_epoch: scope.authority_epoch,
+        permission: scope.permission,
+    }
+}
+
+fn recovery_error(error: control_api::recovery::RecoveryError) -> ApiError {
+    use control_api::recovery::RecoveryError;
+    match error {
+        RecoveryError::Forbidden => ApiError::Forbidden,
+        RecoveryError::NotFound => ApiError::NotFound,
+        RecoveryError::Precondition(message) => ApiError::Precondition(message),
+        RecoveryError::Validation(message) => ApiError::Validation(message),
+        RecoveryError::Conflict(message) => ApiError::Conflict(message),
+        RecoveryError::Command(error) => command_error(error),
+        RecoveryError::Persistence(error) => error.into(),
+        RecoveryError::ContractDrift => {
+            ApiError::Internal(anyhow::anyhow!("recovery persistence contract drift"))
+        }
+    }
+}
+
 pub(super) async fn database(
     State(state): State<Arc<AppState>>,
     Extension(scope): Extension<WorkshopScope>,
@@ -502,12 +539,6 @@ pub(crate) struct RestoreBody {
     confirmation: String,
 }
 
-#[derive(Deserialize, ToSchema)]
-pub(crate) struct DuplicateBody {
-    label: String,
-    confirmation: String,
-}
-
 pub(super) async fn duplicate_database(
     State(state): State<Arc<AppState>>,
     Extension(scope): Extension<WorkshopScope>,
@@ -515,101 +546,26 @@ pub(super) async fn duplicate_database(
     headers: HeaderMap,
     Json(body): Json<DuplicateBody>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let id = scope.workshop_id;
-    let principal_id = scope.principal_id;
-    require_step_up(&principal)?;
-    confirm_slug(&state, id, &body.confirmation).await?;
-    let label = lifecycle_label(Some(body.label), "Database duplicate")?;
-    let client_key = idempotency(&headers)?.to_owned();
-    let duplicate_id = Uuid::new_v4();
-    let duplicate_ref = opaque_database_ref(duplicate_id);
-    let correlation = Uuid::new_v4();
-    let semantic = json!({"label":label,"confirmation":body.confirmation});
-    let mut tx = state.tenant_store.begin(scope.workshop_id).await?;
-    revalidate_workshop_scope(&mut tx, &scope).await?;
-    let command_id = match tx
-        .admit_command(NewCommand {
-            actor_user_id: principal_id,
-            scope: &format!("workshop:{id}:database"),
-            command_kind: "database.duplicate",
-            idempotency_key: &client_key,
-            semantic_request: &semantic,
-            expected_version: None,
-        })
-        .await
-        .map_err(command_error)?
-    {
-        CommandAdmission::New { command_id } => command_id,
-        CommandAdmission::Replay {
-            response_status,
-            response_body,
-            ..
-        } => {
-            tx.commit().await?;
-            return Ok((
-                StatusCode::from_u16(response_status).unwrap_or(StatusCode::ACCEPTED),
-                Json(response_body.unwrap_or_else(|| json!({"replayed":true}))),
-            ));
-        }
-        CommandAdmission::InProgress {
-            command_id,
-            operation_id,
-        } => {
-            tx.commit().await?;
-            return Ok((
-                StatusCode::ACCEPTED,
-                Json(
-                    json!({"command_id":command_id,"operation_id":operation_id,"in_progress":true}),
-                ),
-            ));
-        }
-    };
-    lock_lifecycle(&mut tx, id).await?;
-    let source_id = primary_database(&mut tx, id).await?;
-    ensure_lifecycle_idle(&mut tx, id).await?;
-    sqlx::query("insert into control.odoo_databases(id,workshop_id,kind,database_ref,label,state,source_database_id,routable) values($1,$2,'duplicate',$3,$4,'duplicating',$5,false)")
-        .bind(duplicate_id).bind(id).bind(&duplicate_ref).bind(label).bind(source_id).execute(&mut *tx).await?;
-    let payload = json!({"action":"duplicate","database_id":source_id,"target_database_id":duplicate_id,"routable":false});
-    let operation_id = Store::enqueue(
-        &mut tx,
-        NewOperation {
-            kind: OperationKind::TenantLifecycle,
-            workshop_id: Some(id),
-            target_user_id: None,
-            desired_epoch: None,
-            payload: &payload,
-            requested_by: Some(principal_id),
-            correlation_id: correlation,
-            idempotency_key: &format!("command:{command_id}"),
-        },
-        crate::telemetry::current_trace_context(),
-    )
-    .await?;
-    audit_command(
-        &mut tx,
-        (Some(principal_id), Some(id)),
-        "database.duplicate",
-        "odoo_database",
-        duplicate_id.to_string(),
-        correlation,
-        command_id,
-    )
-    .await?;
-    let response = json!({"id":duplicate_id,"operation_id":operation_id,"routable":false});
-    let result_ref = duplicate_id.to_string();
-    tx.complete_command(
-        command_id,
-        CommandResult {
-            operation_id: Some(operation_id),
-            response_status: StatusCode::ACCEPTED.as_u16(),
-            response_body: Some(&response),
-            result_ref: Some(&result_ref),
-        },
+    let duplicate = control_api::recovery::validate_duplicate(
+        &recovery_persistence(&state),
+        recovery_scope(&scope),
+        principal.recent_strong_authentication,
+        body,
     )
     .await
-    .map_err(command_error)?;
-    tx.commit().await?;
-    Ok((StatusCode::ACCEPTED, Json(response)))
+    .map_err(recovery_error)?;
+    let client_key = idempotency(&headers)?;
+    let outcome = control_api::recovery::duplicate_database(
+        &recovery_persistence(&state),
+        duplicate,
+        client_key,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        crate::telemetry::current_trace_context(),
+    )
+    .await
+    .map_err(recovery_error)?;
+    Ok((outcome.status, Json(outcome.body)))
 }
 
 pub(super) async fn confirm_slug(

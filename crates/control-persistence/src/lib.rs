@@ -28,6 +28,8 @@ pub mod api_email_domains;
 pub mod api_internal;
 /// Platform-administration persistence workflows.
 pub mod api_platform;
+/// Tenant-scoped database recovery API workflows.
+pub mod api_recovery;
 /// Tenant-scoped webshop SMTP persistence workflows.
 pub mod api_smtp;
 /// Durable webshop dashboard and onboarding workflows used by the HTTP API.

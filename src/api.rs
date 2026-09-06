@@ -33,7 +33,7 @@ use crate::command::{
 use crate::config::ApiStateConfig;
 use crate::integrations::extraction::ExtractionBrokerClient;
 use crate::invitation::InvitationVerifier;
-use control_domain::{OperationKind, WorkshopRole, normalize_email, opaque_database_ref};
+use control_domain::{OperationKind, WorkshopRole, normalize_email};
 use control_persistence::{NewOperation, Store, TenantStore};
 
 use control_api::request_id::{REQUEST_ID_HEADER, RequestId as HttpRequestId, ensure_request_id};

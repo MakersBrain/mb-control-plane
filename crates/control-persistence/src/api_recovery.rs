@@ -1,0 +1,263 @@
+//! Tenant-scoped database-recovery API persistence workflows.
+
+use std::str::FromStr as _;
+
+use control_domain::{OperationKind, WorkshopPermission, WorkshopRole, opaque_database_ref};
+use serde_json::{Value, json};
+use thiserror::Error;
+use uuid::Uuid;
+
+use crate::api_commands::{
+    CommandAdmission, CommandError, CommandResult, CommandTransaction as _, NewCommand,
+};
+use crate::{NewOperation, PersistenceError, Store, TenantStore, W3cTraceContext};
+
+/// Middleware authority facts that are revalidated under the mutation lock.
+#[derive(Clone, Copy)]
+pub struct RecoveryAuthority {
+    /// Authorized workshop.
+    pub workshop_id: Uuid,
+    /// Authenticated principal.
+    pub principal_id: Uuid,
+    /// Membership role observed by middleware.
+    pub role: WorkshopRole,
+    /// Membership epoch observed by middleware.
+    pub authority_epoch: i32,
+}
+
+/// Validated inputs for one database-duplication command.
+pub struct DuplicateDatabaseCommand<'a> {
+    /// Authority that must remain current until commit.
+    pub authority: RecoveryAuthority,
+    /// Normalized public duplicate label.
+    pub label: &'a str,
+    /// Exact workshop slug confirmation.
+    pub confirmation: &'a str,
+    /// Validated client idempotency key.
+    pub idempotency_key: &'a str,
+    /// Newly allocated duplicate identity.
+    pub duplicate_id: Uuid,
+    /// Newly allocated correlation identity.
+    pub correlation_id: Uuid,
+    /// Validated inbound trace context.
+    pub trace_context: W3cTraceContext,
+}
+
+/// Exact durable HTTP outcome, including replay and in-progress responses.
+pub struct RecoveryMutationOutcome {
+    /// Stored HTTP status.
+    pub status: u16,
+    /// Stable response body.
+    pub body: Value,
+}
+
+/// Bounded database-recovery workflow failure.
+#[derive(Debug, Error)]
+pub enum RecoveryPersistenceError {
+    /// Current membership no longer exists.
+    #[error("recovery membership was not found")]
+    NotFound,
+    /// Middleware authority is stale or lacks database-management permission.
+    #[error("recovery authority is forbidden")]
+    Forbidden,
+    /// Stored role data violates the closed role contract.
+    #[error("stored recovery role is invalid")]
+    ContractDrift,
+    /// A conflicting lifecycle or release operation is active.
+    #[error("recovery workflow conflicts with durable state")]
+    Conflict(&'static str),
+    /// A caller-supplied value no longer matches locked durable state.
+    #[error("recovery workflow validation failed")]
+    Validation(&'static str),
+    /// Command admission or completion failed.
+    #[error(transparent)]
+    Command(#[from] CommandError),
+    /// Durable persistence failed.
+    #[error(transparent)]
+    Persistence(#[from] PersistenceError),
+}
+
+/// Persistence capability for database-recovery API routes.
+#[derive(Clone)]
+pub struct RecoveryPersistence {
+    store: Store,
+    tenant_store: TenantStore,
+}
+
+impl RecoveryPersistence {
+    /// Constructs the recovery capability from platform and tenant stores.
+    #[must_use]
+    pub fn new(store: Store, tenant_store: TenantStore) -> Self {
+        Self {
+            store,
+            tenant_store,
+        }
+    }
+
+    /// Checks an exact destructive confirmation without exposing the slug.
+    pub async fn confirmation_matches(
+        &self,
+        workshop_id: Uuid,
+        confirmation: &str,
+    ) -> Result<bool, PersistenceError> {
+        sqlx::query_scalar("select slug=$2 from control.workshops where id=$1")
+            .bind(workshop_id)
+            .bind(confirmation)
+            .fetch_one(self.store.pool())
+            .await
+            .map_err(PersistenceError::from)
+    }
+
+    /// Atomically admits, schedules, audits, and completes database duplication.
+    pub async fn duplicate_database(
+        &self,
+        command: DuplicateDatabaseCommand<'_>,
+    ) -> Result<RecoveryMutationOutcome, RecoveryPersistenceError> {
+        let authority = command.authority;
+        let duplicate_ref = opaque_database_ref(command.duplicate_id);
+        let semantic = json!({
+            "label": command.label,
+            "confirmation": command.confirmation,
+        });
+        let mut transaction = self.tenant_store.begin(authority.workshop_id).await?;
+        let current = sqlx::query_as::<_, (String, i32)>(
+            "select role,authority_epoch from control.memberships
+             where workshop_id=$1 and user_id=$2 and status='active' for share",
+        )
+        .bind(authority.workshop_id)
+        .bind(authority.principal_id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(PersistenceError::from)?
+        .ok_or(RecoveryPersistenceError::NotFound)?;
+        let current_role = WorkshopRole::from_str(&current.0)
+            .map_err(|_| RecoveryPersistenceError::ContractDrift)?;
+        if current_role != authority.role
+            || current.1 != authority.authority_epoch
+            || !current_role.allows(WorkshopPermission::ManageDatabase)
+        {
+            return Err(RecoveryPersistenceError::Forbidden);
+        }
+        let confirmation_matches = sqlx::query_scalar::<_, bool>(
+            "select slug=$2 from control.workshops where id=$1 for share",
+        )
+        .bind(authority.workshop_id)
+        .bind(command.confirmation)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(PersistenceError::from)?
+        .ok_or(RecoveryPersistenceError::NotFound)?;
+        if !confirmation_matches {
+            return Err(RecoveryPersistenceError::Validation(
+                "confirmation must exactly match the workshop slug",
+            ));
+        }
+        let command_scope = format!("workshop:{}:database", authority.workshop_id);
+        let command_id = match transaction
+            .admit_command(NewCommand {
+                actor_user_id: authority.principal_id,
+                scope: &command_scope,
+                command_kind: "database.duplicate",
+                idempotency_key: command.idempotency_key,
+                semantic_request: &semantic,
+                expected_version: None,
+            })
+            .await?
+        {
+            CommandAdmission::New { command_id } => command_id,
+            CommandAdmission::Replay {
+                response_status,
+                response_body,
+                ..
+            } => {
+                transaction.commit().await?;
+                return Ok(RecoveryMutationOutcome {
+                    status: response_status,
+                    body: response_body.unwrap_or_else(|| json!({"replayed":true})),
+                });
+            }
+            CommandAdmission::InProgress {
+                command_id,
+                operation_id,
+            } => {
+                transaction.commit().await?;
+                return Ok(RecoveryMutationOutcome {
+                    status: 202,
+                    body: json!({"command_id":command_id,"operation_id":operation_id,"in_progress":true}),
+                });
+            }
+        };
+        sqlx::query("select pg_advisory_xact_lock(hashtextextended($1,0))")
+            .bind(authority.workshop_id.to_string())
+            .execute(&mut *transaction)
+            .await
+            .map_err(PersistenceError::from)?;
+        let source_id = sqlx::query_scalar::<_, Uuid>(
+            "select id from control.odoo_databases where workshop_id=$1 and kind='primary'
+             and deleted_at is null and state='ready' and routable=true",
+        )
+        .bind(authority.workshop_id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(PersistenceError::from)?
+        .ok_or(RecoveryPersistenceError::Conflict(
+            "Odoo database is not provisioned",
+        ))?;
+        let active = sqlx::query_scalar::<_, bool>(
+            "select exists(select 1 from control.operations where workshop_id=$1 and kind='tenant.lifecycle' and state in ('pending','in_flight','awaiting_reconciliation'))
+                    or exists(select 1 from control.tenant_release_adoptions where workshop_id=$1 and state in ('pending','isolating','backing_up','upgrading','verifying','prepared','failed','restoring'))",
+        )
+        .bind(authority.workshop_id)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(PersistenceError::from)?;
+        if active {
+            return Err(RecoveryPersistenceError::Conflict(
+                "another database operation is already running",
+            ));
+        }
+        sqlx::query("insert into control.odoo_databases(id,workshop_id,kind,database_ref,label,state,source_database_id,routable) values($1,$2,'duplicate',$3,$4,'duplicating',$5,false)")
+            .bind(command.duplicate_id).bind(authority.workshop_id).bind(&duplicate_ref)
+            .bind(command.label).bind(source_id).execute(&mut *transaction).await
+            .map_err(PersistenceError::from)?;
+        let payload = json!({
+            "action": "duplicate",
+            "database_id": source_id,
+            "target_database_id": command.duplicate_id,
+            "routable": false,
+        });
+        let operation_id = Store::enqueue(
+            &mut transaction,
+            NewOperation {
+                kind: OperationKind::TenantLifecycle,
+                workshop_id: Some(authority.workshop_id),
+                target_user_id: None,
+                desired_epoch: None,
+                payload: &payload,
+                requested_by: Some(authority.principal_id),
+                correlation_id: command.correlation_id,
+                idempotency_key: &format!("command:{command_id}"),
+            },
+            command.trace_context,
+        )
+        .await?;
+        sqlx::query("insert into control.audit_events(id,actor_audit_subject_id,workshop_id,action,target_type,target_id,correlation_id,outcome,detail) select $1,(select audit_subject_id from control.users where id=$2),$3,'database.duplicate','odoo_database',$4,$5,'accepted',jsonb_build_object('command_id',$6,'request_digest',encode(c.request_digest,'hex'),'result_class','accepted') from control.commands c where c.id=$6")
+            .bind(Uuid::new_v4()).bind(authority.principal_id).bind(authority.workshop_id)
+            .bind(command.duplicate_id.to_string()).bind(command.correlation_id).bind(command_id)
+            .execute(&mut *transaction).await.map_err(PersistenceError::from)?;
+        let body = json!({"id":command.duplicate_id,"operation_id":operation_id,"routable":false});
+        transaction
+            .complete_command(
+                command_id,
+                CommandResult {
+                    operation_id: Some(operation_id),
+                    response_status: 202,
+                    response_body: Some(&body),
+                    result_ref: None,
+                },
+            )
+            .await?;
+        transaction.commit().await?;
+        Ok(RecoveryMutationOutcome { status: 202, body })
+    }
+}
