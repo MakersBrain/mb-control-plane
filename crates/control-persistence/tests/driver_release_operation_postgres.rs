@@ -2,10 +2,13 @@ use control_persistence::Store;
 use control_persistence::driver_release_operation::{
     AdmissionRequest, InitialRuntimeSlotSelection, NewPreparedInitialRuntime,
     PrepareInitialRuntimeOutcome, ReleaseDatabaseIsolation, ReleaseDatabaseIsolationProof,
-    ReleaseTenant, RuntimeRoleCreation, RuntimeRoleObservation, admit, create_release_runtime_role,
-    initial_application_release, initial_release_preparable, initial_runtime_slot,
-    isolate_release_database, prepared_initial_runtime, record_prepared_initial_runtime,
-    release_runtime_role, verify_release_database_isolation,
+    ReleaseDatabaseRollbackAdmission, ReleaseDatabaseRollbackProof,
+    ReleaseDatabaseRollbackRecording, ReleaseTenant, RuntimeRoleCreation, RuntimeRoleObservation,
+    admit, admit_release_database_rollback, apply_release_database_rollback,
+    create_release_runtime_role, initial_application_release, initial_release_preparable,
+    initial_runtime_slot, isolate_release_database, prepared_initial_runtime,
+    record_prepared_initial_runtime, record_release_database_rollback, release_runtime_role,
+    verify_release_database_isolation, verify_release_database_rollback,
 };
 use serde_json::json;
 use sqlx::AssertSqlSafe;
@@ -104,6 +107,34 @@ async fn fixture() -> Fixture {
 
 fn digest(character: char) -> String {
     format!("sha256:{}", character.to_string().repeat(64))
+}
+
+async fn set_operation_lease(store: &Store, operation_id: Uuid, live: bool) {
+    sqlx::query(
+        "update control.operations
+            set lease_expires_at=case when $2 then now()+interval '10 minutes'
+                                      else now()-interval '1 second' end
+          where id=$1",
+    )
+    .bind(operation_id)
+    .bind(live)
+    .execute(store.pool())
+    .await
+    .expect("set rollback operation lease state");
+}
+
+async fn set_recovery_verification(store: &Store, recovery_point_id: Uuid, verified: bool) {
+    sqlx::query(
+        "update control.workshop_recovery_points
+            set verification_state=case when $2 then 'verified' else 'failed' end,
+                verified_at=case when $2 then now() else null end
+          where id=$1",
+    )
+    .bind(recovery_point_id)
+    .bind(verified)
+    .execute(store.pool())
+    .await
+    .expect("set rollback recovery verification state");
 }
 
 #[tokio::test]
@@ -819,17 +850,48 @@ async fn fleet_runtime_role_is_derived_from_the_fleet_release_subject() {
             .expect("verify substituted fleet role was not created")
     );
 
-    let old_role = format!("mb_runtime_{}", &Uuid::new_v4().simple().to_string()[..16]);
+    let prior_identity = Uuid::new_v4().simple().to_string();
+    let prior_subject_digest = format!("sha256:{prior_identity}{prior_identity}");
+    let old_role = format!("mb_runtime_{}", &prior_identity[..16]);
+    let other_role = format!("mb_runtime_{}", &Uuid::new_v4().simple().to_string()[..16]);
     sqlx::query(AssertSqlSafe(format!("create role \"{old_role}\" nologin")))
         .execute(&fixture.admin)
         .await
         .expect("create prior fleet runtime role");
+    sqlx::query(AssertSqlSafe(format!(
+        "create role \"{other_role}\" nologin"
+    )))
+    .execute(&fixture.admin)
+    .await
+    .expect("create unrelated fleet runtime role");
+    sqlx::query(
+        "insert into control.runtime_release_slots(
+           runtime_key,slot,release_id,state,odoo_subject_digest,odoo_manifest_digest,
+           odoo_config_digest,extension_subject_digest,extension_manifest_digest,
+           extension_config_digest,payload_digest,extension_volume,pair_qualification_digest,
+           bridge_contract_digest,installed_addon_versions,activated_at,evidence)
+         values('shared-odoo','green',$1,'active',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'{}',now(),'{}')",
+    )
+    .bind(&release_id)
+    .bind(&prior_subject_digest)
+    .bind(digest('a'))
+    .bind(digest('b'))
+    .bind(digest('c'))
+    .bind(digest('d'))
+    .bind(digest('e'))
+    .bind(digest('f'))
+    .bind("mb-ext-aaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb")
+    .bind(digest('1'))
+    .bind(digest('2'))
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert active prior fleet runtime");
     sqlx::query(AssertSqlSafe(format!("create database \"{database_ref}\"")))
         .execute(&fixture.admin)
         .await
         .expect("create fleet tenant database");
     sqlx::query(AssertSqlSafe(format!(
-        "grant connect on database \"{database_ref}\" to public,odoo,\"{old_role}\""
+        "grant connect on database \"{database_ref}\" to public,odoo,\"{old_role}\",\"{other_role}\""
     )))
     .execute(&fixture.admin)
     .await
@@ -1005,12 +1067,340 @@ async fn fleet_runtime_role_is_derived_from_the_fleet_release_subject() {
         ReleaseDatabaseIsolationProof::Verified
     );
 
+    let recovery_requester = Uuid::new_v4();
+    sqlx::query("insert into control.users(id,email) values($1,$2)")
+        .bind(recovery_requester)
+        .bind(format!(
+            "rollback-{}@example.test",
+            recovery_requester.simple()
+        ))
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert rollback recovery requester");
+    sqlx::query(
+        "insert into control.workshop_recovery_points(
+           id,workshop_id,database_id,kind,label,state,storage_ref,requested_by,ready_at,
+           component_scope,verification_state,verified_at)
+         values($1,$2,$3,'backup','Fleet rollback recovery','ready','file:///rollback.tar',$4,now(),
+           array['odoo'],'verified',now())",
+    )
+    .bind(tenant.backup_recovery_id)
+    .bind(workshop_id)
+    .bind(database_id)
+    .bind(recovery_requester)
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert rollback recovery point");
+    sqlx::query(
+        "update control.tenant_release_adoptions
+            set state='backing_up',backup_recovery_id=$2,version=version+1 where id=$1",
+    )
+    .bind(adoption_id)
+    .bind(tenant.backup_recovery_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("enter rollback-eligible phase");
+    let exact_recovery_point_id = tenant.backup_recovery_id;
+    tenant.backup_recovery_id = Uuid::new_v4();
+    assert!(matches!(
+        admit_release_database_rollback(
+            &fixture.store,
+            &authority,
+            &tenant,
+            &runtime_role_authority,
+        )
+        .await
+        .expect("reject substituted rollback recovery point"),
+        ReleaseDatabaseRollbackAdmission::IdentityMismatch
+    ));
+    tenant.backup_recovery_id = exact_recovery_point_id;
+    set_recovery_verification(&fixture.store, tenant.backup_recovery_id, false).await;
+    assert!(matches!(
+        admit_release_database_rollback(
+            &fixture.store,
+            &authority,
+            &tenant,
+            &runtime_role_authority,
+        )
+        .await
+        .expect("reject unverified rollback recovery point"),
+        ReleaseDatabaseRollbackAdmission::IdentityMismatch
+    ));
+    set_recovery_verification(&fixture.store, tenant.backup_recovery_id, true).await;
+    sqlx::query(
+        "update control.workshop_recovery_points
+            set created_at=now()-interval '2 days',expires_at=now()-interval '1 day'
+          where id=$1",
+    )
+    .bind(tenant.backup_recovery_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("expire rollback recovery point");
+    assert!(matches!(
+        admit_release_database_rollback(
+            &fixture.store,
+            &authority,
+            &tenant,
+            &runtime_role_authority,
+        )
+        .await
+        .expect("reject expired rollback recovery point"),
+        ReleaseDatabaseRollbackAdmission::IdentityMismatch
+    ));
+    assert!(
+        sqlx::query_scalar::<_, bool>("select has_database_privilege($1,$2,'connect')")
+            .bind(&expected_role)
+            .bind(&database_ref)
+            .fetch_one(&fixture.admin)
+            .await
+            .expect("prove expired recovery admission made no database change")
+    );
+    sqlx::query("update control.workshop_recovery_points set expires_at=null where id=$1")
+        .bind(tenant.backup_recovery_id)
+        .execute(fixture.store.pool())
+        .await
+        .expect("restore unexpired rollback recovery point");
+    tenant.database_ref = format!("mb_{}", Uuid::new_v4().simple());
+    assert!(matches!(
+        admit_release_database_rollback(
+            &fixture.store,
+            &authority,
+            &tenant,
+            &runtime_role_authority,
+        )
+        .await
+        .expect("reject substituted rollback database"),
+        ReleaseDatabaseRollbackAdmission::IdentityMismatch
+    ));
+    tenant.database_ref.clone_from(&exact_database_ref);
+    set_operation_lease(&fixture.store, control_operation_id, false).await;
+    assert!(matches!(
+        admit_release_database_rollback(
+            &fixture.store,
+            &authority,
+            &tenant,
+            &runtime_role_authority,
+        )
+        .await
+        .expect("reject stale rollback authority"),
+        ReleaseDatabaseRollbackAdmission::AuthorityLost
+    ));
+    set_operation_lease(&fixture.store, control_operation_id, true).await;
+    let admitted = match admit_release_database_rollback(
+        &fixture.store,
+        &authority,
+        &tenant,
+        &runtime_role_authority,
+    )
+    .await
+    .expect("restore exact prior runtime privileges")
+    {
+        ReleaseDatabaseRollbackAdmission::Admitted(admitted) => admitted,
+        _ => panic!("exact rollback authority must prepare database privileges"),
+    };
+    assert_eq!(admitted.workshop_id(), workshop_id);
+    assert_eq!(admitted.database_ref(), database_ref);
+    assert_eq!(admitted.recovery_storage_ref(), "file:///rollback.tar");
+    assert_eq!(admitted.recovery_component_scope(), ["odoo"]);
+    assert_eq!(
+        admitted.recovery_format_version(),
+        "mb-workshop-recovery-v2"
+    );
+    let mut recovery_writer = fixture
+        .store
+        .begin()
+        .await
+        .expect("begin concurrent rollback recovery writer");
+    sqlx::query("set local lock_timeout='250ms'")
+        .execute(&mut *recovery_writer)
+        .await
+        .expect("bound rollback recovery writer wait");
+    let locked_out = sqlx::query(
+        "update control.workshop_recovery_points
+            set verification_state='failed',verified_at=null where id=$1",
+    )
+    .bind(tenant.backup_recovery_id)
+    .execute(&mut *recovery_writer)
+    .await
+    .expect_err("recovery identity must remain locked across the restore boundary");
+    assert_eq!(
+        locked_out
+            .as_database_error()
+            .expect("rollback recovery writer database error")
+            .code()
+            .as_deref(),
+        Some("55P03")
+    );
+    recovery_writer
+        .rollback()
+        .await
+        .expect("rollback blocked recovery writer");
+    let rollback = apply_release_database_rollback(&fixture.admin, admitted)
+        .await
+        .expect("restore exact prior runtime privileges");
+    assert_eq!(rollback.prior_slot(), "green");
+    set_operation_lease(&fixture.store, control_operation_id, false).await;
+    assert_eq!(
+        verify_release_database_rollback(&fixture.store, &fixture.admin, &authority, &rollback)
+            .await
+            .expect("reject stale post-drain rollback proof"),
+        ReleaseDatabaseRollbackProof::AuthorityLost
+    );
+    set_operation_lease(&fixture.store, control_operation_id, true).await;
+    set_recovery_verification(&fixture.store, tenant.backup_recovery_id, false).await;
+    assert_eq!(
+        verify_release_database_rollback(&fixture.store, &fixture.admin, &authority, &rollback)
+            .await
+            .expect("reject substituted post-drain identity"),
+        ReleaseDatabaseRollbackProof::IdentityMismatch
+    );
+    set_recovery_verification(&fixture.store, tenant.backup_recovery_id, true).await;
+    assert_eq!(
+        verify_release_database_rollback(&fixture.store, &fixture.admin, &authority, &rollback)
+            .await
+            .expect("verify exact rollback privileges"),
+        ReleaseDatabaseRollbackProof::Verified
+    );
+    sqlx::query(AssertSqlSafe(format!(
+        "grant connect on database \"{database_ref}\" to \"{expected_role}\""
+    )))
+    .execute(&fixture.admin)
+    .await
+    .expect("reintroduce failed runtime privilege");
+    assert_eq!(
+        verify_release_database_rollback(&fixture.store, &fixture.admin, &authority, &rollback)
+            .await
+            .expect("detect failed runtime privilege drift"),
+        ReleaseDatabaseRollbackProof::PrivilegeDrift
+    );
+    sqlx::query(AssertSqlSafe(format!(
+        "revoke connect on database \"{database_ref}\" from \"{expected_role}\""
+    )))
+    .execute(&fixture.admin)
+    .await
+    .expect("restore exact rollback privileges");
+    sqlx::query(AssertSqlSafe(format!(
+        "grant connect on database \"{database_ref}\" to odoo"
+    )))
+    .execute(&fixture.admin)
+    .await
+    .expect("reintroduce legacy Odoo privilege");
+    assert_eq!(
+        verify_release_database_rollback(&fixture.store, &fixture.admin, &authority, &rollback)
+            .await
+            .expect("detect legacy Odoo privilege drift"),
+        ReleaseDatabaseRollbackProof::PrivilegeDrift
+    );
+    sqlx::query(AssertSqlSafe(format!(
+        "revoke connect on database \"{database_ref}\" from odoo"
+    )))
+    .execute(&fixture.admin)
+    .await
+    .expect("remove legacy Odoo privilege");
+    sqlx::query(AssertSqlSafe(format!(
+        "grant connect on database \"{database_ref}\" to public"
+    )))
+    .execute(&fixture.admin)
+    .await
+    .expect("reintroduce public privilege");
+    assert_eq!(
+        verify_release_database_rollback(&fixture.store, &fixture.admin, &authority, &rollback)
+            .await
+            .expect("detect public privilege drift"),
+        ReleaseDatabaseRollbackProof::PrivilegeDrift
+    );
+    sqlx::query(AssertSqlSafe(format!(
+        "revoke connect on database \"{database_ref}\" from public"
+    )))
+    .execute(&fixture.admin)
+    .await
+    .expect("remove public privilege");
+    sqlx::query(AssertSqlSafe(format!(
+        "grant connect on database \"{database_ref}\" to \"{other_role}\""
+    )))
+    .execute(&fixture.admin)
+    .await
+    .expect("reintroduce unrelated runtime privilege");
+    assert_eq!(
+        verify_release_database_rollback(&fixture.store, &fixture.admin, &authority, &rollback)
+            .await
+            .expect("detect unrelated runtime privilege drift"),
+        ReleaseDatabaseRollbackProof::PrivilegeDrift
+    );
+    sqlx::query(AssertSqlSafe(format!(
+        "revoke connect on database \"{database_ref}\" from \"{other_role}\""
+    )))
+    .execute(&fixture.admin)
+    .await
+    .expect("remove unrelated runtime privilege");
+    let (evidence_before, version_before) = sqlx::query_as::<_, (serde_json::Value, i64)>(
+        "select evidence,version from control.tenant_release_adoptions where id=$1",
+    )
+    .bind(adoption_id)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("read adoption before rollback evidence");
+    set_operation_lease(&fixture.store, control_operation_id, false).await;
+    assert_eq!(
+        record_release_database_rollback(&fixture.store, &authority, &rollback)
+            .await
+            .expect("reject stale final rollback evidence"),
+        ReleaseDatabaseRollbackRecording::AuthorityLost
+    );
+    assert_eq!(
+        sqlx::query_as::<_, (serde_json::Value, i64)>(
+            "select evidence,version from control.tenant_release_adoptions where id=$1",
+        )
+        .bind(adoption_id)
+        .fetch_one(fixture.store.pool())
+        .await
+        .expect("prove stale finalizer made no mutation"),
+        (evidence_before.clone(), version_before)
+    );
+    set_operation_lease(&fixture.store, control_operation_id, true).await;
+    assert_eq!(
+        record_release_database_rollback(&fixture.store, &authority, &rollback,)
+            .await
+            .expect("record exact rollback evidence"),
+        ReleaseDatabaseRollbackRecording::Recorded
+    );
+    let rollback_evidence = sqlx::query_scalar::<_, serde_json::Value>(
+        "select evidence from control.tenant_release_adoptions where id=$1",
+    )
+    .bind(adoption_id)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("read rollback evidence");
+    assert_eq!(
+        rollback_evidence["rollback_recovery_point_id"],
+        json!(tenant.backup_recovery_id)
+    );
+    assert_eq!(
+        rollback_evidence["prior_runtime_subject_digest"],
+        prior_subject_digest
+    );
+    assert_eq!(rollback_evidence["prior_runtime_reconnected"], true);
+    assert_eq!(
+        rollback_evidence["maintenance_removed_after_reconnect"],
+        true
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select version from control.tenant_release_adoptions where id=$1",
+        )
+        .bind(adoption_id)
+        .fetch_one(fixture.store.pool())
+        .await
+        .expect("read exact rollback evidence version"),
+        version_before + 1
+    );
+
     sqlx::query(AssertSqlSafe(format!("drop database \"{database_ref}\"")))
         .execute(&fixture.admin)
         .await
         .expect("drop fleet tenant database");
     sqlx::query(AssertSqlSafe(format!(
-        "drop role \"{old_role}\",\"{expected_role}\""
+        "drop role \"{old_role}\",\"{other_role}\",\"{expected_role}\""
     )))
     .execute(&fixture.admin)
     .await

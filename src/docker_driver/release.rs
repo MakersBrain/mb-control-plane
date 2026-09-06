@@ -151,7 +151,7 @@ pub(super) async fn release_fleet(
             let failure_class = match rollback_failed_release_tenant(
                 state,
                 tenant,
-                &runtime_role,
+                &runtime_role_authority,
                 lease,
             )
             .await
@@ -370,117 +370,87 @@ pub(super) async fn release_fleet(
 async fn rollback_failed_release_tenant(
     state: &DriverState,
     tenant: &ReleaseTenant,
-    failed_runtime_role: &str,
+    failed_runtime_role: &control_persistence::driver_release_operation::ReleaseRuntimeRole,
     lease: &ReleaseDriverLease,
 ) -> Result<(), DriverError> {
-    let recovery = resolve_stored_recovery(
-        WorkshopRecoveryLedger::new(state, tenant.workshop_id),
-        tenant.backup_recovery_id,
+    let admitted = match control_persistence::driver_release_operation::admit_release_database_rollback(
+        &state.store,
+        &lease.authority,
+        tenant,
+        failed_runtime_role,
     )
-    .await?;
+    .await
+    .map_err(DriverError::internal)?
+    {
+        control_persistence::driver_release_operation::ReleaseDatabaseRollbackAdmission::Admitted(
+            admitted,
+        ) => admitted,
+        control_persistence::driver_release_operation::ReleaseDatabaseRollbackAdmission::AuthorityLost => {
+            return Err(DriverError::internal("release rollback authority was lost"));
+        }
+        control_persistence::driver_release_operation::ReleaseDatabaseRollbackAdmission::IdentityMismatch => {
+            return Err(DriverError::internal("release rollback database identity changed"));
+        }
+    };
     restore_recovery_set(
         state,
-        tenant.workshop_id,
-        &tenant.database_ref,
-        &recovery.storage_ref,
-        &recovery.component_scope,
-        &recovery.format_version,
+        admitted.workshop_id(),
+        admitted.database_ref(),
+        admitted.recovery_storage_ref(),
+        admitted.recovery_component_scope(),
+        admitted.recovery_format_version(),
     )
     .await?;
 
-    let (prior_slot, prior_subject) = sqlx::query_as::<_, (String, String)>(
-        "select slot,odoo_subject_digest from control.runtime_release_slots
-         where runtime_key='shared-odoo' and state='active'",
+    let rollback = control_persistence::driver_release_operation::apply_release_database_rollback(
+        &state.postgres,
+        admitted,
     )
-    .fetch_one(&state.ledger)
     .await
     .map_err(DriverError::internal)?;
-    let prior_role = release_runtime_role(&prior_subject);
-    if !safe_pg_identifier(&tenant.database_ref)
-        || !safe_pg_identifier(&prior_role)
-        || !safe_pg_identifier(failed_runtime_role)
+    drain_database_sessions(state, rollback.database_ref()).await?;
+    if control_persistence::driver_release_operation::verify_release_database_rollback(
+        &state.store,
+        &state.postgres,
+        &lease.authority,
+        &rollback,
+    )
+    .await
+    .map_err(DriverError::internal)?
+        != control_persistence::driver_release_operation::ReleaseDatabaseRollbackProof::Verified
     {
-        return Err(DriverError::internal(
-            "unsafe release rollback database identity",
-        ));
-    }
-    sqlx::query(AssertSqlSafe(format!(
-        "alter database \"{}\" owner to postgres",
-        tenant.database_ref
-    )))
-    .execute(&state.postgres)
-    .await
-    .map_err(DriverError::internal)?;
-    sqlx::query(AssertSqlSafe(format!(
-        "revoke connect on database \"{}\" from public,odoo,\"{}\"",
-        tenant.database_ref, failed_runtime_role
-    )))
-    .execute(&state.postgres)
-    .await
-    .map_err(DriverError::internal)?;
-    sqlx::query(AssertSqlSafe(format!(
-        "grant connect on database \"{}\" to \"{}\"",
-        tenant.database_ref, prior_role
-    )))
-    .execute(&state.postgres)
-    .await
-    .map_err(DriverError::internal)?;
-    drain_database_sessions(state, &tenant.database_ref).await?;
-    let prior_can_connect =
-        sqlx::query_scalar::<_, bool>("select has_database_privilege($1,$2,'connect')")
-            .bind(&prior_role)
-            .bind(&tenant.database_ref)
-            .fetch_one(&state.postgres)
-            .await
-            .map_err(DriverError::internal)?;
-    let failed_can_connect =
-        sqlx::query_scalar::<_, bool>("select has_database_privilege($1,$2,'connect')")
-            .bind(failed_runtime_role)
-            .bind(&tenant.database_ref)
-            .fetch_one(&state.postgres)
-            .await
-            .map_err(DriverError::internal)?;
-    if !prior_can_connect || failed_can_connect {
         return Err(DriverError::internal(
             "release rollback database privilege proof failed",
         ));
     }
 
-    let prior_container = state.config.docker_resource(format!("odoo-{prior_slot}"));
-    smoke_release_runtime(state, &prior_container, tenant).await?;
-    let selected = selected_route_root(&state.config.route_root)?;
-    let route_backup = selected.join(format!("{}.recovery.bak", tenant.workshop_id));
-    let previous_route = std::fs::read(route_backup).map_err(DriverError::internal)?;
-    leave_release_maintenance(state, tenant.workshop_id, &previous_route, lease).await?;
-    let mut evidence_tx = state
-        .tenant_ledger
-        .begin(tenant.workshop_id)
-        .await
-        .map_err(DriverError::internal)?;
-    let changed = sqlx::query(
-        "update control.tenant_release_adoptions
-         set evidence=evidence || $3::jsonb
-         where id=$1 and workshop_id=$2
-           and state in ('backing_up','upgrading','verifying')",
+    let prior_container = state
+        .config
+        .docker_resource(format!("odoo-{}", rollback.prior_slot()));
+    smoke_release_runtime_identity(
+        state,
+        &prior_container,
+        rollback.workshop_id(),
+        rollback.database_ref(),
     )
-    .bind(tenant.id)
-    .bind(tenant.workshop_id)
-    .bind(json!({
-        "rollback_recovery_point_id":tenant.backup_recovery_id,
-        "prior_runtime_subject_digest":prior_subject,
-        "prior_runtime_reconnected":true,
-        "maintenance_removed_after_reconnect":true
-    }))
-    .execute(&mut *evidence_tx)
+    .await?;
+    let selected = selected_route_root(&state.config.route_root)?;
+    let route_backup = selected.join(format!("{}.recovery.bak", rollback.workshop_id()));
+    let previous_route = std::fs::read(route_backup).map_err(DriverError::internal)?;
+    leave_release_maintenance(state, rollback.workshop_id(), &previous_route, lease).await?;
+    if control_persistence::driver_release_operation::record_release_database_rollback(
+        &state.store,
+        &lease.authority,
+        &rollback,
+    )
     .await
     .map_err(DriverError::internal)?
-    .rows_affected();
-    if changed != 1 {
+        != control_persistence::driver_release_operation::ReleaseDatabaseRollbackRecording::Recorded
+    {
         return Err(DriverError::internal(
             "scoped release rollback evidence target was lost",
         ));
     }
-    evidence_tx.commit().await.map_err(DriverError::internal)?;
     Ok(())
 }
 
@@ -2325,8 +2295,8 @@ mod tests {
             source
                 .matches("where id=$1 and workshop_id=$2\n           and state in")
                 .count(),
-            2,
-            "rollback evidence and failure transitions must both be tenant scoped"
+            1,
+            "the remaining failure transition must be tenant scoped; rollback evidence is proven in the persistence PostgreSQL suite"
         );
     }
 

@@ -337,6 +337,114 @@ pub enum ReleaseDatabaseIsolationProof {
     PrivilegeDrift,
 }
 
+/// Opaque rollback capability for one exact fleet release database.
+pub struct ReleaseDatabaseRollback {
+    adoption_id: Uuid,
+    workshop_id: Uuid,
+    database_id: Uuid,
+    database_ref: String,
+    recovery_point_id: Uuid,
+    failed_runtime_role: String,
+    prior_slot: String,
+    prior_subject_digest: String,
+    prior_runtime_role: String,
+    recovery_storage_ref: String,
+    recovery_component_scope: Vec<String>,
+    recovery_format_version: String,
+}
+
+/// Opaque exact rollback admission that retains durable row locks across restore.
+pub struct AdmittedReleaseDatabaseRollback<'a> {
+    authority: Transaction<'a, Postgres>,
+    rollback: ReleaseDatabaseRollback,
+}
+
+impl AdmittedReleaseDatabaseRollback<'_> {
+    /// Exact workshop authorized for recovery restore.
+    #[must_use]
+    pub const fn workshop_id(&self) -> Uuid {
+        self.rollback.workshop_id
+    }
+
+    /// Exact physical database authorized for recovery restore.
+    #[must_use]
+    pub fn database_ref(&self) -> &str {
+        &self.rollback.database_ref
+    }
+
+    /// Authenticated recovery storage reference.
+    #[must_use]
+    pub fn recovery_storage_ref(&self) -> &str {
+        &self.rollback.recovery_storage_ref
+    }
+
+    /// Authenticated recovery component scope.
+    #[must_use]
+    pub fn recovery_component_scope(&self) -> &[String] {
+        &self.rollback.recovery_component_scope
+    }
+
+    /// Authenticated recovery format version.
+    #[must_use]
+    pub fn recovery_format_version(&self) -> &str {
+        &self.rollback.recovery_format_version
+    }
+}
+
+impl ReleaseDatabaseRollback {
+    /// Exact workshop authenticated before recovery restore.
+    #[must_use]
+    pub const fn workshop_id(&self) -> Uuid {
+        self.workshop_id
+    }
+
+    /// Exact physical database authenticated before recovery restore.
+    #[must_use]
+    pub fn database_ref(&self) -> &str {
+        &self.database_ref
+    }
+
+    /// Previously active runtime slot used for the rollback smoke probe.
+    #[must_use]
+    pub fn prior_slot(&self) -> &str {
+        &self.prior_slot
+    }
+}
+
+/// Closed result from restoring database access to the prior runtime.
+pub enum ReleaseDatabaseRollbackAdmission<'a> {
+    /// Exact authority and identities are locked across the restore effect.
+    Admitted(Box<AdmittedReleaseDatabaseRollback<'a>>),
+    /// The admitted release authority is no longer live or exact.
+    AuthorityLost,
+    /// The tenant, database, failed role, or prior runtime identity differs.
+    IdentityMismatch,
+}
+
+/// Closed post-drain proof of rollback database privileges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseDatabaseRollbackProof {
+    /// The prior role can connect and the failed role cannot.
+    Verified,
+    /// The admitted release authority is no longer live or exact.
+    AuthorityLost,
+    /// The rollback capability no longer matches durable identity.
+    IdentityMismatch,
+    /// External database privileges differ from the rollback state.
+    PrivilegeDrift,
+}
+
+/// Closed outcome from recording successful rollback evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseDatabaseRollbackRecording {
+    /// Evidence was recorded for the exact adoption.
+    Recorded,
+    /// The admitted release authority is no longer live or exact.
+    AuthorityLost,
+    /// The rollback capability no longer matches durable identity.
+    IdentityMismatch,
+}
+
 /// Inputs for one immutable fleet activation-publication intent.
 pub struct NewActivationIntent<'a> {
     /// Fresh durable intent identity.
@@ -1244,6 +1352,331 @@ async fn locked_release_database_identity(
     .fetch_optional(&mut **authority)
     .await
     .map_err(|error| ReleaseOperationError::Persistence(PersistenceError::from(error)))
+}
+
+#[derive(FromRow)]
+struct LockedReleaseRollbackIdentity {
+    database_ref: String,
+    recovery_storage_ref: String,
+    recovery_component_scope: Vec<String>,
+    recovery_format_version: String,
+    prior_slot: String,
+    prior_subject_digest: String,
+    prior_runtime_role: String,
+}
+
+struct ReleaseRollbackIdentityKey<'a> {
+    adoption_id: Uuid,
+    workshop_id: Uuid,
+    database_id: Uuid,
+    database_ref: &'a str,
+    recovery_point_id: Uuid,
+}
+
+async fn locked_release_rollback_identity(
+    authority: &mut Transaction<'_, Postgres>,
+    lease: &Lease,
+    release_id: &str,
+    key: ReleaseRollbackIdentityKey<'_>,
+) -> Result<Option<LockedReleaseRollbackIdentity>, ReleaseOperationError> {
+    sqlx::query_as(
+        "select database.database_ref,
+                recovery.storage_ref as recovery_storage_ref,
+                recovery.component_scope as recovery_component_scope,
+                recovery.format_version as recovery_format_version,
+                runtime.slot as prior_slot,
+                runtime.odoo_subject_digest as prior_subject_digest,
+                'mb_runtime_'||substr(runtime.odoo_subject_digest,8,16) as prior_runtime_role
+           from control.tenant_release_adoptions adoption
+           join control.odoo_databases database
+             on database.id=adoption.database_id
+            and database.workshop_id=adoption.workshop_id
+            and database.database_ref=$6
+           join control.workshop_recovery_points recovery
+             on recovery.id=adoption.backup_recovery_id
+            and recovery.workshop_id=adoption.workshop_id
+            and recovery.database_id=adoption.database_id
+            and recovery.state='ready' and recovery.ready_at is not null
+            and (recovery.expires_at is null or recovery.expires_at>now())
+            and recovery.verification_state='verified' and recovery.verified_at is not null
+            and recovery.storage_ref is not null
+           join control.runtime_release_slots runtime
+             on runtime.runtime_key='shared-odoo' and runtime.state='active'
+          where adoption.id=$2 and adoption.workshop_id=$3
+            and adoption.database_id=$4 and adoption.operation_id=$1
+            and adoption.release_id=$5 and adoption.backup_recovery_id=$7
+            and adoption.state in ('backing_up','upgrading','verifying')
+          for share of adoption,database,recovery,runtime",
+    )
+    .bind(lease.control_operation_id)
+    .bind(key.adoption_id)
+    .bind(key.workshop_id)
+    .bind(key.database_id)
+    .bind(release_id)
+    .bind(key.database_ref)
+    .bind(key.recovery_point_id)
+    .fetch_optional(&mut **authority)
+    .await
+    .map_err(|error| ReleaseOperationError::Persistence(PersistenceError::from(error)))
+}
+
+async fn rollback_identity_is_live(
+    authority: &mut Transaction<'_, Postgres>,
+    lease: &Lease,
+    release_id: &str,
+    expected_failed_role: &str,
+    rollback: &ReleaseDatabaseRollback,
+) -> Result<bool, ReleaseOperationError> {
+    if expected_failed_role != rollback.failed_runtime_role {
+        return Ok(false);
+    }
+    Ok(locked_release_rollback_identity(
+        authority,
+        lease,
+        release_id,
+        ReleaseRollbackIdentityKey {
+            adoption_id: rollback.adoption_id,
+            workshop_id: rollback.workshop_id,
+            database_id: rollback.database_id,
+            database_ref: &rollback.database_ref,
+            recovery_point_id: rollback.recovery_point_id,
+        },
+    )
+    .await?
+    .is_some_and(|identity| {
+        identity.database_ref == rollback.database_ref
+            && identity.recovery_storage_ref == rollback.recovery_storage_ref
+            && identity.recovery_component_scope == rollback.recovery_component_scope
+            && identity.recovery_format_version == rollback.recovery_format_version
+            && identity.prior_slot == rollback.prior_slot
+            && identity.prior_subject_digest == rollback.prior_subject_digest
+            && identity.prior_runtime_role == rollback.prior_runtime_role
+    }))
+}
+
+/// Authenticates and locks one exact rollback identity before recovery restore.
+///
+/// # Errors
+///
+/// Returns an error when persistence fails or an input identity is unsafe.
+pub async fn admit_release_database_rollback<'a>(
+    store: &'a Store,
+    lease: &Lease,
+    tenant: &ReleaseTenant,
+    failed_role: &ReleaseRuntimeRole,
+) -> Result<ReleaseDatabaseRollbackAdmission<'a>, ReleaseOperationError> {
+    let mut authority = store.begin().await?;
+    let Some((release_id, expected_failed_role)) =
+        locked_release_database_authority(&mut authority, lease).await?
+    else {
+        authority.rollback().await.map_err(mutation_error)?;
+        return Ok(ReleaseDatabaseRollbackAdmission::AuthorityLost);
+    };
+    if failed_role.name != expected_failed_role {
+        authority.rollback().await.map_err(mutation_error)?;
+        return Ok(ReleaseDatabaseRollbackAdmission::IdentityMismatch);
+    }
+    let Some(identity) = locked_release_rollback_identity(
+        &mut authority,
+        lease,
+        &release_id,
+        ReleaseRollbackIdentityKey {
+            adoption_id: tenant.id,
+            workshop_id: tenant.workshop_id,
+            database_id: tenant.database_id,
+            database_ref: &tenant.database_ref,
+            recovery_point_id: tenant.backup_recovery_id,
+        },
+    )
+    .await?
+    else {
+        authority.rollback().await.map_err(mutation_error)?;
+        return Ok(ReleaseDatabaseRollbackAdmission::IdentityMismatch);
+    };
+    if !crate::driver_postgres::safe_identifier(&identity.database_ref)
+        || !crate::driver_postgres::safe_identifier(&identity.prior_runtime_role)
+    {
+        return Err(ReleaseOperationError::InvalidRequest);
+    }
+    Ok(ReleaseDatabaseRollbackAdmission::Admitted(Box::new(
+        AdmittedReleaseDatabaseRollback {
+            authority,
+            rollback: ReleaseDatabaseRollback {
+                adoption_id: tenant.id,
+                workshop_id: tenant.workshop_id,
+                database_id: tenant.database_id,
+                database_ref: identity.database_ref,
+                recovery_point_id: tenant.backup_recovery_id,
+                failed_runtime_role: expected_failed_role,
+                prior_slot: identity.prior_slot,
+                prior_subject_digest: identity.prior_subject_digest,
+                prior_runtime_role: identity.prior_runtime_role,
+                recovery_storage_ref: identity.recovery_storage_ref,
+                recovery_component_scope: identity.recovery_component_scope,
+                recovery_format_version: identity.recovery_format_version,
+            },
+        },
+    )))
+}
+
+/// Restores database privileges while the pre-restore durable authority stays locked.
+///
+/// # Errors
+///
+/// Returns an error when an atomic PostgreSQL privilege mutation fails or its commit is unknown.
+pub async fn apply_release_database_rollback(
+    postgres: &PgPool,
+    admitted: Box<AdmittedReleaseDatabaseRollback<'_>>,
+) -> Result<ReleaseDatabaseRollback, ReleaseOperationError> {
+    let AdmittedReleaseDatabaseRollback {
+        authority,
+        rollback,
+        ..
+    } = *admitted;
+    let mut database = postgres.begin().await.map_err(mutation_error)?;
+    sqlx::query(AssertSqlSafe(format!(
+        "alter database \"{}\" owner to postgres",
+        rollback.database_ref
+    )))
+    .execute(&mut *database)
+    .await
+    .map_err(mutation_error)?;
+    sqlx::query(AssertSqlSafe(format!(
+        "revoke connect on database \"{}\" from public,odoo,\"{}\"",
+        rollback.database_ref, rollback.failed_runtime_role
+    )))
+    .execute(&mut *database)
+    .await
+    .map_err(mutation_error)?;
+    sqlx::query(AssertSqlSafe(format!(
+        "grant connect on database \"{}\" to \"{}\"",
+        rollback.database_ref, rollback.prior_runtime_role
+    )))
+    .execute(&mut *database)
+    .await
+    .map_err(mutation_error)?;
+    database
+        .commit()
+        .await
+        .map_err(|_| ReleaseOperationError::OutcomeUnknown)?;
+    authority
+        .commit()
+        .await
+        .map_err(|_| ReleaseOperationError::OutcomeUnknown)?;
+    Ok(rollback)
+}
+
+/// Reauthenticates and proves rollback privileges after session drain.
+///
+/// # Errors
+///
+/// Returns an error when durable reauthentication or PostgreSQL privilege inspection fails.
+pub async fn verify_release_database_rollback(
+    store: &Store,
+    postgres: &PgPool,
+    lease: &Lease,
+    rollback: &ReleaseDatabaseRollback,
+) -> Result<ReleaseDatabaseRollbackProof, ReleaseOperationError> {
+    let mut authority = store.begin().await?;
+    let Some((release_id, expected_failed_role)) =
+        locked_release_database_authority(&mut authority, lease).await?
+    else {
+        return Ok(ReleaseDatabaseRollbackProof::AuthorityLost);
+    };
+    if !rollback_identity_is_live(
+        &mut authority,
+        lease,
+        &release_id,
+        &expected_failed_role,
+        rollback,
+    )
+    .await?
+    {
+        return Ok(ReleaseDatabaseRollbackProof::IdentityMismatch);
+    }
+    let privileges_are_exact = sqlx::query_scalar::<_, bool>(
+        "select has_database_privilege($1,$3,'connect')
+            and not has_database_privilege($2,$3,'connect')
+            and not has_database_privilege('odoo',$3,'connect')
+            and not exists(
+              select 1 from pg_database database
+              cross join lateral aclexplode(coalesce(database.datacl,
+                acldefault('d',database.datdba))) privilege
+              where database.datname=$3 and privilege.grantee=0
+                and privilege.privilege_type='CONNECT')
+            and not exists(
+              select 1 from pg_roles
+               where left(rolname,length('mb_runtime_'))='mb_runtime_'
+                 and rolname<>$1 and rolname<>$2
+                 and has_database_privilege(rolname,$3,'connect'))",
+    )
+    .bind(&rollback.prior_runtime_role)
+    .bind(&rollback.failed_runtime_role)
+    .bind(&rollback.database_ref)
+    .fetch_one(postgres)
+    .await
+    .map_err(|error| ReleaseOperationError::Persistence(PersistenceError::from(error)))?;
+    Ok(if privileges_are_exact {
+        ReleaseDatabaseRollbackProof::Verified
+    } else {
+        ReleaseDatabaseRollbackProof::PrivilegeDrift
+    })
+}
+
+/// Records rollback evidence after recovery, smoke, and maintenance exit succeed.
+///
+/// # Errors
+///
+/// Returns an error when durable reauthentication, mutation, or commit fails.
+pub async fn record_release_database_rollback(
+    store: &Store,
+    lease: &Lease,
+    rollback: &ReleaseDatabaseRollback,
+) -> Result<ReleaseDatabaseRollbackRecording, ReleaseOperationError> {
+    let mut authority = store.begin().await?;
+    let Some((release_id, expected_failed_role)) =
+        locked_release_database_authority(&mut authority, lease).await?
+    else {
+        return Ok(ReleaseDatabaseRollbackRecording::AuthorityLost);
+    };
+    if !rollback_identity_is_live(
+        &mut authority,
+        lease,
+        &release_id,
+        &expected_failed_role,
+        rollback,
+    )
+    .await?
+    {
+        return Ok(ReleaseDatabaseRollbackRecording::IdentityMismatch);
+    }
+    let evidence = serde_json::json!({
+        "rollback_recovery_point_id": rollback.recovery_point_id,
+        "prior_runtime_subject_digest": rollback.prior_subject_digest,
+        "prior_runtime_reconnected": true,
+        "maintenance_removed_after_reconnect": true,
+    });
+    let changed = sqlx::query(
+        "update control.tenant_release_adoptions
+            set evidence=evidence || $3::jsonb,version=version+1
+          where id=$1 and workshop_id=$2
+            and state in ('backing_up','upgrading','verifying')",
+    )
+    .bind(rollback.adoption_id)
+    .bind(rollback.workshop_id)
+    .bind(evidence)
+    .execute(&mut *authority)
+    .await
+    .map_err(mutation_error)?
+    .rows_affected();
+    if changed != 1 {
+        return Ok(ReleaseDatabaseRollbackRecording::IdentityMismatch);
+    }
+    authority
+        .commit()
+        .await
+        .map_err(|_| ReleaseOperationError::OutcomeUnknown)?;
+    Ok(ReleaseDatabaseRollbackRecording::Recorded)
 }
 
 /// Changes one exact fleet tenant database to its release runtime role.
