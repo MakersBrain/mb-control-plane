@@ -365,7 +365,7 @@ macro_rules! route_access {
 macro_rules! public_routes {
     ($($path:literal => [$($method:ident($handler:path) => $access:ident $(($permission:ident))?),+ $(,)?];)+) => {
         pub(super) fn build(lookup: Arc<dyn RouteAuthorizationLookup>) -> Router<Arc<AppState>> {
-            let mut router = Router::<Arc<AppState>>::new();
+            let mut router = control_api::router::version_router::<Arc<AppState>>();
             $(
                 let mut methods = MethodRouter::<Arc<AppState>>::new();
                 $(
@@ -381,7 +381,8 @@ macro_rules! public_routes {
         }
 
         pub(crate) fn specs() -> Vec<PublicRouteSpec> {
-            vec![
+            let mut specs = vec![control_api::router::version_route_spec()];
+            specs.extend([
                 $($(
                     PublicRouteSpec {
                     path: $path,
@@ -390,13 +391,13 @@ macro_rules! public_routes {
                     access: route_access!($access $(($permission))?),
                     },
                 )+)+
-            ]
+            ]);
+            specs
         }
     };
 }
 
 public_routes! {
-    "/v1/version" => [get(version) => Public];
     "/v1/me" => [get(me) => Authenticated];
     "/v1/platform/overview" => [get(platform::platform_overview) => Platform(ViewPlatform)];
     "/v1/platform/workshops" => [get(platform::platform_workshops) => Platform(ViewPlatform)];

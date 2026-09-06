@@ -597,10 +597,6 @@ async fn ready(State(state): State<state::PlatformState>) -> impl IntoResponse {
     }
 }
 
-async fn version() -> impl IntoResponse {
-    Json(json!({"name": "mb-control-plane", "version": env!("CARGO_PKG_VERSION")}))
-}
-
 async fn openapi() -> impl IntoResponse {
     Json(crate::openapi::document())
 }

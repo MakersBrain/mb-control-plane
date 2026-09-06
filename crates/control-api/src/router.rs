@@ -1,6 +1,10 @@
 //! Public router metadata shared by executable composition and OpenAPI emission.
 
+use axum::Json;
+use axum::Router;
+use axum::routing::get;
 use control_domain::WorkshopPermission;
+use serde_json::json;
 
 use crate::authentication::PlatformPermission;
 
@@ -42,6 +46,34 @@ pub struct PublicRouteSpec {
     pub handler: &'static str,
     /// Executable authorization policy and OpenAPI security source.
     pub access: RouteAccess,
+}
+
+const VERSION_ROUTE: PublicRouteSpec = PublicRouteSpec {
+    path: "/v1/version",
+    method: "get",
+    handler: "version",
+    access: RouteAccess::Public,
+};
+
+/// Builds the public version route owned entirely by the API application crate.
+pub fn version_router<S>() -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new().route(VERSION_ROUTE.path, get(version))
+}
+
+/// Returns the metadata used to mirror the executable version route in OpenAPI.
+#[must_use]
+pub const fn version_route_spec() -> PublicRouteSpec {
+    VERSION_ROUTE
+}
+
+async fn version() -> Json<serde_json::Value> {
+    Json(json!({
+        "name": "mb-control-plane",
+        "version": env!("CARGO_PKG_VERSION")
+    }))
 }
 
 /// Derives the stable generated-client operation identifier.
@@ -102,7 +134,56 @@ pub fn success_statuses(path: &str, method: &str) -> &'static [&'static str] {
 
 #[cfg(test)]
 mod tests {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use serde_json::Value;
+    use tower::ServiceExt as _;
+
     use super::*;
+
+    #[tokio::test]
+    async fn version_family_owns_executable_route_and_openapi_metadata() {
+        let response = version_router::<()>()
+            .oneshot(
+                Request::builder()
+                    .uri(VERSION_ROUTE.path)
+                    .body(Body::empty())
+                    .expect("version request"),
+            )
+            .await
+            .expect("version response");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("version response body");
+        let payload: Value = serde_json::from_slice(&body).expect("version JSON response");
+        assert_eq!(
+            payload,
+            json!({
+                "name": "mb-control-plane",
+                "version": env!("CARGO_PKG_VERSION")
+            })
+        );
+
+        assert_eq!(
+            version_route_spec(),
+            PublicRouteSpec {
+                path: "/v1/version",
+                method: "get",
+                handler: "version",
+                access: RouteAccess::Public,
+            }
+        );
+        assert_eq!(
+            operation_id(VERSION_ROUTE.method, VERSION_ROUTE.path),
+            "getV1Version"
+        );
+        assert_eq!(
+            success_statuses(VERSION_ROUTE.path, VERSION_ROUTE.method),
+            &["200"]
+        );
+    }
 
     #[test]
     fn executable_access_maps_to_exact_openapi_security_domains() {
