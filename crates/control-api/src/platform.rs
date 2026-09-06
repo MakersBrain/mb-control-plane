@@ -504,6 +504,43 @@ pub async fn preflight_release(
         })
 }
 
+/// Rejects release retry with the exact repair-policy disposition observed
+/// under current fleet authority.
+pub async fn retry_failed_release(
+    store: &control_persistence::api_platform::PlatformMutationStore,
+    scope: &PlatformAuthority,
+    release_id: &str,
+) -> Result<(), PlatformError> {
+    require_permission(scope, PlatformPermission::OperateFleet)?;
+    store
+        .retry_failed_release(scope.principal().user_id, release_id)
+        .await
+        .map_err(|error| match error {
+            control_persistence::api_platform::PlatformMutationError::Forbidden => {
+                PlatformError::Forbidden
+            }
+            control_persistence::api_platform::PlatformMutationError::Conflict(message) => {
+                PlatformError::Conflict(message)
+            }
+            control_persistence::api_platform::PlatformMutationError::Persistence(error) => {
+                PlatformError::Persistence(error)
+            }
+            control_persistence::api_platform::PlatformMutationError::NotFound => {
+                PlatformError::NotFound
+            }
+            control_persistence::api_platform::PlatformMutationError::PreconditionFailed(
+                message,
+            ) => PlatformError::PreconditionFailed(message),
+            control_persistence::api_platform::PlatformMutationError::Validation(message) => {
+                PlatformError::Validation(message)
+            }
+            control_persistence::api_platform::PlatformMutationError::StoredContract
+            | control_persistence::api_platform::PlatformMutationError::Command(_) => {
+                PlatformError::StoredContract
+            }
+        })
+}
+
 /// Checks step-up evidence and the exact deletion confirmation before request
 /// header validation, preserving the established rejection precedence.
 pub async fn confirm_workshop_deletion(

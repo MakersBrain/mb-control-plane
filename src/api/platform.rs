@@ -618,19 +618,23 @@ pub(super) async fn platform_release_adopt(
 pub(super) async fn platform_release_retry_failed(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Extension(_scope): Extension<PlatformScope>,
+    Extension(scope): Extension<PlatformScope>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let _ = idempotency(&headers)?;
     let resource = format!("release-{id}");
     let _ = expected_version(&headers, &resource)?;
-    let failed=sqlx::query_scalar::<_,i64>("select count(*) from control.tenant_release_adoptions where release_id=$1 and state='failed'").bind(&id).fetch_one(state.store.pool()).await?;
-    if failed == 0 {
-        return Err(ApiError::Conflict("release has no failed tenant adoptions"));
-    }
-    Err(ApiError::Conflict(
-        "failed tenants must be restored or explicitly forward-repaired before retry",
-    ))
+    let authority = application_authority(&state, &scope).await?;
+    control_api::platform::retry_failed_release(
+        &state.store.platform_mutations(&state.tenant_store),
+        &authority,
+        &id,
+    )
+    .await
+    .map_err(platform_error)?;
+    Err(ApiError::Internal(anyhow::anyhow!(
+        "release retry policy returned without a disposition"
+    )))
 }
 
 pub(super) async fn platform_email_deliveries(

@@ -4,7 +4,7 @@ use control_api::platform::{
     PlatformServiceOrigins, ReleasePreflightCommand, WorkshopDeletionCommand, audit_events,
     authorize, confirm_workshop_deletion, email_deliveries, operations, overview,
     preflight_release, reconcile_workshop, release, release_tenants, releases,
-    schedule_workshop_deletion, status, users, workshop_detail, workshops,
+    retry_failed_release, schedule_workshop_deletion, status, users, workshop_detail, workshops,
 };
 use control_persistence::Store;
 use control_persistence::api_platform::PlatformOverviewStore;
@@ -968,5 +968,127 @@ async fn release_preflight_is_atomic_replayable_and_exactly_authorized() {
         Err(PlatformError::Forbidden)
     ));
     assert_eq!(durable_counts(&fixture.store).await, accepted_counts);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn release_retry_is_closed_exactly_authorized_and_read_only() {
+    let fixture = fixture().await;
+    let principal = Principal {
+        user_id: Uuid::new_v4(),
+        issuer: "https://identity.example.test".into(),
+        subject: "retry-operator".into(),
+        email: "retry-operator@example.test".into(),
+        recent_strong_authentication: true,
+    };
+    sqlx::query("insert into control.users(id,email) values($1,$2)")
+        .bind(principal.user_id)
+        .bind(&principal.email)
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert retry operator");
+    sqlx::query("insert into control.platform_role_assignments(id,user_id,role,granted_by,grant_reason_code) values($1,$2,'technical_admin',$2,'test')")
+        .bind(Uuid::new_v4()).bind(principal.user_id).execute(fixture.store.pool()).await
+        .expect("insert retry authority");
+    let overview_store = PlatformOverviewStore::new(fixture.store.clone());
+    let mutations = control_persistence::api_platform::PlatformMutationStore::new(
+        fixture.store.clone(),
+        fixture.tenant_store.clone(),
+    );
+    let fleet = authorize(
+        &overview_store,
+        &principal,
+        PlatformPermission::OperateFleet,
+    )
+    .await
+    .expect("mint retry authority");
+    async fn durable_retry_counts(store: &Store) -> (i64, i64, i64, i64) {
+        sqlx::query_as::<_, (i64, i64, i64, i64)>(
+            "select (select count(*) from control.application_releases),
+                    (select count(*) from control.tenant_release_adoptions),
+                    (select count(*) from control.commands),
+                    (select count(*) from control.operations)",
+        )
+        .fetch_one(store.pool())
+        .await
+        .expect("count retry durable state")
+    }
+    let empty_counts = durable_retry_counts(&fixture.store).await;
+    assert!(matches!(
+        retry_failed_release(&mutations, &fleet, "odoo-2026.09.06-fffffff").await,
+        Err(PlatformError::Conflict(
+            "release has no failed tenant adoptions"
+        ))
+    ));
+    assert_eq!(durable_retry_counts(&fixture.store).await, empty_counts);
+
+    let suffix = Uuid::new_v4().simple().to_string();
+    let release_id = format!("odoo-2026.09.06-{}", &suffix[..12]);
+    let digest = |byte: char| format!("sha256:{}", byte.to_string().repeat(64));
+    sqlx::query("insert into control.application_releases(id,source_commit,odoo_version,odoo_subject_digest,extension_subject_digest,odoo_runtime,extension_bundle,pair_qualifications,manifest_digest,addon_versions,compatibility,bridge_contract,schema_epoch,change_class,required_postconditions,manifest,signature_bundle_ref,extension_signature_ref,sbom_ref,published_at,publication_idempotency_key,publication_request_digest) values($1,$2,'19.0',$3,$4,'{}','{}','[{}]',$5,'{}','{}','>=3.2.0,<4.0.0',1,'A','[]',$6,'oci://signature','oci://extension-signature','oci://sbom',now(),$7,$8)")
+        .bind(&release_id).bind("a".repeat(40)).bind(digest('b')).bind(digest('c'))
+        .bind(digest('d')).bind(serde_json::json!({"release_id":release_id}))
+        .bind(format!("retry-publish-{release_id}")).bind(vec![8_u8; 32])
+        .execute(fixture.store.pool()).await.expect("insert retry release");
+    let workshop_id = Uuid::new_v4();
+    let database_id = Uuid::new_v4();
+    sqlx::query("insert into control.workshops(id,slug,display_name,time_zone) values($1,$2,'Retry tenant','Europe/Paris')")
+        .bind(workshop_id).bind(format!("retry-{}", workshop_id.simple()))
+        .execute(fixture.store.pool()).await.expect("insert retry workshop");
+    sqlx::query("insert into control.odoo_databases(id,workshop_id,kind,database_ref,public_hostname,label,state,routable) values($1,$2,'primary',$3,$4,'Primary','ready',true)")
+        .bind(database_id).bind(workshop_id).bind(format!("mb_{}", database_id.simple()))
+        .bind(format!("{database_id}.example.test")).execute(fixture.store.pool()).await
+        .expect("insert retry database");
+    sqlx::query(
+        "insert into control.capability_registry_versions(version,source_digest) values(1,$1)",
+    )
+    .bind(digest('e'))
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert retry registry version");
+    sqlx::query("insert into control.tenant_release_adoptions(id,workshop_id,database_id,release_id,registry_version,state,target_schema_epoch,failure_class) values($1,$2,$3,$4,1,'failed',1,'test_failure')")
+        .bind(Uuid::new_v4()).bind(workshop_id).bind(database_id).bind(&release_id)
+        .execute(fixture.store.pool()).await.expect("insert failed tenant adoption");
+    let failed_counts = durable_retry_counts(&fixture.store).await;
+    assert!(matches!(
+        retry_failed_release(&mutations, &fleet, &release_id).await,
+        Err(PlatformError::Conflict(
+            "failed tenants must be restored or explicitly forward-repaired before retry"
+        ))
+    ));
+    assert_eq!(durable_retry_counts(&fixture.store).await, failed_counts);
+
+    let view = authorize(
+        &overview_store,
+        &principal,
+        PlatformPermission::ViewPlatform,
+    )
+    .await
+    .expect("mint retry view authority");
+    assert!(matches!(
+        retry_failed_release(&mutations, &view, &release_id).await,
+        Err(PlatformError::Forbidden)
+    ));
+    assert_eq!(durable_retry_counts(&fixture.store).await, failed_counts);
+
+    let backup_admin = Uuid::new_v4();
+    sqlx::query("insert into control.users(id,email) values($1,$2)")
+        .bind(backup_admin)
+        .bind(format!("retry-backup-{backup_admin}@example.test"))
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert backup retry administrator");
+    sqlx::query("insert into control.platform_role_assignments(id,user_id,role,granted_by,grant_reason_code) values($1,$2,'technical_admin',$2,'test')")
+        .bind(Uuid::new_v4()).bind(backup_admin).execute(fixture.store.pool()).await
+        .expect("insert backup retry authority");
+    sqlx::query("update control.platform_role_assignments set revoked_at=now(),revoked_by=$1,revoke_reason_code='test',version=version+1 where user_id=$1 and role='technical_admin' and revoked_at is null")
+        .bind(principal.user_id).execute(fixture.store.pool()).await
+        .expect("revoke retry authority after minting");
+    assert!(matches!(
+        retry_failed_release(&mutations, &fleet, &release_id).await,
+        Err(PlatformError::Forbidden)
+    ));
+    assert_eq!(durable_retry_counts(&fixture.store).await, failed_counts);
     fixture.cleanup().await;
 }

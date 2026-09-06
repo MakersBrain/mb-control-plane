@@ -76,6 +76,7 @@ pub struct Lease {
     execution_token: Uuid,
     resource_lease_token: Uuid,
     fence_token: i64,
+    fleet_run_id: Option<Uuid>,
 }
 
 impl Lease {
@@ -140,6 +141,52 @@ pub struct ReleaseTenant {
     pub component_scope: Vec<String>,
 }
 
+/// Durable fleet run state read before materialization begins.
+pub struct FleetRun {
+    fleet_run_id: Uuid,
+    release_id: String,
+    state: String,
+    tenant_snapshot: Value,
+    fleet_generation: i64,
+    evidence: Value,
+}
+
+impl FleetRun {
+    /// Closed fleet state.
+    #[must_use]
+    pub fn state(&self) -> &str {
+        &self.state
+    }
+
+    /// Canonical tenant snapshot.
+    #[must_use]
+    pub const fn tenant_snapshot(&self) -> &Value {
+        &self.tenant_snapshot
+    }
+
+    /// Monotonic fleet generation.
+    #[must_use]
+    pub const fn fleet_generation(&self) -> i64 {
+        self.fleet_generation
+    }
+
+    /// Stored terminal evidence for an active replay.
+    #[must_use]
+    pub const fn evidence(&self) -> &Value {
+        &self.evidence
+    }
+}
+
+/// Stored application-release materialization inputs.
+pub struct ApplicationRelease {
+    /// Signed manifest document.
+    pub manifest: Value,
+    /// Closed release status.
+    pub status: String,
+    /// Odoo subject digest bound to the manifest.
+    pub odoo_subject_digest: String,
+}
+
 /// Admits a release and mints authority only for an exact acquired response.
 ///
 /// # Errors
@@ -191,6 +238,7 @@ pub async fn admit(
                 execution_token: request.execution_token,
                 resource_lease_token: request.resource_lease_token,
                 fence_token: row.2?,
+                fleet_run_id: request.fleet_run_id,
             })
         })
         .flatten();
@@ -238,6 +286,9 @@ pub async fn tenants(
     fleet_run_id: Uuid,
     release_id: &str,
 ) -> Result<Vec<ReleaseTenant>, ReleaseOperationError> {
+    if lease.fleet_run_id != Some(fleet_run_id) {
+        return Err(ReleaseOperationError::InvalidRequest);
+    }
     sqlx::query_as(
         "select * from control.read_release_driver_tenants(
             $1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
@@ -255,6 +306,292 @@ pub async fn tenants(
     .fetch_all(store.pool())
     .await
     .map_err(|error| ReleaseOperationError::Persistence(PersistenceError::from(error)))
+}
+
+/// Reads an exact fleet run under admitted release authority.
+pub async fn fleet_run(
+    store: &Store,
+    lease: &Lease,
+    fleet_run_id: Uuid,
+    release_id: &str,
+) -> Result<Option<FleetRun>, ReleaseOperationError> {
+    if lease.fleet_run_id != Some(fleet_run_id) {
+        return Err(ReleaseOperationError::InvalidRequest);
+    }
+    sqlx::query_as::<_, (String, Value, i64, Value)>(
+        "select fleet.state,fleet.tenant_snapshot,fleet.fleet_generation,fleet.evidence
+           from control.release_fleet_runs fleet
+           join control.operations operation on operation.id=fleet.operation_id
+           join control.deployment_driver_operations driver
+             on driver.id=$3 and driver.control_operation_id=operation.id
+           join control.deployment_driver_resource_leases resource
+             on resource.resource_key='runtime/shared-odoo'
+            and resource.driver_operation_id=driver.id
+          where fleet.id=$1 and fleet.release_id=$2
+            and operation.id=$4 and operation.state='in_flight'
+            and operation.attempt=$5 and operation.leased_by=$6
+            and operation.lease_expires_at>now()
+            and driver.state='in_progress' and driver.control_operation_attempt=$5
+            and driver.control_operation_lease_owner=$6
+            and driver.execution_token=$8 and driver.lease_expires_at>now()
+            and resource.state='held' and resource.authority_kind='release'
+            and resource.lease_owner=$7 and resource.lease_token=$9
+            and resource.fence_token=$10 and resource.lease_expires_at>now()",
+    )
+    .bind(fleet_run_id)
+    .bind(release_id)
+    .bind(lease.driver_operation_id)
+    .bind(lease.control_operation_id)
+    .bind(lease.control_operation_attempt)
+    .bind(lease.control_operation_owner.as_str())
+    .bind(lease.instance_owner)
+    .bind(lease.execution_token)
+    .bind(lease.resource_lease_token)
+    .bind(lease.fence_token)
+    .fetch_optional(store.pool())
+    .await
+    .map(|row| {
+        row.map(|row| FleetRun {
+            fleet_run_id,
+            release_id: release_id.to_owned(),
+            state: row.0,
+            tenant_snapshot: row.1,
+            fleet_generation: row.2,
+            evidence: row.3,
+        })
+    })
+    .map_err(|error| ReleaseOperationError::Persistence(PersistenceError::from(error)))
+}
+
+/// Binds a preparing or activating fleet run to the exact release fence.
+pub async fn fence_fleet_run(
+    store: &Store,
+    lease: &Lease,
+    run: &FleetRun,
+) -> Result<bool, ReleaseOperationError> {
+    if lease.fleet_run_id != Some(run.fleet_run_id) {
+        return Err(ReleaseOperationError::InvalidRequest);
+    }
+    sqlx::query(
+        "update control.release_fleet_runs set driver_fence_token=$3,updated_at=now()
+          from control.operations operation,
+               control.deployment_driver_operations driver,
+               control.deployment_driver_resource_leases resource
+         where release_fleet_runs.id=$1 and release_fleet_runs.release_id=$2
+           and release_fleet_runs.operation_id=operation.id
+           and release_fleet_runs.state in ('preparing','activating')
+           and (release_fleet_runs.driver_fence_token is null
+                or release_fleet_runs.driver_fence_token=$3)
+           and operation.id=$5 and operation.state='in_flight'
+           and operation.attempt=$6 and operation.leased_by=$7
+           and operation.lease_expires_at>now()
+           and driver.id=$4 and driver.control_operation_id=operation.id
+           and driver.state='in_progress' and driver.control_operation_attempt=$6
+           and driver.control_operation_lease_owner=$7
+           and driver.execution_token=$9 and driver.lease_expires_at>now()
+           and resource.resource_key='runtime/shared-odoo'
+           and resource.driver_operation_id=driver.id and resource.state='held'
+           and resource.authority_kind='release' and resource.lease_owner=$8
+           and resource.lease_token=$10 and resource.fence_token=$3
+           and resource.lease_expires_at>now()",
+    )
+    .bind(run.fleet_run_id)
+    .bind(&run.release_id)
+    .bind(lease.fence_token)
+    .bind(lease.driver_operation_id)
+    .bind(lease.control_operation_id)
+    .bind(lease.control_operation_attempt)
+    .bind(lease.control_operation_owner.as_str())
+    .bind(lease.instance_owner)
+    .bind(lease.execution_token)
+    .bind(lease.resource_lease_token)
+    .execute(store.pool())
+    .await
+    .map(|result| result.rows_affected() == 1)
+    .map_err(mutation_error)
+}
+
+/// Reads materialization inputs for an exact application release.
+pub async fn application_release(
+    store: &Store,
+    lease: &Lease,
+    run: &FleetRun,
+) -> Result<Option<ApplicationRelease>, ReleaseOperationError> {
+    if lease.fleet_run_id != Some(run.fleet_run_id) {
+        return Err(ReleaseOperationError::InvalidRequest);
+    }
+    sqlx::query_as::<_, (Value, String, String)>(
+        "select release.manifest,release.status,release.odoo_subject_digest
+           from control.application_releases release
+           join control.release_fleet_runs fleet on fleet.release_id=release.id
+           join control.operations operation on operation.id=fleet.operation_id
+           join control.deployment_driver_operations driver
+             on driver.id=$3 and driver.control_operation_id=operation.id
+           join control.deployment_driver_resource_leases resource
+             on resource.resource_key='runtime/shared-odoo'
+            and resource.driver_operation_id=driver.id
+          where release.id=$1 and fleet.id=$2
+            and operation.id=$4 and operation.state='in_flight'
+            and operation.attempt=$5 and operation.leased_by=$6
+            and operation.lease_expires_at>now()
+            and driver.state='in_progress' and driver.control_operation_attempt=$5
+            and driver.control_operation_lease_owner=$6
+            and driver.execution_token=$8 and driver.lease_expires_at>now()
+            and resource.state='held' and resource.authority_kind='release'
+            and resource.lease_owner=$7 and resource.lease_token=$9
+            and resource.fence_token=$10 and resource.lease_expires_at>now()",
+    )
+    .bind(&run.release_id)
+    .bind(run.fleet_run_id)
+    .bind(lease.driver_operation_id)
+    .bind(lease.control_operation_id)
+    .bind(lease.control_operation_attempt)
+    .bind(lease.control_operation_owner.as_str())
+    .bind(lease.instance_owner)
+    .bind(lease.execution_token)
+    .bind(lease.resource_lease_token)
+    .bind(lease.fence_token)
+    .fetch_optional(store.pool())
+    .await
+    .map(|row| {
+        row.map(|row| ApplicationRelease {
+            manifest: row.0,
+            status: row.1,
+            odoo_subject_digest: row.2,
+        })
+    })
+    .map_err(|error| ReleaseOperationError::Persistence(PersistenceError::from(error)))
+}
+
+/// Reads the currently active shared runtime slot, when any.
+pub async fn active_runtime_slot(
+    store: &Store,
+    lease: &Lease,
+) -> Result<Option<(String, String)>, ReleaseOperationError> {
+    let fleet_run_id = lease
+        .fleet_run_id
+        .ok_or(ReleaseOperationError::InvalidRequest)?;
+    sqlx::query_as::<_, (Option<String>, Option<String>)>(
+        "select runtime.slot,runtime.release_id
+           from control.release_fleet_runs fleet
+           join control.operations operation on operation.id=fleet.operation_id
+           join control.deployment_driver_operations driver
+             on driver.id=$2 and driver.control_operation_id=operation.id
+           join control.deployment_driver_resource_leases resource
+             on resource.resource_key='runtime/shared-odoo'
+            and resource.driver_operation_id=driver.id
+           left join control.runtime_release_slots runtime
+             on runtime.runtime_key='shared-odoo' and runtime.state='active'
+          where fleet.id=$1
+            and operation.id=$3 and operation.state='in_flight'
+            and operation.attempt=$4 and operation.leased_by=$5
+            and operation.lease_expires_at>now()
+            and driver.state='in_progress' and driver.control_operation_attempt=$4
+            and driver.control_operation_lease_owner=$5
+            and driver.execution_token=$7 and driver.lease_expires_at>now()
+            and resource.state='held' and resource.authority_kind='release'
+            and resource.lease_owner=$6 and resource.lease_token=$8
+            and resource.fence_token=$9 and resource.lease_expires_at>now()",
+    )
+    .bind(fleet_run_id)
+    .bind(lease.driver_operation_id)
+    .bind(lease.control_operation_id)
+    .bind(lease.control_operation_attempt)
+    .bind(lease.control_operation_owner.as_str())
+    .bind(lease.instance_owner)
+    .bind(lease.execution_token)
+    .bind(lease.resource_lease_token)
+    .bind(lease.fence_token)
+    .fetch_optional(store.pool())
+    .await
+    .map_err(|error| ReleaseOperationError::Persistence(PersistenceError::from(error)))?
+    .ok_or(ReleaseOperationError::InvalidRequest)
+    .map(|row| row.0.zip(row.1))
+}
+
+/// Pauses a preparing fleet after tenant materialization fails.
+pub async fn pause_fleet_run(
+    store: &Store,
+    lease: &Lease,
+    run: &FleetRun,
+) -> Result<bool, ReleaseOperationError> {
+    if lease.fleet_run_id != Some(run.fleet_run_id) {
+        return Err(ReleaseOperationError::InvalidRequest);
+    }
+    sqlx::query("update control.release_fleet_runs set state='paused',failure_class='tenant_preparation_failed',updated_at=now()
+                  from control.operations operation,
+                       control.deployment_driver_operations driver,
+                       control.deployment_driver_resource_leases resource
+                 where release_fleet_runs.id=$1 and release_fleet_runs.state='preparing'
+                   and release_fleet_runs.operation_id=operation.id
+                   and operation.id=$3 and operation.state='in_flight'
+                   and operation.attempt=$4 and operation.leased_by=$5
+                   and operation.lease_expires_at>now()
+                   and driver.id=$2 and driver.control_operation_id=operation.id
+                   and driver.state='in_progress' and driver.control_operation_attempt=$4
+                   and driver.control_operation_lease_owner=$5
+                   and driver.execution_token=$7 and driver.lease_expires_at>now()
+                   and resource.resource_key='runtime/shared-odoo'
+                   and resource.driver_operation_id=driver.id and resource.state='held'
+                   and resource.authority_kind='release' and resource.lease_owner=$6
+                   and resource.lease_token=$8 and resource.fence_token=$9
+                   and resource.lease_expires_at>now()")
+        .bind(run.fleet_run_id)
+        .bind(lease.driver_operation_id)
+        .bind(lease.control_operation_id)
+        .bind(lease.control_operation_attempt)
+        .bind(lease.control_operation_owner.as_str())
+        .bind(lease.instance_owner)
+        .bind(lease.execution_token)
+        .bind(lease.resource_lease_token)
+        .bind(lease.fence_token)
+        .execute(store.pool()).await.map(|result| result.rows_affected() == 1).map_err(mutation_error)
+}
+
+/// Advances a prepared fleet to activation with its selected runtime slot.
+pub async fn begin_activation(
+    store: &Store,
+    lease: &Lease,
+    run: &FleetRun,
+    target_slot: &str,
+) -> Result<bool, ReleaseOperationError> {
+    if lease.fleet_run_id != Some(run.fleet_run_id) {
+        return Err(ReleaseOperationError::InvalidRequest);
+    }
+    sqlx::query(
+        "update control.release_fleet_runs set state='activating',target_slot=$2,updated_at=now()
+          from control.operations operation,
+               control.deployment_driver_operations driver,
+               control.deployment_driver_resource_leases resource
+         where release_fleet_runs.id=$1 and release_fleet_runs.state='preparing'
+           and release_fleet_runs.operation_id=operation.id
+           and operation.id=$4 and operation.state='in_flight'
+           and operation.attempt=$5 and operation.leased_by=$6
+           and operation.lease_expires_at>now()
+           and driver.id=$3 and driver.control_operation_id=operation.id
+           and driver.state='in_progress' and driver.control_operation_attempt=$5
+           and driver.control_operation_lease_owner=$6
+           and driver.execution_token=$8 and driver.lease_expires_at>now()
+           and resource.resource_key='runtime/shared-odoo'
+           and resource.driver_operation_id=driver.id and resource.state='held'
+           and resource.authority_kind='release' and resource.lease_owner=$7
+           and resource.lease_token=$9 and resource.fence_token=$10
+           and resource.lease_expires_at>now()",
+    )
+    .bind(run.fleet_run_id)
+    .bind(target_slot)
+    .bind(lease.driver_operation_id)
+    .bind(lease.control_operation_id)
+    .bind(lease.control_operation_attempt)
+    .bind(lease.control_operation_owner.as_str())
+    .bind(lease.instance_owner)
+    .bind(lease.execution_token)
+    .bind(lease.resource_lease_token)
+    .bind(lease.fence_token)
+    .execute(store.pool())
+    .await
+    .map(|result| result.rows_affected() == 1)
+    .map_err(mutation_error)
 }
 
 async fn finish(
@@ -316,6 +653,17 @@ fn mutation_error(error: sqlx::Error) -> ReleaseOperationError {
 /// # use uuid::Uuid;
 /// let _forged = Lease { driver_operation_id: Uuid::nil(), control_operation_id: Uuid::nil(),
 /// control_operation_attempt: 1, control_operation_owner: String::new(), instance_owner: Uuid::nil(),
-/// execution_token: Uuid::nil(), resource_lease_token: Uuid::nil(), fence_token: 1 };
+/// execution_token: Uuid::nil(), resource_lease_token: Uuid::nil(), fence_token: 1,
+/// fleet_run_id: None };
 /// ```
 pub struct LeaseCannotBeForged;
+
+/// ```compile_fail
+/// use control_persistence::driver_release_operation::FleetRun;
+/// # use serde_json::json;
+/// # use uuid::Uuid;
+/// let _forged = FleetRun { fleet_run_id: Uuid::nil(), release_id: String::new(),
+/// state: "preparing".into(), tenant_snapshot: json!([]), fleet_generation: 1,
+/// evidence: json!({}) };
+/// ```
+pub struct FleetRunCannotBeForged;

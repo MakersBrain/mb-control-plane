@@ -656,6 +656,50 @@ impl PlatformMutationStore {
             .map_err(PersistenceError::from)
     }
 
+    /// Observes failed tenant adoptions under current fleet authority.
+    ///
+    /// Retry is deliberately closed until restore or forward-repair policy is
+    /// implemented, so every successful observation produces a bounded
+    /// conflict after the read transaction commits.
+    pub async fn retry_failed_release(
+        &self,
+        actor: Uuid,
+        release_id: &str,
+    ) -> Result<(), PlatformMutationError> {
+        let mut tx = self.store.begin().await?;
+        let roles = sqlx::query_scalar::<_, String>(
+            "select role from control.platform_role_assignments where user_id=$1 and revoked_at is null order by role for share",
+        )
+        .bind(actor)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?;
+        if !roles
+            .iter()
+            .any(|role| role == "technical_admin" || role == "release_operator")
+        {
+            return Err(PlatformMutationError::Forbidden);
+        }
+        let failed = sqlx::query_scalar::<_, i64>(
+            "select count(*) from control.tenant_release_adoptions where release_id=$1 and state='failed'",
+        )
+        .bind(release_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?;
+        tx.commit()
+            .await
+            .map_err(|_| PersistenceError::AmbiguousCommit)?;
+        if failed == 0 {
+            return Err(PlatformMutationError::Conflict(
+                "release has no failed tenant adoptions",
+            ));
+        }
+        Err(PlatformMutationError::Conflict(
+            "failed tenants must be restored or explicitly forward-repaired before retry",
+        ))
+    }
+
     /// Atomically admits a release-preflight command, queues its operation,
     /// advances the release, records its audit event, and completes the command.
     pub async fn preflight_release(

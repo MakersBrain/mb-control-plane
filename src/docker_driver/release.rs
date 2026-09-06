@@ -36,51 +36,38 @@ pub(super) async fn release_fleet(
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| DriverError::bad("release_id is required"))?;
-    let run = sqlx::query_as::<_, (String, Value, i64)>(
-        "select state,tenant_snapshot,fleet_generation
-         from control.release_fleet_runs where id=$1 and release_id=$2",
+    let run = control_persistence::driver_release_operation::fleet_run(
+        &state.store,
+        &lease.authority,
+        fleet_run,
+        release_id,
     )
-    .bind(fleet_run)
-    .bind(release_id)
-    .fetch_optional(&state.ledger)
     .await
     .map_err(DriverError::internal)?
     .ok_or_else(|| DriverError(StatusCode::NOT_FOUND, "fleet run not found".into()))?;
-    if run.0 == "active" {
-        let evidence = sqlx::query_scalar::<_, Value>(
-            "select evidence from control.release_fleet_runs where id=$1",
-        )
-        .bind(fleet_run)
-        .fetch_one(&state.ledger)
-        .await
-        .map_err(DriverError::internal)?;
-        return Ok(json!({"evidence":evidence,"observed":true}));
+    if run.state() == "active" {
+        return Ok(json!({"evidence":run.evidence(),"observed":true}));
     }
-    if !matches!(run.0.as_str(), "preparing" | "activating") {
+    if !matches!(run.state(), "preparing" | "activating") {
         return Err(DriverError::bad("fleet run is not adoptable"));
     }
-    let fenced = sqlx::query(
-        "update control.release_fleet_runs set driver_fence_token=$3,updated_at=now()
-         where id=$1 and release_id=$2 and state in ('preparing','activating')
-           and (driver_fence_token is null or driver_fence_token=$3)",
+    let fenced = control_persistence::driver_release_operation::fence_fleet_run(
+        &state.store,
+        &lease.authority,
+        &run,
     )
-    .bind(fleet_run)
-    .bind(release_id)
-    .bind(lease.authority.fence_token())
-    .execute(&state.ledger)
     .await
-    .map_err(DriverError::internal)?
-    .rows_affected();
-    if fenced != 1 {
+    .map_err(DriverError::internal)?;
+    if !fenced {
         return Err(DriverError::internal(
             "fleet run is fenced by another driver attempt",
         ));
     }
-    let release_row = sqlx::query(
-        "select manifest,status,odoo_subject_digest from control.application_releases where id=$1",
+    let release_row = control_persistence::driver_release_operation::application_release(
+        &state.store,
+        &lease.authority,
+        &run,
     )
-    .bind(release_id)
-    .fetch_optional(&state.ledger)
     .await
     .map_err(DriverError::internal)?
     .ok_or_else(|| {
@@ -89,18 +76,17 @@ pub(super) async fn release_fleet(
             "application release not found".into(),
         )
     })?;
-    if release_row.get::<String, _>("status") != "prepared" {
+    if release_row.status != "prepared" {
         return Err(DriverError::bad("application release is not prepared"));
     }
     let manifest: crate::release::ApplicationReleaseManifest =
-        serde_json::from_value(release_row.get("manifest"))
+        serde_json::from_value(release_row.manifest)
             .map_err(|_| DriverError::bad("stored release manifest is invalid"))?;
     manifest
         .validate()
         .map_err(|_| DriverError::bad("stored release manifest is invalid"))?;
     if manifest.release_id != release_id
-        || manifest.odoo_runtime.subject_digest
-            != release_row.get::<String, _>("odoo_subject_digest")
+        || manifest.odoo_runtime.subject_digest != release_row.odoo_subject_digest
     {
         return Err(DriverError::bad(
             "release identity does not match its manifest",
@@ -115,7 +101,7 @@ pub(super) async fn release_fleet(
             "fleet release exceeds the bounded tenant limit",
         ));
     }
-    if release_tenant_snapshot(&tenants) != run.1 {
+    if release_tenant_snapshot(&tenants) != *run.tenant_snapshot() {
         return Err(DriverError::bad(
             "fleet release tenant snapshot differs from its adoption ledger",
         ));
@@ -133,11 +119,10 @@ pub(super) async fn release_fleet(
     let (runtime_platform, extension_platform, pair_qualification) =
         selected_release_platform(&manifest)?;
 
-    let active_slot = sqlx::query_as::<_, (String, String)>(
-        "select slot,release_id from control.runtime_release_slots
-         where runtime_key='shared-odoo' and state='active'",
+    let active_slot = control_persistence::driver_release_operation::active_runtime_slot(
+        &state.store,
+        &lease.authority,
     )
-    .fetch_optional(&state.ledger)
     .await
     .map_err(DriverError::internal)?;
     let target_slot = if active_slot.as_ref().is_some_and(|row| row.0 == "blue") {
@@ -181,12 +166,11 @@ pub(super) async fn release_fleet(
                 }
             };
             mark_release_tenant_failed(state, tenant.workshop_id, tenant.id, failure_class).await?;
-            sqlx::query(
-                "update control.release_fleet_runs set state='paused',failure_class='tenant_preparation_failed',updated_at=now()
-                 where id=$1 and state='preparing'",
+            control_persistence::driver_release_operation::pause_fleet_run(
+                &state.store,
+                &lease.authority,
+                &run,
             )
-            .bind(fleet_run)
-            .execute(&state.ledger)
             .await
             .map_err(DriverError::internal)?;
             return Err(error);
@@ -211,17 +195,15 @@ pub(super) async fn release_fleet(
     }
 
     renew_release_driver_lease(state, lease).await?;
-    let changed = sqlx::query(
-        "update control.release_fleet_runs set state='activating',target_slot=$2,updated_at=now()
-         where id=$1 and state='preparing'",
+    let changed = control_persistence::driver_release_operation::begin_activation(
+        &state.store,
+        &lease.authority,
+        &run,
+        target_slot,
     )
-    .bind(fleet_run)
-    .bind(target_slot)
-    .execute(&state.ledger)
     .await
-    .map_err(DriverError::internal)?
-    .rows_affected();
-    if changed != 1 && run.0 != "activating" {
+    .map_err(DriverError::internal)?;
+    if !changed && run.state() != "activating" {
         return Err(DriverError::internal(
             "fleet activation transition lost its compare-and-set",
         ));
@@ -394,8 +376,8 @@ pub(super) async fn release_fleet(
         "runtime_deployment_ref":manifest.odoo_runtime.deployment_ref,
         "runtime_config_digest":release_runtime_config_digest(state, &manifest.odoo_runtime.deployment_ref, &runtime_role, &runtime_password),
         "prepared_tenants":prepared_tenants,
-        "fleet_generation":run.2,
-        "tenant_snapshot":run.1,
+        "fleet_generation":run.fleet_generation(),
+        "tenant_snapshot":run.tenant_snapshot(),
         "gateway_configuration_digest":gateway_digest,
         "driver_action_id":action_id,
         "driver_operation_id":lease.authority.driver_operation_id(),

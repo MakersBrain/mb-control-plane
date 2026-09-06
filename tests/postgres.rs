@@ -5313,11 +5313,166 @@ async fn fleet_release_reserves_its_snapshot_and_excludes_route_applications() {
     .await
     .unwrap();
 
-    let acquired = admit_release_driver_lease(store.pool(), &release).await;
-    assert_eq!(acquired.0, "acquired");
-    assert!(acquired.1.is_some());
-    assert!(acquired.2.is_some());
-    assert_eq!(acquired.4.as_ref(), Some(&reserved));
+    let request = release.named_admission();
+    let acquired = control_persistence::driver_release_operation::admit(&store, &request)
+        .await
+        .unwrap();
+    assert_eq!(acquired.outcome, "acquired");
+    assert_eq!(&acquired.reserved_workshops, &reserved);
+    let authority = acquired.into_authority().expect("fleet release authority");
+    let fleet_run = release.fleet_run_id.unwrap();
+    let release_id: String =
+        sqlx::query_scalar("select release_id from control.release_fleet_runs where id=$1")
+            .bind(fleet_run)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    let durable_run = control_persistence::driver_release_operation::fleet_run(
+        &store,
+        &authority,
+        fleet_run,
+        &release_id,
+    )
+    .await
+    .unwrap()
+    .expect("fleet run materialization state");
+    assert_eq!(durable_run.state(), "preparing");
+    assert!(
+        control_persistence::driver_release_operation::fence_fleet_run(
+            &store,
+            &authority,
+            &durable_run,
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        control_persistence::driver_release_operation::application_release(
+            &store,
+            &authority,
+            &durable_run,
+        )
+        .await
+        .unwrap()
+        .is_some()
+    );
+    assert!(
+        control_persistence::driver_release_operation::active_runtime_slot(&store, &authority,)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let driver_operation = authority.driver_operation_id();
+    let driver_fence = authority.fence_token();
+
+    let substituted_execution = Uuid::new_v4();
+    sqlx::query("update control.deployment_driver_operations set execution_token=$2 where id=$1")
+        .bind(driver_operation)
+        .bind(substituted_execution)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    assert!(
+        control_persistence::driver_release_operation::fleet_run(
+            &store,
+            &authority,
+            fleet_run,
+            &release_id,
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        control_persistence::driver_release_operation::application_release(
+            &store,
+            &authority,
+            &durable_run,
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        control_persistence::driver_release_operation::active_runtime_slot(&store, &authority)
+            .await
+            .is_err()
+    );
+    assert!(
+        !control_persistence::driver_release_operation::fence_fleet_run(
+            &store,
+            &authority,
+            &durable_run,
+        )
+        .await
+        .unwrap()
+    );
+    sqlx::query("update control.deployment_driver_operations set execution_token=$2 where id=$1")
+        .bind(driver_operation)
+        .bind(authority.execution_token())
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+    sqlx::query(
+        "update control.operations set lease_expires_at=now()-interval '1 second' where id=$1",
+    )
+    .bind(release.control_operation_id)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    assert!(
+        !control_persistence::driver_release_operation::begin_activation(
+            &store,
+            &authority,
+            &durable_run,
+            "blue",
+        )
+        .await
+        .unwrap()
+    );
+    sqlx::query(
+        "update control.operations set lease_expires_at=now()+interval '10 minutes' where id=$1",
+    )
+    .bind(release.control_operation_id)
+    .execute(store.pool())
+    .await
+    .unwrap();
+
+    let substituted_resource_token = Uuid::new_v4();
+    sqlx::query(
+        "update control.deployment_driver_resource_leases set lease_token=$1
+          where resource_key='runtime/shared-odoo'",
+    )
+    .bind(substituted_resource_token)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    assert!(
+        !control_persistence::driver_release_operation::pause_fleet_run(
+            &store,
+            &authority,
+            &durable_run,
+        )
+        .await
+        .unwrap()
+    );
+    sqlx::query(
+        "update control.deployment_driver_resource_leases set lease_token=$1
+          where resource_key='runtime/shared-odoo'",
+    )
+    .bind(authority.resource_lease_token())
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let unchanged_fleet: (String, Option<i64>) = sqlx::query_as(
+        "select state,driver_fence_token from control.release_fleet_runs where id=$1",
+    )
+    .bind(fleet_run)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(unchanged_fleet, ("preparing".into(), Some(driver_fence)));
 
     let blocked_route = RouteApplicationCall {
         control: first_control,
@@ -5331,8 +5486,8 @@ async fn fleet_release_reserves_its_snapshot_and_excludes_route_applications() {
     };
     let fleet_busy = admit_route_application(store.pool(), &blocked_route).await;
     assert_eq!(fleet_busy.0, "fleet_busy");
-    assert_eq!(fleet_busy.1, acquired.1);
-    assert_eq!(fleet_busy.2, acquired.2);
+    assert_eq!(fleet_busy.1, Some(driver_operation));
+    assert_eq!(fleet_busy.2, Some(driver_fence));
 
     let release_receipts: i64 = sqlx::query_scalar(
         "select count(*) from control.deployment_driver_operations
@@ -5345,6 +5500,16 @@ async fn fleet_release_reserves_its_snapshot_and_excludes_route_applications() {
     assert_eq!(
         release_receipts, 1,
         "refusals must not strand release receipts"
+    );
+    assert!(
+        control_persistence::driver_release_operation::begin_activation(
+            &store,
+            &authority,
+            &durable_run,
+            "blue",
+        )
+        .await
+        .unwrap()
     );
 
     // This integration target intentionally reuses one database across tests.
