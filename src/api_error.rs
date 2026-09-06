@@ -95,6 +95,7 @@ mod tests {
 
     #[test]
     fn internal_error_logs_use_bounded_classes_without_sensitive_messages() {
+        let _subscriber_guard = crate::test_tracing::subscriber_guard();
         const TOKEN: &str = "Bearer log-redaction-token";
         const EMAIL: &str = "subject@example.test";
         const PAYLOAD: &str = "{\"document\":\"private invoice\"}";
@@ -104,6 +105,7 @@ mod tests {
         let subscriber = tracing_subscriber::registry().with(recorded.clone());
 
         tracing::subscriber::with_default(subscriber, || {
+            crate::test_tracing::refresh_interest_cache();
             let response = ApiError::Internal(anyhow::anyhow!(canary)).into_response();
             assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         });

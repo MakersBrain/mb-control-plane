@@ -1306,6 +1306,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn request_tracing_never_records_mail_secrets_or_personal_content() {
+        let _subscriber_guard = crate::test_tracing::subscriber_guard();
         const TOKEN: &str = "mail-bearer-canary-never-log";
         const EMAIL: &str = "private-mail-canary@example.test";
         const PAYLOAD: &str = "mail-payload-and-model-result-canary";
@@ -1333,6 +1334,7 @@ mod tests {
         state.internal_token = TOKEN.into();
         let router = app(state);
         let response = tracing::dispatcher::with_default(&dispatch, || {
+            crate::test_tracing::refresh_interest_cache();
             router.clone().oneshot(
                 Request::builder()
                     .method(Method::POST)
@@ -1361,6 +1363,7 @@ mod tests {
         .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
         let unmatched = tracing::dispatcher::with_default(&dispatch, || {
+            crate::test_tracing::refresh_interest_cache();
             router.oneshot(
                 Request::builder()
                     .method(Method::GET)

@@ -1834,6 +1834,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn request_tracing_never_records_broker_secrets_or_model_content() {
+        let _subscriber_guard = crate::test_tracing::subscriber_guard();
         const TOKEN: &str = "broker-bearer-canary-never-log";
         const EMAIL: &str = "private-broker-canary@example.test";
         const PAYLOAD: &str = "prompt-and-model-result-payload-canary";
@@ -1842,6 +1843,7 @@ mod tests {
         let recorded = RecordedLogs::default();
         let subscriber = tracing_subscriber::registry().with(recorded.clone());
         async {
+            crate::test_tracing::refresh_interest_cache();
             let router = app(test_state(TOKEN));
             let response = router
                 .clone()

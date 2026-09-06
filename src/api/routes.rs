@@ -1412,6 +1412,7 @@ mod tests {
         use tracing_opentelemetry::OpenTelemetrySpanExt as _;
         use tracing_subscriber::layer::SubscriberExt as _;
 
+        let _subscriber_guard = crate::test_tracing::subscriber_guard();
         opentelemetry::global::set_text_map_propagator(
             opentelemetry_sdk::propagation::TraceContextPropagator::new(),
         );
@@ -1420,6 +1421,7 @@ mod tests {
             tracing_opentelemetry::layer().with_tracer(provider.tracer("http-worker-trace-test")),
         );
         let _subscriber = tracing::subscriber::set_default(subscriber);
+        crate::test_tracing::refresh_interest_cache();
 
         let inbound_trace_parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
         let expected_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";

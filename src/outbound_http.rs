@@ -215,6 +215,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn outbound_request_propagates_trace_context_without_logging_credentials() {
+        let _subscriber_guard = crate::test_tracing::subscriber_guard();
         opentelemetry::global::set_text_map_propagator(
             opentelemetry_sdk::propagation::TraceContextPropagator::new(),
         );
@@ -224,6 +225,7 @@ mod tests {
             .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("outbound-http-test")))
             .with(recorded.clone());
         let _subscriber = tracing::subscriber::set_default(subscriber);
+        crate::test_tracing::refresh_interest_cache();
 
         let inbound = std::collections::HashMap::from([
             (

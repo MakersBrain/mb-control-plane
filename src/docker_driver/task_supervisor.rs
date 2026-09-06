@@ -1597,9 +1597,11 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn supervisor_failure_tracing_records_only_bounded_fields() {
+        let _subscriber_guard = crate::test_tracing::subscriber_guard();
         let recorded = RecordedTracing::default();
         let subscriber = tracing_subscriber::registry().with(recorded.clone());
         let _subscriber = tracing::subscriber::set_default(subscriber);
+        crate::test_tracing::refresh_interest_cache();
         let (handle, lifecycle) = supervisor(1);
         let failed = handle
             .try_spawn_admitted(

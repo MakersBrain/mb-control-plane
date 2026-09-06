@@ -37,6 +37,53 @@ pub(crate) mod workers;
 pub use api::app;
 pub use config::Config;
 
+#[cfg(test)]
+pub(crate) mod test_tracing {
+    use std::sync::{Condvar, Mutex, OnceLock};
+
+    static SUBSCRIBER_STATE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+    static GLOBAL_SUBSCRIBER: OnceLock<()> = OnceLock::new();
+
+    /// Serializes tests that replace the process-wide tracing dispatch interest.
+    pub(crate) struct SubscriberGuard;
+
+    /// Acquires exclusive tracing-subscriber test ownership for this process.
+    pub(crate) fn subscriber_guard() -> SubscriberGuard {
+        GLOBAL_SUBSCRIBER.get_or_init(|| {
+            tracing::subscriber::set_global_default(tracing_subscriber::registry())
+                .expect("test tracing global subscriber must be installed exactly once");
+            tracing::callsite::rebuild_interest_cache();
+        });
+        let (state, available) = &SUBSCRIBER_STATE;
+        let mut occupied = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *occupied {
+            occupied = available
+                .wait(occupied)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        *occupied = true;
+        SubscriberGuard
+    }
+
+    /// Re-evaluates callsites after the serialized subscriber becomes active.
+    pub(crate) fn refresh_interest_cache() {
+        tracing::callsite::rebuild_interest_cache();
+    }
+
+    impl Drop for SubscriberGuard {
+        fn drop(&mut self) {
+            let (state, available) = &SUBSCRIBER_STATE;
+            let mut occupied = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *occupied = false;
+            available.notify_one();
+        }
+    }
+}
+
 /// The operating-system event that requested an orderly process shutdown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShutdownReason {

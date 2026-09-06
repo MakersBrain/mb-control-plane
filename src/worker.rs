@@ -1186,10 +1186,12 @@ mod tests {
             trace_parent: None,
             trace_state: Some(TOKEN.into()),
         };
+        let _subscriber_guard = crate::test_tracing::subscriber_guard();
         let recorded = RecordedEvents::default();
         let subscriber = tracing_subscriber::registry().with(recorded.clone());
 
         tracing::subscriber::with_default(subscriber, || {
+            crate::test_tracing::refresh_interest_cache();
             log_operation_result(
                 &operation,
                 &Err(OperationExecutionError::Integration(

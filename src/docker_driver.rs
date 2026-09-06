@@ -4218,6 +4218,7 @@ mod tests {
 
     #[test]
     fn driver_error_logs_emit_only_stable_classes() {
+        let _subscriber_guard = crate::test_tracing::subscriber_guard();
         const TOKEN: &str = "Bearer driver-log-token";
         const EMAIL: &str = "artisan@example.test";
         const HOSTNAME: &str = "private-workshop.example.test";
@@ -4228,6 +4229,7 @@ mod tests {
         let subscriber = tracing_subscriber::registry().with(recorded.clone());
 
         tracing::subscriber::with_default(subscriber, || {
+            crate::test_tracing::refresh_interest_cache();
             let error = DriverError::internal(canary);
             assert_eq!(error.safe_class(), "deployment_backend_failure");
             let integration = DriverError::integration(IntegrationError::UnknownOutcome);

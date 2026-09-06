@@ -221,6 +221,7 @@ mod tests {
 
     #[test]
     fn durable_trace_context_round_trips_from_request_span_to_worker_parent() {
+        let _subscriber_guard = crate::test_tracing::subscriber_guard();
         opentelemetry::global::set_text_map_propagator(
             opentelemetry_sdk::propagation::TraceContextPropagator::new(),
         );
@@ -230,6 +231,7 @@ mod tests {
         );
 
         tracing::subscriber::with_default(subscriber, || {
+            crate::test_tracing::refresh_interest_cache();
             let inbound = HashMap::from([
                 (
                     "traceparent".to_owned(),
