@@ -42,9 +42,9 @@ Current measured state:
   invitation compatibility shims`). Recent checkpoints also extracted recovery
   duplication/overview/download, removed worker domain/route/onboarding shims,
   removed five driver facades, and retired one registered lexical source test.
-- The last clean full local Rust architecture run passed at `b4153a4`. Every
-  later commit has focused evidence, but the full wrapper must run again at the
-  current checkpoint.
+- The last clean full local Rust architecture run passed at `59e7fc0`. Every
+  gate passed. This plan-only follow-up also passes the architecture ledger,
+  compatibility-artifact, source-scan, and diff checks.
 - The source-inspection registry contains 32 tests and 58 literal source reads;
   the baseline was 48 tests and 91 literal reads plus one dynamic scan.
 - The compatibility-artifact checker recognizes 15 tracked artifacts and zero
