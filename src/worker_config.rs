@@ -40,7 +40,7 @@ pub struct WorkerConfig {
     rauthy: Option<RauthyClient>,
     release_provenance: Option<ReleaseProvenanceInputs>,
     privacy_crypto: Option<crate::privacy_crypto::PrivacyCrypto>,
-    email_domain_provider: Option<crate::workers::email_domains::ScalewayEmailDomains>,
+    email_domain_provider: Option<control_worker::email_domains::ScalewayEmailDomains>,
 }
 
 pub struct InvoiceExtractionConfig {
@@ -141,7 +141,7 @@ impl WorkerConfig {
                     reason: "privacy cryptography inputs are invalid".into(),
                 })?,
             email_domain_provider: email_domain_provider
-                .map(crate::workers::email_domains::ScalewayEmailDomains::from_inputs)
+                .map(control_worker::email_domains::ScalewayEmailDomains::from_inputs)
                 .transpose()
                 .map_err(|_| ConfigError::Invalid {
                     name: "email domain provider",
@@ -296,7 +296,7 @@ impl WorkerConfig {
 
     pub(crate) fn email_domain_provider(
         &self,
-    ) -> Option<&crate::workers::email_domains::ScalewayEmailDomains> {
+    ) -> Option<&control_worker::email_domains::ScalewayEmailDomains> {
         self.email_domain_provider.as_ref()
     }
 }

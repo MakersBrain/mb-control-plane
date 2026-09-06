@@ -526,7 +526,7 @@ impl control_worker::runner::TerminalHandlers for RootWorkerRuntime {
         &self,
         operation: &LeasedOperation,
     ) -> Result<(), OperationExecutionError> {
-        crate::workers::email_domains::failed(&self.tenant_store, operation)
+        control_worker::email_domains::failed(&self.tenant_store, operation)
             .await
             .map_err(terminal_cleanup_error)
     }
@@ -723,13 +723,14 @@ impl control_worker::runner::OperationHandlers for RootWorkerRuntime {
         _: Uuid,
         operation: &LeasedOperation,
     ) -> Result<(), OperationExecutionError> {
-        crate::workers::email_domains::run(
+        control_worker::email_domains::run(
             &self.store,
             &self.tenant_store,
             operation,
             self.config
                 .email_domain_provider()
                 .ok_or(IntegrationError::ContractDrift)?,
+            crate::telemetry::current_trace_context(),
         )
         .await
         .map_err(Into::into)

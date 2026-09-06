@@ -8,7 +8,6 @@ pub mod openai_document;
 pub mod paperless;
 pub mod product_lookup;
 pub mod rauthy;
-pub mod scaleway_tem;
 
 use futures_util::StreamExt as _;
 use reqwest::StatusCode;
