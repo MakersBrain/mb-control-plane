@@ -1,8 +1,10 @@
 use control_persistence::Store;
 use control_persistence::driver_release_operation::{
     AdmissionRequest, InitialRuntimeSlotSelection, NewPreparedInitialRuntime,
-    PrepareInitialRuntimeOutcome, admit, initial_application_release, initial_release_preparable,
+    PrepareInitialRuntimeOutcome, RuntimeRoleCreation, RuntimeRoleObservation, admit,
+    create_release_runtime_role, initial_application_release, initial_release_preparable,
     initial_runtime_slot, prepared_initial_runtime, record_prepared_initial_runtime,
+    release_runtime_role,
 };
 use serde_json::json;
 use sqlx::AssertSqlSafe;
@@ -64,6 +66,16 @@ async fn fixture() -> Fixture {
         .connect(&admin_url)
         .await
         .expect("connect PostgreSQL administrator");
+    sqlx::query(
+        "do $$ begin
+           if not exists(select 1 from pg_roles where rolname='odoo') then
+             create role odoo nologin;
+           end if;
+         end $$",
+    )
+    .execute(&admin)
+    .await
+    .expect("create release runtime parent role");
     let database_name = format!("driver_initial_release_{}", Uuid::new_v4().simple());
     sqlx::query(AssertSqlSafe(format!(
         "create database \"{database_name}\""
@@ -101,6 +113,9 @@ async fn initial_runtime_materialization_requires_exact_live_release_authority()
         "odoo-2026.09.06-{}",
         &Uuid::new_v4().simple().to_string()[..12]
     );
+    let role_identity = Uuid::new_v4().simple().to_string();
+    let odoo_subject_digest = format!("sha256:{role_identity}{role_identity}");
+    let runtime_role = format!("mb_runtime_{}", &role_identity[..16]);
     let manifest_digest = digest('a');
     let control_operation_id = Uuid::new_v4();
     let control_owner = format!("initial-release-owner-{}", Uuid::new_v4());
@@ -144,7 +159,7 @@ async fn initial_runtime_materialization_requires_exact_live_release_authority()
     )
     .bind(&release_id)
     .bind("b".repeat(40))
-    .bind(digest('2'))
+    .bind(&odoo_subject_digest)
     .bind(digest('3'))
     .bind(&manifest_digest)
     .bind(json!({"release_id": release_id, "capability_registry_version": 1}))
@@ -204,9 +219,120 @@ async fn initial_runtime_materialization_requires_exact_live_release_authority()
         InitialRuntimeSlotSelection::Available("blue".into())
     );
 
+    let substituted_role = "mb_runtime_ffffffffffffffff";
+    let runtime_password = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0U1v2W3x4";
+    assert_eq!(
+        release_runtime_role(&fixture.store, &fixture.admin, &authority, substituted_role,)
+            .await
+            .expect("reject substituted release runtime role"),
+        RuntimeRoleObservation::RoleMismatch
+    );
+    assert!(
+        !sqlx::query_scalar::<_, bool>("select exists(select 1 from pg_roles where rolname=$1)")
+            .bind(substituted_role)
+            .fetch_one(&fixture.admin)
+            .await
+            .expect("verify substituted role does not exist")
+    );
+    let bound_role =
+        match release_runtime_role(&fixture.store, &fixture.admin, &authority, &runtime_role)
+            .await
+            .expect("observe exact absent release runtime role")
+        {
+            RuntimeRoleObservation::Absent(role) => role,
+            _ => panic!("exact derived role must be absent"),
+        };
+    assert_eq!(bound_role.name(), runtime_role);
+    sqlx::query("update control.deployment_driver_operations set execution_token=$2 where id=$1")
+        .bind(authority.driver_operation_id())
+        .bind(Uuid::new_v4())
+        .execute(fixture.store.pool())
+        .await
+        .expect("substitute role-preparation execution token");
+    assert_eq!(
+        create_release_runtime_role(
+            &fixture.store,
+            &fixture.admin,
+            &authority,
+            &bound_role,
+            runtime_password,
+        )
+        .await
+        .expect("reject role creation under substituted authority"),
+        RuntimeRoleCreation::AuthorityLost
+    );
+    assert!(
+        !sqlx::query_scalar::<_, bool>("select exists(select 1 from pg_roles where rolname=$1)")
+            .bind(&runtime_role)
+            .fetch_one(&fixture.admin)
+            .await
+            .expect("verify substituted authority created no role")
+    );
+    sqlx::query("update control.deployment_driver_operations set execution_token=$2 where id=$1")
+        .bind(authority.driver_operation_id())
+        .bind(authority.execution_token())
+        .execute(fixture.store.pool())
+        .await
+        .expect("restore role-preparation execution token");
+    sqlx::query(
+        "update control.operations set lease_expires_at=now()-interval '1 second' where id=$1",
+    )
+    .bind(control_operation_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("expire role-preparation authority");
+    assert_eq!(
+        create_release_runtime_role(
+            &fixture.store,
+            &fixture.admin,
+            &authority,
+            &bound_role,
+            runtime_password,
+        )
+        .await
+        .expect("reject role creation under expired authority"),
+        RuntimeRoleCreation::AuthorityLost
+    );
+    assert!(
+        !sqlx::query_scalar::<_, bool>("select exists(select 1 from pg_roles where rolname=$1)")
+            .bind(&runtime_role)
+            .fetch_one(&fixture.admin)
+            .await
+            .expect("verify expired authority created no role")
+    );
+    sqlx::query(
+        "update control.operations set lease_expires_at=now()+interval '10 minutes' where id=$1",
+    )
+    .bind(control_operation_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("restore role-preparation authority");
+    assert_eq!(
+        create_release_runtime_role(
+            &fixture.store,
+            &fixture.admin,
+            &authority,
+            &bound_role,
+            runtime_password,
+        )
+        .await
+        .expect("create release runtime role"),
+        RuntimeRoleCreation::Created
+    );
+    assert!(matches!(
+        release_runtime_role(
+            &fixture.store,
+            &fixture.admin,
+            &authority,
+            &runtime_role
+        )
+        .await
+        .expect("replay existing release runtime role"),
+        RuntimeRoleObservation::Present(role) if role.name() == runtime_role
+    ));
+
     let installed_addons = json!({"mb_control_bridge": "19.0.1.0.0"});
     let evidence = json!({"manifest_digest": manifest_digest, "verified": true});
-    let odoo_subject_digest = digest('2');
     let odoo_manifest_digest = digest('4');
     let odoo_config_digest = digest('5');
     let extension_subject_digest = digest('3');
@@ -302,7 +428,7 @@ async fn initial_runtime_materialization_requires_exact_live_release_authority()
         .await
         .expect("replay prepared runtime")
         .expect("prepared runtime exists");
-    assert_eq!(prepared.odoo_subject_digest, digest('2'));
+    assert_eq!(prepared.odoo_subject_digest, odoo_subject_digest);
     assert_eq!(prepared.evidence, evidence);
     let stored = sqlx::query_as::<_, StoredPreparedInitialRuntime>(
         "select runtime_key,slot,release_id,state,odoo_subject_digest,
@@ -378,5 +504,315 @@ async fn initial_runtime_materialization_requires_exact_live_release_authority()
         1
     );
 
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn fleet_runtime_role_is_derived_from_the_fleet_release_subject() {
+    let fixture = fixture().await;
+    let release_id = format!(
+        "odoo-2026.09.06-{}",
+        &Uuid::new_v4().simple().to_string()[..12]
+    );
+    let workshop_id = Uuid::new_v4();
+    let database_id = Uuid::new_v4();
+    let fleet_run_id = Uuid::new_v4();
+    let control_operation_id = Uuid::new_v4();
+    let control_owner = format!("fleet-role-owner-{}", Uuid::new_v4());
+    let database_ref = format!("mb_{}", database_id.simple());
+    let role_identity = Uuid::new_v4().simple().to_string();
+    let subject_digest = format!("sha256:{role_identity}{role_identity}");
+    let expected_role = format!("mb_runtime_{}", &role_identity[..16]);
+    sqlx::query(
+        "insert into control.workshops(id,slug,display_name,time_zone,status)
+         values($1,$2,'Fleet role target','Europe/Paris','active')",
+    )
+    .bind(workshop_id)
+    .bind(format!("fleet-role-{}", workshop_id.simple()))
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert fleet role workshop");
+    sqlx::query(
+        "insert into control.operations(
+           id,kind,queue,payload,correlation_id,idempotency_key,state,attempt,
+           leased_by,lease_expires_at)
+         values($1,'odoo.release.adopt','release-adoption',$2,$3,$4,'in_flight',1,$5,
+                now()+interval '10 minutes')",
+    )
+    .bind(control_operation_id)
+    .bind(json!({"phase":"adopt", "release_id":release_id}))
+    .bind(Uuid::new_v4())
+    .bind(format!("fleet-role-control-{control_operation_id}"))
+    .bind(&control_owner)
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert fleet role operation");
+    sqlx::query(
+        "insert into control.capability_registry_versions(version,source_digest,active)
+         values(1,$1,true)",
+    )
+    .bind(digest('1'))
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert fleet active registry");
+    sqlx::query(
+        "insert into control.application_releases(
+           id,source_commit,odoo_version,odoo_subject_digest,extension_subject_digest,
+           odoo_runtime,extension_bundle,pair_qualifications,manifest_digest,addon_versions,
+           compatibility,bridge_contract,schema_epoch,change_class,required_postconditions,
+           manifest,signature_bundle_ref,extension_signature_ref,sbom_ref,published_at,status,
+           publication_idempotency_key,publication_request_digest)
+         values($1,$2,'19.0',$3,$4,'{}','{}','[{}]',$5,'{}','{}','mb_control/v1',1,'A',
+                '[]',$6,'oci://signature','oci://extension-signature','oci://sbom',now(),
+                'prepared',$7,$8)",
+    )
+    .bind(&release_id)
+    .bind("f".repeat(40))
+    .bind(&subject_digest)
+    .bind(digest('3'))
+    .bind(digest('4'))
+    .bind(json!({"release_id":release_id, "capability_registry_version":1}))
+    .bind(format!("fleet-role-publish-{release_id}"))
+    .bind(vec![9_u8; 32])
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert fleet application release");
+    let snapshot = json!([{
+        "workshop_id":workshop_id,
+        "database_id":database_id,
+        "database_ref":database_ref,
+        "paperless_enabled":false,
+    }]);
+    sqlx::query(
+        "insert into control.release_fleet_runs(
+           id,release_id,operation_id,fleet_generation,state,tenant_snapshot)
+         values($1,$2,$3,1,'preparing',$4)",
+    )
+    .bind(fleet_run_id)
+    .bind(&release_id)
+    .bind(control_operation_id)
+    .bind(&snapshot)
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert fleet run");
+    sqlx::query(
+        "insert into control.odoo_databases(
+           id,workshop_id,kind,database_ref,public_hostname,label,state,routable,last_restored_at)
+         values($1,$2,'primary',$3,$4,'Fleet role database','ready',true,now())",
+    )
+    .bind(database_id)
+    .bind(workshop_id)
+    .bind(&database_ref)
+    .bind(format!("{}.fleet-role.example.test", workshop_id.simple()))
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert fleet role database");
+    sqlx::query(
+        "insert into control.tenant_release_adoptions(
+           id,workshop_id,database_id,release_id,registry_version,state,
+           operation_id,target_schema_epoch)
+         values($1,$2,$3,$4,1,'pending',$5,1)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(workshop_id)
+    .bind(database_id)
+    .bind(&release_id)
+    .bind(control_operation_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert fleet adoption");
+
+    let admission = admit(
+        &fixture.store,
+        &AdmissionRequest {
+            control_operation_id,
+            control_operation_attempt: 1,
+            control_operation_owner: &control_owner,
+            idempotency_key: &format!("fleet-role-{fleet_run_id}"),
+            target_key: &format!("fleet/{fleet_run_id}"),
+            fleet_run_id: Some(fleet_run_id),
+            request_digest: &"d".repeat(64),
+            instance_owner: Uuid::new_v4(),
+            execution_token: Uuid::new_v4(),
+            resource_lease_token: Uuid::new_v4(),
+            ttl_seconds: 300,
+        },
+    )
+    .await
+    .expect("admit fleet release role preparation");
+    assert_eq!(admission.outcome, "acquired");
+    let authority = admission.into_authority().expect("fleet release authority");
+    assert_eq!(
+        release_runtime_role(
+            &fixture.store,
+            &fixture.admin,
+            &authority,
+            "mb_runtime_ffffffffffffffff",
+        )
+        .await
+        .expect("reject substituted fleet runtime role"),
+        RuntimeRoleObservation::RoleMismatch
+    );
+    let bound_role =
+        match release_runtime_role(&fixture.store, &fixture.admin, &authority, &expected_role)
+            .await
+            .expect("derive fleet runtime role")
+        {
+            RuntimeRoleObservation::Absent(role) => role,
+            _ => panic!("derived fleet runtime role must be absent"),
+        };
+    assert_eq!(bound_role.name(), expected_role);
+
+    let admin_url = std::env::var("CONTROL_TEST_ADMIN_URL")
+        .expect("disposable PostgreSQL admin URL for fleet role lock proof");
+    let catalog_blocker = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&admin_url)
+        .await
+        .expect("connect role catalog blocker");
+    let warm_control_one = fixture
+        .store
+        .pool()
+        .acquire()
+        .await
+        .expect("warm first control connection");
+    let warm_control_two = fixture
+        .store
+        .pool()
+        .acquire()
+        .await
+        .expect("warm second control connection");
+    let warm_control_three = fixture
+        .store
+        .pool()
+        .acquire()
+        .await
+        .expect("warm third control connection");
+    drop((warm_control_one, warm_control_two, warm_control_three));
+    let mut blocked_catalog = catalog_blocker
+        .begin()
+        .await
+        .expect("begin role catalog blocker");
+    sqlx::query("lock table pg_catalog.pg_authid in access exclusive mode")
+        .execute(&mut *blocked_catalog)
+        .await
+        .expect("block external role creation");
+
+    let creation_store = fixture.store.clone();
+    let creation_postgres = fixture.admin.clone();
+    let mut creation = tokio::spawn(async move {
+        create_release_runtime_role(
+            &creation_store,
+            &creation_postgres,
+            &authority,
+            &bound_role,
+            "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2H1g0F9e8D7c6",
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        !creation.is_finished(),
+        "external role creation must be held by the catalog blocker"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let mut probe = fixture
+                .store
+                .begin()
+                .await
+                .expect("begin fleet identity lock probe");
+            let result = sqlx::query(
+                "select id from control.release_fleet_runs where id=$1 for update nowait",
+            )
+            .bind(fleet_run_id)
+            .execute(&mut *probe)
+            .await;
+            match result {
+                Ok(_) => probe.rollback().await.expect("release fleet lock probe"),
+                Err(error)
+                    if error
+                        .as_database_error()
+                        .is_some_and(|database| database.code().as_deref() == Some("55P03")) =>
+                {
+                    probe
+                        .rollback()
+                        .await
+                        .expect("rollback successful fleet lock probe");
+                    break;
+                }
+                Err(error) => panic!("unexpected fleet identity lock probe failure: {error}"),
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("external role creation must retain the fleet identity lock");
+
+    let mut fleet_writer = fixture
+        .store
+        .begin()
+        .await
+        .expect("begin concurrent fleet identity writer");
+    sqlx::query("set local lock_timeout='250ms'")
+        .execute(&mut *fleet_writer)
+        .await
+        .expect("bound fleet writer wait");
+    let locked_out = sqlx::query("update control.release_fleet_runs set release_id=$2 where id=$1")
+        .bind(fleet_run_id)
+        .bind("odoo-2099.01.01-substituted")
+        .execute(&mut *fleet_writer)
+        .await
+        .expect_err("fleet release identity must stay locked across external role creation");
+    assert_eq!(
+        locked_out
+            .as_database_error()
+            .expect("fleet writer database error")
+            .code()
+            .as_deref(),
+        Some("55P03")
+    );
+    fleet_writer
+        .rollback()
+        .await
+        .expect("rollback blocked fleet identity writer");
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "select release_id from control.release_fleet_runs where id=$1",
+        )
+        .bind(fleet_run_id)
+        .fetch_one(fixture.store.pool())
+        .await
+        .expect("read fleet release identity after blocked substitution"),
+        release_id
+    );
+
+    blocked_catalog
+        .rollback()
+        .await
+        .expect("release role catalog blocker");
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), &mut creation)
+            .await
+            .expect("external role creation must finish after catalog unlock")
+            .expect("join external role creation")
+            .expect("create exact fleet runtime role"),
+        RuntimeRoleCreation::Created
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>("select exists(select 1 from pg_roles where rolname=$1)")
+            .bind(&expected_role)
+            .fetch_one(&fixture.admin)
+            .await
+            .expect("verify exact fleet runtime role")
+    );
+    assert!(
+        !sqlx::query_scalar::<_, bool>("select exists(select 1 from pg_roles where rolname=$1)")
+            .bind("mb_runtime_ffffffffffffffff")
+            .fetch_one(&fixture.admin)
+            .await
+            .expect("verify substituted fleet role was not created")
+    );
     fixture.cleanup().await;
 }

@@ -131,7 +131,7 @@ pub(super) async fn release_fleet(
         "blue"
     };
     let runtime_role = release_runtime_role(&manifest.odoo_runtime.subject_digest);
-    let runtime_password = ensure_release_runtime_role(state, &runtime_role).await?;
+    let runtime_password = ensure_release_runtime_role(state, &runtime_role, lease).await?;
 
     for tenant in &tenants {
         renew_release_driver_lease(state, lease).await?;
@@ -584,7 +584,7 @@ async fn prepare_initial_release(
         ));
     }
     let runtime_role = release_runtime_role(&manifest.odoo_runtime.subject_digest);
-    let runtime_password = ensure_release_runtime_role(state, &runtime_role).await?;
+    let runtime_password = ensure_release_runtime_role(state, &runtime_role, lease).await?;
     let slot_selection = control_persistence::driver_release_operation::initial_runtime_slot(
         &state.store,
         &lease.authority,
@@ -1126,6 +1126,7 @@ fn verify_engine_image_identity(
 async fn ensure_release_runtime_role(
     state: &DriverState,
     role: &str,
+    lease: &ReleaseDriverLease,
 ) -> Result<String, DriverError> {
     if !safe_pg_identifier(role) {
         return Err(DriverError::bad("unsafe release runtime role"));
@@ -1133,12 +1134,32 @@ async fn ensure_release_runtime_role(
     let directory = driver_runtime_secret_root(state).join("releases");
     secure_directory(&directory).map_err(DriverError::internal)?;
     let password_path = directory.join(role);
-    let exists =
-        sqlx::query_scalar::<_, bool>("select exists(select 1 from pg_roles where rolname=$1)")
-            .bind(role)
-            .fetch_one(&state.postgres)
-            .await
-            .map_err(DriverError::internal)?;
+    let role_observation = control_persistence::driver_release_operation::release_runtime_role(
+        &state.store,
+        &state.postgres,
+        &lease.authority,
+        role,
+    )
+    .await
+    .map_err(DriverError::internal)?;
+    let (exists, bound_role) = match role_observation {
+        control_persistence::driver_release_operation::RuntimeRoleObservation::Present(role) => {
+            (true, role)
+        }
+        control_persistence::driver_release_operation::RuntimeRoleObservation::Absent(role) => {
+            (false, role)
+        }
+        control_persistence::driver_release_operation::RuntimeRoleObservation::AuthorityLost => {
+            return Err(DriverError::internal(
+                "release activation authority was lost",
+            ));
+        }
+        control_persistence::driver_release_operation::RuntimeRoleObservation::RoleMismatch => {
+            return Err(DriverError::internal(
+                "release runtime role differs from durable release identity",
+            ));
+        }
+    };
     if exists && !password_path.is_file() {
         return Err(DriverError::internal(
             "release runtime role exists without its credential",
@@ -1151,12 +1172,29 @@ async fn ensure_release_runtime_role(
     )
     .map_err(DriverError::internal)?;
     if !exists {
-        sqlx::query(AssertSqlSafe(format!(
-            "create role \"{role}\" login password '{password}' in role odoo"
-        )))
-        .execute(&state.postgres)
+        let created = control_persistence::driver_release_operation::create_release_runtime_role(
+            &state.store,
+            &state.postgres,
+            &lease.authority,
+            &bound_role,
+            &password,
+        )
         .await
         .map_err(DriverError::internal)?;
+        if created
+            == control_persistence::driver_release_operation::RuntimeRoleCreation::AuthorityLost
+        {
+            return Err(DriverError::internal(
+                "release activation authority was lost",
+            ));
+        }
+        if created
+            == control_persistence::driver_release_operation::RuntimeRoleCreation::RoleMismatch
+        {
+            return Err(DriverError::internal(
+                "release runtime role differs from durable release identity",
+            ));
+        }
     }
     Ok(password)
 }

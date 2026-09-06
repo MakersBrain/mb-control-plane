@@ -1,7 +1,7 @@
 //! Durable shared-runtime release operation authority.
 
 use serde_json::Value;
-use sqlx::FromRow;
+use sqlx::{AssertSqlSafe, FromRow, PgPool, Postgres, Transaction};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -265,6 +265,44 @@ pub enum InitialRuntimeSlotSelection {
     NotPreparable,
     /// Neither shared runtime slot is reusable.
     Unavailable,
+}
+
+/// Opaque runtime role derived from the release selected by durable authority.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ReleaseRuntimeRole {
+    name: String,
+}
+
+impl ReleaseRuntimeRole {
+    /// Exact deployment-managed PostgreSQL role name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// Closed observation of a deployment-managed release runtime role.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RuntimeRoleObservation {
+    /// The role already exists and its retained credential may be replayed.
+    Present(ReleaseRuntimeRole),
+    /// The role is absent and may be created after credential preparation.
+    Absent(ReleaseRuntimeRole),
+    /// The admitted release authority is no longer live or exact.
+    AuthorityLost,
+    /// The requested role was not derived from the authority's exact release.
+    RoleMismatch,
+}
+
+/// Closed result from release runtime role creation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeRoleCreation {
+    /// The role was created while exact release authority was locked.
+    Created,
+    /// The admitted release authority is no longer live or exact.
+    AuthorityLost,
+    /// The opaque role belongs to a different durable release identity.
+    RoleMismatch,
 }
 
 /// Inputs for one immutable fleet activation-publication intent.
@@ -950,6 +988,147 @@ pub async fn record_prepared_initial_runtime(
     } else {
         PrepareInitialRuntimeOutcome::SlotOccupied
     })
+}
+
+async fn locked_release_runtime_role(
+    authority: &mut Transaction<'_, Postgres>,
+    lease: &Lease,
+) -> Result<Option<String>, ReleaseOperationError> {
+    let expected_role = if let Some(fleet_run_id) = lease.fleet_run_id {
+        sqlx::query_scalar::<_, String>(
+            "select 'mb_runtime_'||substr(release.odoo_subject_digest,8,16)
+           from control.deployment_driver_operations driver
+           join control.operations operation on operation.id=driver.control_operation_id
+           join control.deployment_driver_resource_leases resource
+             on resource.resource_key='runtime/shared-odoo'
+            and resource.driver_operation_id=driver.id
+           join control.release_fleet_runs fleet
+             on fleet.id=$9 and driver.target_key='fleet/'||fleet.id::text
+            and fleet.operation_id=operation.id
+           join control.application_releases release on release.id=fleet.release_id
+          where driver.id=$1 and driver.action='release' and driver.state='in_progress'
+            and driver.control_operation_id=$2 and driver.control_operation_attempt=$3
+            and driver.control_operation_lease_owner=$4
+            and driver.execution_token=$6 and driver.lease_expires_at>now()
+            and operation.id=$2 and operation.state='in_flight'
+            and operation.attempt=$3 and operation.leased_by=$4
+            and operation.lease_expires_at>now()
+            and resource.state='held' and resource.authority_kind='release'
+            and resource.lease_owner=$5 and resource.lease_token=$7
+            and resource.fence_token=$8 and resource.lease_expires_at>now()
+          for share of driver,operation,resource,fleet,release",
+        )
+        .bind(lease.driver_operation_id)
+        .bind(lease.control_operation_id)
+        .bind(lease.control_operation_attempt)
+        .bind(lease.control_operation_owner.as_str())
+        .bind(lease.instance_owner)
+        .bind(lease.execution_token)
+        .bind(lease.resource_lease_token)
+        .bind(lease.fence_token)
+        .bind(fleet_run_id)
+        .fetch_optional(&mut **authority)
+        .await
+    } else {
+        sqlx::query_scalar::<_, String>(
+            "select 'mb_runtime_'||substr(release.odoo_subject_digest,8,16)
+           from control.deployment_driver_operations driver
+           join control.operations operation on operation.id=driver.control_operation_id
+           join control.deployment_driver_resource_leases resource
+             on resource.resource_key='runtime/shared-odoo'
+            and resource.driver_operation_id=driver.id
+           join control.application_releases release
+             on driver.target_key='initial/'||release.id
+          where driver.id=$1 and driver.action='release' and driver.state='in_progress'
+            and driver.control_operation_id=$2 and driver.control_operation_attempt=$3
+            and driver.control_operation_lease_owner=$4
+            and driver.execution_token=$6 and driver.lease_expires_at>now()
+            and operation.id=$2 and operation.state='in_flight'
+            and operation.attempt=$3 and operation.leased_by=$4
+            and operation.lease_expires_at>now()
+            and resource.state='held' and resource.authority_kind='release'
+            and resource.lease_owner=$5 and resource.lease_token=$7
+            and resource.fence_token=$8 and resource.lease_expires_at>now()
+          for share of driver,operation,resource,release",
+        )
+        .bind(lease.driver_operation_id)
+        .bind(lease.control_operation_id)
+        .bind(lease.control_operation_attempt)
+        .bind(lease.control_operation_owner.as_str())
+        .bind(lease.instance_owner)
+        .bind(lease.execution_token)
+        .bind(lease.resource_lease_token)
+        .bind(lease.fence_token)
+        .fetch_optional(&mut **authority)
+        .await
+    };
+    expected_role.map_err(|error| ReleaseOperationError::Persistence(PersistenceError::from(error)))
+}
+
+/// Observes a release runtime role while holding the exact durable lease rows.
+pub async fn release_runtime_role(
+    store: &Store,
+    postgres: &PgPool,
+    lease: &Lease,
+    role: &str,
+) -> Result<RuntimeRoleObservation, ReleaseOperationError> {
+    if !crate::driver_postgres::safe_identifier(role) {
+        return Err(ReleaseOperationError::InvalidRequest);
+    }
+    let mut authority = store.begin().await?;
+    let expected_role = locked_release_runtime_role(&mut authority, lease).await?;
+    let Some(expected_role) = expected_role else {
+        return Ok(RuntimeRoleObservation::AuthorityLost);
+    };
+    if role != expected_role {
+        return Ok(RuntimeRoleObservation::RoleMismatch);
+    }
+    let exists =
+        sqlx::query_scalar::<_, bool>("select exists(select 1 from pg_roles where rolname=$1)")
+            .bind(role)
+            .fetch_one(postgres)
+            .await
+            .map_err(|error| ReleaseOperationError::Persistence(PersistenceError::from(error)))?;
+    Ok(if exists {
+        RuntimeRoleObservation::Present(ReleaseRuntimeRole {
+            name: expected_role,
+        })
+    } else {
+        RuntimeRoleObservation::Absent(ReleaseRuntimeRole {
+            name: expected_role,
+        })
+    })
+}
+
+/// Creates a release runtime role while holding the exact durable lease rows.
+pub async fn create_release_runtime_role(
+    store: &Store,
+    postgres: &PgPool,
+    lease: &Lease,
+    role: &ReleaseRuntimeRole,
+    password: &str,
+) -> Result<RuntimeRoleCreation, ReleaseOperationError> {
+    if password.is_empty()
+        || password.len() > 128
+        || !password.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    {
+        return Err(ReleaseOperationError::InvalidRequest);
+    }
+    let mut authority = store.begin().await?;
+    let expected_role = locked_release_runtime_role(&mut authority, lease).await?;
+    let Some(expected_role) = expected_role else {
+        return Ok(RuntimeRoleCreation::AuthorityLost);
+    };
+    if role.name != expected_role {
+        return Ok(RuntimeRoleCreation::RoleMismatch);
+    }
+    sqlx::query(AssertSqlSafe(format!(
+        "create role \"{expected_role}\" login password '{password}' in role odoo"
+    )))
+    .execute(postgres)
+    .await
+    .map_err(mutation_error)?;
+    Ok(RuntimeRoleCreation::Created)
 }
 
 /// Reads the currently active shared runtime slot, when any.
