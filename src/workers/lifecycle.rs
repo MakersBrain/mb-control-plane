@@ -28,12 +28,13 @@ impl LifecycleEffects for ProductionLifecycleEffects<'_> {
         workshop: Uuid,
         projection: &CommittedRouteProjection,
     ) -> Result<control_worker::routes::ConfirmedRouteApplication, IntegrationError> {
-        super::routes::apply_worker(
+        control_worker::routes::apply_with_driver(
             operation,
             workshop,
             "lifecycle-delete-tombstone",
             projection,
             self.driver,
+            &crate::telemetry::current_trace_context(),
         )
         .await
     }

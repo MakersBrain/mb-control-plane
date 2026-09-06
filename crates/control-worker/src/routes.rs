@@ -2,8 +2,8 @@
 
 use async_trait::async_trait;
 use control_domain::IntegrationError;
-use control_persistence::LeasedOperation;
 use control_persistence::route_projection::{CommittedRouteProjection, RouteProjection};
+use control_persistence::{LeasedOperation, W3cTraceContext};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -132,6 +132,86 @@ pub async fn apply(
         key_prefix,
         selected.0.projection(),
         driver,
+    )
+    .await
+}
+
+struct DeploymentRouteDriver<'a> {
+    config: &'a crate::deployment_driver::DeploymentDriverConfig,
+    projection: &'a CommittedRouteProjection,
+    trace: &'a W3cTraceContext,
+}
+
+fn with_route_trace_context(
+    request: reqwest::RequestBuilder,
+    trace: &W3cTraceContext,
+) -> reqwest::RequestBuilder {
+    let injection = crate::outbound_http::inject_trace_context(request, trace);
+    match injection.failure {
+        Some(crate::outbound_http::TraceInjectionFailure::Parent) => tracing::warn!(
+            error_class = "outbound_trace_parent_invalid",
+            "outbound trace context was not injected"
+        ),
+        Some(crate::outbound_http::TraceInjectionFailure::State) => tracing::warn!(
+            error_class = "outbound_trace_state_invalid",
+            "outbound trace state was not injected"
+        ),
+        None => {}
+    }
+    tracing::trace!(
+        trace_parent_injected = injection.parent_injected,
+        "outbound HTTP trace context prepared"
+    );
+    injection.request
+}
+
+#[async_trait]
+impl RouteDriver for DeploymentRouteDriver<'_> {
+    async fn apply_route(
+        &self,
+        operation: &LeasedOperation,
+        workshop_id: Uuid,
+        idempotency_key: &str,
+        _payload: &Value,
+    ) -> Result<Value, IntegrationError> {
+        crate::deployment_driver::project_route(
+            crate::deployment_driver::DriverOperationLease::new(
+                operation.id,
+                operation.attempt,
+                &operation.leased_by,
+            ),
+            workshop_id,
+            idempotency_key,
+            self.projection,
+            self.config,
+            |request| with_route_trace_context(request, self.trace),
+        )
+        .await
+    }
+}
+
+/// Applies a committed route through the authenticated production driver.
+///
+/// The durable trace carrier is attached request-locally, and exact driver
+/// evidence is validated before application authority is returned.
+pub async fn apply_with_driver(
+    operation: &LeasedOperation,
+    workshop_id: Uuid,
+    key_prefix: &str,
+    route: &CommittedRouteProjection,
+    driver: &crate::deployment_driver::DeploymentDriverConfig,
+    trace: &W3cTraceContext,
+) -> Result<ConfirmedRouteApplication, IntegrationError> {
+    apply(
+        operation,
+        workshop_id,
+        key_prefix,
+        select_root(route),
+        &DeploymentRouteDriver {
+            config: driver,
+            projection: route,
+            trace,
+        },
     )
     .await
 }
@@ -283,5 +363,33 @@ mod tests {
         ));
         response["route_evidence"]["rendered_digest"] = json!(EMPTY_RENDERED_DIGEST);
         assert!(confirm_application(&response, workshop_id, &route).is_ok());
+    }
+
+    #[test]
+    fn production_route_trace_is_request_local_and_fail_closed() {
+        let trace = W3cTraceContext {
+            trace_parent: Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".into()),
+            trace_state: Some("vendor=value".into()),
+        };
+        let request = with_route_trace_context(
+            reqwest::Client::new().get("https://driver.example.test/v1/routes"),
+            &trace,
+        )
+        .build()
+        .unwrap();
+        assert!(request.headers()["traceparent"].is_sensitive());
+        assert!(request.headers()["tracestate"].is_sensitive());
+
+        let invalid = with_route_trace_context(
+            reqwest::Client::new().get("https://driver.example.test/v1/routes"),
+            &W3cTraceContext {
+                trace_parent: Some("invalid\nparent".into()),
+                trace_state: Some("must-not-travel-alone".into()),
+            },
+        )
+        .build()
+        .unwrap();
+        assert!(!invalid.headers().contains_key("traceparent"));
+        assert!(!invalid.headers().contains_key("tracestate"));
     }
 }

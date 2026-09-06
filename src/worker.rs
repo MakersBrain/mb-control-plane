@@ -333,12 +333,13 @@ impl control_worker::legacy_modules::WorkerApplicationEffects for RootWorkerRunt
         key_prefix: &str,
         projection: &control_persistence::route_projection::CommittedRouteProjection,
     ) -> Result<control_worker::routes::ConfirmedRouteApplication, IntegrationError> {
-        crate::workers::routes::apply_worker(
+        control_worker::routes::apply_with_driver(
             operation,
             workshop,
             key_prefix,
             projection,
             deployment_driver(&self.config)?,
+            &crate::telemetry::current_trace_context(),
         )
         .await
     }

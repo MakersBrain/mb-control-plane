@@ -37,6 +37,7 @@ pub mod odoo;
 pub mod onboarding;
 /// Durable-operation execution errors and dispatcher policy.
 pub mod operation_policy;
+mod outbound_http;
 /// Durable privacy-worker orchestration and effect ordering.
 pub mod privacy;
 /// Authenticated privacy-processor transport.

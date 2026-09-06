@@ -157,34 +157,24 @@ impl ScalewayEmailDomains {
         url: Url,
         trace: &W3cTraceContext,
     ) -> reqwest::RequestBuilder {
-        let mut request = self
+        let request = self
             .http
             .request(method, url)
             .header("X-Auth-Token", self.token.clone())
             .timeout(self.timeout);
-        let mut trace_parent_injected = false;
-        if let Some(trace_parent) = trace.trace_parent.as_deref() {
-            match sensitive_header(trace_parent) {
-                Some(value) => {
-                    request = request.header("traceparent", value);
-                    trace_parent_injected = true;
-                }
-                None => tracing::warn!(
-                    error_class = "outbound_trace_parent_invalid",
-                    "outbound trace context was not injected"
-                ),
-            }
+        let injection = crate::outbound_http::inject_trace_context(request, trace);
+        match injection.failure {
+            Some(crate::outbound_http::TraceInjectionFailure::Parent) => tracing::warn!(
+                error_class = "outbound_trace_parent_invalid",
+                "outbound trace context was not injected"
+            ),
+            Some(crate::outbound_http::TraceInjectionFailure::State) => tracing::warn!(
+                error_class = "outbound_trace_state_invalid",
+                "outbound trace context was not injected"
+            ),
+            None => {}
         }
-        if trace_parent_injected && let Some(trace_state) = trace.trace_state.as_deref() {
-            match sensitive_header(trace_state) {
-                Some(value) => request = request.header("tracestate", value),
-                None => tracing::warn!(
-                    error_class = "outbound_trace_state_invalid",
-                    "outbound trace context was not injected"
-                ),
-            }
-        }
-        request
+        injection.request
     }
 
     fn domain_endpoint(&self, id: Uuid, suffix: Option<&str>) -> Url {
@@ -367,12 +357,6 @@ impl EmailDomainProvider for ScalewayEmailDomains {
             serde_json::from_slice(&body).map_err(|_| IntegrationError::ContractDrift)?;
         parse_uuid_field(&value, "id")
     }
-}
-
-fn sensitive_header(value: &str) -> Option<reqwest::header::HeaderValue> {
-    let mut header = reqwest::header::HeaderValue::from_str(value).ok()?;
-    header.set_sensitive(true);
-    Some(header)
 }
 
 fn classify_empty_response(

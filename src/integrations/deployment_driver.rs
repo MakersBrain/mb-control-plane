@@ -153,24 +153,6 @@ pub(crate) async fn exit_route_maintenance(
     .await
 }
 
-pub(crate) async fn project_route(
-    operation: &LeasedOperation,
-    workshop: Uuid,
-    idempotency_key: &str,
-    projection: &control_persistence::route_projection::CommittedRouteProjection,
-    deployment_driver: &DeploymentDriverConfig,
-) -> Result<Value, IntegrationError> {
-    control_worker::deployment_driver::project_route(
-        lease(operation),
-        workshop,
-        idempotency_key,
-        projection,
-        deployment_driver,
-        traced,
-    )
-    .await
-}
-
 fn lease(
     operation: &LeasedOperation,
 ) -> control_worker::deployment_driver::DriverOperationLease<'_> {

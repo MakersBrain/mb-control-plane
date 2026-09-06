@@ -98,7 +98,15 @@ impl RouteApplication for DriverRoutes<'_> {
         key_prefix: &str,
         route: &CommittedRouteProjection,
     ) -> Result<control_worker::routes::ConfirmedRouteApplication, IntegrationError> {
-        super::routes::apply_worker(operation, workshop_id, key_prefix, route, self.0).await
+        control_worker::routes::apply_with_driver(
+            operation,
+            workshop_id,
+            key_prefix,
+            route,
+            self.0,
+            &crate::telemetry::current_trace_context(),
+        )
+        .await
     }
 }
 
