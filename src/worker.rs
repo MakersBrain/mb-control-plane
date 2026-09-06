@@ -23,19 +23,22 @@ use control_domain::OperationKind;
 #[cfg(test)]
 use control_persistence::lock_current_operation_lease;
 use control_persistence::{LeaseRenewal, LeasedOperation, OperationStoreError, Store, TenantStore};
+use control_process_runtime::shutdown_signal;
+#[cfg(test)]
+use control_process_runtime::{ShutdownReason, ShutdownSignalError};
 use control_worker::odoo::{
     EntitlementCommand, MembershipCommand, ModuleEnableCommand, ModuleRestrictCommand, OdooClient,
 };
 
 #[cfg(test)]
 struct WorkerShutdown<E> {
-    signal: Result<crate::ShutdownReason, crate::ShutdownSignalError>,
+    signal: Result<ShutdownReason, ShutdownSignalError>,
     unregistration: Result<(), E>,
 }
 
 #[cfg(test)]
 async fn complete_worker_shutdown<U, F, E>(
-    signal: Result<crate::ShutdownReason, crate::ShutdownSignalError>,
+    signal: Result<ShutdownReason, ShutdownSignalError>,
     unregister: U,
 ) -> WorkerShutdown<E>
 where
@@ -808,7 +811,7 @@ pub async fn run(store: Store, queue: &str, config: WorkerConfig) -> anyhow::Res
         secrets: control_worker::service_secret::WorkerSecretResolver::new(),
     };
     control_worker::runner::run(&runtime, queue, async {
-        crate::shutdown_signal().await.map(|_| ()).map_err(|_| ())
+        shutdown_signal().await.map(|_| ()).map_err(|_| ())
     })
     .await
     .map_err(anyhow::Error::from)
@@ -939,16 +942,15 @@ mod tests {
         let unregistered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let observed = unregistered.clone();
 
-        let outcome =
-            complete_worker_shutdown(Err(crate::ShutdownSignalError), move || async move {
-                observed.store(true, std::sync::atomic::Ordering::SeqCst);
-                Ok::<_, ()>(())
-            })
-            .await;
+        let outcome = complete_worker_shutdown(Err(ShutdownSignalError), move || async move {
+            observed.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok::<_, ()>(())
+        })
+        .await;
 
         assert!(
             unregistered.load(std::sync::atomic::Ordering::SeqCst)
-                && matches!(outcome.signal, Err(crate::ShutdownSignalError))
+                && matches!(outcome.signal, Err(ShutdownSignalError))
                 && outcome.unregistration.is_ok()
         );
     }

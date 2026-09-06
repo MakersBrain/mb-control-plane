@@ -1,5 +1,6 @@
 use std::process::ExitCode;
 
+use control_process_runtime::shutdown_signal;
 use mb_control_plane::backup_scheduler::BackupScheduler;
 use mb_control_plane::backup_scheduler_config::BackupSchedulerConfig;
 
@@ -44,12 +45,7 @@ async fn main() -> ExitCode {
         &scheduler,
         config.enabled(),
         config.interval(),
-        async {
-            mb_control_plane::shutdown_signal()
-                .await
-                .map(|_| ())
-                .map_err(|_| ())
-        },
+        async { shutdown_signal().await.map(|_| ()).map_err(|_| ()) },
     )
     .await
     .is_err()

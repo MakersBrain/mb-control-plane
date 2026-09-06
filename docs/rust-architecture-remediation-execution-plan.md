@@ -118,6 +118,8 @@ The workspace currently contains:
 - `control-persistence`: shared persistence types and the first named
   capabilities.
 - `control-driver-os`: the sole unsafe authority, exposed through safe APIs.
+- `control-process-runtime`: dependency-light shutdown signals and service-drain
+  supervision shared by binary composition boundaries.
 - `control-worker`: operation parsing, durable operation policy, queue policy,
   and the deployment-driver client.
 - `control-api`: a documented compiling skeleton.
@@ -915,7 +917,7 @@ names; existing executable target names remain unchanged). Their contract is:
    raw URLs. Its public startup/run APIs return concrete documented errors.
 4. Only the binary adds `anyhow` context. It may depend on its owning
    application plus an exact recorded set of `clap`, `tokio`, `tracing`,
-   `anyhow`, and `control-runtime-secrets`; it must not depend on
+   `anyhow`, `control-process-runtime`, and `control-runtime-secrets`; it must not depend on
    `control-persistence`, `sqlx`, `control-driver-os`, the root, or another
    application.
 5. Cargo-metadata tests enforce those package-specific closed allowlists, while

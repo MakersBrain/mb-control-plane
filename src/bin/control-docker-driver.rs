@@ -1,5 +1,6 @@
 use std::process::ExitCode;
 
+use control_process_runtime::{shutdown_signal, supervise_shutdown};
 use mb_control_plane::docker_driver::{DockerDriverConfig, DriverListen, build_application};
 
 fn startup_failure(error_class: &'static str) -> ExitCode {
@@ -62,14 +63,10 @@ async fn main() -> ExitCode {
     let server = axum::serve(listener, router).with_graceful_shutdown(async move {
         let _ = cancelled.await;
     });
-    let outcome = mb_control_plane::supervise_shutdown(
-        mb_control_plane::shutdown_signal(),
-        async move { server.await },
-        move || {
-            signal_lifecycle.begin_draining();
-            let _ = cancel.send(());
-        },
-    )
+    let outcome = supervise_shutdown(shutdown_signal(), async move { server.await }, move || {
+        signal_lifecycle.begin_draining();
+        let _ = cancel.send(());
+    })
     .await;
     let signal_failed = outcome.signal_failed();
     let server_result = outcome.service;

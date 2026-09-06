@@ -34,7 +34,7 @@ without reopening `Store::pool()` to the application crate.
 
 | Worker vertical | Root modules that must move or be replaced by a port | Direct external crates after concrete-error cleanup |
 |---|---|---|
-| loop/dispatcher | `telemetry`, `shutdown_signal`, `error_reporting`, root `Store` facade | `serde_json`, `tokio`, `tracing`, `uuid` |
+| loop/dispatcher | `telemetry`, `error_reporting`; consumes `control-process-runtime::shutdown_signal` | `serde_json`, `tokio`, `tracing`, `uuid` |
 | configuration | `config`, `outbound_http`, `invitation`; consumes `control-runtime-secrets::SecretString` | `base64`, `reqwest`, `serde_json`, `time`, `url`, `uuid` |
 | domains | `integrations::{cloudflare,odoo}`, route application port | `async-trait`, `serde_json`, `sha2`, `tracing`, `uuid` |
 | onboarding | `integrations::odoo` | `serde_json` |

@@ -2,6 +2,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use control_process_runtime::{shutdown_signal, supervise_shutdown};
 use mb_control_plane::extraction_broker::{
     BrokerConfig, BrokerState, app_shared, shutdown_invoice_jobs,
 };
@@ -45,13 +46,9 @@ async fn main() -> ExitCode {
         let _ = cancelled.await;
         shutdown_invoice_jobs(&shutdown_state, Duration::from_secs(30)).await;
     });
-    let outcome = mb_control_plane::supervise_shutdown(
-        mb_control_plane::shutdown_signal(),
-        async move { server.await },
-        move || {
-            let _ = cancel.send(());
-        },
-    )
+    let outcome = supervise_shutdown(shutdown_signal(), async move { server.await }, move || {
+        let _ = cancel.send(());
+    })
     .await;
     if outcome.service.is_err() {
         tracing::error!(

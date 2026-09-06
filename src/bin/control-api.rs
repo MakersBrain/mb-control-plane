@@ -1,10 +1,11 @@
 use std::process::ExitCode;
 
 use control_persistence::{Store, TenantStore};
+use control_process_runtime::{shutdown_signal, supervise_shutdown};
 use mb_control_plane::api::AppState;
 use mb_control_plane::auth::Authenticator;
 use mb_control_plane::invitation::InvitationVerifier;
-use mb_control_plane::{Config, app, shutdown_signal, supervise_shutdown};
+use mb_control_plane::{Config, app};
 
 fn startup_failure(error_class: &'static str) -> ExitCode {
     eprintln!(

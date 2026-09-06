@@ -153,18 +153,17 @@ priority.
 
 ### Public root exports
 
-`src/lib.rs` publicly exports 31 modules: `api`, `api_error`, `auth`,
+`src/lib.rs` publicly exports 26 modules: `api`, `api_error`, `auth`,
 `backup_scheduler`, `backup_scheduler_config`, `command`, `config`,
-`deployment_driver_transport`, `docker_driver`, `document`, `domain`,
-`error_reporting`, `extraction_broker`, `extraction_contract`, `integrations`,
+`docker_driver`, `document`, `error_reporting`, `extraction_broker`, `integrations`,
 `inventory_label`, `invitation`, `invoice`, `invoice_cli`, `invoice_input`,
-`invoice_pdf`, `mail_gateway`, `modules`, `openapi`, `persistence`, `release`,
-`runtime_secret`, `startup_config`, `telemetry`, `worker`, and `worker_config`.
+`invoice_pdf`, `mail_gateway`, `modules`, `openapi`, `release`, `startup_config`,
+`telemetry`, `worker`, and `worker_config`.
 It also re-exports `api::app` and `config::Config`, and exports
-`ShutdownReason`, `ShutdownSignalError`, `SupervisedShutdown`,
-`validate_privacy_export_configuration`, `shutdown_signal`, and
-`supervise_shutdown`. These 39 public root items form the compatibility-facade
-migration list for Wave 8.
+`validate_privacy_export_configuration`. Shutdown reason, signal observation,
+and service-drain supervision now belong to `control-process-runtime`; the
+remaining public root items form the compatibility-facade migration list for
+Wave 8.
 
 ### Application SQL call sites
 

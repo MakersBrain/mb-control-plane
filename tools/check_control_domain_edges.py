@@ -28,6 +28,7 @@ worker = packages.get("control-worker")
 api = packages.get("control-api")
 driver = packages.get("control-driver")
 driver_os = packages.get("control-driver-os")
+process_runtime = packages.get("control-process-runtime")
 runtime_secrets = packages.get("control-runtime-secrets")
 root = packages.get("mb-control-plane")
 required = (
@@ -38,6 +39,7 @@ required = (
     api,
     driver,
     driver_os,
+    process_runtime,
     runtime_secrets,
     root,
 )
@@ -126,11 +128,19 @@ if runtime_secret_dependencies != {"thiserror"}:
         + ", ".join(sorted(runtime_secret_dependencies))
     )
 
+process_runtime_dependencies = dependency_names(process_runtime)
+if process_runtime_dependencies != {"thiserror", "tokio", "tracing"}:
+    sys.exit(
+        "control-process-runtime dependencies must remain dependency-light: "
+        + ", ".join(sorted(process_runtime_dependencies))
+    )
+
 application_names = {"control-worker", "control-api", "control-driver"}
 foundational_names = {
     "control-domain",
     "control-contracts",
     "control-persistence",
+    "control-process-runtime",
     "control-runtime-secrets",
 }
 workspace_names = application_names | foundational_names | {
@@ -158,7 +168,14 @@ for application in (worker, api, driver):
             + ", ".join(sorted(unexpected))
         )
 
-for foundational in (domain, contracts, persistence, driver_os, runtime_secrets):
+for foundational in (
+    domain,
+    contracts,
+    persistence,
+    driver_os,
+    process_runtime,
+    runtime_secrets,
+):
     forbidden = dependency_names(foundational) & (
         application_names | {"mb-control-plane"}
     )

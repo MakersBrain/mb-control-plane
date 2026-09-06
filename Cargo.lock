@@ -640,6 +640,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "control-process-runtime"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.19",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "control-runtime-secrets"
 version = "0.1.0"
 dependencies = [
@@ -1841,6 +1850,7 @@ dependencies = [
  "control-driver",
  "control-driver-os",
  "control-persistence",
+ "control-process-runtime",
  "control-runtime-secrets",
  "control-worker",
  "futures-util",

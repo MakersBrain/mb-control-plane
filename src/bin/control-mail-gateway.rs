@@ -1,5 +1,6 @@
 use std::process::ExitCode;
 
+use control_process_runtime::{shutdown_signal, supervise_shutdown};
 use mb_control_plane::mail_gateway::{MailGatewayState, app};
 
 fn startup_failure(error_class: &'static str) -> ExitCode {
@@ -40,13 +41,9 @@ async fn main() -> ExitCode {
     let server = axum::serve(listener, app(state)).with_graceful_shutdown(async move {
         let _ = cancelled.await;
     });
-    let outcome = mb_control_plane::supervise_shutdown(
-        mb_control_plane::shutdown_signal(),
-        async move { server.await },
-        move || {
-            let _ = cancel.send(());
-        },
-    )
+    let outcome = supervise_shutdown(shutdown_signal(), async move { server.await }, move || {
+        let _ = cancel.send(());
+    })
     .await;
     if outcome.service.is_err() {
         tracing::error!(

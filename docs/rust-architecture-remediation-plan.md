@@ -384,9 +384,11 @@ behavior remains unchanged.
 
 ## Wave 7: remove production panic paths
 
-**Owner:** error agent for shutdown; API agent for timestamps.
+**Owner:** `control-process-runtime` for shutdown; API agent for timestamps.
 
-1. Return `Result<ShutdownReason, ShutdownSignalError>` from `shutdown_signal`
+1. Keep `ShutdownReason`, `ShutdownSignalError`, `shutdown_signal`, and service
+   supervision in the dependency-light `control-process-runtime` crate. Return
+   `Result<ShutdownReason, ShutdownSignalError>` from `shutdown_signal`
    and make the result observable at every composition root. Server binaries
    must use a supervisor: it polls the result-bearing signal future, sends a
    separate output-`()` cancellation future to Axum's `with_graceful_shutdown`,

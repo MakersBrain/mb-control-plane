@@ -25,7 +25,7 @@ queue, binary, filesystem-format, digest, or deployment-topology change.
 The target packages and only allowed dependency direction are:
 
 ```text
-application binaries/facades
+application binaries/facades --> control-process-runtime
         |
         v
 control-api  control-worker  control-driver
@@ -45,6 +45,11 @@ DTOs. `control-persistence` implements typed PostgreSQL capabilities.
 Application packages compose capabilities and effects; they do not depend on
 one another. The diagram is transitive: lower layers must not import an
 application or compatibility facade.
+
+`control-process-runtime` is a dependency-light binary-composition capability.
+It owns operating-system shutdown observation and generic service-drain
+supervision, and depends only on Tokio, tracing, and `thiserror`. It owns no
+configuration, telemetry installation, application state, or durable effects.
 
 Ports are introduced only for an external effect, an authority boundary, or a
 useful testing seam. A concrete helper does not receive a trait merely because

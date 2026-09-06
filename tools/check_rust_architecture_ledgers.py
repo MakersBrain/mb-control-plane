@@ -116,6 +116,7 @@ def check_imports() -> None:
         "control-domain", "control-contracts", "control-persistence",
         "control-worker", "control-api", "control-driver", "control-driver-os",
         "control-runtime-secrets",
+        "control-process-runtime",
         "worker-binary-composition", "api-binary-composition",
         "driver-binary-composition",
     }
@@ -480,7 +481,12 @@ def normal_dependencies(manifest: Path) -> set[str]:
 
 def check_package_edges() -> None:
     applications = {"control-worker", "control-api", "control-driver"}
-    foundational = {"control-domain", "control-contracts", "control-persistence"}
+    foundational = {
+        "control-domain",
+        "control-contracts",
+        "control-persistence",
+        "control-process-runtime",
+    }
     workspace_nodes = applications | foundational | {"control-driver-os", "mb-control-plane"}
     for package in applications:
         dependencies = normal_dependencies(ROOT / "crates" / package / "Cargo.toml")
