@@ -78,7 +78,7 @@ fn odoo(
     endpoint: &ServiceEndpoint,
     timeout: Duration,
 ) -> ApiResult<crate::integrations::odoo::OdooClient> {
-    let token = crate::runtime_secret::SecretReferenceResolver
+    let token = control_runtime_secrets::SecretReferenceResolver
         .resolve(&endpoint.secret_reference)
         .map_err(|_| ApiError::Conflict("Odoo carrier configuration is unavailable"))?;
     crate::integrations::odoo::OdooClient::new(
@@ -513,7 +513,7 @@ pub(super) async fn resolve(
         .resolve_reference(&query)
         .await?
         .ok_or(ApiError::NotFound)?;
-    let serialized = crate::runtime_secret::SecretReferenceResolver
+    let serialized = control_runtime_secrets::SecretReferenceResolver
         .resolve(&reference)
         .map_err(|_| ApiError::NotFound)?;
     let credentials: Value =

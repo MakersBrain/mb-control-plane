@@ -195,7 +195,8 @@ struct ProductLookupRequest {
 impl BrokerConfig {
     pub fn from_env() -> anyhow::Result<Self> {
         let network = broker_network_config_with(broker_configuration)?;
-        let token = crate::runtime_secret::required("BROKER_TOKEN").map_err(anyhow::Error::msg)?;
+        let token =
+            control_runtime_secrets::required("BROKER_TOKEN").map_err(anyhow::Error::msg)?;
         let endpoint = broker_configuration("BROKER_AZURE_ENDPOINT")?.unwrap_or_default();
         let key = broker_secret("BROKER_AZURE_KEY")?.unwrap_or_default();
         if endpoint.trim().is_empty() != key.trim().is_empty() {
@@ -284,7 +285,7 @@ impl BrokerConfig {
             anyhow::bail!("invoice provider policy contains an unavailable or duplicate provider");
         }
         let invoice_jobs = InvoiceJobConfig {
-            token: crate::runtime_secret::required("BROKER_INVOICE_CLI_TOKEN")
+            token: control_runtime_secrets::required("BROKER_INVOICE_CLI_TOKEN")
                 .map_err(anyhow::Error::msg)?,
             max_count: bounded_env_usize("BROKER_INVOICE_JOB_MAX_COUNT", 128, 1, 4096)?,
             ttl: Duration::from_secs(bounded_env_u64(
@@ -1729,11 +1730,11 @@ fn vision_client_from_env(provider: VisionProviderKind) -> anyhow::Result<Invent
         VisionProviderKind::Gemini => "BROKER_GEMINI",
         VisionProviderKind::Claude => "BROKER_CLAUDE",
     };
-    let endpoint = crate::runtime_secret::required_configuration(&format!("{prefix}_ENDPOINT"))
+    let endpoint = control_runtime_secrets::required_configuration(&format!("{prefix}_ENDPOINT"))
         .map_err(anyhow::Error::msg)?;
     let key =
-        crate::runtime_secret::required(&format!("{prefix}_KEY")).map_err(anyhow::Error::msg)?;
-    let model = crate::runtime_secret::required_configuration(&format!("{prefix}_MODEL"))
+        control_runtime_secrets::required(&format!("{prefix}_KEY")).map_err(anyhow::Error::msg)?;
+    let model = control_runtime_secrets::required_configuration(&format!("{prefix}_MODEL"))
         .map_err(anyhow::Error::msg)?;
     InventoryVisionClient::new(provider, &endpoint, &key, &model)
 }
@@ -1743,11 +1744,11 @@ fn broker_environment(name: &str) -> anyhow::Result<Option<String>> {
 }
 
 fn broker_configuration(name: &str) -> anyhow::Result<Option<String>> {
-    crate::runtime_secret::configuration(name).map_err(anyhow::Error::msg)
+    control_runtime_secrets::configuration(name).map_err(anyhow::Error::msg)
 }
 
 fn broker_secret(name: &str) -> anyhow::Result<Option<String>> {
-    crate::runtime_secret::environment(name).map_err(anyhow::Error::msg)
+    control_runtime_secrets::environment(name).map_err(anyhow::Error::msg)
 }
 
 #[cfg(test)]

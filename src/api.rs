@@ -227,7 +227,7 @@ impl AppState {
 struct BearerCredential(Box<[u8]>);
 
 impl BearerCredential {
-    fn new(secret: crate::runtime_secret::SecretString) -> Self {
+    fn new(secret: control_runtime_secrets::SecretString) -> Self {
         Self(
             secret
                 .expose_for_construction()
@@ -583,7 +583,7 @@ async fn tenant_bridge(state: &AppState, headers: &HeaderMap, workshop: Uuid) ->
     .fetch_optional(state.store.pool())
     .await?
     .ok_or(ApiError::Unauthenticated)?;
-    let expected = crate::runtime_secret::SecretReferenceResolver
+    let expected = control_runtime_secrets::SecretReferenceResolver
         .resolve(&reference)
         .map_err(|_| ApiError::Unauthenticated)?;
     let supplied = supplied.as_bytes();

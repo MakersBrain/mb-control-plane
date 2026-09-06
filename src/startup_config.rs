@@ -85,9 +85,9 @@ pub fn validate_process(process: &str) -> anyhow::Result<()> {
     let specification = specification()?;
     validate_with(process, |name| {
         if specification.secrets.contains(name) {
-            crate::runtime_secret::environment(name).ok().flatten()
+            control_runtime_secrets::environment(name).ok().flatten()
         } else {
-            crate::runtime_secret::configuration(name).ok().flatten()
+            control_runtime_secrets::configuration(name).ok().flatten()
         }
     })
 }

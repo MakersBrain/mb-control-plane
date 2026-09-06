@@ -6,7 +6,7 @@ use std::time::Duration;
 use thiserror::Error;
 use url::Url;
 
-use crate::runtime_secret::SecretString;
+use control_runtime_secrets::{SecretResolutionError, SecretString};
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -410,22 +410,22 @@ pub(crate) fn parse_tenant_domain(value: String) -> Result<String, ConfigError> 
 }
 
 fn required(name: &'static str) -> Result<String, ConfigError> {
-    crate::runtime_secret::required_configuration(name).map_err(|reason| {
-        if reason == format!("{name} is required") {
-            ConfigError::Missing(name)
-        } else {
-            ConfigError::Invalid { name, reason }
-        }
+    control_runtime_secrets::required_configuration(name).map_err(|error| match error {
+        SecretResolutionError::Required { .. } => ConfigError::Missing(name),
+        error => ConfigError::Invalid {
+            name,
+            reason: error.to_string(),
+        },
     })
 }
 
 fn required_secret(name: &'static str) -> Result<String, ConfigError> {
-    crate::runtime_secret::required(name).map_err(|reason| {
-        if reason == format!("{name} is required") {
-            ConfigError::Missing(name)
-        } else {
-            ConfigError::Invalid { name, reason }
-        }
+    control_runtime_secrets::required(name).map_err(|error| match error {
+        SecretResolutionError::Required { .. } => ConfigError::Missing(name),
+        error => ConfigError::Invalid {
+            name,
+            reason: error.to_string(),
+        },
     })
 }
 

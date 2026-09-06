@@ -28,12 +28,16 @@ impl BackupSchedulerConfig {
     pub fn from_env() -> Result<Self, ConfigError> {
         Self::from_lookup(
             &|name| {
-                crate::runtime_secret::configuration(name)
-                    .map_err(|reason| ConfigError::Invalid { name, reason })
+                control_runtime_secrets::configuration(name).map_err(|error| ConfigError::Invalid {
+                    name,
+                    reason: error.to_string(),
+                })
             },
             &|name| {
-                crate::runtime_secret::environment(name)
-                    .map_err(|reason| ConfigError::Invalid { name, reason })
+                control_runtime_secrets::environment(name).map_err(|error| ConfigError::Invalid {
+                    name,
+                    reason: error.to_string(),
+                })
             },
         )
     }

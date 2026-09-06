@@ -60,8 +60,8 @@ pub fn client(
 }
 
 pub fn configured_socket() -> Result<Option<std::path::PathBuf>, DeploymentDriverTransportError> {
-    let socket = crate::runtime_secret::configuration("CONTROL_DEPLOYMENT_DRIVER_SOCKET")
-        .map_err(DeploymentDriverTransportError::Configuration)?
+    let socket = control_runtime_secrets::configuration("CONTROL_DEPLOYMENT_DRIVER_SOCKET")
+        .map_err(|error| DeploymentDriverTransportError::Configuration(error.to_string()))?
         .filter(|value| !value.trim().is_empty())
         .map(std::path::PathBuf::from);
     if socket.as_ref().is_some_and(|path| !path.is_absolute()) {

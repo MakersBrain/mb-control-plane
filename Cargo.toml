@@ -162,6 +162,7 @@ utoipa-axum = "0.2"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
+control-runtime-secrets = { path = "crates/control-runtime-secrets", features = ["test-secret-root"] }
 wiremock.workspace = true
 
 [profile.release]

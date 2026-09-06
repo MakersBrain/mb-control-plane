@@ -276,7 +276,7 @@ fn resolve(name: &str, raw: String) -> Result<Option<String>, SecretResolutionEr
 }
 
 fn mounted_secret_root() -> std::path::PathBuf {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-secret-root"))]
     if let Some(root) = std::env::var_os("MAKERSBRAIN_TEST_SECRET_ROOT") {
         return root.into();
     }

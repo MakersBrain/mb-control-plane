@@ -435,7 +435,7 @@ impl DockerDriverConfig {
 }
 
 fn required(name: &'static str) -> anyhow::Result<String> {
-    crate::runtime_secret::required_configuration(name).map_err(anyhow::Error::msg)
+    control_runtime_secrets::required_configuration(name).map_err(anyhow::Error::msg)
 }
 
 fn digest_pinned_image(name: &'static str, value: &str) -> anyhow::Result<String> {
@@ -455,17 +455,17 @@ fn digest_pinned_image(name: &'static str, value: &str) -> anyhow::Result<String
 }
 
 fn optional(name: &'static str) -> anyhow::Result<Option<String>> {
-    crate::runtime_secret::configuration(name)
+    control_runtime_secrets::configuration(name)
         .map(|value| value.filter(|value| !value.trim().is_empty()))
         .map_err(anyhow::Error::msg)
 }
 
 fn required_secret(name: &'static str) -> anyhow::Result<String> {
-    crate::runtime_secret::required(name).map_err(anyhow::Error::msg)
+    control_runtime_secrets::required(name).map_err(anyhow::Error::msg)
 }
 
 fn optional_secret(name: &'static str) -> anyhow::Result<Option<String>> {
-    crate::runtime_secret::environment(name)
+    control_runtime_secrets::environment(name)
         .map(|value| value.filter(|value| !value.trim().is_empty()))
         .map_err(anyhow::Error::msg)
 }

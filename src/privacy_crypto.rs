@@ -265,8 +265,8 @@ fn decode_key(encoded: &str) -> Result<LessSafeKey, IntegrationError> {
 }
 
 fn key(environment: &str) -> Result<LessSafeKey, IntegrationError> {
-    let encoded =
-        crate::runtime_secret::required(environment).map_err(|_| IntegrationError::Unauthorized)?;
+    let encoded = control_runtime_secrets::required(environment)
+        .map_err(|_| IntegrationError::Unauthorized)?;
     decode_key(&encoded)
 }
 
@@ -283,13 +283,13 @@ fn validate_key_id(value: String) -> Result<String, IntegrationError> {
 
 fn configured_key_id(environment: &str) -> Result<String, IntegrationError> {
     validate_key_id(
-        crate::runtime_secret::required_configuration(environment)
+        control_runtime_secrets::required_configuration(environment)
             .map_err(|_| IntegrationError::Unauthorized)?,
     )
 }
 
 fn retained_export_keys() -> Result<std::collections::BTreeMap<String, String>, IntegrationError> {
-    let path = crate::runtime_secret::required_configuration(
+    let path = control_runtime_secrets::required_configuration(
         "CONTROL_PRIVACY_EXPORT_DECRYPTION_KEYS_FILE",
     )
     .map_err(|_| IntegrationError::Unauthorized)?;
@@ -335,7 +335,7 @@ pub(crate) fn validate_export_configuration() -> Result<(), IntegrationError> {
     let _ = export_key_id()?;
     let _ = key("CONTROL_PRIVACY_EXPORT_KEY")?;
     let _ = export_root()?;
-    if crate::runtime_secret::configuration("CONTROL_PRIVACY_EXPORT_DECRYPTION_KEYS_FILE")
+    if control_runtime_secrets::configuration("CONTROL_PRIVACY_EXPORT_DECRYPTION_KEYS_FILE")
         .map_err(|_| IntegrationError::Unauthorized)?
         .is_some()
     {
@@ -375,7 +375,7 @@ pub(crate) fn encrypt_export(
 }
 
 fn export_root() -> Result<PathBuf, IntegrationError> {
-    let configured = crate::runtime_secret::required_configuration("CONTROL_PRIVACY_EXPORT_ROOT")
+    let configured = control_runtime_secrets::required_configuration("CONTROL_PRIVACY_EXPORT_ROOT")
         .map_err(|_| IntegrationError::Unauthorized)?;
     let path = PathBuf::from(configured);
     if !path.is_absolute() {

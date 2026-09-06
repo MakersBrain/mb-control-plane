@@ -16,9 +16,9 @@ struct FixtureConfig {
 
 impl FixtureConfig {
     fn from_env() -> anyhow::Result<Self> {
-        let token = mb_control_plane::runtime_secret::required("FIXTURE_TOKEN")
-            .map_err(anyhow::Error::msg)?;
-        let oidc_issuer = mb_control_plane::runtime_secret::configuration("FIXTURE_OIDC_ISSUER")
+        let token =
+            control_runtime_secrets::required("FIXTURE_TOKEN").map_err(anyhow::Error::msg)?;
+        let oidc_issuer = control_runtime_secrets::configuration("FIXTURE_OIDC_ISSUER")
             .map_err(anyhow::Error::msg)?
             .unwrap_or_else(|| "http://rauthy.localhost:8092/auth/v1".into());
         let issuer = url::Url::parse(&oidc_issuer)?;

@@ -30,7 +30,6 @@ control-api	modules	control-domain	R2	production	foundational-policy
 control-api	openapi	control-api	R2	production	application-integration-adapter
 control-api	outbound_http	control-api	R2	production	application-integration-adapter
 control-api	privacy_crypto	control-api	R2	production	application-integration-adapter
-control-api	runtime_secret	control-runtime-secrets	R2	production	foundational-capability
 control-api	telemetry	control-api	R2	production	application-integration-adapter
 control-api	test_tracing	control-api	R2	development-only	test-infrastructure
 control-driver	docker_driver	control-driver	R3	production	process-composition
@@ -40,5 +39,4 @@ control-driver	modules	control-domain	R3	development-only	test-infrastructure
 control-driver	outbound_http	control-driver	R3	production	application-integration-adapter
 control-driver	privacy_crypto	control-driver	R3	production	application-integration-adapter
 control-driver	release	control-domain	R3	production	foundational-policy
-control-driver	runtime_secret	control-runtime-secrets	R3	production	foundational-capability
 control-driver	test_tracing	control-driver	R3	development-only	test-infrastructure

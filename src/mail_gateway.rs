@@ -196,9 +196,10 @@ struct JournalRecord {
 
 impl MailGatewayState {
     pub fn from_env() -> anyhow::Result<Self> {
-        let configured =
-            |name| crate::runtime_secret::required_configuration(name).map_err(anyhow::Error::msg);
-        let secret = |name| crate::runtime_secret::required(name).map_err(anyhow::Error::msg);
+        let configured = |name| {
+            control_runtime_secrets::required_configuration(name).map_err(anyhow::Error::msg)
+        };
+        let secret = |name| control_runtime_secrets::required(name).map_err(anyhow::Error::msg);
         let listen = configured("MAIL_GATEWAY_LISTEN")?.parse()?;
         let environment = configured("MAIL_GATEWAY_ENVIRONMENT")?;
         if !matches!(environment.as_str(), "staging" | "production") {

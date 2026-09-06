@@ -308,11 +308,11 @@ async fn run(cli: Cli) -> anyhow::Result<std::process::ExitCode> {
             let endpoint = match args.broker_url.clone() {
                 Some(value) => value,
                 None => {
-                    crate::runtime_secret::required_configuration("CONTROL_EXTRACTION_BROKER_URL")
+                    control_runtime_secrets::required_configuration("CONTROL_EXTRACTION_BROKER_URL")
                         .map_err(anyhow::Error::msg)?
                 }
             };
-            let token = crate::runtime_secret::required("CONTROL_INVOICE_CLI_BROKER_TOKEN")
+            let token = control_runtime_secrets::required("CONTROL_INVOICE_CLI_BROKER_TOKEN")
                 .map_err(anyhow::Error::msg)?;
             let client = ExtractionBrokerClient::new(
                 &endpoint,
@@ -385,10 +385,12 @@ async fn run(cli: Cli) -> anyhow::Result<std::process::ExitCode> {
         }
         let endpoint = match args.broker_url.clone() {
             Some(value) => value,
-            None => crate::runtime_secret::required_configuration("CONTROL_EXTRACTION_BROKER_URL")
-                .map_err(anyhow::Error::msg)?,
+            None => {
+                control_runtime_secrets::required_configuration("CONTROL_EXTRACTION_BROKER_URL")
+                    .map_err(anyhow::Error::msg)?
+            }
         };
-        let token = crate::runtime_secret::required("CONTROL_INVOICE_CLI_BROKER_TOKEN")
+        let token = control_runtime_secrets::required("CONTROL_INVOICE_CLI_BROKER_TOKEN")
             .map_err(anyhow::Error::msg)?;
         let timeout = Duration::from_secs(args.timeout_seconds);
         let client = ExtractionBrokerClient::new(&endpoint, &token, timeout)?;

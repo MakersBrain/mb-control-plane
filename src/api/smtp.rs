@@ -54,7 +54,7 @@ fn odoo(
     endpoint: ServiceEndpoint,
     timeout: Duration,
 ) -> ApiResult<crate::integrations::odoo::OdooClient> {
-    let token = crate::runtime_secret::SecretReferenceResolver
+    let token = control_runtime_secrets::SecretReferenceResolver
         .resolve(&endpoint.secret_reference)
         .map_err(|_| ApiError::Conflict("Odoo SMTP configuration is unavailable"))?;
     crate::integrations::odoo::OdooClient::new(

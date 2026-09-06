@@ -22,7 +22,6 @@ pub mod openapi;
 pub(crate) mod outbound_http;
 pub(crate) mod privacy_crypto;
 pub mod release;
-pub mod runtime_secret;
 pub mod startup_config;
 pub mod telemetry;
 pub mod worker;
