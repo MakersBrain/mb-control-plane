@@ -15,16 +15,18 @@ database, Docker, Odoo, or release check.
 ## Checkpoint status (2026-09-06)
 
 The worker extraction, authentication/error boundary, domain and workshop API
-verticals, initial platform workflows, processor-task acknowledgement, hosted
-email-domain provider cutover, and typed driver orchestration tranche are
-implemented and independently reviewed. The source-inspection registry is
-down to 33 tests (70 literal reads, zero dynamic scans), and all four required
+verticals, recovery overview/duplication/download workflows, processor-task
+acknowledgement, worker email/domain/route/onboarding provider cutovers, and
+typed driver orchestration tranche are implemented and independently reviewed.
+The root invitation facade and the simple driver host/filesystem projection
+facades are removed. The source-inspection registry is down to 32 tests (58
+literal reads, zero dynamic scans), and all four required
 golden-artifact families have independent checked-in evidence. The full local
 workspace test and strict Clippy gates pass. The canonical PostgreSQL 17 wrapper,
 real digest-pinned Odoo bridge suite, and local exact-SHA five-image release
 dry-run also pass. Remaining work includes the
 rest of the platform API, router/binary facade extraction, production cutover of
-the remaining driver implementation, the final 33 semantic scan replacements,
+the remaining driver implementation, the final 32 semantic scan replacements,
 compatibility-root removal, Docker recovery, and the remote exact-SHA release
 workflow status.
 
@@ -36,13 +38,14 @@ must not be read as current counts.
 
 Current measured state:
 
-- The latest production checkpoint is `2e5eff4` (`refactor: extract processor
-  task acknowledgement`). The immediately preceding `9508062` checkpoint
-  removed the root email-domain provider and worker forwarding modules.
+- The latest production checkpoint is `ccb2c93` (`refactor: remove email and
+  invitation compatibility shims`). Recent checkpoints also extracted recovery
+  duplication/overview/download, removed worker domain/route/onboarding shims,
+  removed five driver facades, and retired one registered lexical source test.
 - The last clean full local Rust architecture run passed at `b4153a4`. Every
   later commit has focused evidence, but the full wrapper must run again at the
   current checkpoint.
-- The source-inspection registry contains 33 tests and 70 literal source reads;
+- The source-inspection registry contains 32 tests and 58 literal source reads;
   the baseline was 48 tests and 91 literal reads plus one dynamic scan.
 - The compatibility-artifact checker recognizes 15 tracked artifacts and zero
   unsupported artifacts. The four required independent golden-artifact
@@ -51,7 +54,8 @@ Current measured state:
   and all 12 stable executable names. Earlier prose counted 32 before the first
   ten internal rows were retired; the checked TSV is authoritative.
 - Compatibility-source SQL inventory currently contains 17 lexical query
-  constructors in `src/worker.rs`, 78 across `src/api.rs` and `src/api/**`, and
+  constructors in `src/worker.rs` (all inline test fixtures), 73 across
+  `src/api.rs` and `src/api/**`, and
   191 across `src/docker_driver.rs` and `src/docker_driver/**`. These are mixed
   production and inline-test counts, not a claim that every occurrence is a
   production query. After the current rollback extraction, root
@@ -68,16 +72,17 @@ Execute the remaining work in this order:
    source-order assertion. Add the missing semantic root effect-order proof as
    a separate test tranche if it cannot be expressed without a test-only
    production seam.
-2. **Finish the API by vertical, not by scaffolding.** Complete processor-task
-   acknowledgement first (one atomic platform workflow), then move the
-   remaining platform/governance/recovery SQL and handlers. Finish route-state,
+2. **Finish the API by vertical, not by scaffolding.** Finish recovery creation
+   and restore, then move the remaining platform/governance SQL and handlers.
+   Finish route-state,
    router, authentication/error, OpenAPI, application-startup, and binary-facade
    ownership only after their named persistence capabilities exist. Each commit
    must remove the old implementation and duplicate request/response types;
    partial destination-only skeletons are not accepted.
-3. **Finish the worker boundary.** Move the remaining worker loop,
-   configuration, provider adapters, and the 17 mixed root SQL occurrences into
-   `control-worker` plus named persistence capabilities. Preserve the stable
+3. **Finish the worker boundary.** Move the remaining extraction, lifecycle,
+   privacy, and release adapters plus worker loop/configuration composition into
+   `control-worker` plus named capabilities. The 17 remaining `src/worker.rs`
+   SQL occurrences are inline test fixtures, not production persistence. Preserve the stable
    worker and scheduler binaries and keep `sqlx`/`anyhow` out of the application
    crate.
 4. **Finish driver production cutover.** After the 11 release sites, move the
@@ -86,7 +91,7 @@ Execute the remaining work in this order:
    both driver binary facades. Dormant route-set modules must be activated,
    feature-isolated outside the default graph, or deleted; merely wrapping them
    is not completion.
-5. **Retire the 33 source-inspection tests with semantic evidence.** Delete each
+5. **Retire the 32 source-inspection tests with semantic evidence.** Delete each
    allowlist row in the same commit as its executable PostgreSQL, filesystem,
    recording-port, compile-fail, graph, activation, or deletion proof. Never
    broaden a target list or replace a scan with differently spelled source
@@ -1166,7 +1171,7 @@ dry-run. All statuses must refer to that exact SHA.
 - [ ] The compatibility root contains no domain, contract, persistence, worker,
   API, or driver implementation.
 - [ ] All twelve binary names and their CLI/deployment behavior are unchanged.
-- [ ] All 33 currently remaining Rust-source inspection tests (48 at baseline)
+- [ ] All 32 currently remaining Rust-source inspection tests (48 at baseline)
   have semantic replacements.
 - [ ] The source checker passes permanently with `--require-zero`.
 - [x] Extraction v1 and all three generation digest families have independent,
