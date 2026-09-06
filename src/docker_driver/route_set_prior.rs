@@ -13,6 +13,10 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use control_driver_os::descriptor::{
+    open_at_directory, open_at_file, open_directory, validate_directory, validate_regular_file,
+};
+
 use super::gateway::{
     GatewayGenerationIdentity, RELEASE_OVERLAY_GENERATION_FILE, ROUTE_SET_GENERATION_FILE,
     ReleaseOverlayGenerationIdentity, RouteSetGenerationIdentity,
@@ -23,8 +27,7 @@ use super::gateway::{
 use super::route_generation_fs::{
     FILE_MODE, GENERATIONS_DIRECTORY, GENERATIONS_MODE, MAX_ROUTE_BYTES, PriorSelector,
     ROUTE_ROOT_MODE, SEALED_MODE, cstring, ensure_same_filesystem, invalid_state,
-    observe_current_selector, open_at_directory, open_at_file, open_directory, read_bounded,
-    selector_generation_name, validate_directory, validate_regular_file,
+    observe_current_selector, read_bounded, selector_generation_name,
 };
 use super::startup_generation_fs::STARTUP_GATEWAY_GENERATION_FILE;
 use super::{DriverError, DriverState};
