@@ -2,42 +2,22 @@
 
 use control_domain::IntegrationError;
 use control_persistence::onboarding::OnboardingFailureError;
-use control_persistence::service_instances::{self, ServiceEndpoint};
+use control_persistence::service_instances;
 use control_persistence::{LeasedOperation, PersistenceError, Store};
-use control_runtime_secrets::SecretString;
 use serde_json::Value;
-use std::future::Future;
-use uuid::Uuid;
+use std::time::Duration;
 
+use crate::odoo::{OdooClient, WebshopStatusCommand, WebshopStatusObservation};
 use crate::service_secret::resolve_service_secret_value;
 
-/// Provider-neutral onboarding readiness observation.
-pub struct OnboardingObservation {
-    /// Whether the workshop is ready to launch.
-    pub launch_ready: bool,
-    /// Provider readiness details persisted for operators.
-    pub readiness: Value,
-    /// Provider issues persisted for operators.
-    pub issues: Value,
-}
-
-/// Outbound provider capability required by onboarding reconciliation.
-pub trait OnboardingReadinessProbe: Sync {
-    /// Observes readiness for one workshop service endpoint.
-    fn observe<'a>(
-        &'a self,
-        workshop_id: Uuid,
-        endpoint: &'a ServiceEndpoint,
-        resolved_secret: SecretString,
-    ) -> impl Future<Output = Result<OnboardingObservation, IntegrationError>> + Send + 'a;
+struct OnboardingObservation {
+    launch_ready: bool,
+    readiness: Value,
+    issues: Value,
 }
 
 /// Reconciles the current onboarding row against its provider observation.
-pub async fn run(
-    store: &Store,
-    operation: &LeasedOperation,
-    probe: &impl OnboardingReadinessProbe,
-) -> Result<(), IntegrationError> {
+pub async fn run(store: &Store, operation: &LeasedOperation) -> Result<(), IntegrationError> {
     let workshop_id = operation
         .workshop_id
         .ok_or(IntegrationError::ContractDrift)?;
@@ -51,10 +31,21 @@ pub async fn run(
         .await
         .map_err(map_persistence_error)?
         .ok_or(IntegrationError::NotFound)?;
-    let resolved_secret = resolve_service_secret_value(&endpoint.secret_reference)?;
-    let observation = probe
-        .observe(workshop_id, &endpoint, resolved_secret)
+    let resolved_secret =
+        resolve_service_secret_value(&endpoint.secret_reference)?.expose_for_construction();
+    let client = OdooClient::new(
+        &endpoint.base_url,
+        &resolved_secret,
+        endpoint.database_reference.as_deref(),
+        Duration::from_secs(20),
+    )
+    .map_err(|_| IntegrationError::ContractDrift)?;
+    drop(resolved_secret);
+    let observed = client
+        .webshop_status(&WebshopStatusCommand { workshop_id })
         .await?;
+    drop(client);
+    let observation = onboarding_observation(observed)?;
     if !control_persistence::onboarding::record_observation(
         store,
         operation,
@@ -68,6 +59,18 @@ pub async fn run(
         return Err(IntegrationError::ContractDrift);
     }
     Ok(())
+}
+
+fn onboarding_observation(
+    observed: WebshopStatusObservation,
+) -> Result<OnboardingObservation, IntegrationError> {
+    Ok(OnboardingObservation {
+        launch_ready: observed.readiness.launch_ready,
+        readiness: serde_json::to_value(observed.readiness)
+            .map_err(|_| IntegrationError::ContractDrift)?,
+        issues: serde_json::to_value(observed.issues)
+            .map_err(|_| IntegrationError::ContractDrift)?,
+    })
 }
 
 /// Records the bounded terminal state for a failed onboarding attempt.
@@ -99,6 +102,9 @@ fn map_failure_error(error: OnboardingFailureError) -> IntegrationError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::odoo::{WebshopOdooIssue, WebshopReadiness};
+    use serde_json::json;
+    use uuid::Uuid;
 
     #[test]
     fn ambiguous_commit_and_lost_lease_require_reconciliation() {
@@ -117,6 +123,45 @@ mod tests {
         assert_eq!(
             map_failure_error(OnboardingFailureError::RecordMismatch),
             IntegrationError::ContractDrift
+        );
+    }
+
+    #[test]
+    fn odoo_readiness_is_projected_without_losing_launch_or_issue_evidence() {
+        let observation = onboarding_observation(WebshopStatusObservation {
+            workshop_id: Uuid::nil(),
+            website_id: 7,
+            readiness: WebshopReadiness {
+                catalog: true,
+                online_payment: false,
+                fulfilment: true,
+                sender: true,
+                domain: true,
+                returns: false,
+                product_count: 12,
+                payment_count: 0,
+                fulfilment_count: 1,
+                launch_ready: false,
+            },
+            issues: vec![WebshopOdooIssue {
+                kind: "payment".into(),
+                state: "action_required".into(),
+                count: 1,
+                action_path: Some("/odoo/action-42".into()),
+            }],
+        })
+        .expect("serializable provider observation");
+
+        assert!(!observation.launch_ready);
+        assert_eq!(observation.readiness["product_count"], 12);
+        assert_eq!(
+            observation.issues,
+            json!([{
+                "kind":"payment",
+                "state":"action_required",
+                "count":1,
+                "action_path":"/odoo/action-42"
+            }])
         );
     }
 }

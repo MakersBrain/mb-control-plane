@@ -509,7 +509,7 @@ impl control_worker::runner::TerminalHandlers for RootWorkerRuntime {
         &self,
         operation: &LeasedOperation,
     ) -> Result<(), OperationExecutionError> {
-        crate::workers::onboarding::failed(&self.store, operation)
+        control_worker::onboarding::failed(&self.store, operation)
             .await
             .map_err(terminal_cleanup_error)
     }
@@ -740,7 +740,7 @@ impl control_worker::runner::OperationHandlers for RootWorkerRuntime {
         _: Uuid,
         operation: &LeasedOperation,
     ) -> Result<(), OperationExecutionError> {
-        crate::workers::onboarding::run(&self.store, operation)
+        control_worker::onboarding::run(&self.store, operation)
             .await
             .map_err(Into::into)
     }

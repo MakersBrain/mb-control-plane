@@ -5,7 +5,6 @@ pub(crate) mod domains;
 pub(crate) mod email;
 pub(crate) mod extraction;
 pub(crate) mod lifecycle;
-pub(crate) mod onboarding;
 pub(crate) mod privacy;
 pub(crate) mod release;
 pub(crate) mod routes;
