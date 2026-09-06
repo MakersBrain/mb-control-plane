@@ -131,7 +131,8 @@ pub(super) async fn release_fleet(
         "blue"
     };
     let runtime_role = release_runtime_role(&manifest.odoo_runtime.subject_digest);
-    let runtime_password = ensure_release_runtime_role(state, &runtime_role, lease).await?;
+    let (runtime_password, runtime_role_authority) =
+        ensure_release_runtime_role(state, &runtime_role, lease).await?;
 
     for tenant in &tenants {
         renew_release_driver_lease(state, lease).await?;
@@ -140,7 +141,7 @@ pub(super) async fn release_fleet(
             tenant,
             &manifest,
             &extension_volume,
-            &runtime_role,
+            &runtime_role_authority,
             &runtime_password,
             lease,
         )
@@ -584,7 +585,8 @@ async fn prepare_initial_release(
         ));
     }
     let runtime_role = release_runtime_role(&manifest.odoo_runtime.subject_digest);
-    let runtime_password = ensure_release_runtime_role(state, &runtime_role, lease).await?;
+    let (runtime_password, _runtime_role_authority) =
+        ensure_release_runtime_role(state, &runtime_role, lease).await?;
     let slot_selection = control_persistence::driver_release_operation::initial_runtime_slot(
         &state.store,
         &lease.authority,
@@ -1127,7 +1129,13 @@ async fn ensure_release_runtime_role(
     state: &DriverState,
     role: &str,
     lease: &ReleaseDriverLease,
-) -> Result<String, DriverError> {
+) -> Result<
+    (
+        String,
+        control_persistence::driver_release_operation::ReleaseRuntimeRole,
+    ),
+    DriverError,
+> {
     if !safe_pg_identifier(role) {
         return Err(DriverError::bad("unsafe release runtime role"));
     }
@@ -1196,7 +1204,7 @@ async fn ensure_release_runtime_role(
             ));
         }
     }
-    Ok(password)
+    Ok((password, bound_role))
 }
 
 async fn transition_release_tenant(
@@ -1242,10 +1250,11 @@ async fn prepare_release_tenant(
     tenant: &ReleaseTenant,
     manifest: &crate::release::ApplicationReleaseManifest,
     extension_volume: &str,
-    runtime_role: &str,
+    runtime_role_authority: &control_persistence::driver_release_operation::ReleaseRuntimeRole,
     runtime_password: &str,
     lease: &ReleaseDriverLease,
 ) -> Result<(), DriverError> {
+    let runtime_role = runtime_role_authority.name();
     renew_release_driver_lease(state, lease).await?;
     let mut phase_tx = state
         .tenant_ledger
@@ -1278,7 +1287,7 @@ async fn prepare_release_tenant(
         renew_release_driver_lease(state, lease).await?;
         enter_release_maintenance(state, tenant.workshop_id, lease).await?;
         drain_workshop_operations(state, tenant.workshop_id).await?;
-        isolate_release_database(state, &tenant.database_ref, runtime_role).await?;
+        isolate_release_database(state, tenant, runtime_role_authority, lease).await?;
         renew_release_driver_lease(state, lease).await?;
         transition_release_tenant(
             state,
@@ -1399,68 +1408,63 @@ async fn mark_release_tenant_failed(
 
 async fn isolate_release_database(
     state: &DriverState,
-    database: &str,
-    target_role: &str,
+    tenant: &ReleaseTenant,
+    runtime_role: &control_persistence::driver_release_operation::ReleaseRuntimeRole,
+    lease: &ReleaseDriverLease,
 ) -> Result<(), DriverError> {
-    if !safe_pg_identifier(database) || !safe_pg_identifier(target_role) {
-        return Err(DriverError::bad("unsafe release database identity"));
-    }
-    sqlx::query(AssertSqlSafe(format!(
-        "alter database \"{database}\" owner to postgres"
-    )))
-    .execute(&state.postgres)
-    .await
-    .map_err(DriverError::internal)?;
-    sqlx::query(AssertSqlSafe(format!(
-        "revoke connect on database \"{database}\" from public,odoo"
-    )))
-    .execute(&state.postgres)
-    .await
-    .map_err(DriverError::internal)?;
-    let old_roles = sqlx::query_scalar::<_, String>(
-        "select rolname from pg_roles where rolname like 'mb_runtime_%' and rolname<>$1",
+    let isolated = control_persistence::driver_release_operation::isolate_release_database(
+        &state.store,
+        &state.postgres,
+        &lease.authority,
+        tenant,
+        runtime_role,
     )
-    .bind(target_role)
-    .fetch_all(&state.postgres)
     .await
     .map_err(DriverError::internal)?;
-    for role in &old_roles {
-        if !safe_pg_identifier(role) {
-            return Err(DriverError::internal("unsafe stored runtime role"));
+    let isolated = match isolated {
+        control_persistence::driver_release_operation::ReleaseDatabaseIsolation::Isolated(
+            isolated,
+        ) => isolated,
+        control_persistence::driver_release_operation::ReleaseDatabaseIsolation::AuthorityLost => {
+            return Err(DriverError::internal(
+                "release activation authority was lost",
+            ));
         }
-        sqlx::query(AssertSqlSafe(format!(
-            "revoke connect on database \"{database}\" from \"{role}\""
-        )))
-        .execute(&state.postgres)
-        .await
-        .map_err(DriverError::internal)?;
-    }
-    sqlx::query(AssertSqlSafe(format!(
-        "grant connect on database \"{database}\" to \"{target_role}\""
-    )))
-    .execute(&state.postgres)
+        control_persistence::driver_release_operation::ReleaseDatabaseIsolation::IdentityMismatch => {
+            return Err(DriverError::internal(
+                "release database identity differs from durable release identity",
+            ));
+        }
+    };
+    drain_database_sessions(state, &tenant.database_ref).await?;
+    match control_persistence::driver_release_operation::verify_release_database_isolation(
+        &state.store,
+        &state.postgres,
+        &lease.authority,
+        &isolated,
+    )
     .await
-    .map_err(DriverError::internal)?;
-    drain_database_sessions(state, database).await?;
-    let old_odoo_can_connect =
-        sqlx::query_scalar::<_, bool>("select has_database_privilege('odoo',$1,'connect')")
-            .bind(database)
-            .fetch_one(&state.postgres)
-            .await
-            .map_err(DriverError::internal)?;
-    let target_can_connect =
-        sqlx::query_scalar::<_, bool>("select has_database_privilege($1,$2,'connect')")
-            .bind(target_role)
-            .bind(database)
-            .fetch_one(&state.postgres)
-            .await
-            .map_err(DriverError::internal)?;
-    if old_odoo_can_connect || !target_can_connect {
-        return Err(DriverError::internal(
-            "database isolation privilege proof failed",
-        ));
+    .map_err(DriverError::internal)?
+    {
+        control_persistence::driver_release_operation::ReleaseDatabaseIsolationProof::Verified => {
+            Ok(())
+        }
+        control_persistence::driver_release_operation::ReleaseDatabaseIsolationProof::AuthorityLost => {
+            Err(DriverError::internal(
+                "release activation authority was lost",
+            ))
+        }
+        control_persistence::driver_release_operation::ReleaseDatabaseIsolationProof::IdentityMismatch => {
+            Err(DriverError::internal(
+                "release database identity differs from durable release identity",
+            ))
+        }
+        control_persistence::driver_release_operation::ReleaseDatabaseIsolationProof::PrivilegeDrift => {
+            Err(DriverError::internal(
+                "database isolation privilege proof failed",
+            ))
+        }
     }
-    Ok(())
 }
 
 #[derive(Debug)]

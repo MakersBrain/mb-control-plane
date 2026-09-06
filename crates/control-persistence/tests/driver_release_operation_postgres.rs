@@ -1,10 +1,11 @@
 use control_persistence::Store;
 use control_persistence::driver_release_operation::{
     AdmissionRequest, InitialRuntimeSlotSelection, NewPreparedInitialRuntime,
-    PrepareInitialRuntimeOutcome, RuntimeRoleCreation, RuntimeRoleObservation, admit,
-    create_release_runtime_role, initial_application_release, initial_release_preparable,
-    initial_runtime_slot, prepared_initial_runtime, record_prepared_initial_runtime,
-    release_runtime_role,
+    PrepareInitialRuntimeOutcome, ReleaseDatabaseIsolation, ReleaseDatabaseIsolationProof,
+    ReleaseTenant, RuntimeRoleCreation, RuntimeRoleObservation, admit, create_release_runtime_role,
+    initial_application_release, initial_release_preparable, initial_runtime_slot,
+    isolate_release_database, prepared_initial_runtime, record_prepared_initial_runtime,
+    release_runtime_role, verify_release_database_isolation,
 };
 use serde_json::json;
 use sqlx::AssertSqlSafe;
@@ -517,6 +518,7 @@ async fn fleet_runtime_role_is_derived_from_the_fleet_release_subject() {
     );
     let workshop_id = Uuid::new_v4();
     let database_id = Uuid::new_v4();
+    let adoption_id = Uuid::new_v4();
     let fleet_run_id = Uuid::new_v4();
     let control_operation_id = Uuid::new_v4();
     let control_owner = format!("fleet-role-owner-{}", Uuid::new_v4());
@@ -614,7 +616,7 @@ async fn fleet_runtime_role_is_derived_from_the_fleet_release_subject() {
            operation_id,target_schema_epoch)
          values($1,$2,$3,$4,1,'pending',$5,1)",
     )
-    .bind(Uuid::new_v4())
+    .bind(adoption_id)
     .bind(workshop_id)
     .bind(database_id)
     .bind(&release_id)
@@ -702,14 +704,15 @@ async fn fleet_runtime_role_is_derived_from_the_fleet_release_subject() {
     let creation_store = fixture.store.clone();
     let creation_postgres = fixture.admin.clone();
     let mut creation = tokio::spawn(async move {
-        create_release_runtime_role(
+        let outcome = create_release_runtime_role(
             &creation_store,
             &creation_postgres,
             &authority,
             &bound_role,
             "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2H1g0F9e8D7c6",
         )
-        .await
+        .await;
+        (outcome, authority, bound_role)
     });
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert!(
@@ -792,12 +795,13 @@ async fn fleet_runtime_role_is_derived_from_the_fleet_release_subject() {
         .rollback()
         .await
         .expect("release role catalog blocker");
-    assert_eq!(
+    let (creation_result, authority, _created_role) =
         tokio::time::timeout(std::time::Duration::from_secs(5), &mut creation)
             .await
             .expect("external role creation must finish after catalog unlock")
-            .expect("join external role creation")
-            .expect("create exact fleet runtime role"),
+            .expect("join external role creation");
+    assert_eq!(
+        creation_result.expect("create exact fleet runtime role"),
         RuntimeRoleCreation::Created
     );
     assert!(
@@ -814,5 +818,202 @@ async fn fleet_runtime_role_is_derived_from_the_fleet_release_subject() {
             .await
             .expect("verify substituted fleet role was not created")
     );
+
+    let old_role = format!("mb_runtime_{}", &Uuid::new_v4().simple().to_string()[..16]);
+    sqlx::query(AssertSqlSafe(format!("create role \"{old_role}\" nologin")))
+        .execute(&fixture.admin)
+        .await
+        .expect("create prior fleet runtime role");
+    sqlx::query(AssertSqlSafe(format!("create database \"{database_ref}\"")))
+        .execute(&fixture.admin)
+        .await
+        .expect("create fleet tenant database");
+    sqlx::query(AssertSqlSafe(format!(
+        "grant connect on database \"{database_ref}\" to public,odoo,\"{old_role}\""
+    )))
+    .execute(&fixture.admin)
+    .await
+    .expect("seed pre-isolation database access");
+    let runtime_role_authority =
+        match release_runtime_role(&fixture.store, &fixture.admin, &authority, &expected_role)
+            .await
+            .expect("reauthenticate fleet runtime role")
+        {
+            RuntimeRoleObservation::Present(role) => role,
+            _ => panic!("created exact fleet runtime role must be present"),
+        };
+    sqlx::query("update control.release_fleet_runs set driver_fence_token=$2 where id=$1")
+        .bind(fleet_run_id)
+        .bind(authority.fence_token())
+        .execute(fixture.store.pool())
+        .await
+        .expect("bind fleet database isolation fence");
+    let mut tenant = ReleaseTenant {
+        id: adoption_id,
+        workshop_id,
+        database_id,
+        database_ref: database_ref.clone(),
+        public_hostname: format!("{}.fleet-role.example.test", workshop_id.simple()),
+        backup_recovery_id: Uuid::new_v4(),
+        component_scope: vec!["odoo".into()],
+    };
+    assert!(matches!(
+        isolate_release_database(
+            &fixture.store,
+            &fixture.admin,
+            &authority,
+            &tenant,
+            &runtime_role_authority,
+        )
+        .await
+        .expect("reject database isolation before isolating phase"),
+        ReleaseDatabaseIsolation::IdentityMismatch
+    ));
+    sqlx::query(
+        "update control.tenant_release_adoptions
+            set state='isolating',started_at=now(),version=version+1 where id=$1",
+    )
+    .bind(adoption_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("enter required database isolation phase");
+    let exact_database_ref = tenant.database_ref.clone();
+    tenant.database_ref = format!("mb_{}", Uuid::new_v4().simple());
+    assert!(matches!(
+        isolate_release_database(
+            &fixture.store,
+            &fixture.admin,
+            &authority,
+            &tenant,
+            &runtime_role_authority,
+        )
+        .await
+        .expect("reject substituted release database"),
+        ReleaseDatabaseIsolation::IdentityMismatch
+    ));
+    tenant.database_ref.clone_from(&exact_database_ref);
+    assert!(
+        sqlx::query_scalar::<_, bool>("select has_database_privilege('odoo',$1,'connect')")
+            .bind(&database_ref)
+            .fetch_one(&fixture.admin)
+            .await
+            .expect("substituted database attempt preserves prior access")
+    );
+
+    sqlx::query("update control.deployment_driver_operations set execution_token=$2 where id=$1")
+        .bind(authority.driver_operation_id())
+        .bind(Uuid::new_v4())
+        .execute(fixture.store.pool())
+        .await
+        .expect("substitute database-isolation execution token");
+    assert!(matches!(
+        isolate_release_database(
+            &fixture.store,
+            &fixture.admin,
+            &authority,
+            &tenant,
+            &runtime_role_authority,
+        )
+        .await
+        .expect("reject stale database-isolation authority"),
+        ReleaseDatabaseIsolation::AuthorityLost
+    ));
+    sqlx::query("update control.deployment_driver_operations set execution_token=$2 where id=$1")
+        .bind(authority.driver_operation_id())
+        .bind(authority.execution_token())
+        .execute(fixture.store.pool())
+        .await
+        .expect("restore database-isolation execution token");
+    let isolated = match isolate_release_database(
+        &fixture.store,
+        &fixture.admin,
+        &authority,
+        &tenant,
+        &runtime_role_authority,
+    )
+    .await
+    .expect("isolate exact fleet release database")
+    {
+        ReleaseDatabaseIsolation::Isolated(isolated) => isolated,
+        _ => panic!("exact fleet release database must be isolated"),
+    };
+    assert!(
+        !sqlx::query_scalar::<_, bool>("select has_database_privilege('odoo',$1,'connect')")
+            .bind(&database_ref)
+            .fetch_one(&fixture.admin)
+            .await
+            .expect("verify legacy Odoo access revoked")
+    );
+    assert!(
+        !sqlx::query_scalar::<_, bool>("select has_database_privilege($1,$2,'connect')")
+            .bind(&old_role)
+            .bind(&database_ref)
+            .fetch_one(&fixture.admin)
+            .await
+            .expect("verify prior runtime role access revoked")
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>("select has_database_privilege($1,$2,'connect')")
+            .bind(&expected_role)
+            .bind(&database_ref)
+            .fetch_one(&fixture.admin)
+            .await
+            .expect("verify exact runtime role access granted")
+    );
+    sqlx::query(
+        "update control.operations set lease_expires_at=now()-interval '1 second' where id=$1",
+    )
+    .bind(control_operation_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("expire database-isolation proof authority");
+    assert_eq!(
+        verify_release_database_isolation(&fixture.store, &fixture.admin, &authority, &isolated,)
+            .await
+            .expect("reject stale database-isolation proof"),
+        ReleaseDatabaseIsolationProof::AuthorityLost
+    );
+    sqlx::query(
+        "update control.operations set lease_expires_at=now()+interval '10 minutes' where id=$1",
+    )
+    .bind(control_operation_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("restore database-isolation proof authority");
+    sqlx::query(AssertSqlSafe(format!(
+        "grant connect on database \"{database_ref}\" to \"{old_role}\""
+    )))
+    .execute(&fixture.admin)
+    .await
+    .expect("reintroduce prior runtime role access");
+    assert_eq!(
+        verify_release_database_isolation(&fixture.store, &fixture.admin, &authority, &isolated,)
+            .await
+            .expect("detect reintroduced prior runtime role access"),
+        ReleaseDatabaseIsolationProof::PrivilegeDrift
+    );
+    sqlx::query(AssertSqlSafe(format!(
+        "revoke connect on database \"{database_ref}\" from \"{old_role}\""
+    )))
+    .execute(&fixture.admin)
+    .await
+    .expect("remove reintroduced prior runtime role access");
+    assert_eq!(
+        verify_release_database_isolation(&fixture.store, &fixture.admin, &authority, &isolated,)
+            .await
+            .expect("verify exact database isolation"),
+        ReleaseDatabaseIsolationProof::Verified
+    );
+
+    sqlx::query(AssertSqlSafe(format!("drop database \"{database_ref}\"")))
+        .execute(&fixture.admin)
+        .await
+        .expect("drop fleet tenant database");
+    sqlx::query(AssertSqlSafe(format!(
+        "drop role \"{old_role}\",\"{expected_role}\""
+    )))
+    .execute(&fixture.admin)
+    .await
+    .expect("drop fleet runtime roles");
     fixture.cleanup().await;
 }

@@ -305,6 +305,38 @@ pub enum RuntimeRoleCreation {
     RoleMismatch,
 }
 
+/// Opaque database identity isolated for one exact fleet release tenant.
+pub struct IsolatedReleaseDatabase {
+    adoption_id: Uuid,
+    workshop_id: Uuid,
+    database_id: Uuid,
+    database_ref: String,
+    runtime_role: String,
+}
+
+/// Closed result from changing one release tenant's database access.
+pub enum ReleaseDatabaseIsolation {
+    /// Exact durable identity was locked and database access was changed.
+    Isolated(IsolatedReleaseDatabase),
+    /// The admitted release authority is no longer live or exact.
+    AuthorityLost,
+    /// The tenant, database, or runtime role differs from durable release identity.
+    IdentityMismatch,
+}
+
+/// Closed post-drain proof of one release database isolation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseDatabaseIsolationProof {
+    /// Only the exact target runtime role retains database access.
+    Verified,
+    /// The admitted release authority is no longer live or exact.
+    AuthorityLost,
+    /// The isolated capability no longer matches durable release identity.
+    IdentityMismatch,
+    /// External database privileges do not match the isolated state.
+    PrivilegeDrift,
+}
+
 /// Inputs for one immutable fleet activation-publication intent.
 pub struct NewActivationIntent<'a> {
     /// Fresh durable intent identity.
@@ -1129,6 +1161,230 @@ pub async fn create_release_runtime_role(
     .await
     .map_err(mutation_error)?;
     Ok(RuntimeRoleCreation::Created)
+}
+
+async fn locked_release_database_authority(
+    authority: &mut Transaction<'_, Postgres>,
+    lease: &Lease,
+) -> Result<Option<(String, String)>, ReleaseOperationError> {
+    let Some(fleet_run_id) = lease.fleet_run_id else {
+        return Err(ReleaseOperationError::InvalidRequest);
+    };
+    sqlx::query_as::<_, (String, String)>(
+        "select release.id,
+                'mb_runtime_'||substr(release.odoo_subject_digest,8,16)
+           from control.deployment_driver_operations driver
+           join control.operations operation on operation.id=driver.control_operation_id
+           join control.deployment_driver_resource_leases resource
+             on resource.resource_key='runtime/shared-odoo'
+            and resource.driver_operation_id=driver.id
+           join control.release_fleet_runs fleet
+             on fleet.id=$9 and fleet.operation_id=operation.id
+            and driver.target_key='fleet/'||fleet.id::text
+           join control.application_releases release on release.id=fleet.release_id
+          where driver.id=$1 and driver.action='release' and driver.state='in_progress'
+            and driver.safe_error is null
+            and driver.control_operation_id=$2 and driver.control_operation_attempt=$3
+            and driver.control_operation_lease_owner=$4
+            and driver.execution_token=$6 and driver.lease_expires_at>now()
+            and operation.id=$2 and operation.kind='odoo.release.adopt'
+            and operation.queue='release-adoption' and operation.workshop_id is null
+            and operation.state='in_flight' and operation.attempt=$3
+            and operation.leased_by=$4 and operation.lease_expires_at>now()
+            and operation.payload->>'phase'='adopt'
+            and operation.payload->>'release_id'=release.id
+            and fleet.state in ('preparing','activating')
+            and fleet.driver_fence_token=$8
+            and resource.state='held' and resource.authority_kind='release'
+            and resource.lease_owner=$5 and resource.lease_token=$7
+            and resource.fence_token=$8 and resource.lease_expires_at>now()
+          for share of driver,operation,resource,fleet,release",
+    )
+    .bind(lease.driver_operation_id)
+    .bind(lease.control_operation_id)
+    .bind(lease.control_operation_attempt)
+    .bind(lease.control_operation_owner.as_str())
+    .bind(lease.instance_owner)
+    .bind(lease.execution_token)
+    .bind(lease.resource_lease_token)
+    .bind(lease.fence_token)
+    .bind(fleet_run_id)
+    .fetch_optional(&mut **authority)
+    .await
+    .map_err(|error| ReleaseOperationError::Persistence(PersistenceError::from(error)))
+}
+
+async fn locked_release_database_identity(
+    authority: &mut Transaction<'_, Postgres>,
+    lease: &Lease,
+    release_id: &str,
+    adoption_id: Uuid,
+    workshop_id: Uuid,
+    database_id: Uuid,
+    database_ref: &str,
+) -> Result<Option<String>, ReleaseOperationError> {
+    sqlx::query_scalar::<_, String>(
+        "select database.database_ref
+           from control.tenant_release_adoptions adoption
+           join control.odoo_databases database
+             on database.id=adoption.database_id
+            and database.workshop_id=adoption.workshop_id
+            and database.database_ref=$6
+          where adoption.id=$2 and adoption.workshop_id=$3
+            and adoption.database_id=$4 and adoption.operation_id=$1
+            and adoption.release_id=$5 and adoption.state='isolating'
+          for share of adoption,database",
+    )
+    .bind(lease.control_operation_id)
+    .bind(adoption_id)
+    .bind(workshop_id)
+    .bind(database_id)
+    .bind(release_id)
+    .bind(database_ref)
+    .fetch_optional(&mut **authority)
+    .await
+    .map_err(|error| ReleaseOperationError::Persistence(PersistenceError::from(error)))
+}
+
+/// Changes one exact fleet tenant database to its release runtime role.
+pub async fn isolate_release_database(
+    store: &Store,
+    postgres: &PgPool,
+    lease: &Lease,
+    tenant: &ReleaseTenant,
+    runtime_role: &ReleaseRuntimeRole,
+) -> Result<ReleaseDatabaseIsolation, ReleaseOperationError> {
+    let mut authority = store.begin().await?;
+    let live_authority = locked_release_database_authority(&mut authority, lease).await?;
+    let Some((release_id, expected_role)) = live_authority else {
+        return Ok(ReleaseDatabaseIsolation::AuthorityLost);
+    };
+    if runtime_role.name != expected_role {
+        return Ok(ReleaseDatabaseIsolation::IdentityMismatch);
+    }
+    let identity = locked_release_database_identity(
+        &mut authority,
+        lease,
+        &release_id,
+        tenant.id,
+        tenant.workshop_id,
+        tenant.database_id,
+        &tenant.database_ref,
+    )
+    .await?;
+    let Some(database_ref) = identity else {
+        return Ok(ReleaseDatabaseIsolation::IdentityMismatch);
+    };
+    if !crate::driver_postgres::safe_identifier(&database_ref) {
+        return Err(ReleaseOperationError::InvalidRequest);
+    }
+    sqlx::query(AssertSqlSafe(format!(
+        "alter database \"{database_ref}\" owner to postgres"
+    )))
+    .execute(postgres)
+    .await
+    .map_err(mutation_error)?;
+    sqlx::query(AssertSqlSafe(format!(
+        "revoke connect on database \"{database_ref}\" from public,odoo"
+    )))
+    .execute(postgres)
+    .await
+    .map_err(mutation_error)?;
+    let old_roles = sqlx::query_scalar::<_, String>(
+        "select rolname from pg_roles
+          where left(rolname,length('mb_runtime_'))='mb_runtime_' and rolname<>$1",
+    )
+    .bind(&expected_role)
+    .fetch_all(postgres)
+    .await
+    .map_err(|error| ReleaseOperationError::Persistence(PersistenceError::from(error)))?;
+    for role in old_roles {
+        if !crate::driver_postgres::safe_identifier(&role) {
+            return Err(ReleaseOperationError::InvalidRequest);
+        }
+        sqlx::query(AssertSqlSafe(format!(
+            "revoke connect on database \"{database_ref}\" from \"{role}\""
+        )))
+        .execute(postgres)
+        .await
+        .map_err(mutation_error)?;
+    }
+    sqlx::query(AssertSqlSafe(format!(
+        "grant connect on database \"{database_ref}\" to \"{expected_role}\""
+    )))
+    .execute(postgres)
+    .await
+    .map_err(mutation_error)?;
+    Ok(ReleaseDatabaseIsolation::Isolated(
+        IsolatedReleaseDatabase {
+            adoption_id: tenant.id,
+            workshop_id: tenant.workshop_id,
+            database_id: tenant.database_id,
+            database_ref,
+            runtime_role: expected_role,
+        },
+    ))
+}
+
+/// Reauthenticates and proves exact release-database privileges after session drain.
+pub async fn verify_release_database_isolation(
+    store: &Store,
+    postgres: &PgPool,
+    lease: &Lease,
+    isolated: &IsolatedReleaseDatabase,
+) -> Result<ReleaseDatabaseIsolationProof, ReleaseOperationError> {
+    let mut authority = store.begin().await?;
+    let live_authority = locked_release_database_authority(&mut authority, lease).await?;
+    let Some((release_id, expected_role)) = live_authority else {
+        return Ok(ReleaseDatabaseIsolationProof::AuthorityLost);
+    };
+    if expected_role != isolated.runtime_role {
+        return Ok(ReleaseDatabaseIsolationProof::IdentityMismatch);
+    }
+    let identity = locked_release_database_identity(
+        &mut authority,
+        lease,
+        &release_id,
+        isolated.adoption_id,
+        isolated.workshop_id,
+        isolated.database_id,
+        &isolated.database_ref,
+    )
+    .await?;
+    let Some(database_ref) = identity else {
+        return Ok(ReleaseDatabaseIsolationProof::IdentityMismatch);
+    };
+    let old_odoo_can_connect =
+        sqlx::query_scalar::<_, bool>("select has_database_privilege('odoo',$1,'connect')")
+            .bind(&database_ref)
+            .fetch_one(postgres)
+            .await
+            .map_err(|error| ReleaseOperationError::Persistence(PersistenceError::from(error)))?;
+    let target_can_connect =
+        sqlx::query_scalar::<_, bool>("select has_database_privilege($1,$2,'connect')")
+            .bind(&expected_role)
+            .bind(&database_ref)
+            .fetch_one(postgres)
+            .await
+            .map_err(|error| ReleaseOperationError::Persistence(PersistenceError::from(error)))?;
+    let old_runtime_can_connect = sqlx::query_scalar::<_, bool>(
+        "select exists(
+           select 1 from pg_roles
+            where left(rolname,length('mb_runtime_'))='mb_runtime_'
+              and rolname<>$1 and has_database_privilege(rolname,$2,'connect'))",
+    )
+    .bind(&expected_role)
+    .bind(&database_ref)
+    .fetch_one(postgres)
+    .await
+    .map_err(|error| ReleaseOperationError::Persistence(PersistenceError::from(error)))?;
+    Ok(
+        if old_odoo_can_connect || !target_can_connect || old_runtime_can_connect {
+            ReleaseDatabaseIsolationProof::PrivilegeDrift
+        } else {
+            ReleaseDatabaseIsolationProof::Verified
+        },
+    )
 }
 
 /// Reads the currently active shared runtime slot, when any.
