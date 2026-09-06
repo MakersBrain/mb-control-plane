@@ -1,12 +1,13 @@
 use control_api::recovery::{
-    DuplicateBody, RecoveryError, RecoveryScope, database_overview, duplicate_database,
-    validate_duplicate,
+    BackupDownloadDriver, DuplicateBody, RecoveryError, RecoveryScope, database_overview,
+    download_backup, duplicate_database, validate_duplicate,
 };
 use control_domain::{WorkshopPermission, WorkshopRole, opaque_database_ref};
 use control_persistence::api_recovery::RecoveryPersistence;
 use control_persistence::{Store, TenantStore, W3cTraceContext};
 use sqlx::AssertSqlSafe;
 use sqlx::postgres::PgPoolOptions;
+use url::Url;
 use uuid::Uuid;
 
 struct Fixture {
@@ -73,6 +74,141 @@ async fn fixture() -> Fixture {
         admin,
         database_name,
     }
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn backup_download_revalidates_authority_readiness_and_tenant_scope() {
+    let fixture = fixture().await;
+    let actor = Uuid::new_v4();
+    let workshop = Uuid::new_v4();
+    let other_workshop = Uuid::new_v4();
+    let database = Uuid::new_v4();
+    let other_database = Uuid::new_v4();
+    let recovery_point = Uuid::new_v4();
+    let other_recovery_point = Uuid::new_v4();
+    let slug = format!("download-{}", workshop.simple());
+    sqlx::query("insert into control.users(id,email) values($1,$2)")
+        .bind(actor)
+        .bind(format!("download-{actor}@example.test"))
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert download actor");
+    sqlx::query("insert into control.workshops(id,slug,display_name,time_zone) values($1,$2,'Download test','Europe/Paris')")
+        .bind(workshop).bind(&slug).execute(fixture.store.pool()).await
+        .expect("insert download workshop");
+    sqlx::query("insert into control.workshops(id,slug,display_name,time_zone) values($1,$2,'Other download test','Europe/Paris')")
+        .bind(other_workshop).bind(format!("other-{}", other_workshop.simple()))
+        .execute(fixture.store.pool()).await.expect("insert other download workshop");
+    sqlx::query("insert into control.memberships(workshop_id,user_id,role,status,authority_epoch) values($1,$2,'owner','active',4)")
+        .bind(workshop).bind(actor).execute(fixture.store.pool()).await
+        .expect("insert download authority");
+    sqlx::query("insert into control.odoo_databases(id,workshop_id,kind,database_ref,public_hostname,label,state,routable) values($1,$2,'primary',$3,$4,'Primary','ready',true)")
+        .bind(database).bind(workshop).bind(opaque_database_ref(database))
+        .bind(format!("{slug}.example.test")).execute(fixture.store.pool()).await
+        .expect("insert download database");
+    sqlx::query("insert into control.odoo_databases(id,workshop_id,kind,database_ref,public_hostname,label,state,routable) values($1,$2,'primary',$3,$4,'Primary','ready',true)")
+        .bind(other_database).bind(other_workshop).bind(opaque_database_ref(other_database))
+        .bind(format!("other-{}.example.test", other_workshop.simple()))
+        .execute(fixture.store.pool()).await.expect("insert other download database");
+    sqlx::query("insert into control.workshop_recovery_points(id,workshop_id,database_id,kind,label,state,requested_by,ready_at,verification_state,verified_at) values($1,$2,$3,'backup','Download','ready',$4,now(),'verified',now())")
+        .bind(recovery_point).bind(workshop).bind(database).bind(actor)
+        .execute(fixture.store.pool()).await.expect("insert backup without archive object");
+    sqlx::query("insert into control.workshop_recovery_points(id,workshop_id,database_id,kind,label,state,requested_by,ready_at,verification_state,verified_at,archive_object_key) values($1,$2,$3,'backup','Other tenant','ready',$4,now(),'verified',now(),'archives/other.tar')")
+        .bind(other_recovery_point).bind(other_workshop).bind(other_database).bind(actor)
+        .execute(fixture.store.pool()).await.expect("insert other-tenant backup");
+
+    let persistence = RecoveryPersistence::new(fixture.store.clone(), fixture.tenant_store.clone());
+    let scope = RecoveryScope {
+        workshop_id: workshop,
+        principal_id: actor,
+        role: WorkshopRole::Owner,
+        authority_epoch: 4,
+        permission: WorkshopPermission::ManageDatabase,
+    };
+    let unreachable_url = Url::parse("http://127.0.0.1:9/").expect("parse unreachable driver URL");
+    let authorization = "Bearer download-test"
+        .parse()
+        .expect("parse driver authorization");
+    let unreachable =
+        BackupDownloadDriver::try_new(reqwest::Client::new(), &unreachable_url, &authorization)
+            .expect("construct unreachable driver");
+    assert!(matches!(
+        download_backup(
+            &persistence,
+            &unreachable,
+            RecoveryScope {
+                permission: WorkshopPermission::ViewWorkshop,
+                ..scope
+            },
+            recovery_point,
+            W3cTraceContext::default(),
+        )
+        .await,
+        Err(RecoveryError::Forbidden)
+    ));
+    assert!(matches!(
+        download_backup(
+            &persistence,
+            &unreachable,
+            scope,
+            recovery_point,
+            W3cTraceContext::default(),
+        )
+        .await,
+        Err(RecoveryError::Conflict(
+            "backup archive is not ready for download"
+        ))
+    ));
+    assert!(matches!(
+        download_backup(
+            &persistence,
+            &unreachable,
+            scope,
+            other_recovery_point,
+            W3cTraceContext::default(),
+        )
+        .await,
+        Err(RecoveryError::Conflict(
+            "backup archive is not ready for download"
+        ))
+    ));
+    sqlx::query("update control.workshop_recovery_points set archive_object_key='archives/download.tar' where id=$1")
+        .bind(recovery_point).execute(fixture.store.pool()).await
+        .expect("make backup downloadable");
+
+    assert!(matches!(
+        download_backup(
+            &persistence,
+            &unreachable,
+            scope,
+            recovery_point,
+            W3cTraceContext::default(),
+        )
+        .await,
+        Err(RecoveryError::DriverTransport(_))
+    ));
+
+    sqlx::query(
+        "update control.memberships set authority_epoch=5 where workshop_id=$1 and user_id=$2",
+    )
+    .bind(workshop)
+    .bind(actor)
+    .execute(fixture.store.pool())
+    .await
+    .expect("rotate download authority");
+    assert!(matches!(
+        download_backup(
+            &persistence,
+            &unreachable,
+            scope,
+            recovery_point,
+            W3cTraceContext::default(),
+        )
+        .await,
+        Err(RecoveryError::Forbidden)
+    ));
+    fixture.cleanup().await;
 }
 
 #[tokio::test]

@@ -2,7 +2,6 @@ use super::*;
 use axum::Extension;
 
 use crate::auth::WorkshopScope;
-use crate::outbound_http::TraceRequestBuilderExt as _;
 
 pub(crate) use control_api::recovery::DuplicateBody;
 
@@ -36,6 +35,17 @@ fn recovery_error(error: control_api::recovery::RecoveryError) -> ApiError {
         RecoveryError::Command(error) => command_error(error),
         RecoveryError::Persistence(error) => error.into(),
         RecoveryError::Timestamp(error) => ApiError::Internal(error.into()),
+        RecoveryError::DriverConfiguration => ApiError::Internal(anyhow::anyhow!(
+            "backup download driver configuration is invalid"
+        )),
+        RecoveryError::DriverTransport(error) => ApiError::Internal(error.into()),
+        RecoveryError::DriverResponseTooLarge => ApiError::Internal(anyhow::anyhow!(
+            "backup download driver response is too large"
+        )),
+        RecoveryError::DriverDecode(error) => ApiError::Internal(error.into()),
+        RecoveryError::DriverRefused => {
+            ApiError::Internal(anyhow::anyhow!("deployment driver refused backup download"))
+        }
         RecoveryError::ContractDrift => {
             ApiError::Internal(anyhow::anyhow!("recovery persistence contract drift"))
         }
@@ -57,50 +67,22 @@ pub(super) async fn download_backup(
     Extension(scope): Extension<WorkshopScope>,
     Path((_, recovery)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Json<Value>> {
-    let workshop = scope.workshop_id;
-    let mut tx = state.tenant_store.begin(workshop).await?;
-    let downloadable = sqlx::query_scalar::<_, bool>(
-        "select exists(select 1 from control.workshop_recovery_points
-         where id=$1 and workshop_id=$2 and kind='backup' and state='ready'
-           and verification_state='verified' and archive_object_key is not null)",
+    let driver = control_api::recovery::BackupDownloadDriver::try_new(
+        state.deployment_driver_client.clone(),
+        &state.deployment_driver_url,
+        &state.deployment_driver_authorization,
     )
-    .bind(recovery)
-    .bind(workshop)
-    .fetch_one(&mut *tx)
-    .await?;
-    if !downloadable {
-        return Err(ApiError::Conflict(
-            "backup archive is not ready for download",
-        ));
-    }
-    tx.commit().await?;
-    let response = state
-        .deployment_driver_client
-        .post(format!(
-            "{}v1/tenants/{workshop}/download",
-            state.deployment_driver_url.as_str()
-        ))
-        .header(
-            header::AUTHORIZATION,
-            state.deployment_driver_authorization.clone(),
-        )
-        .header("idempotency-key", Uuid::new_v4().to_string())
-        .json(&json!({"recovery_point_id": recovery}))
-        .with_current_trace_context()
-        .send()
-        .await
-        .map_err(|error| ApiError::Internal(error.into()))?;
-    let status = response.status();
-    let value = response
-        .json::<Value>()
-        .await
-        .map_err(|error| ApiError::Internal(error.into()))?;
-    if !status.is_success() {
-        return Err(ApiError::Internal(anyhow::anyhow!(
-            "deployment driver refused backup download"
-        )));
-    }
-    Ok(Json(value))
+    .map_err(recovery_error)?;
+    control_api::recovery::download_backup(
+        &recovery_persistence(&state),
+        &driver,
+        recovery_scope(&scope),
+        recovery,
+        crate::telemetry::current_trace_context(),
+    )
+    .await
+    .map(Json)
+    .map_err(recovery_error)
 }
 
 #[derive(Deserialize, ToSchema)]

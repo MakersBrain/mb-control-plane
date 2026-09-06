@@ -54,6 +54,52 @@ pub struct RecoveryMutationOutcome {
     pub body: Value,
 }
 
+/// Durable facts used to authorize one backup archive download.
+pub struct BackupDownloadReadiness {
+    /// Recovery-point kind.
+    pub kind: String,
+    /// Current recovery-point state.
+    pub state: String,
+    /// Current archive verification state.
+    pub verification_state: String,
+    /// Whether a driver-readable archive object key exists.
+    pub archive_object_key_present: bool,
+}
+
+/// Returns whether durable facts satisfy the exact backup-download contract.
+#[must_use]
+pub fn backup_is_downloadable(
+    kind: &str,
+    state: &str,
+    verification_state: &str,
+    archive_object_key_present: bool,
+) -> bool {
+    kind == "backup"
+        && state == "ready"
+        && verification_state == "verified"
+        && archive_object_key_present
+}
+
+#[cfg(test)]
+mod tests {
+    use super::backup_is_downloadable;
+
+    #[test]
+    fn backup_downloadability_requires_every_durable_readiness_fact() {
+        assert!(backup_is_downloadable("backup", "ready", "verified", true));
+        assert!(!backup_is_downloadable(
+            "snapshot", "ready", "verified", true
+        ));
+        assert!(!backup_is_downloadable(
+            "backup", "queued", "verified", true
+        ));
+        assert!(!backup_is_downloadable("backup", "ready", "pending", true));
+        assert!(!backup_is_downloadable(
+            "backup", "ready", "verified", false
+        ));
+    }
+}
+
 /// Database and recovery-point read model for one workshop.
 pub struct DatabaseProjection {
     /// Current locked membership role used for capability projection.
@@ -253,6 +299,39 @@ impl RecoveryPersistence {
             duplicates,
             recovery_points,
         })
+    }
+
+    /// Revalidates download authority and loads exact archive-readiness facts.
+    pub async fn backup_download_readiness(
+        &self,
+        authority: RecoveryAuthority,
+        recovery_point_id: Uuid,
+    ) -> Result<Option<BackupDownloadReadiness>, RecoveryPersistenceError> {
+        let mut transaction = self.tenant_store.begin(authority.workshop_id).await?;
+        revalidate_authority(
+            &mut transaction,
+            authority,
+            WorkshopPermission::ManageDatabase,
+        )
+        .await?;
+        let readiness = sqlx::query_as::<_, (String, String, String, bool)>(
+            "select kind,state,verification_state,(archive_object_key is not null)
+             from control.workshop_recovery_points
+             where id=$1 and workshop_id=$2",
+        )
+        .bind(recovery_point_id)
+        .bind(authority.workshop_id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(PersistenceError::from)?
+        .map(|row| BackupDownloadReadiness {
+            kind: row.0,
+            state: row.1,
+            verification_state: row.2,
+            archive_object_key_present: row.3,
+        });
+        transaction.commit().await?;
+        Ok(readiness)
     }
 
     /// Checks an exact destructive confirmation without exposing the slug.
