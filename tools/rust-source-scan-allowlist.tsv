@@ -1,7 +1,6 @@
 # Temporary exact registry: source path<TAB>test name<TAB>sorted included Rust targets.
 # Delete a row when its semantic replacement lands. Never add or broaden a row.
 crates/control-driver/src/release_generation_fs.rs	active_cutover_remains_forbidden_until_normal_route_writes_are_copy_on_write	../../../src/docker_driver/gateway.rs
-crates/control-driver/src/route_set_generation_fs.rs	dormant_substrate_has_no_active_route_writer_callsite	../../../src/docker_driver.rs,../../../src/docker_driver/gateway.rs,../../../src/docker_driver/gateway.rs,../../../src/docker_driver/recovery.rs,../../../src/docker_driver/recovery.rs,../../../src/docker_driver/release.rs,../../../src/docker_driver/release.rs,../../../src/docker_driver/route_set_publication.rs,../../../src/docker_driver/startup.rs,../../../src/docker_driver/startup.rs,route_set_generation_fs.rs,route_set_generation_fs.rs
 src/docker_driver/generation_retention_scheduler.rs	module_has_no_spawn_or_active_registration_surface	../docker_driver.rs,generation_retention_scheduler.rs
 src/docker_driver/recovery.rs	workshop_owned_recovery_sql_uses_the_tenant_capability	recovery.rs
 src/docker_driver/release.rs	release_adoption_reads_and_mutations_use_composite_tenant_identity	release.rs

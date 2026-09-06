@@ -3,7 +3,6 @@
 # F filesystem, C compiler capability, R retirement.
 source	classes	owner	replacement_tranche
 crates/control-driver/src/release_generation_fs.rs	C,F	control-driver	R3
-crates/control-driver/src/route_set_generation_fs.rs	C,F,R	control-driver	R3
 src/docker_driver/generation_retention_scheduler.rs	D,R	control-driver	R3
 src/docker_driver/recovery.rs	C,P	control-driver	R3
 src/docker_driver/release.rs	B,E,P	control-driver	R3
