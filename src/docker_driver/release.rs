@@ -507,12 +507,11 @@ async fn prepare_initial_release(
         .get("manifest_digest")
         .and_then(Value::as_str)
         .ok_or_else(|| DriverError::bad("manifest_digest is required"))?;
-    let release_row = sqlx::query_as::<_, (Value, String, String, String)>(
-        "select manifest,status,odoo_subject_digest,manifest_digest
-         from control.application_releases where id=$1",
+    let release_row = control_persistence::driver_release_operation::initial_application_release(
+        &state.store,
+        &lease.authority,
+        release_id,
     )
-    .bind(release_id)
-    .fetch_optional(&state.ledger)
     .await
     .map_err(DriverError::internal)?
     .ok_or_else(|| {
@@ -522,35 +521,38 @@ async fn prepare_initial_release(
         )
     })?;
     if !matches!(
-        release_row.1.as_str(),
+        release_row.status.as_str(),
         "preflighting" | "canary" | "prepared"
-    ) || release_row.3 != expected_manifest_digest
+    ) || release_row.manifest_digest != expected_manifest_digest
     {
         return Err(DriverError::bad(
             "initial runtime preparation requires the verified preflight release",
         ));
     }
     let manifest: crate::release::ApplicationReleaseManifest =
-        serde_json::from_value(release_row.0)
+        serde_json::from_value(release_row.manifest)
             .map_err(|_| DriverError::bad("stored release manifest is invalid"))?;
     manifest
         .validate()
         .map_err(|_| DriverError::bad("stored release manifest is invalid"))?;
-    if manifest.release_id != release_id || manifest.odoo_runtime.subject_digest != release_row.2 {
+    if manifest.release_id != release_id
+        || manifest.odoo_runtime.subject_digest != release_row.odoo_subject_digest
+    {
         return Err(DriverError::bad(
             "release identity does not match its manifest",
         ));
     }
+    let registry_version =
+        i32::try_from(manifest.capability_registry_version).map_err(DriverError::internal)?;
     let initial_preparable =
-        sqlx::query_scalar::<_, bool>("select control.initial_release_preparable($1,$2)")
-            .bind(release_id)
-            .bind(
-                i32::try_from(manifest.capability_registry_version)
-                    .map_err(DriverError::internal)?,
-            )
-            .fetch_one(&state.ledger)
-            .await
-            .map_err(DriverError::internal)?;
+        control_persistence::driver_release_operation::initial_release_preparable(
+            &state.store,
+            &lease.authority,
+            release_id,
+            registry_version,
+        )
+        .await
+        .map_err(DriverError::internal)?;
     if !initial_preparable {
         return Err(DriverError::bad(
             "initial runtime preparation requires an active registry and completely empty fleet",
@@ -560,16 +562,16 @@ async fn prepare_initial_release(
     let extension_volume = materialize_extension(state, &manifest).await?;
     let (runtime_platform, extension_platform, pair_qualification) =
         selected_release_platform(&manifest)?;
-    if let Some((stored_image, mut evidence)) = sqlx::query_as::<_, (String, Value)>(
-        "select odoo_subject_digest,evidence from control.runtime_release_slots
-         where runtime_key='shared-odoo' and release_id=$1 and state='prepared'",
+    if let Some(prepared) = control_persistence::driver_release_operation::prepared_initial_runtime(
+        &state.store,
+        &lease.authority,
+        release_id,
     )
-    .bind(release_id)
-    .fetch_optional(&state.ledger)
     .await
     .map_err(DriverError::internal)?
     {
-        if stored_image == manifest.odoo_runtime.subject_digest
+        let mut evidence = prepared.evidence;
+        if prepared.odoo_subject_digest == manifest.odoo_runtime.subject_digest
             && evidence.get("manifest_digest").and_then(Value::as_str)
                 == Some(expected_manifest_digest)
         {
@@ -583,18 +585,34 @@ async fn prepare_initial_release(
     }
     let runtime_role = release_runtime_role(&manifest.odoo_runtime.subject_digest);
     let runtime_password = ensure_release_runtime_role(state, &runtime_role).await?;
-    let target_slot = sqlx::query_scalar::<_, String>(
-        "select candidate.slot
-         from (values ('blue',1),('green',2)) candidate(slot,preference)
-         left join control.runtime_release_slots existing
-           on existing.runtime_key='shared-odoo' and existing.slot=candidate.slot
-         where existing.slot is null or existing.state in ('inactive','retained','failed')
-         order by candidate.preference limit 1",
+    let slot_selection = control_persistence::driver_release_operation::initial_runtime_slot(
+        &state.store,
+        &lease.authority,
+        release_id,
+        registry_version,
     )
-    .fetch_optional(&state.ledger)
     .await
-    .map_err(DriverError::internal)?
-    .ok_or_else(|| DriverError::bad("no reusable initial runtime slot is available"))?;
+    .map_err(DriverError::internal)?;
+    let target_slot = match slot_selection {
+        control_persistence::driver_release_operation::InitialRuntimeSlotSelection::Available(
+            slot,
+        ) => slot,
+        control_persistence::driver_release_operation::InitialRuntimeSlotSelection::AuthorityLost => {
+            return Err(DriverError::internal(
+                "release activation authority was lost",
+            ));
+        }
+        control_persistence::driver_release_operation::InitialRuntimeSlotSelection::NotPreparable => {
+            return Err(DriverError::bad(
+                "initial runtime preparation requires an active registry and completely empty fleet",
+            ));
+        }
+        control_persistence::driver_release_operation::InitialRuntimeSlotSelection::Unavailable => {
+            return Err(DriverError::bad(
+                "no reusable initial runtime slot is available",
+            ));
+        }
+    };
     let runtime_container = state.config.docker_resource(format!("odoo-{target_slot}"));
     renew_release_driver_lease(state, lease).await?;
     ensure_release_runtime(
@@ -647,45 +665,46 @@ async fn prepare_initial_release(
         ,"driver_operation_id":lease.authority.driver_operation_id()
         ,"driver_fence_token":lease.authority.fence_token()
     });
-    let inserted = sqlx::query(
-        "insert into control.runtime_release_slots(
-            runtime_key,slot,release_id,state,odoo_subject_digest,odoo_manifest_digest,
-            odoo_config_digest,extension_subject_digest,extension_manifest_digest,
-            extension_config_digest,payload_digest,extension_volume,pair_qualification_digest,
-            bridge_contract_digest,installed_addon_versions,started_at,verified_at,evidence
-         ) values('shared-odoo',$1,$2,'prepared',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,now(),now(),$14)
-         on conflict(runtime_key,slot) do update set
-           release_id=excluded.release_id,state='prepared',odoo_subject_digest=excluded.odoo_subject_digest,
-           odoo_manifest_digest=excluded.odoo_manifest_digest,odoo_config_digest=excluded.odoo_config_digest,
-           extension_subject_digest=excluded.extension_subject_digest,extension_manifest_digest=excluded.extension_manifest_digest,
-           extension_config_digest=excluded.extension_config_digest,payload_digest=excluded.payload_digest,
-           extension_volume=excluded.extension_volume,pair_qualification_digest=excluded.pair_qualification_digest,
-           bridge_contract_digest=excluded.bridge_contract_digest,installed_addon_versions=excluded.installed_addon_versions,
-           started_at=excluded.started_at,verified_at=excluded.verified_at,
-           activated_at=null,evidence=excluded.evidence,
-           version=control.runtime_release_slots.version+1
-         where control.runtime_release_slots.state in ('inactive','retained','failed')",
+    let installed_addon_versions =
+        serde_json::to_value(&manifest.addons).map_err(DriverError::internal)?;
+    let prepared = control_persistence::driver_release_operation::record_prepared_initial_runtime(
+        &state.store,
+        &lease.authority,
+        &control_persistence::driver_release_operation::NewPreparedInitialRuntime {
+            target_slot: &target_slot,
+            release_id,
+            registry_version,
+            odoo_subject_digest: &manifest.odoo_runtime.subject_digest,
+            odoo_manifest_digest: &runtime_platform.manifest_digest,
+            odoo_config_digest: &runtime_platform.config_digest,
+            extension_subject_digest: &manifest.extension_bundle.subject_digest,
+            extension_manifest_digest: &extension_platform.manifest_digest,
+            extension_config_digest: &extension_platform.config_digest,
+            payload_digest: &extension_platform.payload_digest,
+            extension_volume: &extension_volume,
+            pair_qualification_digest: &pair_qualification.qualification_digest,
+            bridge_contract_digest: &manifest.bridge_contract_digest,
+            installed_addon_versions: &installed_addon_versions,
+            evidence: &evidence,
+        },
     )
-    .bind(target_slot)
-    .bind(release_id)
-    .bind(&manifest.odoo_runtime.subject_digest)
-    .bind(&runtime_platform.manifest_digest)
-    .bind(&runtime_platform.config_digest)
-    .bind(&manifest.extension_bundle.subject_digest)
-    .bind(&extension_platform.manifest_digest)
-    .bind(&extension_platform.config_digest)
-    .bind(&extension_platform.payload_digest)
-    .bind(&extension_volume)
-    .bind(&pair_qualification.qualification_digest)
-    .bind(&manifest.bridge_contract_digest)
-    .bind(serde_json::to_value(&manifest.addons).map_err(DriverError::internal)?)
-    .bind(&evidence)
-    .execute(&state.ledger)
     .await
-    .map_err(DriverError::internal)?
-    .rows_affected();
-    if inserted != 1 {
-        return Err(DriverError::bad("initial runtime slot is already occupied"));
+    .map_err(DriverError::internal)?;
+    match prepared {
+        control_persistence::driver_release_operation::PrepareInitialRuntimeOutcome::Recorded => {}
+        control_persistence::driver_release_operation::PrepareInitialRuntimeOutcome::AuthorityLost => {
+            return Err(DriverError::internal(
+                "release activation authority was lost",
+            ));
+        }
+        control_persistence::driver_release_operation::PrepareInitialRuntimeOutcome::NotPreparable => {
+            return Err(DriverError::bad(
+                "initial runtime preparation requires an active registry and completely empty fleet",
+            ));
+        }
+        control_persistence::driver_release_operation::PrepareInitialRuntimeOutcome::SlotOccupied => {
+            return Err(DriverError::bad("initial runtime slot is already occupied"));
+        }
     }
     Ok(json!({"evidence":evidence}))
 }
@@ -2333,7 +2352,7 @@ mod tests {
             .split("async fn prepare_initial_release(")
             .nth(1)
             .unwrap()
-            .split("fn release_runtime_config_digest(")
+            .split("pub(super) fn initial_runtime_inspection_matches(")
             .next()
             .unwrap();
         assert!(
@@ -2344,6 +2363,27 @@ mod tests {
             "initial runtime materialization must follow the authoritative empty-fleet check"
         );
         assert!(initial.contains("lease.reserved_workshops.is_empty()"));
+        for package_capability in [
+            "::initial_application_release(",
+            "::initial_release_preparable(",
+            "::prepared_initial_runtime(",
+            "::initial_runtime_slot(",
+            "::record_prepared_initial_runtime(",
+        ] {
+            assert!(
+                initial.contains(package_capability),
+                "initial runtime persistence must use {package_capability}"
+            );
+        }
+        for retired_table in [
+            "control.application_releases",
+            "control.runtime_release_slots",
+        ] {
+            assert!(
+                !initial.contains(retired_table),
+                "initial runtime root orchestration must not own {retired_table} SQL"
+            );
+        }
     }
 
     #[test]

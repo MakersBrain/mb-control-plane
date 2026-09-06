@@ -187,6 +187,86 @@ pub struct ApplicationRelease {
     pub odoo_subject_digest: String,
 }
 
+/// Stored inputs used to prepare the first shared runtime.
+pub struct InitialApplicationRelease {
+    /// Signed manifest document.
+    pub manifest: Value,
+    /// Closed release status.
+    pub status: String,
+    /// Odoo subject digest bound to the manifest.
+    pub odoo_subject_digest: String,
+    /// Canonical manifest digest bound to the driver request.
+    pub manifest_digest: String,
+}
+
+/// A previously prepared initial runtime observed under live authority.
+pub struct PreparedInitialRuntime {
+    /// Odoo subject digest stored with the prepared runtime.
+    pub odoo_subject_digest: String,
+    /// Durable preparation evidence.
+    pub evidence: Value,
+}
+
+/// Inputs for recording an externally verified initial runtime.
+pub struct NewPreparedInitialRuntime<'a> {
+    /// Selected reusable runtime slot.
+    pub target_slot: &'a str,
+    /// Exact application-release identity.
+    pub release_id: &'a str,
+    /// Active capability-registry version required by the manifest.
+    pub registry_version: i32,
+    /// Odoo runtime subject digest.
+    pub odoo_subject_digest: &'a str,
+    /// Odoo platform-manifest digest.
+    pub odoo_manifest_digest: &'a str,
+    /// Odoo image-config digest.
+    pub odoo_config_digest: &'a str,
+    /// Extension bundle subject digest.
+    pub extension_subject_digest: &'a str,
+    /// Extension platform-manifest digest.
+    pub extension_manifest_digest: &'a str,
+    /// Extension image-config digest.
+    pub extension_config_digest: &'a str,
+    /// Verified extension payload digest.
+    pub payload_digest: &'a str,
+    /// Materialized extension volume identity.
+    pub extension_volume: &'a str,
+    /// Qualified runtime and extension pair digest.
+    pub pair_qualification_digest: &'a str,
+    /// Required bridge contract digest.
+    pub bridge_contract_digest: &'a str,
+    /// Exact installed addon-version map.
+    pub installed_addon_versions: &'a Value,
+    /// Driver evidence recorded with the prepared runtime.
+    pub evidence: &'a Value,
+}
+
+/// Closed result from the authority-fenced initial-runtime write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrepareInitialRuntimeOutcome {
+    /// The exact live release authority recorded the prepared runtime.
+    Recorded,
+    /// The admitted release authority is no longer live or exact.
+    AuthorityLost,
+    /// The fleet is no longer empty or the registry is no longer active.
+    NotPreparable,
+    /// Both shared runtime slots are occupied by non-reusable state.
+    SlotOccupied,
+}
+
+/// Closed reusable-slot selection under initial-release authority.
+#[derive(Debug, PartialEq, Eq)]
+pub enum InitialRuntimeSlotSelection {
+    /// A reusable slot is available for the external runtime effect.
+    Available(String),
+    /// The admitted release authority is no longer live or exact.
+    AuthorityLost,
+    /// The fleet is no longer empty or the registry is no longer active.
+    NotPreparable,
+    /// Neither shared runtime slot is reusable.
+    Unavailable,
+}
+
 /// Inputs for one immutable fleet activation-publication intent.
 pub struct NewActivationIntent<'a> {
     /// Fresh durable intent identity.
@@ -531,6 +611,345 @@ pub async fn application_release(
         })
     })
     .map_err(|error| ReleaseOperationError::Persistence(PersistenceError::from(error)))
+}
+
+/// Reads the exact initial-release contract under a live initial-release lease.
+pub async fn initial_application_release(
+    store: &Store,
+    lease: &Lease,
+    release_id: &str,
+) -> Result<Option<InitialApplicationRelease>, ReleaseOperationError> {
+    if lease.fleet_run_id.is_some() {
+        return Err(ReleaseOperationError::InvalidRequest);
+    }
+    let row = sqlx::query_as::<
+        _,
+        (
+            Option<Value>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ),
+    >(
+        "select release.manifest,release.status,release.odoo_subject_digest,
+                release.manifest_digest
+           from control.deployment_driver_operations driver
+           join control.operations operation on operation.id=driver.control_operation_id
+           join control.deployment_driver_resource_leases resource
+             on resource.resource_key='runtime/shared-odoo'
+            and resource.driver_operation_id=driver.id
+           left join control.application_releases release on release.id=$1
+          where driver.id=$2 and driver.action='release'
+            and driver.target_key='initial/'||$1
+            and driver.control_operation_attempt=$4
+            and driver.control_operation_lease_owner=$5
+            and driver.execution_token=$7 and driver.state='in_progress'
+            and driver.lease_expires_at>now()
+            and operation.id=$3 and operation.kind='odoo.release.adopt'
+            and operation.state='in_flight' and operation.attempt=$4
+            and operation.leased_by=$5 and operation.lease_expires_at>now()
+            and resource.state='held' and resource.authority_kind='release'
+            and resource.lease_owner=$6 and resource.lease_token=$8
+            and resource.fence_token=$9 and resource.lease_expires_at>now()",
+    )
+    .bind(release_id)
+    .bind(lease.driver_operation_id)
+    .bind(lease.control_operation_id)
+    .bind(lease.control_operation_attempt)
+    .bind(lease.control_operation_owner.as_str())
+    .bind(lease.instance_owner)
+    .bind(lease.execution_token)
+    .bind(lease.resource_lease_token)
+    .bind(lease.fence_token)
+    .fetch_optional(store.pool())
+    .await
+    .map_err(|error| ReleaseOperationError::Persistence(PersistenceError::from(error)))?
+    .ok_or(ReleaseOperationError::InvalidRequest)?;
+    match row {
+        (Some(manifest), Some(status), Some(odoo_subject_digest), Some(manifest_digest)) => {
+            Ok(Some(InitialApplicationRelease {
+                manifest,
+                status,
+                odoo_subject_digest,
+                manifest_digest,
+            }))
+        }
+        (None, None, None, None) => Ok(None),
+        _ => Err(ReleaseOperationError::InvalidRequest),
+    }
+}
+
+/// Revalidates the empty-fleet and active-registry gate under live authority.
+pub async fn initial_release_preparable(
+    store: &Store,
+    lease: &Lease,
+    release_id: &str,
+    registry_version: i32,
+) -> Result<bool, ReleaseOperationError> {
+    if lease.fleet_run_id.is_some() {
+        return Err(ReleaseOperationError::InvalidRequest);
+    }
+    sqlx::query_scalar(
+        "select control.initial_release_preparable($1,$2)
+           from control.deployment_driver_operations driver
+           join control.operations operation on operation.id=driver.control_operation_id
+           join control.deployment_driver_resource_leases resource
+             on resource.resource_key='runtime/shared-odoo'
+            and resource.driver_operation_id=driver.id
+          where driver.id=$3 and driver.action='release'
+            and driver.target_key='initial/'||$1
+            and driver.control_operation_attempt=$5
+            and driver.control_operation_lease_owner=$6
+            and driver.execution_token=$8 and driver.state='in_progress'
+            and driver.lease_expires_at>now()
+            and operation.id=$4 and operation.state='in_flight'
+            and operation.attempt=$5 and operation.leased_by=$6
+            and operation.lease_expires_at>now()
+            and resource.state='held' and resource.authority_kind='release'
+            and resource.lease_owner=$7 and resource.lease_token=$9
+            and resource.fence_token=$10 and resource.lease_expires_at>now()",
+    )
+    .bind(release_id)
+    .bind(registry_version)
+    .bind(lease.driver_operation_id)
+    .bind(lease.control_operation_id)
+    .bind(lease.control_operation_attempt)
+    .bind(lease.control_operation_owner.as_str())
+    .bind(lease.instance_owner)
+    .bind(lease.execution_token)
+    .bind(lease.resource_lease_token)
+    .bind(lease.fence_token)
+    .fetch_optional(store.pool())
+    .await
+    .map_err(|error| ReleaseOperationError::Persistence(PersistenceError::from(error)))?
+    .ok_or(ReleaseOperationError::InvalidRequest)
+}
+
+/// Reads replayable initial-runtime evidence under the exact live lease.
+pub async fn prepared_initial_runtime(
+    store: &Store,
+    lease: &Lease,
+    release_id: &str,
+) -> Result<Option<PreparedInitialRuntime>, ReleaseOperationError> {
+    if lease.fleet_run_id.is_some() {
+        return Err(ReleaseOperationError::InvalidRequest);
+    }
+    let row = sqlx::query_as::<_, (Option<String>, Option<Value>)>(
+        "select slot.odoo_subject_digest,slot.evidence
+           from control.deployment_driver_operations driver
+           join control.operations operation on operation.id=driver.control_operation_id
+           join control.deployment_driver_resource_leases resource
+             on resource.resource_key='runtime/shared-odoo'
+            and resource.driver_operation_id=driver.id
+           left join lateral (
+             select runtime.odoo_subject_digest,runtime.evidence
+               from control.runtime_release_slots runtime
+              where runtime.runtime_key='shared-odoo' and runtime.release_id=$1
+                and runtime.state='prepared'
+              limit 1
+           ) slot on true
+          where driver.id=$2 and driver.action='release'
+            and driver.target_key='initial/'||$1
+            and driver.control_operation_attempt=$4
+            and driver.control_operation_lease_owner=$5
+            and driver.execution_token=$7 and driver.state='in_progress'
+            and driver.lease_expires_at>now()
+            and operation.id=$3 and operation.state='in_flight'
+            and operation.attempt=$4 and operation.leased_by=$5
+            and operation.lease_expires_at>now()
+            and resource.state='held' and resource.authority_kind='release'
+            and resource.lease_owner=$6 and resource.lease_token=$8
+            and resource.fence_token=$9 and resource.lease_expires_at>now()",
+    )
+    .bind(release_id)
+    .bind(lease.driver_operation_id)
+    .bind(lease.control_operation_id)
+    .bind(lease.control_operation_attempt)
+    .bind(lease.control_operation_owner.as_str())
+    .bind(lease.instance_owner)
+    .bind(lease.execution_token)
+    .bind(lease.resource_lease_token)
+    .bind(lease.fence_token)
+    .fetch_optional(store.pool())
+    .await
+    .map_err(|error| ReleaseOperationError::Persistence(PersistenceError::from(error)))?
+    .ok_or(ReleaseOperationError::InvalidRequest)?;
+    match row {
+        (Some(odoo_subject_digest), Some(evidence)) => Ok(Some(PreparedInitialRuntime {
+            odoo_subject_digest,
+            evidence,
+        })),
+        (None, None) => Ok(None),
+        _ => Err(ReleaseOperationError::InvalidRequest),
+    }
+}
+
+/// Selects a reusable initial-runtime slot while revalidating empty-fleet authority.
+pub async fn initial_runtime_slot(
+    store: &Store,
+    lease: &Lease,
+    release_id: &str,
+    registry_version: i32,
+) -> Result<InitialRuntimeSlotSelection, ReleaseOperationError> {
+    if lease.fleet_run_id.is_some() {
+        return Err(ReleaseOperationError::InvalidRequest);
+    }
+    let (authorized, preparable, slot) = sqlx::query_as::<_, (bool, bool, Option<String>)>(
+        "with authority as (
+           select 1
+             from control.deployment_driver_operations driver
+             join control.operations operation on operation.id=driver.control_operation_id
+             join control.deployment_driver_resource_leases resource
+               on resource.resource_key='runtime/shared-odoo'
+              and resource.driver_operation_id=driver.id
+            where driver.id=$3 and driver.action='release'
+              and driver.target_key='initial/'||$1
+              and driver.control_operation_attempt=$5
+              and driver.control_operation_lease_owner=$6
+              and driver.execution_token=$8 and driver.state='in_progress'
+              and driver.lease_expires_at>now()
+              and operation.id=$4 and operation.state='in_flight'
+              and operation.attempt=$5 and operation.leased_by=$6
+              and operation.lease_expires_at>now()
+              and resource.state='held' and resource.authority_kind='release'
+              and resource.lease_owner=$7 and resource.lease_token=$9
+              and resource.fence_token=$10 and resource.lease_expires_at>now()
+         ), preparable as (
+           select 1 from authority
+            where control.initial_release_preparable($1,$2)
+         ), candidate as (
+             select choice.slot
+               from (values ('blue',1),('green',2)) choice(slot,preference)
+               left join control.runtime_release_slots existing
+                 on existing.runtime_key='shared-odoo' and existing.slot=choice.slot
+              where existing.slot is null
+                 or existing.state in ('inactive','retained','failed')
+              order by choice.preference limit 1
+         )
+         select exists(select 1 from authority),exists(select 1 from preparable),
+                (select slot from candidate where exists(select 1 from preparable))",
+    )
+    .bind(release_id)
+    .bind(registry_version)
+    .bind(lease.driver_operation_id)
+    .bind(lease.control_operation_id)
+    .bind(lease.control_operation_attempt)
+    .bind(lease.control_operation_owner.as_str())
+    .bind(lease.instance_owner)
+    .bind(lease.execution_token)
+    .bind(lease.resource_lease_token)
+    .bind(lease.fence_token)
+    .fetch_one(store.pool())
+    .await
+    .map_err(|error| ReleaseOperationError::Persistence(PersistenceError::from(error)))?;
+    Ok(if !authorized {
+        InitialRuntimeSlotSelection::AuthorityLost
+    } else if !preparable {
+        InitialRuntimeSlotSelection::NotPreparable
+    } else if let Some(slot) = slot {
+        InitialRuntimeSlotSelection::Available(slot)
+    } else {
+        InitialRuntimeSlotSelection::Unavailable
+    })
+}
+
+/// Records an externally verified initial runtime under the same live fence.
+pub async fn record_prepared_initial_runtime(
+    store: &Store,
+    lease: &Lease,
+    request: &NewPreparedInitialRuntime<'_>,
+) -> Result<PrepareInitialRuntimeOutcome, ReleaseOperationError> {
+    if lease.fleet_run_id.is_some() {
+        return Err(ReleaseOperationError::InvalidRequest);
+    }
+    let (authorized, preparable, recorded) = sqlx::query_as::<_, (bool, bool, bool)>(
+        "with authority as (
+           select 1
+             from control.deployment_driver_operations driver
+             join control.operations operation on operation.id=driver.control_operation_id
+             join control.deployment_driver_resource_leases resource
+               on resource.resource_key='runtime/shared-odoo'
+              and resource.driver_operation_id=driver.id
+            where driver.id=$16 and driver.action='release'
+              and driver.target_key='initial/'||$2
+              and driver.control_operation_attempt=$18
+              and driver.control_operation_lease_owner=$19
+              and driver.execution_token=$21 and driver.state='in_progress'
+              and driver.lease_expires_at>now()
+              and operation.id=$17 and operation.state='in_flight'
+              and operation.attempt=$18 and operation.leased_by=$19
+              and operation.lease_expires_at>now()
+              and resource.state='held' and resource.authority_kind='release'
+              and resource.lease_owner=$20 and resource.lease_token=$22
+              and resource.fence_token=$23 and resource.lease_expires_at>now()
+         ), preparable as (
+           select 1 from authority
+            where control.initial_release_preparable($2,$3)
+         ), recorded as (
+           insert into control.runtime_release_slots(
+             runtime_key,slot,release_id,state,odoo_subject_digest,odoo_manifest_digest,
+             odoo_config_digest,extension_subject_digest,extension_manifest_digest,
+             extension_config_digest,payload_digest,extension_volume,pair_qualification_digest,
+             bridge_contract_digest,installed_addon_versions,started_at,verified_at,evidence)
+           select 'shared-odoo',$1,$2,'prepared',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,
+                  now(),now(),$15
+             from preparable
+           on conflict(runtime_key,slot) do update set
+             release_id=excluded.release_id,state='prepared',
+             odoo_subject_digest=excluded.odoo_subject_digest,
+             odoo_manifest_digest=excluded.odoo_manifest_digest,
+             odoo_config_digest=excluded.odoo_config_digest,
+             extension_subject_digest=excluded.extension_subject_digest,
+             extension_manifest_digest=excluded.extension_manifest_digest,
+             extension_config_digest=excluded.extension_config_digest,
+             payload_digest=excluded.payload_digest,extension_volume=excluded.extension_volume,
+             pair_qualification_digest=excluded.pair_qualification_digest,
+             bridge_contract_digest=excluded.bridge_contract_digest,
+             installed_addon_versions=excluded.installed_addon_versions,
+             started_at=excluded.started_at,verified_at=excluded.verified_at,
+             activated_at=null,evidence=excluded.evidence,
+             version=control.runtime_release_slots.version+1
+           where control.runtime_release_slots.state in ('inactive','retained','failed')
+           returning 1
+         )
+         select exists(select 1 from authority),exists(select 1 from preparable),
+                exists(select 1 from recorded)",
+    )
+    .bind(request.target_slot)
+    .bind(request.release_id)
+    .bind(request.registry_version)
+    .bind(request.odoo_subject_digest)
+    .bind(request.odoo_manifest_digest)
+    .bind(request.odoo_config_digest)
+    .bind(request.extension_subject_digest)
+    .bind(request.extension_manifest_digest)
+    .bind(request.extension_config_digest)
+    .bind(request.payload_digest)
+    .bind(request.extension_volume)
+    .bind(request.pair_qualification_digest)
+    .bind(request.bridge_contract_digest)
+    .bind(request.installed_addon_versions)
+    .bind(request.evidence)
+    .bind(lease.driver_operation_id)
+    .bind(lease.control_operation_id)
+    .bind(lease.control_operation_attempt)
+    .bind(lease.control_operation_owner.as_str())
+    .bind(lease.instance_owner)
+    .bind(lease.execution_token)
+    .bind(lease.resource_lease_token)
+    .bind(lease.fence_token)
+    .fetch_one(store.pool())
+    .await
+    .map_err(mutation_error)?;
+    Ok(if !authorized {
+        PrepareInitialRuntimeOutcome::AuthorityLost
+    } else if !preparable {
+        PrepareInitialRuntimeOutcome::NotPreparable
+    } else if recorded {
+        PrepareInitialRuntimeOutcome::Recorded
+    } else {
+        PrepareInitialRuntimeOutcome::SlotOccupied
+    })
 }
 
 /// Reads the currently active shared runtime slot, when any.
