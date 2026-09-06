@@ -709,11 +709,7 @@ pub(super) async fn platform_privacy_request_decision(
     ))
 }
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub(crate) struct ProcessorTaskAcknowledgement {
-    state: String,
-    evidence_ref: String,
-}
+pub(crate) use control_api::platform::ProcessorTaskAcknowledgement;
 
 pub(super) async fn platform_privacy_processor_task_acknowledge(
     State(state): State<state::PlatformState>,
@@ -723,81 +719,32 @@ pub(super) async fn platform_privacy_processor_task_acknowledge(
     Json(body): Json<ProcessorTaskAcknowledgement>,
 ) -> ApiResult<(HeaderMap, Json<Value>)> {
     let who = scope.principal();
-    require_step_up(who)?;
-    if !matches!(body.state.as_str(), "acknowledged" | "not_applicable") {
-        return Err(ApiError::Validation(
-            "state must be acknowledged or not_applicable",
-        ));
-    }
-    if body.evidence_ref.trim().is_empty() || body.evidence_ref.len() > 500 {
-        return Err(ApiError::Validation("a bounded evidence_ref is required"));
-    }
+    let acknowledgement =
+        control_api::platform::validate_processor_task_acknowledgement(who, id, body)
+            .map_err(super::platform::platform_error)?;
     let resource = format!("privacy-processor-task-{id}");
     let expected = expected_version(&headers, &resource)?;
     let key = idempotency(&headers)?.to_owned();
-    let semantic = json!({"state":body.state,"evidence_ref":body.evidence_ref});
-    let correlation = Uuid::new_v4();
-    let mut tx = state.store().begin().await?;
-    revalidate_platform_scope(&mut tx, &scope).await?;
-    let command_id = match tx
-        .admit_command(NewCommand {
-            actor_user_id: who.user_id,
-            scope: &format!("platform:privacy:processor-task:{id}"),
-            command_kind: "privacy.processor_task.acknowledge",
-            idempotency_key: &key,
-            semantic_request: &semantic,
-            expected_version: Some(expected),
-        })
-        .await
-        .map_err(command_error)?
-    {
-        CommandAdmission::New { command_id } => command_id,
-        CommandAdmission::Replay { response_body, .. } => {
-            let response = response_body.unwrap_or_else(|| json!({"replayed":true}));
-            let version = response["version"].as_i64().unwrap_or(expected);
-            tx.commit().await?;
-            return Ok((etag(&resource, version)?, Json(response)));
-        }
-        CommandAdmission::InProgress { command_id, .. } => {
-            tx.commit().await?;
-            return Ok((
-                etag(&resource, expected)?,
-                Json(json!({"command_id":command_id,"in_progress":true})),
-            ));
-        }
-    };
-    let changed=sqlx::query("update control.data_subject_processor_tasks set state=$2,acknowledgement_ref=case when $2='acknowledged' then $3 else null end,safe_error_class=case when $2='not_applicable' then $3 else null end,version=version+1 where id=$1 and state in ('pending','sent','failed') and version=$4")
-        .bind(id).bind(&body.state).bind(&body.evidence_ref).bind(expected).execute(&mut *tx).await?.rows_affected();
-    if changed != 1 {
-        return Err(ApiError::PreconditionFailed(
-            "If-Match is stale or task is already final",
-        ));
-    }
-    audit_command(
-        &mut tx,
-        (Some(who.user_id), None),
-        "privacy.processor_task.acknowledge",
-        "data_subject_processor_task",
-        id.to_string(),
-        correlation,
-        command_id,
+    let authority = control_api::platform::authorize(
+        &platform_overview_store(state.store()),
+        who,
+        control_api::authentication::PlatformPermission::ReviewPrivacy,
     )
-    .await?;
-    let response = json!({"id":id,"state":body.state,"version":expected+1});
-    let result_ref = id.to_string();
-    tx.complete_command(
-        command_id,
-        CommandResult {
-            operation_id: None,
-            response_status: StatusCode::OK.as_u16(),
-            response_body: Some(&response),
-            result_ref: Some(&result_ref),
+    .await
+    .map_err(super::platform::platform_error)?;
+    let outcome = control_api::platform::acknowledge_processor_task(
+        &platform_mutation_store(state.store(), state.tenant_store()),
+        &authority,
+        acknowledgement,
+        control_api::platform::ProcessorTaskAcknowledgementCommand {
+            idempotency_key: key,
+            expected_version: expected,
+            correlation_id: Uuid::new_v4(),
         },
     )
     .await
-    .map_err(command_error)?;
-    tx.commit().await?;
-    Ok((etag(&resource, expected + 1)?, Json(response)))
+    .map_err(super::platform::platform_error)?;
+    Ok((etag(&resource, outcome.version)?, Json(outcome.body)))
 }
 
 fn bounded_privacy_key(value: &str) -> bool {

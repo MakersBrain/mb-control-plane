@@ -227,6 +227,32 @@ pub struct PrivacyDecisionCommand {
     pub trace_context: control_persistence::W3cTraceContext,
 }
 
+/// Request body for finalizing one data-processor privacy task.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ProcessorTaskAcknowledgement {
+    /// Final task state (`acknowledged` or `not_applicable`).
+    pub state: String,
+    /// Bounded processor evidence or safe disposition reference.
+    pub evidence_ref: String,
+}
+
+/// Opaque proof that acknowledgement semantics and step-up were validated.
+pub struct ValidatedProcessorTaskAcknowledgement {
+    task_id: Uuid,
+    state: String,
+    evidence_ref: String,
+}
+
+/// Trusted metadata supplied by the processor-task HTTP boundary.
+pub struct ProcessorTaskAcknowledgementCommand {
+    /// Validated idempotency key.
+    pub idempotency_key: String,
+    /// Parsed positive task `If-Match` version.
+    pub expected_version: i64,
+    /// Request correlation identity.
+    pub correlation_id: Uuid,
+}
+
 /// Optional filters for the platform operation listing.
 #[derive(Debug, Deserialize)]
 pub struct PlatformOperationQuery {
@@ -1215,6 +1241,60 @@ pub async fn decide_privacy_request(
         .map_err(map_mutation_error)
 }
 
+/// Validates final processor-task acknowledgement semantics before HTTP
+/// precondition headers are inspected.
+pub fn validate_processor_task_acknowledgement(
+    principal: &Principal,
+    task_id: Uuid,
+    body: ProcessorTaskAcknowledgement,
+) -> Result<ValidatedProcessorTaskAcknowledgement, PlatformError> {
+    if !principal.recent_strong_authentication {
+        return Err(PlatformError::Precondition(
+            "recent multi-factor or phishing-resistant authentication is required",
+        ));
+    }
+    if !matches!(body.state.as_str(), "acknowledged" | "not_applicable") {
+        return Err(PlatformError::Validation(
+            "state must be acknowledged or not_applicable",
+        ));
+    }
+    if body.evidence_ref.trim().is_empty() || body.evidence_ref.len() > 500 {
+        return Err(PlatformError::Validation(
+            "a bounded evidence_ref is required",
+        ));
+    }
+    Ok(ValidatedProcessorTaskAcknowledgement {
+        task_id,
+        state: body.state,
+        evidence_ref: body.evidence_ref,
+    })
+}
+
+/// Finalizes a validated processor task through the persistence-owned atomic
+/// command workflow.
+pub async fn acknowledge_processor_task(
+    store: &control_persistence::api_platform::PlatformMutationStore,
+    scope: &PlatformAuthority,
+    acknowledgement: ValidatedProcessorTaskAcknowledgement,
+    command: ProcessorTaskAcknowledgementCommand,
+) -> Result<control_persistence::api_platform::VersionedPlatformMutationOutcome, PlatformError> {
+    require_permission(scope, PlatformPermission::ReviewPrivacy)?;
+    store
+        .acknowledge_processor_task(
+            control_persistence::api_platform::ProcessorTaskAcknowledgementCommand {
+                actor: scope.principal().user_id,
+                task_id: acknowledgement.task_id,
+                state: &acknowledgement.state,
+                evidence_ref: &acknowledgement.evidence_ref,
+                idempotency_key: &command.idempotency_key,
+                expected_version: command.expected_version,
+                correlation_id: command.correlation_id,
+            },
+        )
+        .await
+        .map_err(map_mutation_error)
+}
+
 /// Checks step-up evidence and exact release confirmation before header
 /// validation, preserving the established rejection precedence.
 pub fn confirm_release_adoption(
@@ -1829,5 +1909,57 @@ mod tests {
         let _ = principal;
         assert!(PlatformPermission::OperateFleet.allows(&["release_operator".into()]));
         assert!(!PlatformPermission::AdministerPlatform.allows(&["release_operator".into()]));
+    }
+
+    #[test]
+    fn processor_task_acknowledgement_requires_step_up_final_state_and_bounded_evidence() {
+        let principal = Principal {
+            user_id: Uuid::new_v4(),
+            issuer: "https://identity.example.test".into(),
+            subject: "privacy-reviewer".into(),
+            email: "privacy-reviewer@example.test".into(),
+            recent_strong_authentication: false,
+        };
+        let body = || super::ProcessorTaskAcknowledgement {
+            state: "acknowledged".into(),
+            evidence_ref: "processor:receipt".into(),
+        };
+        assert!(matches!(
+            super::validate_processor_task_acknowledgement(&principal, Uuid::new_v4(), body()),
+            Err(super::PlatformError::Precondition(_))
+        ));
+        let strong = Principal {
+            recent_strong_authentication: true,
+            ..principal
+        };
+        assert!(matches!(
+            super::validate_processor_task_acknowledgement(
+                &strong,
+                Uuid::new_v4(),
+                super::ProcessorTaskAcknowledgement {
+                    state: "sent".into(),
+                    evidence_ref: "processor:receipt".into(),
+                },
+            ),
+            Err(super::PlatformError::Validation(
+                "state must be acknowledged or not_applicable"
+            ))
+        ));
+        assert!(matches!(
+            super::validate_processor_task_acknowledgement(
+                &strong,
+                Uuid::new_v4(),
+                super::ProcessorTaskAcknowledgement {
+                    state: "acknowledged".into(),
+                    evidence_ref: " ".into(),
+                },
+            ),
+            Err(super::PlatformError::Validation(
+                "a bounded evidence_ref is required"
+            ))
+        ));
+        assert!(
+            super::validate_processor_task_acknowledgement(&strong, Uuid::new_v4(), body()).is_ok()
+        );
     }
 }
