@@ -4,7 +4,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{MatchedPath, Path, Query, State};
+use axum::extract::{FromRef, MatchedPath, Path, Query, State};
 use axum::http::Request;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
@@ -250,7 +250,9 @@ fn app_with_route_lookup(
     routes::build(route_lookup)
         .merge(routes::build_internal(state.clone()))
         .merge(control_api::router::live_router::<Arc<AppState>>())
-        .route("/health/ready", get(ready))
+        .merge(control_api::router::readiness_router::<Arc<AppState>>(
+            Arc::new(state::ReadinessAdapterState::from_ref(&state)),
+        ))
         .route("/openapi.json", get(openapi))
         .layer(
             CorsLayer::new()
@@ -580,17 +582,6 @@ async fn tenant_bridge(state: &AppState, headers: &HeaderMap, workshop: Uuid) ->
         return Err(ApiError::Unauthenticated);
     }
     Ok(())
-}
-
-async fn ready(State(state): State<state::PlatformState>) -> impl IntoResponse {
-    if state.store().ready().await && state.authenticator().ready().await {
-        (StatusCode::OK, Json(json!({"status": "ready"})))
-    } else {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"status": "unavailable"})),
-        )
-    }
 }
 
 async fn openapi() -> impl IntoResponse {

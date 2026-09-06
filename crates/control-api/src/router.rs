@@ -1,5 +1,6 @@
 //! Public router metadata shared by executable composition and OpenAPI emission.
 
+use async_trait::async_trait;
 use axum::Json;
 use axum::Router;
 use axum::routing::get;
@@ -61,6 +62,8 @@ pub struct OperationalRouteSpec {
     pub access: RouteAccess,
     /// Exact successful HTTP statuses emitted by the route.
     pub success_statuses: &'static [&'static str],
+    /// Exact non-success HTTP statuses emitted by the route.
+    pub error_statuses: &'static [&'static str],
     /// Whether the route belongs in the client-facing OpenAPI contract.
     pub include_in_openapi: bool,
 }
@@ -71,8 +74,29 @@ const LIVE_ROUTE: OperationalRouteSpec = OperationalRouteSpec {
     handler: "live",
     access: RouteAccess::Public,
     success_statuses: &["200"],
+    error_statuses: &[],
     include_in_openapi: false,
 };
+
+const READY_ROUTE: OperationalRouteSpec = OperationalRouteSpec {
+    path: "/health/ready",
+    method: "get",
+    handler: "ready",
+    access: RouteAccess::Public,
+    success_statuses: &["200"],
+    error_statuses: &["503"],
+    include_in_openapi: false,
+};
+
+/// Least-capability probes used by the process-readiness policy.
+#[async_trait]
+pub trait ReadinessCapability: Send + Sync {
+    /// Returns whether durable persistence can currently serve requests.
+    async fn persistence_ready(&self) -> bool;
+
+    /// Returns whether the identity provider can currently serve requests.
+    async fn identity_ready(&self) -> bool;
+}
 
 const VERSION_ROUTE: PublicRouteSpec = PublicRouteSpec {
     path: "/v1/version",
@@ -109,6 +133,22 @@ pub const fn live_route_spec() -> OperationalRouteSpec {
     LIVE_ROUTE
 }
 
+/// Builds the process-readiness route around least-capability health probes.
+pub fn readiness_router<S>(readiness: std::sync::Arc<dyn ReadinessCapability>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(READY_ROUTE.path, get(ready))
+        .layer(axum::Extension(readiness))
+}
+
+/// Returns authoritative metadata for the operational readiness route.
+#[must_use]
+pub const fn readiness_route_spec() -> OperationalRouteSpec {
+    READY_ROUTE
+}
+
 async fn version() -> Json<serde_json::Value> {
     Json(json!({
         "name": "mb-control-plane",
@@ -118,6 +158,19 @@ async fn version() -> Json<serde_json::Value> {
 
 async fn live() -> Json<serde_json::Value> {
     Json(json!({"status": "live"}))
+}
+
+async fn ready(
+    axum::Extension(readiness): axum::Extension<std::sync::Arc<dyn ReadinessCapability>>,
+) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+    if readiness.persistence_ready().await && readiness.identity_ready().await {
+        (axum::http::StatusCode::OK, Json(json!({"status": "ready"})))
+    } else {
+        (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"status": "unavailable"})),
+        )
+    }
 }
 
 /// Derives the stable generated-client operation identifier.
@@ -178,6 +231,9 @@ pub fn success_statuses(path: &str, method: &str) -> &'static [&'static str] {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use serde_json::Value;
@@ -255,10 +311,96 @@ mod tests {
                 handler: "live",
                 access: RouteAccess::Public,
                 success_statuses: &["200"],
+                error_statuses: &[],
                 include_in_openapi: false,
             }
         );
         assert_eq!(LIVE_ROUTE.access.security_scheme(), None);
+    }
+
+    struct FakeReadiness {
+        persistence: bool,
+        identity: bool,
+        identity_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ReadinessCapability for FakeReadiness {
+        async fn persistence_ready(&self) -> bool {
+            self.persistence
+        }
+
+        async fn identity_ready(&self) -> bool {
+            self.identity_calls.fetch_add(1, Ordering::SeqCst);
+            self.identity
+        }
+    }
+
+    async fn readiness_response(
+        readiness: Arc<FakeReadiness>,
+    ) -> (StatusCode, Value, Arc<FakeReadiness>) {
+        let response = readiness_router::<()>(readiness.clone())
+            .oneshot(
+                Request::builder()
+                    .uri(READY_ROUTE.path)
+                    .body(Body::empty())
+                    .expect("readiness request"),
+            )
+            .await
+            .expect("readiness response");
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("readiness response body");
+        let payload = serde_json::from_slice(&body).expect("readiness JSON response");
+        (status, payload, readiness)
+    }
+
+    #[tokio::test]
+    async fn readiness_family_owns_success_failure_and_short_circuit_policy() {
+        let ready = Arc::new(FakeReadiness {
+            persistence: true,
+            identity: true,
+            identity_calls: AtomicUsize::new(0),
+        });
+        let (status, payload, ready) = readiness_response(ready).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(payload, json!({"status": "ready"}));
+        assert_eq!(ready.identity_calls.load(Ordering::SeqCst), 1);
+
+        let persistence_down = Arc::new(FakeReadiness {
+            persistence: false,
+            identity: true,
+            identity_calls: AtomicUsize::new(0),
+        });
+        let (status, payload, persistence_down) = readiness_response(persistence_down).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(payload, json!({"status": "unavailable"}));
+        assert_eq!(persistence_down.identity_calls.load(Ordering::SeqCst), 0);
+
+        let identity_down = Arc::new(FakeReadiness {
+            persistence: true,
+            identity: false,
+            identity_calls: AtomicUsize::new(0),
+        });
+        let (status, payload, identity_down) = readiness_response(identity_down).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(payload, json!({"status": "unavailable"}));
+        assert_eq!(identity_down.identity_calls.load(Ordering::SeqCst), 1);
+
+        assert_eq!(
+            readiness_route_spec(),
+            OperationalRouteSpec {
+                path: "/health/ready",
+                method: "get",
+                handler: "ready",
+                access: RouteAccess::Public,
+                success_statuses: &["200"],
+                error_statuses: &["503"],
+                include_in_openapi: false,
+            }
+        );
+        assert_eq!(READY_ROUTE.access.security_scheme(), None);
     }
 
     #[test]
