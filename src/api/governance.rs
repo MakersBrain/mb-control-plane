@@ -2,32 +2,19 @@ use super::*;
 
 pub(super) async fn platform_roles_list(
     State(state): State<state::PlatformState>,
-    Extension(_scope): Extension<PlatformScope>,
+    Extension(scope): Extension<PlatformScope>,
 ) -> ApiResult<Json<Vec<PlatformRoleResponse>>> {
-    let rows = sqlx::query_as::<_, (Uuid,Uuid,String,String,Option<String>,String,OffsetDateTime,Option<OffsetDateTime>,Option<String>,i64)>(
-        "select r.id,r.user_id,u.email,r.role,g.email,r.grant_reason_code,r.granted_at,r.revoked_at,r.revoke_reason_code,r.version from control.platform_role_assignments r join control.users u on u.id=r.user_id left join control.users g on g.id=r.granted_by order by r.granted_at desc,r.id",
+    let authority = control_api::platform::authorize(
+        &state.store().platform_overview(),
+        scope.principal(),
+        control_api::authentication::PlatformPermission::ViewPlatform,
     )
-    .fetch_all(state.store().pool())
-    .await?;
-    Ok(Json(
-        rows.into_iter()
-            .map(|row| {
-                Ok(PlatformRoleResponse {
-                    id: row.0,
-                    user_id: row.1,
-                    email: row.2,
-                    role: row.3,
-                    granted_by_email: row.4,
-                    grant_reason_code: row.5,
-                    granted_at: api_timestamp(row.6)?,
-                    revoked_at: row.7.map(api_timestamp).transpose()?,
-                    revoke_reason_code: row.8,
-                    version: row.9,
-                    etag: format!("\"platform-role-{}-v{}\"", row.0, row.9),
-                })
-            })
-            .collect::<ApiResult<Vec<_>>>()?,
-    ))
+    .await
+    .map_err(super::platform::platform_error)?;
+    control_api::platform::platform_roles(&state.store().platform_overview(), &authority)
+        .await
+        .map(Json)
+        .map_err(super::platform::platform_error)
 }
 
 pub(crate) use control_api::platform::PlatformRoleGrant;
@@ -67,10 +54,7 @@ pub(super) async fn platform_role_grant(
     ))
 }
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub(crate) struct PlatformRoleRevoke {
-    reason_code: String,
-}
+pub(crate) use control_api::platform::PlatformRoleRevoke;
 
 pub(super) async fn platform_role_revoke(
     State(state): State<state::PlatformState>,
@@ -80,76 +64,31 @@ pub(super) async fn platform_role_revoke(
     Json(body): Json<PlatformRoleRevoke>,
 ) -> ApiResult<(HeaderMap, Json<Value>)> {
     let who = scope.principal();
-    require_step_up(who)?;
-    if body.reason_code.trim().is_empty() || body.reason_code.len() > 100 {
-        return Err(ApiError::Validation("a bounded reason_code is required"));
-    }
+    let revoke = control_api::platform::validate_platform_role_revoke(who, id, body)
+        .map_err(super::platform::platform_error)?;
     let resource = format!("platform-role-{id}");
     let expected = expected_version(&headers, &resource)?;
     let key = idempotency(&headers)?.to_owned();
-    let semantic = json!({"reason_code":body.reason_code});
-    let correlation = Uuid::new_v4();
-    let mut tx = state.store().begin().await?;
-    revalidate_platform_scope(&mut tx, &scope).await?;
-    let command_id = match tx
-        .admit_command(NewCommand {
-            actor_user_id: who.user_id,
-            scope: &format!("platform:role:{id}"),
-            command_kind: "platform.role.revoke",
-            idempotency_key: &key,
-            semantic_request: &semantic,
-            expected_version: Some(expected),
-        })
-        .await
-        .map_err(command_error)?
-    {
-        CommandAdmission::New { command_id } => command_id,
-        CommandAdmission::Replay { response_body, .. } => {
-            let response = response_body.unwrap_or_else(|| json!({"replayed":true}));
-            let version = response["version"].as_i64().unwrap_or(expected);
-            tx.commit().await?;
-            return Ok((etag(&resource, version)?, Json(response)));
-        }
-        CommandAdmission::InProgress { command_id, .. } => {
-            tx.commit().await?;
-            return Ok((
-                etag(&resource, expected)?,
-                Json(json!({"command_id":command_id,"in_progress":true})),
-            ));
-        }
-    };
-    let changed=sqlx::query("update control.platform_role_assignments set revoked_at=now(),revoked_by=$2,revoke_reason_code=$3,version=version+1 where id=$1 and revoked_at is null and version=$4")
-        .bind(id).bind(who.user_id).bind(&body.reason_code).bind(expected).execute(&mut *tx).await?.rows_affected();
-    if changed != 1 {
-        return Err(ApiError::PreconditionFailed(
-            "If-Match is stale or role is already revoked",
-        ));
-    }
-    audit_command(
-        &mut tx,
-        (Some(who.user_id), None),
-        "platform.role.revoke",
-        "platform_role_assignment",
-        id.to_string(),
-        correlation,
-        command_id,
+    let authority = control_api::platform::authorize(
+        &state.store().platform_overview(),
+        who,
+        control_api::authentication::PlatformPermission::AdministerPlatform,
     )
-    .await?;
-    let response = json!({"id":id,"revoked":true,"version":expected+1});
-    let result_ref = id.to_string();
-    tx.complete_command(
-        command_id,
-        CommandResult {
-            operation_id: None,
-            response_status: StatusCode::OK.as_u16(),
-            response_body: Some(&response),
-            result_ref: Some(&result_ref),
+    .await
+    .map_err(super::platform::platform_error)?;
+    let outcome = control_api::platform::revoke_platform_role(
+        &state.store().platform_mutations(state.tenant_store()),
+        &authority,
+        revoke,
+        control_api::platform::PlatformRoleRevokeCommand {
+            idempotency_key: key,
+            expected_version: expected,
+            correlation_id: Uuid::new_v4(),
         },
     )
     .await
-    .map_err(command_error)?;
-    tx.commit().await?;
-    Ok((etag(&resource, expected + 1)?, Json(response)))
+    .map_err(super::platform::platform_error)?;
+    Ok((etag(&resource, outcome.version)?, Json(outcome.body)))
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]

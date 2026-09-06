@@ -1,13 +1,14 @@
 use control_api::authentication::{PlatformPermission, Principal};
 use control_api::platform::{
     AdoptReleaseBody, DeleteWorkshopBody, PlatformAuditQuery, PlatformError,
-    PlatformOperationQuery, PlatformRoleGrant, PlatformRoleGrantCommand, PlatformServiceOrigins,
-    ReleaseAdoptionCommand, ReleasePreflightCommand, ReleasePublicationCommand,
-    WorkshopDeletionCommand, adopt_release, audit_events, authorize, confirm_release_adoption,
-    confirm_workshop_deletion, email_deliveries, grant_platform_role, operations, overview,
-    preflight_release, publish_release, reconcile_workshop, release, release_tenants, releases,
-    retry_failed_release, schedule_workshop_deletion, status, users, validate_platform_role_grant,
-    workshop_detail, workshops,
+    PlatformOperationQuery, PlatformRoleGrant, PlatformRoleGrantCommand, PlatformRoleRevoke,
+    PlatformRoleRevokeCommand, PlatformServiceOrigins, ReleaseAdoptionCommand,
+    ReleasePreflightCommand, ReleasePublicationCommand, WorkshopDeletionCommand, adopt_release,
+    audit_events, authorize, confirm_release_adoption, confirm_workshop_deletion, email_deliveries,
+    grant_platform_role, operations, overview, platform_roles, preflight_release, publish_release,
+    reconcile_workshop, release, release_tenants, releases, retry_failed_release,
+    revoke_platform_role, schedule_workshop_deletion, status, users, validate_platform_role_grant,
+    validate_platform_role_revoke, workshop_detail, workshops,
 };
 use control_persistence::Store;
 use control_persistence::api_platform::PlatformOverviewStore;
@@ -503,6 +504,269 @@ async fn platform_role_grant_is_validated_atomic_replayable_and_exactly_authoriz
         Err(PlatformError::Forbidden)
     ));
     assert_eq!(counts().await, (1, 1, 1));
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn platform_role_list_and_revoke_are_authorized_atomic_and_replayable() {
+    let fixture = fixture().await;
+    let admin = Principal {
+        user_id: Uuid::new_v4(),
+        issuer: "https://identity.example.test".into(),
+        subject: "role-revoke-admin".into(),
+        email: "role-revoke-admin@example.test".into(),
+        recent_strong_authentication: true,
+    };
+    let backup_admin = Uuid::new_v4();
+    let target = Uuid::new_v4();
+    sqlx::query("insert into control.users(id,email) values($1,$2),($3,$4),($5,$6)")
+        .bind(admin.user_id)
+        .bind(&admin.email)
+        .bind(backup_admin)
+        .bind("role-revoke-backup@example.test")
+        .bind(target)
+        .bind("role-revoke-target@example.test")
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert role-revocation actors");
+    let admin_assignment = Uuid::new_v4();
+    let target_assignment = Uuid::new_v4();
+    sqlx::query("insert into control.platform_role_assignments(id,user_id,role,granted_by,grant_reason_code) values($1,$2,'technical_admin',$2,'test'),($3,$4,'technical_admin',$4,'test'),($5,$6,'release_operator',$2,'operations')")
+        .bind(admin_assignment)
+        .bind(admin.user_id)
+        .bind(Uuid::new_v4())
+        .bind(backup_admin)
+        .bind(target_assignment)
+        .bind(target)
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert platform role assignments");
+    let overview_store = PlatformOverviewStore::new(fixture.store.clone());
+    let mutations = control_persistence::api_platform::PlatformMutationStore::new(
+        fixture.store.clone(),
+        fixture.tenant_store.clone(),
+    );
+    let view = authorize(&overview_store, &admin, PlatformPermission::ViewPlatform)
+        .await
+        .expect("mint platform view authority");
+    let listed = platform_roles(&overview_store, &view)
+        .await
+        .expect("list platform roles");
+    let listed_target = listed
+        .iter()
+        .find(|role| role.id == target_assignment)
+        .expect("target role is listed");
+    assert_eq!(listed_target.email, "role-revoke-target@example.test");
+    assert_eq!(listed_target.version, 1);
+    assert_eq!(
+        listed_target.etag,
+        format!("\"platform-role-{target_assignment}-v1\"")
+    );
+    assert!(matches!(
+        validate_platform_role_revoke(
+            &Principal {
+                recent_strong_authentication: false,
+                ..admin.clone()
+            },
+            target_assignment,
+            PlatformRoleRevoke {
+                reason_code: "operations".into()
+            }
+        ),
+        Err(PlatformError::Precondition(_))
+    ));
+    assert!(matches!(
+        validate_platform_role_revoke(
+            &admin,
+            target_assignment,
+            PlatformRoleRevoke {
+                reason_code: " ".into()
+            }
+        ),
+        Err(PlatformError::Validation(
+            "a bounded reason_code is required"
+        ))
+    ));
+    let authority = authorize(
+        &overview_store,
+        &admin,
+        PlatformPermission::AdministerPlatform,
+    )
+    .await
+    .expect("mint platform administration authority");
+    let key = format!("revoke-{target_assignment}");
+    let validated = validate_platform_role_revoke(
+        &admin,
+        target_assignment,
+        PlatformRoleRevoke {
+            reason_code: "operations".into(),
+        },
+    )
+    .expect("validate role revocation");
+    let first = revoke_platform_role(
+        &mutations,
+        &authority,
+        validated,
+        PlatformRoleRevokeCommand {
+            idempotency_key: key.clone(),
+            expected_version: 1,
+            correlation_id: Uuid::new_v4(),
+        },
+    )
+    .await
+    .expect("revoke platform role");
+    assert_eq!(first.status, 200);
+    assert_eq!(first.version, 2);
+    assert_eq!(first.body["id"], target_assignment.to_string());
+    let replay = revoke_platform_role(
+        &mutations,
+        &authority,
+        validate_platform_role_revoke(
+            &admin,
+            target_assignment,
+            PlatformRoleRevoke {
+                reason_code: "operations".into(),
+            },
+        )
+        .expect("validate revocation replay"),
+        PlatformRoleRevokeCommand {
+            idempotency_key: key.clone(),
+            expected_version: 1,
+            correlation_id: Uuid::new_v4(),
+        },
+    )
+    .await
+    .expect("replay platform role revocation");
+    assert_eq!(replay.version, first.version);
+    assert_eq!(replay.body, first.body);
+    let counts = || async {
+        sqlx::query_as::<_, (i64, i64, i64, i64)>(
+            "select (select count(*) from control.platform_role_assignments where id=$1 and revoked_at is not null and version=2),
+                    (select count(*) from control.commands where command_kind='platform.role.revoke'),
+                    (select count(*) from control.audit_events where action='platform.role.revoke'),
+                    (select count(*) from control.platform_role_assignments where id=$2 and revoked_at is null)",
+        )
+        .bind(target_assignment)
+        .bind(admin_assignment)
+        .fetch_one(fixture.store.pool())
+        .await
+        .expect("read role-revocation counts")
+    };
+    assert_eq!(counts().await, (1, 1, 1, 1));
+    let substitution = revoke_platform_role(
+        &mutations,
+        &authority,
+        validate_platform_role_revoke(
+            &admin,
+            target_assignment,
+            PlatformRoleRevoke {
+                reason_code: "security".into(),
+            },
+        )
+        .expect("validate substituted revocation"),
+        PlatformRoleRevokeCommand {
+            idempotency_key: key,
+            expected_version: 1,
+            correlation_id: Uuid::new_v4(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        substitution,
+        Err(PlatformError::Conflict(
+            "Idempotency-Key was already used for another request"
+        ))
+    ));
+    assert_eq!(counts().await, (1, 1, 1, 1));
+    let stale = revoke_platform_role(
+        &mutations,
+        &authority,
+        validate_platform_role_revoke(
+            &admin,
+            target_assignment,
+            PlatformRoleRevoke {
+                reason_code: "operations".into(),
+            },
+        )
+        .expect("validate stale revocation"),
+        PlatformRoleRevokeCommand {
+            idempotency_key: "stale-role-revoke".into(),
+            expected_version: 1,
+            correlation_id: Uuid::new_v4(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        stale,
+        Err(PlatformError::PreconditionFailed(
+            "If-Match is stale or role is already revoked"
+        ))
+    ));
+    assert_eq!(counts().await, (1, 1, 1, 1));
+
+    let second_target_assignment = Uuid::new_v4();
+    sqlx::query("insert into control.platform_role_assignments(id,user_id,role,granted_by,grant_reason_code) values($1,$2,'auditor',$3,'audit')")
+        .bind(second_target_assignment)
+        .bind(target)
+        .bind(backup_admin)
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert second target role");
+    let wrong_method = revoke_platform_role(
+        &mutations,
+        &view,
+        validate_platform_role_revoke(
+            &admin,
+            second_target_assignment,
+            PlatformRoleRevoke {
+                reason_code: "audit".into(),
+            },
+        )
+        .expect("validate wrong-method revocation"),
+        PlatformRoleRevokeCommand {
+            idempotency_key: "wrong-method-role-revoke".into(),
+            expected_version: 1,
+            correlation_id: Uuid::new_v4(),
+        },
+    )
+    .await;
+    assert!(matches!(wrong_method, Err(PlatformError::Forbidden)));
+    sqlx::query("update control.platform_role_assignments set revoked_at=now(),revoked_by=$2,revoke_reason_code='test',version=version+1 where id=$1")
+        .bind(admin_assignment)
+        .bind(backup_admin)
+        .execute(fixture.store.pool())
+        .await
+        .expect("revoke durable administration authority");
+    let lost_authority = revoke_platform_role(
+        &mutations,
+        &authority,
+        validate_platform_role_revoke(
+            &admin,
+            second_target_assignment,
+            PlatformRoleRevoke {
+                reason_code: "audit".into(),
+            },
+        )
+        .expect("validate lost-authority revocation"),
+        PlatformRoleRevokeCommand {
+            idempotency_key: "lost-authority-role-revoke".into(),
+            expected_version: 1,
+            correlation_id: Uuid::new_v4(),
+        },
+    )
+    .await;
+    assert!(matches!(lost_authority, Err(PlatformError::Forbidden)));
+    let untouched: (i64, i64, i64) = sqlx::query_as(
+        "select (select count(*) from control.platform_role_assignments where id=$1 and revoked_at is null and version=1),
+                (select count(*) from control.commands where command_kind='platform.role.revoke'),
+                (select count(*) from control.audit_events where action='platform.role.revoke')",
+    )
+    .bind(second_target_assignment)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("verify rejected revocations had no durable effects");
+    assert_eq!(untouched, (1, 1, 1));
     fixture.cleanup().await;
 }
 

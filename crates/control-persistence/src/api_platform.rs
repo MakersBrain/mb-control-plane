@@ -147,6 +147,31 @@ pub struct PlatformUserRow {
     pub workshop_count: i64,
 }
 
+/// One durable platform-role assignment in the operator listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlatformRoleRow {
+    /// Assignment identifier.
+    pub id: Uuid,
+    /// Assigned user identifier.
+    pub user_id: Uuid,
+    /// Assigned user email.
+    pub email: String,
+    /// Exact platform role.
+    pub role: String,
+    /// Granting actor email, when still linkable.
+    pub granted_by_email: Option<String>,
+    /// Bounded grant reason code.
+    pub grant_reason_code: String,
+    /// Grant timestamp.
+    pub granted_at: OffsetDateTime,
+    /// Revocation timestamp, when revoked.
+    pub revoked_at: Option<OffsetDateTime>,
+    /// Bounded revocation reason code, when revoked.
+    pub revoke_reason_code: Option<String>,
+    /// Optimistic-concurrency version.
+    pub version: i64,
+}
+
 /// One application release in the platform release listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplicationReleaseRow {
@@ -695,6 +720,22 @@ pub struct PlatformRoleGrantCommand<'a> {
     pub correlation_id: Uuid,
 }
 
+/// Trusted inputs for one atomic platform-role revocation.
+pub struct PlatformRoleRevokeCommand<'a> {
+    /// Current technical administrator revoking the role.
+    pub actor: Uuid,
+    /// Assignment being revoked.
+    pub assignment_id: Uuid,
+    /// Validated bounded revocation reason.
+    pub reason_code: &'a str,
+    /// Validated command idempotency key.
+    pub idempotency_key: &'a str,
+    /// Optimistic assignment version supplied by the caller.
+    pub expected_version: i64,
+    /// Request correlation identity.
+    pub correlation_id: Uuid,
+}
+
 /// Failure from an atomic platform mutation workflow.
 #[derive(Debug, Error)]
 pub enum PlatformMutationError {
@@ -929,6 +970,105 @@ impl PlatformMutationStore {
             .await
             .map_err(|_| PersistenceError::AmbiguousCommit)?;
         Ok(PlatformMutationOutcome { status: 201, body })
+    }
+
+    /// Atomically admits, revokes, audits, and completes a platform-role command.
+    pub async fn revoke_platform_role(
+        &self,
+        command: PlatformRoleRevokeCommand<'_>,
+    ) -> Result<VersionedPlatformMutationOutcome, PlatformMutationError> {
+        let semantic = json!({"reason_code": command.reason_code});
+        let command_scope = format!("platform:role:{}", command.assignment_id);
+        let mut tx = self.store.begin().await?;
+        let roles = sqlx::query_scalar::<_, String>(
+            "select role from control.platform_role_assignments where user_id=$1 and revoked_at is null order by role for share",
+        )
+        .bind(command.actor)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?;
+        if !roles.iter().any(|role| role == "technical_admin") {
+            return Err(PlatformMutationError::Forbidden);
+        }
+        let command_id = match tx
+            .admit_command(NewCommand {
+                actor_user_id: command.actor,
+                scope: &command_scope,
+                command_kind: "platform.role.revoke",
+                idempotency_key: command.idempotency_key,
+                semantic_request: &semantic,
+                expected_version: Some(command.expected_version),
+            })
+            .await?
+        {
+            CommandAdmission::New { command_id } => command_id,
+            CommandAdmission::Replay {
+                response_status,
+                response_body,
+                ..
+            } => {
+                let body = response_body.unwrap_or_else(|| json!({"replayed":true}));
+                let version = body["version"].as_i64().unwrap_or(command.expected_version);
+                tx.commit()
+                    .await
+                    .map_err(|_| PersistenceError::AmbiguousCommit)?;
+                return Ok(VersionedPlatformMutationOutcome {
+                    status: response_status,
+                    version,
+                    body,
+                });
+            }
+            CommandAdmission::InProgress { command_id, .. } => {
+                tx.commit()
+                    .await
+                    .map_err(|_| PersistenceError::AmbiguousCommit)?;
+                return Ok(VersionedPlatformMutationOutcome {
+                    status: 200,
+                    version: command.expected_version,
+                    body: json!({"command_id":command_id,"in_progress":true}),
+                });
+            }
+        };
+        let changed = sqlx::query(
+            "update control.platform_role_assignments set revoked_at=now(),revoked_by=$2,revoke_reason_code=$3,version=version+1 where id=$1 and revoked_at is null and version=$4",
+        )
+        .bind(command.assignment_id)
+        .bind(command.actor)
+        .bind(command.reason_code)
+        .bind(command.expected_version)
+        .execute(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?
+        .rows_affected();
+        if changed != 1 {
+            return Err(PlatformMutationError::PreconditionFailed(
+                "If-Match is stale or role is already revoked",
+            ));
+        }
+        sqlx::query("insert into control.audit_events(id,actor_audit_subject_id,workshop_id,action,target_type,target_id,correlation_id,outcome,detail) select $1,(select audit_subject_id from control.users where id=$2),null,'platform.role.revoke','platform_role_assignment',$3,$4,'accepted',jsonb_build_object('command_id',$5,'request_digest',encode(c.request_digest,'hex'),'result_class','accepted') from control.commands c where c.id=$5")
+            .bind(Uuid::new_v4()).bind(command.actor).bind(command.assignment_id.to_string())
+            .bind(command.correlation_id).bind(command_id).execute(&mut *tx).await
+            .map_err(PersistenceError::from)?;
+        let version = command.expected_version + 1;
+        let body = json!({"id":command.assignment_id,"revoked":true,"version":version});
+        tx.complete_command(
+            command_id,
+            CommandResult {
+                operation_id: None,
+                response_status: 200,
+                response_body: Some(&body),
+                result_ref: None,
+            },
+        )
+        .await?;
+        tx.commit()
+            .await
+            .map_err(|_| PersistenceError::AmbiguousCommit)?;
+        Ok(VersionedPlatformMutationOutcome {
+            status: 200,
+            version,
+            body,
+        })
     }
 
     /// Atomically admits and prepares an application release for fleet adoption.
@@ -1793,6 +1933,46 @@ impl PlatformOverviewStore {
                     disabled_at: row.5,
                     identity_linked: row.6,
                     workshop_count: row.7,
+                })
+                .collect()
+        })
+    }
+
+    /// Lists all durable platform-role assignments in stable newest-first order.
+    pub async fn platform_roles(&self) -> Result<Vec<PlatformRoleRow>, PersistenceError> {
+        sqlx::query_as::<
+            _,
+            (
+                Uuid,
+                Uuid,
+                String,
+                String,
+                Option<String>,
+                String,
+                OffsetDateTime,
+                Option<OffsetDateTime>,
+                Option<String>,
+                i64,
+            ),
+        >(
+            "select r.id,r.user_id,u.email,r.role,g.email,r.grant_reason_code,r.granted_at,r.revoked_at,r.revoke_reason_code,r.version from control.platform_role_assignments r join control.users u on u.id=r.user_id left join control.users g on g.id=r.granted_by order by r.granted_at desc,r.id",
+        )
+        .fetch_all(self.store.pool())
+        .await
+        .map_err(PersistenceError::from)
+        .map(|rows| {
+            rows.into_iter()
+                .map(|row| PlatformRoleRow {
+                    id: row.0,
+                    user_id: row.1,
+                    email: row.2,
+                    role: row.3,
+                    granted_by_email: row.4,
+                    grant_reason_code: row.5,
+                    granted_at: row.6,
+                    revoked_at: row.7,
+                    revoke_reason_code: row.8,
+                    version: row.9,
                 })
                 .collect()
         })

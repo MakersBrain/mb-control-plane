@@ -16,11 +16,11 @@ use crate::contracts::{
     AuditEventResponse, BackupStatusResponse, CountDisabledResponse, CountHealthResponse,
     CountOperationsResponse, EmailDeliveryResponse, EntitlementResponse, PlatformMemberResponse,
     PlatformOperationResponse, PlatformOverviewResponse, PlatformReleaseIdentityResponse,
-    PlatformServiceInstanceResponse, PlatformStatusResponse, PlatformUserResponse,
-    PlatformWorkshopDetailResponse, PlatformWorkshopResponse, QueueStatusResponse,
-    RehearsalStatusResponse, RuntimeReleaseSlotResponse, ServiceStatusResponse,
-    TenantReleaseAdoptionResponse, UsageCounterResponse, WorkerStatusResponse,
-    WorkshopDeletionResponse,
+    PlatformRoleResponse, PlatformServiceInstanceResponse, PlatformStatusResponse,
+    PlatformUserResponse, PlatformWorkshopDetailResponse, PlatformWorkshopResponse,
+    QueueStatusResponse, RehearsalStatusResponse, RuntimeReleaseSlotResponse,
+    ServiceStatusResponse, TenantReleaseAdoptionResponse, UsageCounterResponse,
+    WorkerStatusResponse, WorkshopDeletionResponse,
 };
 
 /// Failure while projecting a platform-administration response.
@@ -166,6 +166,29 @@ pub struct PlatformRoleGrantCommand {
     pub idempotency_key: String,
     /// Assignment identity allocated for a new command.
     pub assignment_id: Uuid,
+    /// Request correlation identity.
+    pub correlation_id: Uuid,
+}
+
+/// Request body for revoking one durable platform role.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct PlatformRoleRevoke {
+    /// Bounded governance reason code.
+    pub reason_code: String,
+}
+
+/// Opaque proof that step-up and role-revocation validation preceded headers.
+pub struct ValidatedPlatformRoleRevoke {
+    assignment_id: Uuid,
+    reason_code: String,
+}
+
+/// Trusted metadata supplied by the platform-role revocation HTTP boundary.
+pub struct PlatformRoleRevokeCommand {
+    /// Validated command idempotency key.
+    pub idempotency_key: String,
+    /// Parsed positive assignment `If-Match` version.
+    pub expected_version: i64,
     /// Request correlation identity.
     pub correlation_id: Uuid,
 }
@@ -700,6 +723,85 @@ pub async fn grant_platform_role(
                 reason_code: &grant.reason_code,
                 idempotency_key: &command.idempotency_key,
                 assignment_id: command.assignment_id,
+                correlation_id: command.correlation_id,
+            },
+        )
+        .await
+        .map_err(map_mutation_error)
+}
+
+/// Lists every durable platform-role assignment after exact view authorization.
+pub async fn platform_roles(
+    store: &PlatformOverviewStore,
+    scope: &PlatformAuthority,
+) -> Result<Vec<PlatformRoleResponse>, PlatformError> {
+    require_permission(scope, PlatformPermission::ViewPlatform)?;
+    store
+        .platform_roles()
+        .await
+        .map_err(PlatformError::Persistence)?
+        .into_iter()
+        .map(|row| {
+            Ok(PlatformRoleResponse {
+                id: row.id,
+                user_id: row.user_id,
+                email: row.email,
+                role: row.role,
+                granted_by_email: row.granted_by_email,
+                grant_reason_code: row.grant_reason_code,
+                granted_at: crate::timestamp::format_api_timestamp(row.granted_at)
+                    .map_err(|_| PlatformError::Timestamp)?,
+                revoked_at: row
+                    .revoked_at
+                    .map(crate::timestamp::format_api_timestamp)
+                    .transpose()
+                    .map_err(|_| PlatformError::Timestamp)?,
+                revoke_reason_code: row.revoke_reason_code,
+                version: row.version,
+                etag: format!("\"platform-role-{}-v{}\"", row.id, row.version),
+            })
+        })
+        .collect()
+}
+
+/// Checks step-up evidence and role-revocation semantics before header validation.
+pub fn validate_platform_role_revoke(
+    principal: &Principal,
+    assignment_id: Uuid,
+    body: PlatformRoleRevoke,
+) -> Result<ValidatedPlatformRoleRevoke, PlatformError> {
+    if !principal.recent_strong_authentication {
+        return Err(PlatformError::Precondition(
+            "recent multi-factor or phishing-resistant authentication is required",
+        ));
+    }
+    if body.reason_code.trim().is_empty() || body.reason_code.len() > 100 {
+        return Err(PlatformError::Validation(
+            "a bounded reason_code is required",
+        ));
+    }
+    Ok(ValidatedPlatformRoleRevoke {
+        assignment_id,
+        reason_code: body.reason_code,
+    })
+}
+
+/// Revokes a validated role through the persistence-owned atomic workflow.
+pub async fn revoke_platform_role(
+    store: &control_persistence::api_platform::PlatformMutationStore,
+    scope: &PlatformAuthority,
+    revoke: ValidatedPlatformRoleRevoke,
+    command: PlatformRoleRevokeCommand,
+) -> Result<control_persistence::api_platform::VersionedPlatformMutationOutcome, PlatformError> {
+    require_permission(scope, PlatformPermission::AdministerPlatform)?;
+    store
+        .revoke_platform_role(
+            control_persistence::api_platform::PlatformRoleRevokeCommand {
+                actor: scope.principal().user_id,
+                assignment_id: revoke.assignment_id,
+                reason_code: &revoke.reason_code,
+                idempotency_key: &command.idempotency_key,
+                expected_version: command.expected_version,
                 correlation_id: command.correlation_id,
             },
         )
