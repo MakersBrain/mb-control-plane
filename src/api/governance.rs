@@ -376,14 +376,27 @@ pub(super) async fn privacy_requests(
     State(state): State<state::PlatformState>,
     Extension(who): Extension<Principal>,
 ) -> ApiResult<Json<Vec<PrivacyRequestResponse>>> {
-    Ok(Json(privacy_request_rows(&state, Some(who.user_id)).await?))
+    control_api::platform::subject_privacy_requests(&state.store().platform_overview(), &who)
+        .await
+        .map(Json)
+        .map_err(super::platform::platform_error)
 }
 
 pub(super) async fn platform_privacy_requests(
     State(state): State<state::PlatformState>,
-    Extension(_scope): Extension<PlatformScope>,
+    Extension(scope): Extension<PlatformScope>,
 ) -> ApiResult<Json<Vec<PrivacyRequestResponse>>> {
-    Ok(Json(privacy_request_rows(&state, None).await?))
+    let authority = control_api::platform::authorize(
+        &state.store().platform_overview(),
+        scope.principal(),
+        control_api::authentication::PlatformPermission::ViewPlatform,
+    )
+    .await
+    .map_err(super::platform::platform_error)?;
+    control_api::platform::platform_privacy_requests(&state.store().platform_overview(), &authority)
+        .await
+        .map(Json)
+        .map_err(super::platform::platform_error)
 }
 
 pub(super) async fn platform_privacy_overview(
@@ -540,55 +553,6 @@ pub(super) async fn platform_privacy_retention_run(
     Ok((StatusCode::ACCEPTED, Json(response)))
 }
 
-pub(super) async fn privacy_request_rows(
-    state: &state::PlatformState,
-    subject: Option<Uuid>,
-) -> ApiResult<Vec<PrivacyRequestResponse>> {
-    sqlx::query_scalar::<_, i64>("select control.purge_expired_data_subject_exports()")
-        .fetch_one(state.store().pool())
-        .await?;
-    let rows=sqlx::query_as::<_,(Uuid,Uuid,String,String,String,OffsetDateTime,OffsetDateTime,Option<OffsetDateTime>,Option<String>,i64,OffsetDateTime)>("select r.id,r.subject_user_id,u.email,r.request_type,r.status,r.requested_at,r.due_at,r.extended_due_at,r.decision_code,r.version,r.updated_at from control.data_subject_requests r join control.users u on u.id=r.subject_user_id where $1::uuid is null or r.subject_user_id=$1 order by r.requested_at desc,r.id")
-        .bind(subject).fetch_all(state.store().pool()).await?;
-    let exports = sqlx::query_as::<_,(Uuid,Uuid,String,Option<OffsetDateTime>,OffsetDateTime,Option<OffsetDateTime>,Option<String>,Option<i64>)>(
-        "select e.data_subject_request_id,e.id,e.state,e.ready_at,e.expires_at,e.consumed_at,e.filename,e.plaintext_size
-         from control.data_subject_export_status e join control.data_subject_requests r on r.id=e.data_subject_request_id
-         where $1::uuid is null or r.subject_user_id=$1",
-    ).bind(subject).fetch_all(state.store().pool()).await?
-        .into_iter().map(|row| (row.0,row)).collect::<std::collections::HashMap<_,_>>();
-    rows.into_iter()
-        .map(|row| {
-            let export = exports
-                .get(&row.0)
-                .map(|value| -> ApiResult<_> {
-                    Ok(DataSubjectExportStatusResponse {
-                        id: value.1,
-                        state: value.2.clone(),
-                        ready_at: value.3.map(api_timestamp).transpose()?,
-                        expires_at: api_timestamp(value.4)?,
-                        consumed_at: value.5.map(api_timestamp).transpose()?,
-                        filename: value.6.clone(),
-                        plaintext_size: value.7,
-                    })
-                })
-                .transpose()?;
-            Ok(PrivacyRequestResponse {
-                id: row.0,
-                subject_user_id: row.1,
-                subject_email: row.2,
-                request_type: row.3,
-                status: row.4,
-                requested_at: api_timestamp(row.5)?,
-                due_at: api_timestamp(row.6)?,
-                extended_due_at: row.7.map(api_timestamp).transpose()?,
-                decision_code: row.8,
-                version: row.9,
-                updated_at: api_timestamp(row.10)?,
-                export,
-            })
-        })
-        .collect::<ApiResult<Vec<_>>>()
-}
-
 pub(super) async fn consume_privacy_export(
     State(state): State<state::PlatformState>,
     Extension(who): Extension<Principal>,
@@ -682,11 +646,13 @@ pub(super) async fn privacy_request(
     Extension(who): Extension<Principal>,
     Path(id): Path<Uuid>,
 ) -> ApiResult<(HeaderMap, Json<PrivacyRequestResponse>)> {
-    let row = privacy_request_rows(&state, Some(who.user_id))
-        .await?
-        .into_iter()
-        .find(|row| row.id == id)
-        .ok_or(ApiError::NotFound)?;
+    let row = control_api::platform::subject_privacy_request(
+        &state.store().platform_overview(),
+        &who,
+        id,
+    )
+    .await
+    .map_err(super::platform::platform_error)?;
     let version = row.version;
     Ok((etag(&format!("privacy-request-{id}"), version)?, Json(row)))
 }

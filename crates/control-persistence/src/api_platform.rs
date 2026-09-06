@@ -354,6 +354,63 @@ pub struct PrivacyOverviewSnapshot {
     pub erasure_restore_replays: Vec<ErasureRestoreReplayRow>,
 }
 
+/// One durable data-subject request used by privacy request reads.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct PrivacyRequestRow {
+    /// Request identifier.
+    pub id: Uuid,
+    /// Subject user identifier.
+    pub subject_user_id: Uuid,
+    /// Current subject email.
+    pub subject_email: String,
+    /// GDPR request type.
+    pub request_type: String,
+    /// Durable request state.
+    pub status: String,
+    /// Request receipt timestamp.
+    pub requested_at: OffsetDateTime,
+    /// Statutory response deadline.
+    pub due_at: OffsetDateTime,
+    /// Extended deadline, when approved.
+    pub extended_due_at: Option<OffsetDateTime>,
+    /// Bounded controller decision code.
+    pub decision_code: Option<String>,
+    /// Optimistic-concurrency version.
+    pub version: i64,
+    /// Last update timestamp.
+    pub updated_at: OffsetDateTime,
+}
+
+/// Public status of one data-subject export associated with a request.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct PrivacyRequestExportRow {
+    /// Owning request identifier.
+    pub data_subject_request_id: Uuid,
+    /// Export identifier.
+    pub id: Uuid,
+    /// Durable or time-projected export state.
+    pub state: String,
+    /// Timestamp when the export became ready.
+    pub ready_at: Option<OffsetDateTime>,
+    /// Export expiry timestamp.
+    pub expires_at: OffsetDateTime,
+    /// Timestamp when the export was consumed.
+    pub consumed_at: Option<OffsetDateTime>,
+    /// Safe download filename.
+    pub filename: Option<String>,
+    /// Plaintext byte length.
+    pub plaintext_size: Option<i64>,
+}
+
+/// Complete persistence result for a scoped privacy-request read.
+#[derive(Debug, Clone)]
+pub struct PrivacyRequestsSnapshot {
+    /// Requests in established newest-first order.
+    pub requests: Vec<PrivacyRequestRow>,
+    /// Export statuses keyed to the returned requests.
+    pub exports: Vec<PrivacyRequestExportRow>,
+}
+
 /// One application release in the platform release listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplicationReleaseRow {
@@ -2300,6 +2357,32 @@ impl PlatformOverviewStore {
                 })
                 .collect(),
         })
+    }
+
+    /// Purges expired export ciphertext before reading privacy requests and export statuses.
+    pub async fn privacy_requests(
+        &self,
+        subject: Option<Uuid>,
+    ) -> Result<PrivacyRequestsSnapshot, PersistenceError> {
+        sqlx::query_scalar::<_, i64>("select control.purge_expired_data_subject_exports()")
+            .fetch_one(self.store.pool())
+            .await
+            .map_err(PersistenceError::from)?;
+        let requests = sqlx::query_as::<_, PrivacyRequestRow>(
+            "select r.id,r.subject_user_id,u.email as subject_email,r.request_type,r.status,r.requested_at,r.due_at,r.extended_due_at,r.decision_code,r.version,r.updated_at from control.data_subject_requests r join control.users u on u.id=r.subject_user_id where $1::uuid is null or r.subject_user_id=$1 order by r.requested_at desc,r.id",
+        )
+        .bind(subject)
+        .fetch_all(self.store.pool())
+        .await
+        .map_err(PersistenceError::from)?;
+        let exports = sqlx::query_as::<_, PrivacyRequestExportRow>(
+            "select e.data_subject_request_id,e.id,e.state,e.ready_at,e.expires_at,e.consumed_at,e.filename,e.plaintext_size from control.data_subject_export_status e join control.data_subject_requests r on r.id=e.data_subject_request_id where $1::uuid is null or r.subject_user_id=$1",
+        )
+        .bind(subject)
+        .fetch_all(self.store.pool())
+        .await
+        .map_err(PersistenceError::from)?;
+        Ok(PrivacyRequestsSnapshot { requests, exports })
     }
 
     /// Lists all application releases in stable newest-first order.

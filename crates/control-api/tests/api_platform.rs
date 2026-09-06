@@ -5,10 +5,11 @@ use control_api::platform::{
     PlatformRoleRevokeCommand, PlatformServiceOrigins, ReleaseAdoptionCommand,
     ReleasePreflightCommand, ReleasePublicationCommand, WorkshopDeletionCommand, adopt_release,
     audit_events, authorize, confirm_release_adoption, confirm_workshop_deletion, email_deliveries,
-    grant_platform_role, operations, overview, platform_roles, preflight_release, privacy_overview,
-    publish_release, reconcile_workshop, release, release_tenants, releases, retry_failed_release,
-    revoke_platform_role, schedule_workshop_deletion, status, users, validate_platform_role_grant,
-    validate_platform_role_revoke, workshop_detail, workshops,
+    grant_platform_role, operations, overview, platform_privacy_requests, platform_roles,
+    preflight_release, privacy_overview, publish_release, reconcile_workshop, release,
+    release_tenants, releases, retry_failed_release, revoke_platform_role,
+    schedule_workshop_deletion, status, subject_privacy_request, subject_privacy_requests, users,
+    validate_platform_role_grant, validate_platform_role_revoke, workshop_detail, workshops,
 };
 use control_persistence::Store;
 use control_persistence::api_platform::PlatformOverviewStore;
@@ -898,6 +899,138 @@ async fn platform_privacy_overview_is_exactly_authorized_and_preserves_projectio
         format!("\"privacy-legal-hold-{hold_id}-v4\"")
     );
     assert!(response.erasure_restore_replays.is_empty());
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn privacy_request_reads_are_exactly_authorized_subject_scoped_and_purge_before_read() {
+    let fixture = fixture().await;
+    let subject = Principal {
+        user_id: Uuid::new_v4(),
+        issuer: "https://identity.example.test".into(),
+        subject: "privacy-request-subject".into(),
+        email: "privacy-request-subject@example.test".into(),
+        recent_strong_authentication: true,
+    };
+    let other = Principal {
+        user_id: Uuid::new_v4(),
+        issuer: "https://identity.example.test".into(),
+        subject: "privacy-request-other".into(),
+        email: "privacy-request-other@example.test".into(),
+        recent_strong_authentication: false,
+    };
+    sqlx::query("insert into control.users(id,email) values($1,$2),($3,$4)")
+        .bind(subject.user_id)
+        .bind(&subject.email)
+        .bind(other.user_id)
+        .bind(&other.email)
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert privacy request subjects");
+    sqlx::query("insert into control.platform_role_assignments(id,user_id,role,granted_by,grant_reason_code) values($1,$2,'technical_admin',$2,'test')")
+        .bind(Uuid::new_v4())
+        .bind(subject.user_id)
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert privacy request platform authority");
+    let subject_request_id = Uuid::new_v4();
+    let other_request_id = Uuid::new_v4();
+    sqlx::query("insert into control.data_subject_requests(id,subject_user_id,request_type,status,requested_at,due_at,extended_due_at,extension_notification_ref,version,updated_at) values($1,$2,'access','received','2026-01-01T10:00:00Z','2026-02-01T10:00:00Z','2026-02-10T10:00:00Z','notice:test',3,'2026-01-02T10:00:00Z'),($3,$4,'erasure','received','2026-01-03T10:00:00Z','2026-02-03T10:00:00Z',null,null,2,'2026-01-04T10:00:00Z')")
+        .bind(subject_request_id)
+        .bind(subject.user_id)
+        .bind(other_request_id)
+        .bind(other.user_id)
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert privacy requests");
+    let export_id = Uuid::new_v4();
+    let filename = format!("privacy-export-{export_id}.json");
+    sqlx::query("insert into control.data_subject_exports(id,data_subject_request_id,storage_ref,encryption_key_ref,manifest_digest,state,ready_at,expires_at,created_at,nonce,ciphertext,plaintext_size,filename) values($1,$2,'postgres:aead:test','key:test',concat('sha256:',repeat('a',64)),'ready','2026-01-01T11:00:00Z','2026-01-02T11:00:00Z','2026-01-01T10:30:00Z',$3,$4,17,$5)")
+        .bind(export_id)
+        .bind(subject_request_id)
+        .bind(vec![0_u8; 12])
+        .bind(vec![1_u8; 17])
+        .bind(&filename)
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert expired ready export");
+
+    let store = PlatformOverviewStore::new(fixture.store.clone());
+    let administer = authorize(&store, &subject, PlatformPermission::AdministerPlatform)
+        .await
+        .expect("mint substituted privacy request authority");
+    assert!(matches!(
+        platform_privacy_requests(&store, &administer).await,
+        Err(PlatformError::Forbidden)
+    ));
+    let state_before_view = sqlx::query_scalar::<_, String>(
+        "select state from control.data_subject_exports where id=$1",
+    )
+    .bind(export_id)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("read export state before authorized view");
+    assert_eq!(state_before_view, "ready");
+
+    let view = authorize(&store, &subject, PlatformPermission::ViewPlatform)
+        .await
+        .expect("mint privacy request view authority");
+    let platform_rows = platform_privacy_requests(&store, &view)
+        .await
+        .expect("list platform privacy requests");
+    assert_eq!(
+        platform_rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+        [other_request_id, subject_request_id]
+    );
+    let platform_subject = platform_rows
+        .iter()
+        .find(|row| row.id == subject_request_id)
+        .expect("platform list includes subject request");
+    assert_eq!(platform_subject.subject_email, subject.email);
+    assert_eq!(platform_subject.requested_at, "2026-01-01T10:00:00Z");
+    assert_eq!(platform_subject.due_at, "2026-02-01T10:00:00Z");
+    assert_eq!(
+        platform_subject.extended_due_at.as_deref(),
+        Some("2026-02-10T10:00:00Z")
+    );
+    assert_eq!(platform_subject.updated_at, "2026-01-02T10:00:00Z");
+    let export = platform_subject
+        .export
+        .as_ref()
+        .expect("platform request includes export status");
+    assert_eq!(export.id, export_id);
+    assert_eq!(export.state, "expired");
+    assert_eq!(export.ready_at.as_deref(), Some("2026-01-01T11:00:00Z"));
+    assert_eq!(export.expires_at, "2026-01-02T11:00:00Z");
+    assert_eq!(export.filename.as_deref(), Some(filename.as_str()));
+    assert_eq!(export.plaintext_size, Some(17));
+    let purged = sqlx::query_as::<_, (String, Option<Vec<u8>>, Option<Vec<u8>>)>(
+        "select state,nonce,ciphertext from control.data_subject_exports where id=$1",
+    )
+    .bind(export_id)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("read purged export state");
+    assert_eq!(purged, ("expired".into(), None, None));
+
+    let subject_rows = subject_privacy_requests(&store, &subject)
+        .await
+        .expect("list subject privacy requests");
+    assert_eq!(subject_rows.len(), 1);
+    assert_eq!(subject_rows[0].id, subject_request_id);
+    let detail = subject_privacy_request(&store, &subject, subject_request_id)
+        .await
+        .expect("read subject privacy request detail");
+    assert_eq!(detail.version, 3);
+    assert_eq!(
+        format!("\"privacy-request-{}-v{}\"", detail.id, detail.version),
+        format!("\"privacy-request-{subject_request_id}-v3\"")
+    );
+    assert!(matches!(
+        subject_privacy_request(&store, &subject, other_request_id).await,
+        Err(PlatformError::NotFound)
+    ));
     fixture.cleanup().await;
 }
 

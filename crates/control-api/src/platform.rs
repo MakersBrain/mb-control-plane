@@ -1,5 +1,7 @@
 //! Platform administration application workflows.
 
+use std::collections::HashMap;
+
 use control_persistence::PersistenceError;
 use control_persistence::api_platform::PlatformOverviewStore;
 use serde::Deserialize;
@@ -14,16 +16,16 @@ use crate::authentication::{PlatformAuthority, PlatformPermission, Principal};
 use crate::contracts::{
     ApplicationReleaseDetailResponse, ApplicationReleaseResponse, AttentionOperationResponse,
     AuditEventResponse, BackupStatusResponse, CountDisabledResponse, CountHealthResponse,
-    CountOperationsResponse, EmailDeliveryResponse, EntitlementResponse,
-    ErasureRestoreReplayResponse, LegalHoldResponse, PlatformMemberResponse,
+    CountOperationsResponse, DataSubjectExportStatusResponse, EmailDeliveryResponse,
+    EntitlementResponse, ErasureRestoreReplayResponse, LegalHoldResponse, PlatformMemberResponse,
     PlatformOperationResponse, PlatformOverviewResponse, PlatformReleaseIdentityResponse,
     PlatformRoleResponse, PlatformServiceInstanceResponse, PlatformStatusResponse,
     PlatformUserResponse, PlatformWorkshopDetailResponse, PlatformWorkshopResponse,
     PrivacyIncidentResponse, PrivacyOverviewResponse, PrivacyPlatformStateResponse,
-    PrivacyPolicyVersionResponse, ProcessorApprovalResponse, ProcessorTaskResponse,
-    QueueStatusResponse, RehearsalStatusResponse, RetentionRunResponse, RuntimeReleaseSlotResponse,
-    ServiceStatusResponse, TenantReleaseAdoptionResponse, UsageCounterResponse,
-    WorkerStatusResponse, WorkshopDeletionResponse,
+    PrivacyPolicyVersionResponse, PrivacyRequestResponse, ProcessorApprovalResponse,
+    ProcessorTaskResponse, QueueStatusResponse, RehearsalStatusResponse, RetentionRunResponse,
+    RuntimeReleaseSlotResponse, ServiceStatusResponse, TenantReleaseAdoptionResponse,
+    UsageCounterResponse, WorkerStatusResponse, WorkshopDeletionResponse,
 };
 
 /// Failure while projecting a platform-administration response.
@@ -967,6 +969,104 @@ pub async fn privacy_overview(
             })
             .collect::<Result<Vec<_>, PlatformError>>()?,
     })
+}
+
+fn project_privacy_requests(
+    snapshot: control_persistence::api_platform::PrivacyRequestsSnapshot,
+) -> Result<Vec<PrivacyRequestResponse>, PlatformError> {
+    let exports = snapshot
+        .exports
+        .into_iter()
+        .map(|row| (row.data_subject_request_id, row))
+        .collect::<HashMap<_, _>>();
+    snapshot
+        .requests
+        .into_iter()
+        .map(|row| {
+            let export = exports
+                .get(&row.id)
+                .map(|value| {
+                    Ok(DataSubjectExportStatusResponse {
+                        id: value.id,
+                        state: value.state.clone(),
+                        ready_at: value
+                            .ready_at
+                            .map(crate::timestamp::format_api_timestamp)
+                            .transpose()
+                            .map_err(|_| PlatformError::Timestamp)?,
+                        expires_at: crate::timestamp::format_api_timestamp(value.expires_at)
+                            .map_err(|_| PlatformError::Timestamp)?,
+                        consumed_at: value
+                            .consumed_at
+                            .map(crate::timestamp::format_api_timestamp)
+                            .transpose()
+                            .map_err(|_| PlatformError::Timestamp)?,
+                        filename: value.filename.clone(),
+                        plaintext_size: value.plaintext_size,
+                    })
+                })
+                .transpose()?;
+            Ok(PrivacyRequestResponse {
+                id: row.id,
+                subject_user_id: row.subject_user_id,
+                subject_email: row.subject_email,
+                request_type: row.request_type,
+                status: row.status,
+                requested_at: crate::timestamp::format_api_timestamp(row.requested_at)
+                    .map_err(|_| PlatformError::Timestamp)?,
+                due_at: crate::timestamp::format_api_timestamp(row.due_at)
+                    .map_err(|_| PlatformError::Timestamp)?,
+                extended_due_at: row
+                    .extended_due_at
+                    .map(crate::timestamp::format_api_timestamp)
+                    .transpose()
+                    .map_err(|_| PlatformError::Timestamp)?,
+                decision_code: row.decision_code,
+                version: row.version,
+                updated_at: crate::timestamp::format_api_timestamp(row.updated_at)
+                    .map_err(|_| PlatformError::Timestamp)?,
+                export,
+            })
+        })
+        .collect()
+}
+
+/// Lists all privacy requests after exact platform-view authorization.
+pub async fn platform_privacy_requests(
+    store: &PlatformOverviewStore,
+    scope: &PlatformAuthority,
+) -> Result<Vec<PrivacyRequestResponse>, PlatformError> {
+    require_permission(scope, PlatformPermission::ViewPlatform)?;
+    let snapshot = store
+        .privacy_requests(None)
+        .await
+        .map_err(PlatformError::Persistence)?;
+    project_privacy_requests(snapshot)
+}
+
+/// Lists privacy requests belonging to the authenticated subject.
+pub async fn subject_privacy_requests(
+    store: &PlatformOverviewStore,
+    principal: &Principal,
+) -> Result<Vec<PrivacyRequestResponse>, PlatformError> {
+    let snapshot = store
+        .privacy_requests(Some(principal.user_id))
+        .await
+        .map_err(PlatformError::Persistence)?;
+    project_privacy_requests(snapshot)
+}
+
+/// Reads one privacy request only when it belongs to the authenticated subject.
+pub async fn subject_privacy_request(
+    store: &PlatformOverviewStore,
+    principal: &Principal,
+    request_id: Uuid,
+) -> Result<PrivacyRequestResponse, PlatformError> {
+    subject_privacy_requests(store, principal)
+        .await?
+        .into_iter()
+        .find(|row| row.id == request_id)
+        .ok_or(PlatformError::NotFound)
 }
 
 /// Checks step-up evidence and role-revocation semantics before header validation.
