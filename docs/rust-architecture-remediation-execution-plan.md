@@ -19,11 +19,13 @@ verticals, initial platform workflows, and typed driver orchestration tranche
 are implemented and independently reviewed. The source-inspection registry is
 down to 33 tests (70 literal reads, zero dynamic scans), and all four required
 golden-artifact families have independent checked-in evidence. The full local
-workspace test and strict Clippy gates pass. The canonical PostgreSQL 17 wrapper
-and real digest-pinned Odoo bridge suite also pass. Remaining work includes the
+workspace test and strict Clippy gates pass. The canonical PostgreSQL 17 wrapper,
+real digest-pinned Odoo bridge suite, and local exact-SHA five-image release
+dry-run also pass. Remaining work includes the
 rest of the platform API, router/binary facade extraction, production cutover of
 the remaining driver implementation, the final 33 semantic scan replacements,
-compatibility-root removal, Docker recovery, and the exact-SHA release dry-run.
+compatibility-root removal, Docker recovery, and the remote exact-SHA release
+workflow status.
 
 ## Current baseline
 

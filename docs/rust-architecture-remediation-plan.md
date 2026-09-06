@@ -26,9 +26,9 @@ fixtures, pinned SHA-256 values, and an independent specification-driven Python
 digest oracle; the generated TypeScript API artifact remains reproducible too.
 Consequently the global definition of done is still in progress. The complete
 local non-database architecture matrix, the canonical PostgreSQL 17 wrapper,
-the real digest-pinned Odoo bridge suite, and the release build pass. Docker
-recovery and the exact-SHA release-environment dry-run remain outstanding.
-Runtime behavior, HTTP and durable protocols, SQL migrations, queue
+the real digest-pinned Odoo bridge suite, and the exact-SHA local five-image
+release dry-run pass. Docker recovery and the remote exact-SHA release status
+remain outstanding. Runtime behavior, HTTP and durable protocols, SQL migrations, queue
 names, binary names, filesystem formats, and deployment topology remain
 compatible throughout.
 
