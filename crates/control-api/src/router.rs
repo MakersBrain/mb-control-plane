@@ -48,6 +48,32 @@ pub struct PublicRouteSpec {
     pub access: RouteAccess,
 }
 
+/// One operational route that is executable but deliberately excluded from OpenAPI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OperationalRouteSpec {
+    /// Axum path template.
+    pub path: &'static str,
+    /// Lowercase HTTP method.
+    pub method: &'static str,
+    /// Diagnostic handler identity.
+    pub handler: &'static str,
+    /// Executable authorization policy.
+    pub access: RouteAccess,
+    /// Exact successful HTTP statuses emitted by the route.
+    pub success_statuses: &'static [&'static str],
+    /// Whether the route belongs in the client-facing OpenAPI contract.
+    pub include_in_openapi: bool,
+}
+
+const LIVE_ROUTE: OperationalRouteSpec = OperationalRouteSpec {
+    path: "/health/live",
+    method: "get",
+    handler: "live",
+    access: RouteAccess::Public,
+    success_statuses: &["200"],
+    include_in_openapi: false,
+};
+
 const VERSION_ROUTE: PublicRouteSpec = PublicRouteSpec {
     path: "/v1/version",
     method: "get",
@@ -69,11 +95,29 @@ pub const fn version_route_spec() -> PublicRouteSpec {
     VERSION_ROUTE
 }
 
+/// Builds the stateless process-liveness route owned by the API application crate.
+pub fn live_router<S>() -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new().route(LIVE_ROUTE.path, get(live))
+}
+
+/// Returns authoritative metadata for the operational liveness route.
+#[must_use]
+pub const fn live_route_spec() -> OperationalRouteSpec {
+    LIVE_ROUTE
+}
+
 async fn version() -> Json<serde_json::Value> {
     Json(json!({
         "name": "mb-control-plane",
         "version": env!("CARGO_PKG_VERSION")
     }))
+}
+
+async fn live() -> Json<serde_json::Value> {
+    Json(json!({"status": "live"}))
 }
 
 /// Derives the stable generated-client operation identifier.
@@ -183,6 +227,38 @@ mod tests {
             success_statuses(VERSION_ROUTE.path, VERSION_ROUTE.method),
             &["200"]
         );
+    }
+
+    #[tokio::test]
+    async fn liveness_family_owns_executable_route_and_operational_metadata() {
+        let response = live_router::<()>()
+            .oneshot(
+                Request::builder()
+                    .uri(LIVE_ROUTE.path)
+                    .body(Body::empty())
+                    .expect("liveness request"),
+            )
+            .await
+            .expect("liveness response");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("liveness response body");
+        let payload: Value = serde_json::from_slice(&body).expect("liveness JSON response");
+        assert_eq!(payload, json!({"status": "live"}));
+        assert_eq!(
+            live_route_spec(),
+            OperationalRouteSpec {
+                path: "/health/live",
+                method: "get",
+                handler: "live",
+                access: RouteAccess::Public,
+                success_statuses: &["200"],
+                include_in_openapi: false,
+            }
+        );
+        assert_eq!(LIVE_ROUTE.access.security_scheme(), None);
     }
 
     #[test]

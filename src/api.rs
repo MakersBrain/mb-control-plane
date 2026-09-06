@@ -249,7 +249,7 @@ fn app_with_route_lookup(
         .expect("validated CORS origin is a header value");
     routes::build(route_lookup)
         .merge(routes::build_internal(state.clone()))
-        .route("/health/live", get(live))
+        .merge(control_api::router::live_router::<Arc<AppState>>())
         .route("/health/ready", get(ready))
         .route("/openapi.json", get(openapi))
         .layer(
@@ -580,10 +580,6 @@ async fn tenant_bridge(state: &AppState, headers: &HeaderMap, workshop: Uuid) ->
         return Err(ApiError::Unauthenticated);
     }
     Ok(())
-}
-
-async fn live() -> impl IntoResponse {
-    Json(json!({"status": "live"}))
 }
 
 async fn ready(State(state): State<state::PlatformState>) -> impl IntoResponse {
