@@ -933,6 +933,36 @@ trap removes the exact Compose project; locally generated credentials remain in
 the disposable checkout for the checkout owner to dispose of after containers
 are down.
 
+#### Isolated standalone verification profile
+
+When another local or managed stack is active, use the wrapper's
+`standalone-disposable` profile. It creates its configuration under a unique
+`/tmp/mb-docker-recovery-*` directory and renders one prospective `mb-e2-*`
+namespace for the Compose project, explicit containers, volumes, network,
+locally built images, and dynamically selected loopback ports. A nonblocking
+namespace lock is held through cleanup, and collision checks never remove
+pre-existing resources. `--render-only` exercises configuration and namespace
+validation without creating Docker resources.
+
+The profile still requires the reviewed release verification key and the
+read-only GitHub Packages npm configuration used by the web image build. It
+does not generate or substitute either credential. Its current safe operation
+is configuration validation only:
+
+```sh
+export TRUSTED_COSIGN_PUBLIC_KEY=/reviewed/path/cosign.pub
+export NPMRC=${NPMRC:-$HOME/.npmrc}
+tools/verify-docker-recovery.sh --profile standalone-disposable --render-only
+```
+
+The full profile fails before Docker mutation because standalone configuration
+intentionally owns no S3 writer/reader credentials or age recovery identity.
+The durable backup, rehearsal, mutation, restore, and result assertions remain
+owned by the managed-workspace profile. Running them without touching an active
+workspace requires a separately registered disposable workspace and its
+exporter-owned recovery secret generation; a logged-in developer shell is not
+accepted as substitute authority.
+
 #### Managed workspace profile
 
 Before automating this profile, change `deploy/configure-workspace.sh` to write

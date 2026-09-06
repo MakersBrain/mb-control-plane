@@ -549,7 +549,7 @@ services:
       CONTROL_INVITATION_SIGNING_KEY_ID: ${INVITATION_SIGNING_KEY_ID}
       CONTROL_INVITATION_SIGNING_KEYS_FILE: /run/mb-invitation/private-keys.json
     volumes:
-      - ./secrets/invitation/private-keys.json:/run/mb-invitation/private-keys.json:ro
+      - ${WORKSPACE_INVITATION_PRIVATE_KEYS_FILE:-./secrets/invitation/private-keys.json}:/run/mb-invitation/private-keys.json:ro
     secrets: [control_email_database_url, mail_webhook_token]
   worker-reconciliation:
     <<: *worker

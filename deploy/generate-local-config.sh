@@ -1,20 +1,22 @@
 #!/bin/sh
 set -eu
-if [ ! -f deploy/.env ]; then
-  echo "run deploy/bootstrap-local-env.sh first" >&2
+environment=${1:-deploy/.env}
+configuration_root=$(dirname "$environment")
+if [ ! -f "$environment" ]; then
+  echo "run deploy/bootstrap-local-env.sh $environment first" >&2
   exit 1
 fi
-if [ ! -d deploy/secrets/runtime ]; then
-  echo "deploy/secrets/runtime is missing; run deploy/bootstrap-local-env.sh to create a fresh local configuration" >&2
+if [ ! -d "$configuration_root/secrets/runtime" ]; then
+  echo "$configuration_root/secrets/runtime is missing; run deploy/bootstrap-local-env.sh $environment to create a fresh local configuration" >&2
   exit 1
 fi
-if [ ! -f deploy/secrets/release/cosign.pub ]; then
-  echo "deploy/secrets/release/cosign.pub is missing; install the trusted release-signing public key" >&2
+if [ ! -f "$configuration_root/secrets/release/cosign.pub" ]; then
+  echo "$configuration_root/secrets/release/cosign.pub is missing; install the trusted release-signing public key" >&2
   exit 1
 fi
 command -v jq >/dev/null 2>&1 || { echo "jq is required" >&2; exit 1; }
 set -a
-. deploy/.env
+. "$environment"
 set +a
 for name in CONTROL_RAUTHY_ADMIN_KEY CONTROL_RAUTHY_DEPLOYMENT_KEY
 do
@@ -23,7 +25,7 @@ do
     @/run/secrets/*)
       leaf=${value#@/run/secrets/}
       case "$leaf" in ''|*/*|*..*) echo "unsafe secret reference for $name" >&2; exit 1;; esac
-      secret_path="deploy/secrets/runtime/$leaf"
+      secret_path="$configuration_root/secrets/runtime/$leaf"
       [ -f "$secret_path" ] || { echo "missing secret reference for $name" >&2; exit 1; }
       value=$(cat "$secret_path")
       export "$name=$value"
@@ -51,19 +53,19 @@ if [ -n "${PUBLIC_DOMAIN:-}" ]; then
   members_origin="https://control.$PUBLIC_DOMAIN"
 fi
 
-mkdir -p deploy/secrets/rauthy
+mkdir -p "$configuration_root/secrets/rauthy"
 jq --arg members "$members_origin" '
   map(if .id == "mb-members" then
     .redirect_uris=[$members+"/oauth/callback"] |
     .post_logout_redirect_uris=[$members+"/signed-out"] |
     .allowed_origins=[$members] | .client_uri=$members
-  else . end)' deploy/rauthy/clients.json > deploy/secrets/rauthy/clients.json.tmp
-mv deploy/secrets/rauthy/clients.json.tmp deploy/secrets/rauthy/clients.json
-chmod 600 deploy/secrets/rauthy/clients.json
+  else . end)' deploy/rauthy/clients.json > "$configuration_root/secrets/rauthy/clients.json.tmp"
+mv "$configuration_root/secrets/rauthy/clients.json.tmp" "$configuration_root/secrets/rauthy/clients.json"
+chmod 600 "$configuration_root/secrets/rauthy/clients.json"
 jq -n --arg secret "$rauthy_key_secret" --arg deployment_secret "$rauthy_deployment_secret" '[
   {"name":"mb-runtime","secret":{"Plain":$secret},"access":[{"group":"Users","access_rights":["read","create","update"]},{"group":"Sessions","access_rights":["read","delete"]},{"group":"Events","access_rights":["read"]}]},
   {"name":"mb-deployment","secret":{"Plain":$deployment_secret},"access":[{"group":"Clients","access_rights":["read","create","update","delete"]},{"group":"Secrets","access_rights":["read"]}]}
-]' > deploy/secrets/rauthy/api_keys.json.tmp
-mv deploy/secrets/rauthy/api_keys.json.tmp deploy/secrets/rauthy/api_keys.json
-chmod 600 deploy/secrets/rauthy/api_keys.json
+]' > "$configuration_root/secrets/rauthy/api_keys.json.tmp"
+mv "$configuration_root/secrets/rauthy/api_keys.json.tmp" "$configuration_root/secrets/rauthy/api_keys.json"
+chmod 600 "$configuration_root/secrets/rauthy/api_keys.json"
 echo "generated Rauthy bootstrap manifests for $members_origin"
