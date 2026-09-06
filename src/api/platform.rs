@@ -22,6 +22,12 @@ fn platform_error(error: control_api::platform::PlatformError) -> ApiError {
         control_api::platform::PlatformError::Validation(message) => ApiError::Validation(message),
         control_api::platform::PlatformError::NotFound => ApiError::NotFound,
         control_api::platform::PlatformError::Conflict(message) => ApiError::Conflict(message),
+        control_api::platform::PlatformError::Precondition(message) => {
+            ApiError::Precondition(message)
+        }
+        control_api::platform::PlatformError::PreconditionFailed(message) => {
+            ApiError::PreconditionFailed(message)
+        }
         error => ApiError::Internal(error.into()),
     }
 }
@@ -76,10 +82,7 @@ pub(super) async fn platform_workshop(
     .map_err(platform_error)
 }
 
-#[derive(Deserialize, ToSchema)]
-pub(crate) struct DeleteWorkshopBody {
-    confirmation: String,
-}
+pub(crate) use control_api::platform::DeleteWorkshopBody;
 
 pub(super) async fn platform_delete_workshop(
     State(state): State<Arc<AppState>>,
@@ -88,146 +91,32 @@ pub(super) async fn platform_delete_workshop(
     Path(id): Path<Uuid>,
     Json(body): Json<DeleteWorkshopBody>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let who = scope.principal();
-    require_step_up(who)?;
-    confirm_slug(&state, id, &body.confirmation).await?;
+    let mutations = state.store.platform_mutations(&state.tenant_store);
+    let confirmed =
+        control_api::platform::confirm_workshop_deletion(&mutations, scope.principal(), id, body)
+            .await
+            .map_err(platform_error)?;
     let client_key = idempotency(&headers)?.to_owned();
     let expected = expected_version(&headers, &format!("workshop-{id}"))?;
-    let recovery_id = Uuid::new_v4();
-    let correlation = Uuid::new_v4();
-    let semantic = json!({"confirmation":body.confirmation});
-    let mut tx = state.store.begin().await?;
-    revalidate_platform_scope(&mut tx, &scope).await?;
-    let command_id = match tx
-        .admit_command(NewCommand {
-            actor_user_id: who.user_id,
-            scope: &format!("platform:workshop:{id}"),
-            command_kind: "workshop.delete.schedule",
-            idempotency_key: &client_key,
-            semantic_request: &semantic,
-            expected_version: Some(expected),
-        })
-        .await
-        .map_err(command_error)?
-    {
-        CommandAdmission::New { command_id } => command_id,
-        CommandAdmission::Replay {
-            response_status,
-            response_body,
-            ..
-        } => {
-            tx.commit().await?;
-            return Ok((
-                StatusCode::from_u16(response_status).unwrap_or(StatusCode::ACCEPTED),
-                Json(response_body.unwrap_or_else(|| json!({"replayed":true}))),
-            ));
-        }
-        CommandAdmission::InProgress {
-            command_id,
-            operation_id,
-        } => {
-            tx.commit().await?;
-            return Ok((
-                StatusCode::ACCEPTED,
-                Json(
-                    json!({"command_id":command_id,"operation_id":operation_id,"in_progress":true}),
-                ),
-            ));
-        }
-    };
-    lock_lifecycle(&mut tx, id).await?;
-    let (slug, previous_status, current_version) = sqlx::query_as::<_, (String, String, i64)>(
-        "select slug,status,version from control.workshops where id=$1 for update",
-    )
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(ApiError::NotFound)?;
-    if current_version != expected {
-        return Err(ApiError::PreconditionFailed("If-Match is stale"));
-    }
-    if slug != body.confirmation {
-        return Err(ApiError::Validation(
-            "confirmation must exactly match the workshop slug",
-        ));
-    }
-    if matches!(previous_status.as_str(), "deleting" | "deleted")
-        || sqlx::query_scalar::<_, bool>(
-            "select exists(select 1 from control.workshop_deletions where workshop_id=$1)",
-        )
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?
-    {
-        return Err(ApiError::Conflict("workshop deletion is already scheduled"));
-    }
-    let database_id = primary_database(&mut tx, id).await?;
-    ensure_lifecycle_idle(&mut tx, id).await?;
-    let payload =
-        json!({"action":"delete","database_id":database_id,"recovery_point_id":recovery_id});
-    let operation_id = Store::enqueue(
-        &mut tx,
-        NewOperation {
-            kind: OperationKind::TenantLifecycle,
-            workshop_id: Some(id),
-            target_user_id: None,
-            desired_epoch: None,
-            payload: &payload,
-            requested_by: Some(who.user_id),
-            correlation_id: correlation,
-            idempotency_key: &format!("command:{command_id}"),
-        },
-    )
-    .await?;
-    let inserted_recovery = sqlx::query_scalar::<_, Uuid>(
-        "select control.insert_platform_deletion_recovery_point($1,$2,$3,$4)",
-    )
-    .bind(recovery_id)
-    .bind(id)
-    .bind(database_id)
-    .bind(operation_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    if inserted_recovery != recovery_id {
-        return Err(ApiError::Internal(anyhow::anyhow!(
-            "platform deletion recovery capability returned an invalid identity"
-        )));
-    }
-    sqlx::query("insert into control.workshop_deletions(workshop_id,previous_status,requested_by,operation_id,final_recovery_point_id,purge_after) values($1,$2,$3,$4,$5,now()+interval '30 days')")
-        .bind(id).bind(&previous_status).bind(who.user_id).bind(operation_id).bind(recovery_id).execute(&mut *tx).await?;
-    let changed=sqlx::query("update control.workshops set status='restricted',version=version+1 where id=$1 and version=$2")
-        .bind(id)
-        .bind(expected)
-        .execute(&mut *tx)
-        .await?.rows_affected();
-    if changed != 1 {
-        return Err(ApiError::PreconditionFailed("If-Match is stale"));
-    }
-    audit_command(
-        &mut tx,
-        (Some(who.user_id), Some(id)),
-        "workshop.delete.schedule",
-        "workshop",
-        id.to_string(),
-        correlation,
-        command_id,
-    )
-    .await?;
-    let response = json!({"operation_id":operation_id,"recovery_point_id":recovery_id,"retention_days":30,"version":expected+1});
-    let result_ref = id.to_string();
-    tx.complete_command(
-        command_id,
-        CommandResult {
-            operation_id: Some(operation_id),
-            response_status: StatusCode::ACCEPTED.as_u16(),
-            response_body: Some(&response),
-            result_ref: Some(&result_ref),
+    let authority = application_authority(&state, &scope).await?;
+    let outcome = control_api::platform::schedule_workshop_deletion(
+        &mutations,
+        &authority,
+        confirmed,
+        control_api::platform::WorkshopDeletionCommand {
+            idempotency_key: client_key,
+            expected_version: expected,
+            recovery_id: Uuid::new_v4(),
+            correlation_id: Uuid::new_v4(),
+            trace_context: crate::telemetry::current_trace_context(),
         },
     )
     .await
-    .map_err(command_error)?;
-    tx.commit().await?;
-    Ok((StatusCode::ACCEPTED, Json(response)))
+    .map_err(platform_error)?;
+    Ok((
+        StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::ACCEPTED),
+        Json(outcome.body),
+    ))
 }
 
 pub(super) async fn platform_reconcile_workshop(

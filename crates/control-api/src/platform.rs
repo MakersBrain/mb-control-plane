@@ -4,6 +4,7 @@ use control_persistence::PersistenceError;
 use control_persistence::api_platform::PlatformOverviewStore;
 use serde::Deserialize;
 use thiserror::Error;
+use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::authentication::{PlatformAuthority, PlatformPermission, Principal};
@@ -43,6 +44,50 @@ pub enum PlatformError {
     /// Idempotency key was reused for different semantics.
     #[error("platform command conflicts with a prior request")]
     Conflict(&'static str),
+    /// A required request precondition is absent or unsatisfied.
+    #[error("platform request precondition failed")]
+    Precondition(&'static str),
+    /// Optimistic concurrency evidence no longer matches durable state.
+    #[error("platform resource precondition failed")]
+    PreconditionFailed(&'static str),
+}
+
+/// Confirmation body for scheduling workshop deletion.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct DeleteWorkshopBody {
+    /// Exact current workshop slug.
+    pub confirmation: String,
+}
+
+/// Opaque proof that the destructive confirmation matched before header
+/// validation. Persistence revalidates it under the mutation lock.
+///
+/// ```compile_fail
+/// use control_api::platform::ConfirmedWorkshopDeletion;
+/// use uuid::Uuid;
+/// let forged = ConfirmedWorkshopDeletion {
+///     workshop_id: Uuid::new_v4(),
+///     confirmation: "forged".into(),
+/// };
+/// # let _ = forged;
+/// ```
+pub struct ConfirmedWorkshopDeletion {
+    workshop_id: Uuid,
+    confirmation: String,
+}
+
+/// Trusted command metadata supplied by the HTTP composition boundary.
+pub struct WorkshopDeletionCommand {
+    /// Validated idempotency key.
+    pub idempotency_key: String,
+    /// Parsed positive `If-Match` workshop version.
+    pub expected_version: i64,
+    /// Recovery-point identity allocated for a new command.
+    pub recovery_id: Uuid,
+    /// Request correlation identity.
+    pub correlation_id: Uuid,
+    /// Validated current trace context.
+    pub trace_context: control_persistence::W3cTraceContext,
 }
 
 /// Optional filters for the platform operation listing.
@@ -376,6 +421,105 @@ pub async fn reconcile_workshop(
             }
             control_persistence::api_platform::PlatformMutationError::Persistence(error) => {
                 PlatformError::Persistence(error)
+            }
+            control_persistence::api_platform::PlatformMutationError::PreconditionFailed(
+                message,
+            ) => PlatformError::PreconditionFailed(message),
+            control_persistence::api_platform::PlatformMutationError::Validation(message) => {
+                PlatformError::Validation(message)
+            }
+            control_persistence::api_platform::PlatformMutationError::Conflict(message) => {
+                PlatformError::Conflict(message)
+            }
+            control_persistence::api_platform::PlatformMutationError::StoredContract => {
+                PlatformError::StoredContract
+            }
+        })
+}
+
+/// Checks step-up evidence and the exact deletion confirmation before request
+/// header validation, preserving the established rejection precedence.
+pub async fn confirm_workshop_deletion(
+    store: &control_persistence::api_platform::PlatformMutationStore,
+    principal: &Principal,
+    workshop_id: Uuid,
+    body: DeleteWorkshopBody,
+) -> Result<ConfirmedWorkshopDeletion, PlatformError> {
+    if !principal.recent_strong_authentication {
+        return Err(PlatformError::Precondition(
+            "recent multi-factor or phishing-resistant authentication is required",
+        ));
+    }
+    let matches = store
+        .deletion_confirmation_matches(workshop_id, &body.confirmation)
+        .await
+        .map_err(PlatformError::Persistence)?
+        .ok_or(PlatformError::NotFound)?;
+    if !matches {
+        return Err(PlatformError::Validation(
+            "confirmation must exactly match the workshop slug",
+        ));
+    }
+    Ok(ConfirmedWorkshopDeletion {
+        workshop_id,
+        confirmation: body.confirmation,
+    })
+}
+
+/// Schedules deletion using the preflight confirmation and exact platform
+/// administration authority.
+pub async fn schedule_workshop_deletion(
+    store: &control_persistence::api_platform::PlatformMutationStore,
+    scope: &PlatformAuthority,
+    confirmed: ConfirmedWorkshopDeletion,
+    command: WorkshopDeletionCommand,
+) -> Result<control_persistence::api_platform::PlatformMutationOutcome, PlatformError> {
+    require_permission(scope, PlatformPermission::AdministerPlatform)?;
+    store
+        .schedule_workshop_deletion(
+            scope.principal().user_id,
+            confirmed.workshop_id,
+            &confirmed.confirmation,
+            &command.idempotency_key,
+            command.expected_version,
+            command.recovery_id,
+            command.correlation_id,
+            command.trace_context,
+        )
+        .await
+        .map_err(|error| match error {
+            control_persistence::api_platform::PlatformMutationError::Forbidden => {
+                PlatformError::Forbidden
+            }
+            control_persistence::api_platform::PlatformMutationError::NotFound => {
+                PlatformError::NotFound
+            }
+            control_persistence::api_platform::PlatformMutationError::PreconditionFailed(
+                message,
+            ) => PlatformError::PreconditionFailed(message),
+            control_persistence::api_platform::PlatformMutationError::Validation(message) => {
+                PlatformError::Validation(message)
+            }
+            control_persistence::api_platform::PlatformMutationError::Conflict(message) => {
+                PlatformError::Conflict(message)
+            }
+            control_persistence::api_platform::PlatformMutationError::StoredContract => {
+                PlatformError::StoredContract
+            }
+            control_persistence::api_platform::PlatformMutationError::Command(
+                control_persistence::api_commands::CommandError::PayloadMismatch,
+            ) => PlatformError::Conflict("Idempotency-Key was already used for another request"),
+            control_persistence::api_platform::PlatformMutationError::Command(
+                control_persistence::api_commands::CommandError::InvalidIdempotencyKey,
+            ) => PlatformError::Validation("Idempotency-Key contains invalid characters"),
+            control_persistence::api_platform::PlatformMutationError::Command(
+                control_persistence::api_commands::CommandError::Persistence(error),
+            )
+            | control_persistence::api_platform::PlatformMutationError::Persistence(error) => {
+                PlatformError::Persistence(error)
+            }
+            control_persistence::api_platform::PlatformMutationError::Command(_) => {
+                PlatformError::StoredContract
             }
         })
 }

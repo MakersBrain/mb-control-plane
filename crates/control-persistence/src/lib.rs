@@ -46,6 +46,8 @@ pub mod driver_fleet_reconciliation;
 pub mod driver_fleet_reconciliation_state;
 /// Administrative PostgreSQL workflows owned by the deployment driver.
 pub mod driver_postgres;
+/// Durable shared-runtime release operation authority.
+pub mod driver_release_operation;
 /// Immutable fleet-release overlay retention claims and completion.
 pub mod driver_release_retention;
 /// Immutable fleet-release route publication SQL workflow.

@@ -881,13 +881,8 @@ struct ControlOperationLease {
 }
 
 struct ReleaseDriverLease {
-    driver_operation_id: Uuid,
+    authority: control_persistence::driver_release_operation::Lease,
     fleet_run_id: Option<Uuid>,
-    control_operation: ControlOperationLease,
-    instance_owner: Uuid,
-    execution_token: Uuid,
-    resource_lease_token: Uuid,
-    fence_token: i64,
     reserved_workshops: Vec<Uuid>,
 }
 
@@ -1576,37 +1571,26 @@ async fn admit_release_driver_operation(
 ) -> Result<ReleaseDriverAdmission, DriverError> {
     let execution_token = Uuid::new_v4();
     let resource_lease_token = Uuid::new_v4();
-    let row = sqlx::query_as::<
-        _,
-        (
-            String,
-            Option<Uuid>,
-            Option<i64>,
-            Option<Value>,
-            Option<Vec<Uuid>>,
-        ),
-    >(
-        "select outcome,driver_operation_id,fence_token,stored_response,reserved_workshops
-         from control.admit_release_driver_operation(
-            $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+    let row = control_persistence::driver_release_operation::admit(
+        &state.store,
+        &control_persistence::driver_release_operation::AdmissionRequest {
+            control_operation_id: operation.id,
+            control_operation_attempt: operation.attempt,
+            control_operation_owner: &operation.owner,
+            idempotency_key,
+            target_key: target.target_key(),
+            fleet_run_id: target.fleet_run_id(),
+            request_digest,
+            instance_owner: state.instance_id,
+            execution_token,
+            resource_lease_token,
+            ttl_seconds: RELEASE_DRIVER_LEASE_SECONDS,
+        },
     )
-    .bind(operation.id)
-    .bind(operation.attempt)
-    .bind(&operation.owner)
-    .bind(idempotency_key)
-    .bind(target.target_key())
-    .bind(target.fleet_run_id())
-    .bind(request_digest)
-    .bind(state.instance_id)
-    .bind(execution_token)
-    .bind(resource_lease_token)
-    .bind(RELEASE_DRIVER_LEASE_SECONDS)
-    .bind(1_i16)
-    .fetch_one(&state.ledger)
     .await
     .map_err(DriverError::internal)?;
-    tracing::Span::current().record("lease.outcome", row.0.as_str());
-    let mut reserved_workshops = row.4.unwrap_or_default();
+    tracing::Span::current().record("lease.outcome", row.outcome.as_str());
+    let mut reserved_workshops = row.reserved_workshops.clone();
     reserved_workshops.sort_unstable();
     if reserved_workshops.windows(2).any(|pair| pair[0] == pair[1]) {
         return Err(DriverError::internal(
@@ -1614,46 +1598,25 @@ async fn admit_release_driver_operation(
         ));
     }
     tracing::Span::current().record("release.reserved_workshops", reserved_workshops.len());
-    match row.0.as_str() {
+    match row.outcome.as_str() {
         "acquired" => {
             if matches!(target, ReleaseTarget::Initial { .. }) && !reserved_workshops.is_empty() {
                 return Err(DriverError::internal(
                     "initial release unexpectedly reserved workshop routes",
                 ));
             }
+            let authority = row
+                .into_authority()
+                .ok_or_else(|| DriverError::internal("release lease authority is absent"))?;
             Ok(ReleaseDriverAdmission::Acquired(ReleaseDriverLease {
-                driver_operation_id: row
-                    .1
-                    .ok_or_else(|| DriverError::internal("release lease operation id is absent"))?,
+                authority,
                 fleet_run_id: target.fleet_run_id(),
-                control_operation: operation,
-                instance_owner: state.instance_id,
-                execution_token,
-                resource_lease_token,
-                fence_token: row
-                    .2
-                    .ok_or_else(|| DriverError::internal("release fence token is absent"))?,
                 reserved_workshops,
             }))
         }
-        "replay" => Ok(ReleaseDriverAdmission::Replay(row.3.ok_or_else(|| {
-            DriverError::internal("release replay response is absent")
-        })?)),
-        "busy" => Err(DriverError(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "shared release resource is busy".into(),
-        )),
-        "route_busy" => Err(DriverError(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "a workshop route executor is busy".into(),
-        )),
-        "route_uninitialized" => Err(DriverError(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "a workshop route is not initialized".into(),
-        )),
-        "fleet_not_empty" => Err(DriverError(
-            StatusCode::CONFLICT,
-            "initial release preparation requires an empty fleet".into(),
+        "replay" => Ok(ReleaseDriverAdmission::Replay(
+            row.stored_response
+                .ok_or_else(|| DriverError::internal("release replay response is absent"))?,
         )),
         "quarantined" if matches!(target, ReleaseTarget::Initial { .. }) => {
             admit_initial_release_reconciliation(
@@ -1675,24 +1638,56 @@ async fn admit_release_driver_operation(
             )
             .await
         }
-        "quarantined" | "route_quarantined" => Err(DriverError(
+        "busy"
+        | "route_busy"
+        | "route_uninitialized"
+        | "fleet_not_empty"
+        | "quarantined"
+        | "route_quarantined"
+        | "upstream_lease_lost"
+        | "digest_conflict"
+        | "failed"
+        | "invalid_fleet" => Err(release_admission_error(row.outcome.as_str())),
+        _ => Err(release_admission_error(row.outcome.as_str())),
+    }
+}
+
+fn release_admission_error(outcome: &str) -> DriverError {
+    match outcome {
+        "busy" => DriverError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "shared release resource is busy".into(),
+        ),
+        "route_busy" => DriverError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a workshop route executor is busy".into(),
+        ),
+        "route_uninitialized" => DriverError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a workshop route is not initialized".into(),
+        ),
+        "fleet_not_empty" => DriverError(
+            StatusCode::CONFLICT,
+            "initial release preparation requires an empty fleet".into(),
+        ),
+        "quarantined" | "route_quarantined" => DriverError(
             StatusCode::SERVICE_UNAVAILABLE,
             "release or workshop route state requires reconciliation".into(),
-        )),
-        "upstream_lease_lost" => Err(DriverError(
+        ),
+        "upstream_lease_lost" => DriverError(
             StatusCode::SERVICE_UNAVAILABLE,
             "release worker lease is no longer current".into(),
-        )),
-        "digest_conflict" => Err(DriverError(
+        ),
+        "digest_conflict" => DriverError(
             StatusCode::CONFLICT,
             "release target or idempotency key was reused with different payload".into(),
-        )),
-        "failed" => Err(DriverError(
+        ),
+        "failed" => DriverError(
             StatusCode::UNPROCESSABLE_ENTITY,
             "release driver operation previously failed".into(),
-        )),
-        "invalid_fleet" => Err(DriverError::bad("release fleet snapshot is not admissible")),
-        _ => Err(DriverError::bad("release lease admission was invalid")),
+        ),
+        "invalid_fleet" => DriverError::bad("release fleet snapshot is not admissible"),
+        _ => DriverError::bad("release lease admission was invalid"),
     }
 }
 
@@ -2069,19 +2064,11 @@ async fn renew_release_driver_lease(
     state: &DriverState,
     lease: &ReleaseDriverLease,
 ) -> Result<(), DriverError> {
-    let renewed = sqlx::query_scalar::<_, bool>(
-        "select control.renew_release_driver_lease($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+    let renewed = control_persistence::driver_release_operation::renew(
+        &state.store,
+        &lease.authority,
+        RELEASE_DRIVER_LEASE_SECONDS,
     )
-    .bind(lease.driver_operation_id)
-    .bind(lease.control_operation.id)
-    .bind(lease.control_operation.attempt)
-    .bind(&lease.control_operation.owner)
-    .bind(lease.instance_owner)
-    .bind(lease.execution_token)
-    .bind(lease.resource_lease_token)
-    .bind(lease.fence_token)
-    .bind(RELEASE_DRIVER_LEASE_SECONDS)
-    .fetch_one(&state.ledger)
     .await
     .map_err(DriverError::internal)?;
     tracing::Span::current().record("lease.renewed", renewed);
@@ -2116,7 +2103,7 @@ async fn with_release_driver_heartbeat<T>(
     skip_all,
     fields(
         resource = "runtime/shared-odoo",
-        driver_operation_id = %lease.driver_operation_id,
+        driver_operation_id = %lease.authority.driver_operation_id(),
         heartbeat.interval_seconds = RELEASE_DRIVER_HEARTBEAT_INTERVAL.as_secs()
     )
 )]
@@ -2167,21 +2154,25 @@ async fn finish_release_driver_operation(
     completion: control_driver::release_orchestration::ReleaseDriverCompletion<'_>,
 ) -> Result<(), DriverError> {
     let durable = control_driver::release_orchestration::finalize_release_dispatch(completion);
+    let finished = match durable.response() {
+        Some(response) => {
+            control_persistence::driver_release_operation::finish_succeeded(
+                &state.store,
+                &lease.authority,
+                response,
+            )
+            .await
+        }
+        None => {
+            control_persistence::driver_release_operation::finish_dispatch_uncertain(
+                &state.store,
+                &lease.authority,
+            )
+            .await
+        }
+    };
     tracing::Span::current().record("lease.outcome", durable.outcome());
-    let finished = sqlx::query_scalar::<_, bool>(
-        "select control.finish_release_driver_operation($1,$2,$3,$4,$5,$6,$7,$8)",
-    )
-    .bind(lease.driver_operation_id)
-    .bind(lease.instance_owner)
-    .bind(lease.execution_token)
-    .bind(lease.resource_lease_token)
-    .bind(lease.fence_token)
-    .bind(durable.outcome())
-    .bind(durable.response())
-    .bind(durable.safe_error())
-    .fetch_one(&state.ledger)
-    .await
-    .map_err(DriverError::internal)?;
+    let finished = finished.map_err(DriverError::internal)?;
     tracing::Span::current().record("lease.finished", finished);
     if !finished {
         return Err(DriverError::internal(
@@ -4731,5 +4722,16 @@ mod tests {
         assert!(!safe_component_path("/etc/passwd"));
         assert!(!safe_component_path("odoo/file name.enc"));
         assert!(!safe_component_path("odoo/file;touch-pwned.enc"));
+    }
+
+    #[test]
+    fn release_admission_outcomes_preserve_public_http_classification() {
+        let invalid = release_admission_error("invalid");
+        assert_eq!(invalid.0, StatusCode::BAD_REQUEST);
+        assert_eq!(invalid.1, "release lease admission was invalid");
+
+        let stale = release_admission_error("upstream_lease_lost");
+        assert_eq!(stale.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(stale.1, "release worker lease is no longer current");
     }
 }

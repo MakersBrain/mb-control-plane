@@ -1,8 +1,10 @@
 use control_api::authentication::{PlatformPermission, Principal};
 use control_api::platform::{
-    PlatformAuditQuery, PlatformError, PlatformOperationQuery, PlatformServiceOrigins,
-    audit_events, authorize, email_deliveries, operations, overview, reconcile_workshop, release,
-    release_tenants, releases, status, users, workshop_detail, workshops,
+    DeleteWorkshopBody, PlatformAuditQuery, PlatformError, PlatformOperationQuery,
+    PlatformServiceOrigins, WorkshopDeletionCommand, audit_events, authorize,
+    confirm_workshop_deletion, email_deliveries, operations, overview, reconcile_workshop, release,
+    release_tenants, releases, schedule_workshop_deletion, status, users, workshop_detail,
+    workshops,
 };
 use control_persistence::Store;
 use control_persistence::api_platform::PlatformOverviewStore;
@@ -341,5 +343,313 @@ async fn platform_overview_is_package_owned_authorized_and_coherent() {
         overview(&store, &fleet_scope).await,
         Err(control_api::platform::PlatformError::Forbidden)
     ));
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn workshop_deletion_is_atomic_replayable_and_exactly_authorized() {
+    let fixture = fixture().await;
+    let principal = Principal {
+        user_id: Uuid::new_v4(),
+        issuer: "https://identity.example.test".into(),
+        subject: "deletion-operator".into(),
+        email: "deletion-operator@example.test".into(),
+        recent_strong_authentication: true,
+    };
+    sqlx::query("insert into control.users(id,email) values($1,$2)")
+        .bind(principal.user_id)
+        .bind(&principal.email)
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert deletion operator");
+    sqlx::query("insert into control.platform_role_assignments(id,user_id,role,granted_by,grant_reason_code) values($1,$2,'technical_admin',$2,'test')")
+        .bind(Uuid::new_v4()).bind(principal.user_id).execute(fixture.store.pool()).await
+        .expect("insert deletion authority");
+    let workshop_id = Uuid::new_v4();
+    let database_id = Uuid::new_v4();
+    let slug = format!("delete-{}", workshop_id.simple());
+    sqlx::query("insert into control.workshops(id,slug,display_name,time_zone,status) values($1,$2,'Deletion target','Europe/Paris','active')")
+        .bind(workshop_id).bind(&slug).execute(fixture.store.pool()).await
+        .expect("insert deletion workshop");
+    sqlx::query("insert into control.odoo_databases(id,workshop_id,kind,database_ref,public_hostname,label,state,routable) values($1,$2,'primary',$3,$4,'Primary','ready',true)")
+        .bind(database_id).bind(workshop_id).bind(format!("mb_{}", database_id.simple()))
+        .bind(format!("{database_id}.example.test")).execute(fixture.store.pool()).await
+        .expect("insert deletion database");
+    let overview_store = PlatformOverviewStore::new(fixture.store.clone());
+    let mutations = control_persistence::api_platform::PlatformMutationStore::new(
+        fixture.store.clone(),
+        fixture.tenant_store.clone(),
+    );
+    let admin = authorize(
+        &overview_store,
+        &principal,
+        PlatformPermission::AdministerPlatform,
+    )
+    .await
+    .expect("mint deletion authority");
+    let confirmed = confirm_workshop_deletion(
+        &mutations,
+        &principal,
+        workshop_id,
+        DeleteWorkshopBody {
+            confirmation: slug.clone(),
+        },
+    )
+    .await
+    .expect("confirm deletion slug");
+    let recovery_id = Uuid::new_v4();
+    let key = format!("delete-{workshop_id}");
+    let first = schedule_workshop_deletion(
+        &mutations,
+        &admin,
+        confirmed,
+        WorkshopDeletionCommand {
+            idempotency_key: key.clone(),
+            expected_version: 1,
+            recovery_id,
+            correlation_id: Uuid::new_v4(),
+            trace_context: control_persistence::W3cTraceContext::default(),
+        },
+    )
+    .await
+    .expect("schedule workshop deletion");
+    assert_eq!(first.status, 202);
+    assert_eq!(first.body["recovery_point_id"], recovery_id.to_string());
+    assert_eq!(first.body["retention_days"], 30);
+    assert_eq!(first.body["version"], 2);
+
+    let replay_confirmation = confirm_workshop_deletion(
+        &mutations,
+        &principal,
+        workshop_id,
+        DeleteWorkshopBody {
+            confirmation: slug.clone(),
+        },
+    )
+    .await
+    .expect("confirm replay slug");
+    let replay = schedule_workshop_deletion(
+        &mutations,
+        &admin,
+        replay_confirmation,
+        WorkshopDeletionCommand {
+            idempotency_key: key.clone(),
+            expected_version: 1,
+            recovery_id: Uuid::new_v4(),
+            correlation_id: Uuid::new_v4(),
+            trace_context: control_persistence::W3cTraceContext::default(),
+        },
+    )
+    .await
+    .expect("replay workshop deletion");
+    assert_eq!(replay.status, first.status);
+    assert_eq!(replay.body, first.body);
+
+    let durable: (String, i64, i64, i64, i64, i64) = sqlx::query_as(
+        "select w.status,w.version,
+                (select count(*) from control.commands where command_kind='workshop.delete.schedule' and scope=$2),
+                (select count(*) from control.operations where workshop_id=$1 and kind='tenant.lifecycle'),
+                (select count(*) from control.workshop_recovery_points where workshop_id=$1 and id=$3),
+                (select count(*) from control.audit_events where workshop_id=$1 and action='workshop.delete.schedule')
+           from control.workshops w where w.id=$1",
+    )
+    .bind(workshop_id)
+    .bind(format!("platform:workshop:{workshop_id}"))
+    .bind(recovery_id)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("read deletion durable state");
+    assert_eq!(durable, ("restricted".into(), 2, 1, 1, 1, 1));
+    let deletion: (String, Uuid, Uuid, i64) = sqlx::query_as(
+        "select previous_status,operation_id,final_recovery_point_id,
+                extract(day from purge_after-requested_at)::bigint
+           from control.workshop_deletions where workshop_id=$1",
+    )
+    .bind(workshop_id)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("read deletion record");
+    assert_eq!(deletion.0, "active");
+    assert_eq!(deletion.2, recovery_id);
+    assert_eq!(deletion.3, 30);
+
+    let before_rejections: (i64, i64, i64, i64) = sqlx::query_as(
+        "select (select count(*) from control.commands),
+                (select count(*) from control.operations),
+                (select count(*) from control.workshop_recovery_points),
+                (select count(*) from control.audit_events)",
+    )
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("count state before rejection cases");
+    let weak_principal = Principal {
+        recent_strong_authentication: false,
+        ..principal.clone()
+    };
+    assert!(matches!(
+        confirm_workshop_deletion(
+            &mutations,
+            &weak_principal,
+            Uuid::new_v4(),
+            DeleteWorkshopBody {
+                confirmation: "not-observed".into()
+            }
+        )
+        .await,
+        Err(PlatformError::Precondition(
+            "recent multi-factor or phishing-resistant authentication is required"
+        ))
+    ));
+    assert!(matches!(
+        confirm_workshop_deletion(
+            &mutations,
+            &principal,
+            workshop_id,
+            DeleteWorkshopBody {
+                confirmation: "wrong-slug".into()
+            }
+        )
+        .await,
+        Err(PlatformError::Validation(
+            "confirmation must exactly match the workshop slug"
+        ))
+    ));
+    let stale_confirmation = confirm_workshop_deletion(
+        &mutations,
+        &principal,
+        workshop_id,
+        DeleteWorkshopBody {
+            confirmation: slug.clone(),
+        },
+    )
+    .await
+    .expect("confirm stale-version request");
+    assert!(matches!(
+        schedule_workshop_deletion(
+            &mutations,
+            &admin,
+            stale_confirmation,
+            WorkshopDeletionCommand {
+                idempotency_key: format!("stale-delete-{workshop_id}"),
+                expected_version: 1,
+                recovery_id: Uuid::new_v4(),
+                correlation_id: Uuid::new_v4(),
+                trace_context: control_persistence::W3cTraceContext::default(),
+            }
+        )
+        .await,
+        Err(PlatformError::PreconditionFailed("If-Match is stale"))
+    ));
+    let view_authority = authorize(
+        &overview_store,
+        &principal,
+        PlatformPermission::ViewPlatform,
+    )
+    .await
+    .expect("mint view-only authority");
+    let substituted_authority_confirmation = confirm_workshop_deletion(
+        &mutations,
+        &principal,
+        workshop_id,
+        DeleteWorkshopBody {
+            confirmation: slug.clone(),
+        },
+    )
+    .await
+    .expect("confirm authority-substitution request");
+    assert!(matches!(
+        schedule_workshop_deletion(
+            &mutations,
+            &view_authority,
+            substituted_authority_confirmation,
+            WorkshopDeletionCommand {
+                idempotency_key: format!("authority-delete-{workshop_id}"),
+                expected_version: 2,
+                recovery_id: Uuid::new_v4(),
+                correlation_id: Uuid::new_v4(),
+                trace_context: control_persistence::W3cTraceContext::default(),
+            }
+        )
+        .await,
+        Err(PlatformError::Forbidden)
+    ));
+    let substituted_confirmation = confirm_workshop_deletion(
+        &mutations,
+        &principal,
+        workshop_id,
+        DeleteWorkshopBody {
+            confirmation: slug.clone(),
+        },
+    )
+    .await
+    .expect("confirm substituted request");
+    assert!(matches!(
+        schedule_workshop_deletion(
+            &mutations,
+            &admin,
+            substituted_confirmation,
+            WorkshopDeletionCommand {
+                idempotency_key: key,
+                expected_version: 2,
+                recovery_id: Uuid::new_v4(),
+                correlation_id: Uuid::new_v4(),
+                trace_context: control_persistence::W3cTraceContext::default(),
+            }
+        )
+        .await,
+        Err(PlatformError::Conflict(
+            "Idempotency-Key was already used for another request"
+        ))
+    ));
+    let backup_admin = Uuid::new_v4();
+    sqlx::query("insert into control.users(id,email) values($1,$2)")
+        .bind(backup_admin)
+        .bind(format!("deletion-backup-{backup_admin}@example.test"))
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert backup deletion administrator");
+    sqlx::query("insert into control.platform_role_assignments(id,user_id,role,granted_by,grant_reason_code) values($1,$2,'technical_admin',$2,'test')")
+        .bind(Uuid::new_v4()).bind(backup_admin).execute(fixture.store.pool()).await
+        .expect("insert backup deletion authority");
+    sqlx::query("update control.platform_role_assignments set revoked_at=now(),revoked_by=$1,revoke_reason_code='test',version=version+1 where user_id=$1 and role='technical_admin' and revoked_at is null")
+        .bind(principal.user_id).execute(fixture.store.pool()).await
+        .expect("revoke deletion authority after minting");
+    let revoked_confirmation = confirm_workshop_deletion(
+        &mutations,
+        &principal,
+        workshop_id,
+        DeleteWorkshopBody {
+            confirmation: slug.clone(),
+        },
+    )
+    .await
+    .expect("confirm request with previously minted authority");
+    assert!(matches!(
+        schedule_workshop_deletion(
+            &mutations,
+            &admin,
+            revoked_confirmation,
+            WorkshopDeletionCommand {
+                idempotency_key: format!("revoked-delete-{workshop_id}"),
+                expected_version: 2,
+                recovery_id: Uuid::new_v4(),
+                correlation_id: Uuid::new_v4(),
+                trace_context: control_persistence::W3cTraceContext::default(),
+            }
+        )
+        .await,
+        Err(PlatformError::Forbidden)
+    ));
+    let after_rejections: (i64, i64, i64, i64) = sqlx::query_as(
+        "select (select count(*) from control.commands),
+                (select count(*) from control.operations),
+                (select count(*) from control.workshop_recovery_points),
+                (select count(*) from control.audit_events)",
+    )
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("count state after rejection cases");
+    assert_eq!(after_rejections, before_rejections);
     fixture.cleanup().await;
 }

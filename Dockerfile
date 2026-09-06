@@ -28,6 +28,7 @@ ARG SCCACHE_ENDPOINT
 ARG SCCACHE_REGION=auto
 ARG SCCACHE_PREFIX=rust-v1
 COPY Cargo.toml Cargo.lock build.rs ./
+COPY crates ./crates
 RUN --mount=type=cache,id=control-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=control-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     RUSTC_WRAPPER= cargo fetch --locked

@@ -51,7 +51,7 @@ pub(crate) mod recovery;
 pub(crate) mod smtp;
 pub(crate) mod webshop;
 pub(crate) use recovery::{DuplicateBody, RecoveryPointBody, RestoreBody};
-use recovery::{confirm_slug, ensure_lifecycle_idle, lock_lifecycle, primary_database};
+use recovery::{ensure_lifecycle_idle, lock_lifecycle};
 pub(crate) mod internal;
 #[cfg(test)]
 use internal::valid_gtin14;

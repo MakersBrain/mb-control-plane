@@ -66,7 +66,7 @@ pub(super) async fn release_fleet(
     )
     .bind(fleet_run)
     .bind(release_id)
-    .bind(lease.fence_token)
+    .bind(lease.authority.fence_token())
     .execute(&state.ledger)
     .await
     .map_err(DriverError::internal)?
@@ -270,7 +270,7 @@ pub(super) async fn release_fleet(
     .map_err(DriverError::internal)?;
     let (gateway_digest, action_id) = if let Some(existing) = existing_intent {
         if existing.3 != prepared_tenants
-            || existing.4 != Some(lease.fence_token)
+            || existing.4 != Some(lease.authority.fence_token())
             || existing.5 != target_slot
         {
             return Err(DriverError::internal(
@@ -304,7 +304,7 @@ pub(super) async fn release_fleet(
         .bind(&prepared_tenants)
         .bind(&digest)
         .bind(action_id)
-        .bind(lease.fence_token)
+        .bind(lease.authority.fence_token())
         .execute(&state.ledger)
         .await
         .map_err(DriverError::internal)?;
@@ -313,7 +313,7 @@ pub(super) async fn release_fleet(
     let gateway_identity = ReleaseGatewayGenerationIdentity::new(
         fleet_run,
         action_id,
-        lease.fence_token,
+        lease.authority.fence_token(),
         gateway_digest.clone(),
         target_slot,
     )?;
@@ -347,7 +347,7 @@ pub(super) async fn release_fleet(
     )
     .bind(fleet_run)
     .bind(&gateway_digest)
-    .bind(lease.fence_token)
+    .bind(lease.authority.fence_token())
     .execute(&state.ledger)
     .await
     .map_err(DriverError::internal)?
@@ -398,8 +398,8 @@ pub(super) async fn release_fleet(
         "tenant_snapshot":run.1,
         "gateway_configuration_digest":gateway_digest,
         "driver_action_id":action_id,
-        "driver_operation_id":lease.driver_operation_id,
-        "driver_fence_token":lease.fence_token,
+        "driver_operation_id":lease.authority.driver_operation_id(),
+        "driver_fence_token":lease.authority.fence_token(),
         "old_runtime_database_access_revoked":true,
         "tenant_recovery_verified":true,
         "candidate_smoke_verified":true
@@ -616,8 +616,8 @@ async fn prepare_initial_release(
             && evidence.get("manifest_digest").and_then(Value::as_str)
                 == Some(expected_manifest_digest)
         {
-            evidence["driver_operation_id"] = json!(lease.driver_operation_id);
-            evidence["driver_fence_token"] = json!(lease.fence_token);
+            evidence["driver_operation_id"] = json!(lease.authority.driver_operation_id());
+            evidence["driver_fence_token"] = json!(lease.authority.fence_token());
             return Ok(json!({"evidence":evidence,"observed":true}));
         }
         return Err(DriverError::bad(
@@ -687,8 +687,8 @@ async fn prepare_initial_release(
         "provenance_verified":true,
         "runtime_inspection_verified":true,
         "verification":"empty_fleet_runtime_started_and_inspected"
-        ,"driver_operation_id":lease.driver_operation_id
-        ,"driver_fence_token":lease.fence_token
+        ,"driver_operation_id":lease.authority.driver_operation_id()
+        ,"driver_fence_token":lease.authority.fence_token()
     });
     let inserted = sqlx::query(
         "insert into control.runtime_release_slots(
@@ -782,14 +782,14 @@ async fn release_tenants(
     )
     .bind(fleet_run)
     .bind(release_id)
-    .bind(lease.driver_operation_id)
-    .bind(lease.control_operation.id)
-    .bind(lease.control_operation.attempt)
-    .bind(&lease.control_operation.owner)
-    .bind(lease.instance_owner)
-    .bind(lease.execution_token)
-    .bind(lease.resource_lease_token)
-    .bind(lease.fence_token)
+    .bind(lease.authority.driver_operation_id())
+    .bind(lease.authority.control_operation_id())
+    .bind(lease.authority.control_operation_attempt())
+    .bind(lease.authority.control_operation_owner())
+    .bind(lease.authority.instance_owner())
+    .bind(lease.authority.execution_token())
+    .bind(lease.authority.resource_lease_token())
+    .bind(lease.authority.fence_token())
     .fetch_all(&state.ledger)
     .await
     .map_err(DriverError::internal)
@@ -1575,8 +1575,8 @@ async fn run_odoo_release_upgrade(
         lease
             .fleet_run_id
             .ok_or_else(|| DriverError::internal("release executor fleet identity is absent"))?,
-        lease.driver_operation_id,
-        lease.fence_token,
+        lease.authority.driver_operation_id(),
+        lease.authority.fence_token(),
         tenant.id,
     )
     .map_err(DriverError::internal)?
@@ -2438,9 +2438,6 @@ mod tests {
                 "missing release effect boundary {effect}"
             );
         }
-        assert!(fleet.contains("\"driver_operation_id\":lease.driver_operation_id"));
-        assert!(fleet.contains("\"driver_fence_token\":lease.fence_token"));
-
         let tenant = source
             .split("async fn prepare_release_tenant(")
             .nth(1)

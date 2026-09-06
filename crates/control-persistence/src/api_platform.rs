@@ -602,6 +602,18 @@ pub enum PlatformMutationError {
     /// The workshop or its primary tenant no longer exists.
     #[error("platform workshop was not found")]
     NotFound,
+    /// A caller-supplied optimistic version no longer matches durable state.
+    #[error("platform precondition no longer matches")]
+    PreconditionFailed(&'static str),
+    /// A bounded request value disagrees with locked durable state.
+    #[error("platform mutation validation failed")]
+    Validation(&'static str),
+    /// Current durable state does not admit the requested transition.
+    #[error("platform mutation conflicts with durable state")]
+    Conflict(&'static str),
+    /// A database capability returned evidence for a different request.
+    #[error("platform persistence returned invalid capability evidence")]
+    StoredContract,
     /// Idempotent command admission or completion failed.
     #[error(transparent)]
     Command(#[from] CommandError),
@@ -618,6 +630,209 @@ impl PlatformMutationStore {
             store,
             tenant_store,
         }
+    }
+
+    /// Checks the deletion confirmation without exposing the stored slug.
+    pub async fn deletion_confirmation_matches(
+        &self,
+        workshop_id: Uuid,
+        confirmation: &str,
+    ) -> Result<Option<bool>, PersistenceError> {
+        sqlx::query_scalar::<_, bool>("select slug=$2 from control.workshops where id=$1")
+            .bind(workshop_id)
+            .bind(confirmation)
+            .fetch_optional(self.store.pool())
+            .await
+            .map_err(PersistenceError::from)
+    }
+
+    /// Atomically schedules workshop deletion and its required final backup.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the persistence boundary binds every immutable command identity explicitly"
+    )]
+    pub async fn schedule_workshop_deletion(
+        &self,
+        actor: Uuid,
+        workshop_id: Uuid,
+        confirmation: &str,
+        idempotency_key: &str,
+        expected_version: i64,
+        recovery_id: Uuid,
+        correlation_id: Uuid,
+        trace_context: W3cTraceContext,
+    ) -> Result<PlatformMutationOutcome, PlatformMutationError> {
+        let semantic = json!({"confirmation":confirmation});
+        let command_scope = format!("platform:workshop:{workshop_id}");
+        let mut tx = self.store.begin().await?;
+        let roles = sqlx::query_scalar::<_, String>(
+            "select role from control.platform_role_assignments where user_id=$1 and revoked_at is null order by role for share",
+        )
+        .bind(actor)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?;
+        if !roles.iter().any(|role| role == "technical_admin") {
+            return Err(PlatformMutationError::Forbidden);
+        }
+        let command_id = match tx
+            .admit_command(NewCommand {
+                actor_user_id: actor,
+                scope: &command_scope,
+                command_kind: "workshop.delete.schedule",
+                idempotency_key,
+                semantic_request: &semantic,
+                expected_version: Some(expected_version),
+            })
+            .await?
+        {
+            CommandAdmission::New { command_id } => command_id,
+            CommandAdmission::Replay {
+                response_status,
+                response_body,
+                ..
+            } => {
+                tx.commit()
+                    .await
+                    .map_err(|_| PersistenceError::AmbiguousCommit)?;
+                return Ok(PlatformMutationOutcome {
+                    status: response_status,
+                    body: response_body.unwrap_or_else(|| json!({"replayed":true})),
+                });
+            }
+            CommandAdmission::InProgress {
+                command_id,
+                operation_id,
+            } => {
+                tx.commit()
+                    .await
+                    .map_err(|_| PersistenceError::AmbiguousCommit)?;
+                return Ok(PlatformMutationOutcome {
+                    status: 202,
+                    body: json!({"command_id":command_id,"operation_id":operation_id,"in_progress":true}),
+                });
+            }
+        };
+        sqlx::query("select pg_advisory_xact_lock(hashtextextended($1,0))")
+            .bind(workshop_id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(PersistenceError::from)?;
+        let workshop = sqlx::query_as::<_, (String, String, i64)>(
+            "select slug,status,version from control.workshops where id=$1 for update",
+        )
+        .bind(workshop_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?
+        .ok_or(PlatformMutationError::NotFound)?;
+        if workshop.2 != expected_version {
+            return Err(PlatformMutationError::PreconditionFailed(
+                "If-Match is stale",
+            ));
+        }
+        if workshop.0 != confirmation {
+            return Err(PlatformMutationError::Validation(
+                "confirmation must exactly match the workshop slug",
+            ));
+        }
+        let deletion_exists = sqlx::query_scalar::<_, bool>(
+            "select exists(select 1 from control.workshop_deletions where workshop_id=$1)",
+        )
+        .bind(workshop_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?;
+        if matches!(workshop.1.as_str(), "deleting" | "deleted") || deletion_exists {
+            return Err(PlatformMutationError::Conflict(
+                "workshop deletion is already scheduled",
+            ));
+        }
+        let database_id = sqlx::query_scalar::<_, Uuid>(
+            "select id from control.odoo_databases where workshop_id=$1 and kind='primary' and deleted_at is null",
+        )
+        .bind(workshop_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?
+        .ok_or(PlatformMutationError::Conflict(
+            "Odoo database is not provisioned",
+        ))?;
+        let lifecycle_active = sqlx::query_scalar::<_, bool>(
+            "select exists(select 1 from control.operations where workshop_id=$1 and kind='tenant.lifecycle' and state in ('pending','in_flight','awaiting_reconciliation')) or exists(select 1 from control.tenant_release_adoptions where workshop_id=$1 and state in ('pending','isolating','backing_up','upgrading','verifying','prepared','failed','restoring'))",
+        )
+        .bind(workshop_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?;
+        if lifecycle_active {
+            return Err(PlatformMutationError::Conflict(
+                "another database operation is already running",
+            ));
+        }
+        let payload =
+            json!({"action":"delete","database_id":database_id,"recovery_point_id":recovery_id});
+        let operation_id = Store::enqueue(
+            &mut tx,
+            NewOperation {
+                kind: OperationKind::TenantLifecycle,
+                workshop_id: Some(workshop_id),
+                target_user_id: None,
+                desired_epoch: None,
+                payload: &payload,
+                requested_by: Some(actor),
+                correlation_id,
+                idempotency_key: &format!("command:{command_id}"),
+            },
+            trace_context,
+        )
+        .await?;
+        let inserted_recovery = sqlx::query_scalar::<_, Uuid>(
+            "select control.insert_platform_deletion_recovery_point($1,$2,$3,$4)",
+        )
+        .bind(recovery_id)
+        .bind(workshop_id)
+        .bind(database_id)
+        .bind(operation_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?;
+        if inserted_recovery != recovery_id {
+            return Err(PlatformMutationError::StoredContract);
+        }
+        sqlx::query("insert into control.workshop_deletions(workshop_id,previous_status,requested_by,operation_id,final_recovery_point_id,purge_after) values($1,$2,$3,$4,$5,now()+interval '30 days')")
+            .bind(workshop_id).bind(&workshop.1).bind(actor).bind(operation_id).bind(recovery_id).execute(&mut *tx).await.map_err(PersistenceError::from)?;
+        let changed = sqlx::query(
+            "update control.workshops set status='restricted',version=version+1 where id=$1 and version=$2",
+        )
+        .bind(workshop_id)
+        .bind(expected_version)
+        .execute(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?
+        .rows_affected();
+        if changed != 1 {
+            return Err(PlatformMutationError::PreconditionFailed(
+                "If-Match is stale",
+            ));
+        }
+        sqlx::query("insert into control.audit_events(id,actor_audit_subject_id,workshop_id,action,target_type,target_id,correlation_id,outcome,detail) select $1,(select audit_subject_id from control.users where id=$2),$3,'workshop.delete.schedule','workshop',$4,$5,'accepted',jsonb_build_object('command_id',$6,'request_digest',encode(c.request_digest,'hex'),'result_class','accepted') from control.commands c where c.id=$6")
+            .bind(Uuid::new_v4()).bind(actor).bind(workshop_id).bind(workshop_id.to_string()).bind(correlation_id).bind(command_id).execute(&mut *tx).await.map_err(PersistenceError::from)?;
+        let body = json!({"operation_id":operation_id,"recovery_point_id":recovery_id,"retention_days":30,"version":expected_version+1});
+        tx.complete_command(
+            command_id,
+            CommandResult {
+                operation_id: Some(operation_id),
+                response_status: 202,
+                response_body: Some(&body),
+                result_ref: None,
+            },
+        )
+        .await?;
+        tx.commit()
+            .await
+            .map_err(|_| PersistenceError::AmbiguousCommit)?;
+        Ok(PlatformMutationOutcome { status: 202, body })
     }
 
     /// Atomically admits a tenant-reconciliation command and its operation.

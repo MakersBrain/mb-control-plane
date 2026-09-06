@@ -61,6 +61,26 @@ struct ReleaseDriverLeaseCall {
     resource_lease_token: Uuid,
 }
 
+impl ReleaseDriverLeaseCall {
+    fn named_admission(
+        &self,
+    ) -> control_persistence::driver_release_operation::AdmissionRequest<'_> {
+        control_persistence::driver_release_operation::AdmissionRequest {
+            control_operation_id: self.control_operation_id,
+            control_operation_attempt: self.control_operation_attempt,
+            control_operation_owner: &self.control_operation_owner,
+            idempotency_key: &self.idempotency_key,
+            target_key: &self.target_key,
+            fleet_run_id: self.fleet_run_id,
+            request_digest: &self.request_digest,
+            instance_owner: self.instance_owner,
+            execution_token: self.execution_token,
+            resource_lease_token: self.resource_lease_token,
+            ttl_seconds: 300,
+        }
+    }
+}
+
 type ReleaseDriverAdmissionRow = (
     String,
     Option<Uuid>,
@@ -5700,6 +5720,122 @@ async fn driver_recovery_read_capabilities_require_exact_live_authority() {
     .execute(store.pool())
     .await
     .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable CONTROL_TEST_DATABASE_URL"]
+async fn named_release_operation_preserves_outcomes_receipts_fences_and_quarantine() {
+    use control_persistence::driver_release_operation::{
+        admit, finish_dispatch_uncertain, finish_succeeded, renew,
+    };
+
+    let shared_url = std::env::var("CONTROL_TEST_DATABASE_URL").unwrap();
+    let database = format!("control_named_release_{}", Uuid::new_v4().simple());
+    let mut admin_url = url::Url::parse(&shared_url).unwrap();
+    admin_url.set_path("postgres");
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(admin_url.as_str())
+        .await
+        .unwrap();
+    sqlx::query(AssertSqlSafe(format!("create database \"{database}\"")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let mut test_url = url::Url::parse(&shared_url).unwrap();
+    test_url.set_path(&database);
+    let store = Store::connect(test_url.as_str()).await.unwrap();
+    store.migrate().await.unwrap();
+
+    let first = insert_leased_release_operation(store.pool(), "named-release-a").await;
+    let mut whitespace = first.clone();
+    whitespace.control_operation_owner = "   ".into();
+    assert_eq!(
+        admit(&store, &whitespace.named_admission())
+            .await
+            .unwrap()
+            .outcome,
+        "invalid"
+    );
+    let mut missing = first.clone();
+    missing.control_operation_id = Uuid::nil();
+    assert_eq!(
+        admit(&store, &missing.named_admission())
+            .await
+            .unwrap()
+            .outcome,
+        "upstream_lease_lost"
+    );
+
+    let acquired = admit(&store, &first.named_admission()).await.unwrap();
+    assert_eq!(acquired.outcome, "acquired");
+    let first_authority = acquired.into_authority().expect("acquired authority");
+    assert!(renew(&store, &first_authority, 300).await.unwrap());
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "select control.finish_release_driver_operation($1,$2,$3,$4,$5,'succeeded',$6,null)",
+        )
+        .bind(first_authority.driver_operation_id())
+        .bind(first_authority.instance_owner())
+        .bind(first_authority.execution_token())
+        .bind(first_authority.resource_lease_token())
+        .bind(first_authority.fence_token() + 1)
+        .bind(json!({"substituted":true}))
+        .fetch_one(store.pool())
+        .await
+        .unwrap()
+    );
+
+    let response = json!({"evidence":{"release_id":"named-capability"}});
+    assert!(
+        finish_succeeded(&store, &first_authority, &response)
+            .await
+            .unwrap()
+    );
+    let rebound_owner = "named-release-replay";
+    sqlx::query("update control.operations set attempt=2,leased_by=$2,lease_expires_at=now()+interval '20 minutes' where id=$1")
+        .bind(first.control_operation_id).bind(rebound_owner).execute(store.pool()).await.unwrap();
+    let mut rebound = first.clone();
+    rebound.control_operation_attempt = 2;
+    rebound.control_operation_owner = rebound_owner.into();
+    rebound.instance_owner = Uuid::new_v4();
+    rebound.execution_token = Uuid::new_v4();
+    rebound.resource_lease_token = Uuid::new_v4();
+    let replay = admit(&store, &rebound.named_admission()).await.unwrap();
+    assert_eq!(replay.outcome, "replay");
+    assert_eq!(replay.stored_response, Some(response));
+
+    let second = insert_leased_release_operation(store.pool(), "named-release-b").await;
+    let second_admission = admit(&store, &second.named_admission()).await.unwrap();
+    assert_eq!(second_admission.outcome, "acquired");
+    let second_authority = second_admission.into_authority().expect("second authority");
+    assert!(
+        finish_dispatch_uncertain(&store, &second_authority)
+            .await
+            .unwrap()
+    );
+    let third = insert_leased_release_operation(store.pool(), "named-release-c").await;
+    assert_eq!(
+        admit(&store, &third.named_admission())
+            .await
+            .unwrap()
+            .outcome,
+        "quarantined"
+    );
+    let quarantined: (String, Option<String>) = sqlx::query_as(
+        "select state,safe_error from control.deployment_driver_resource_leases where resource_key='runtime/shared-odoo'",
+    ).fetch_one(store.pool()).await.unwrap();
+    assert_eq!(
+        quarantined,
+        ("quarantined".into(), Some("runtime_outcome_unknown".into()))
+    );
+
+    store.pool().close().await;
+    sqlx::query(AssertSqlSafe(format!("drop database \"{database}\"")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
 }
 
 #[tokio::test]
