@@ -39,18 +39,21 @@ must not be read as current counts.
 
 Current measured state:
 
-- The latest production checkpoint is `6a43f22` (`refactor: extract legal hold
-  release`). Recent checkpoints also completed rollback and extracted recovery
+- The latest production checkpoint is `94c006d` (`refactor: extract legal hold
+  creation`). Recent checkpoints also completed legal-hold release, rollback,
+  and extracted recovery
   creation/duplication/overview/download, removed worker
   domain/route/onboarding shims, removed five driver facades, and retired one
   registered lexical source test.
 - The last clean full local Rust architecture run passed on the exact tree
-  committed as `6a43f22`. Every gate passed. The rollback,
+  committed as `94c006d`. Every gate passed. The rollback,
   recovery-creation, and recovery-restore PostgreSQL evidence also passed
   against fresh disposable digest-pinned PostgreSQL 17 clusters. Restore
   evidence includes cross-tenant substitution rejection, late-write atomic
   rollback, exact command replay, active-operation exclusion, and stale
-  authority rejection.
+  authority rejection. Legal-hold creation/release evidence proves durable
+  authority revalidation, scoped identity validation, replay, exact command
+  storage, and late-write atomic rollback.
 - The source-inspection registry contains 32 tests and 58 literal source reads;
   the baseline was 48 tests and 91 literal reads plus one dynamic scan.
 - The compatibility-artifact checker recognizes 15 tracked artifacts and zero
@@ -60,7 +63,7 @@ Current measured state:
   and all 12 stable executable names. Earlier prose counted 32 before the first
   ten internal rows were retired; the checked TSV is authoritative.
 - Compatibility-source SQL inventory currently contains 17 lexical query
-  constructors in `src/worker.rs` (all inline test fixtures), 62 across
+  constructors in `src/worker.rs` (all inline test fixtures), 59 across
   `src/api.rs` and `src/api/**`, and
   191 across `src/docker_driver.rs` and `src/docker_driver/**`. These are mixed
   production and inline-test counts, not a claim that every occurrence is a
@@ -80,9 +83,9 @@ Execute the remaining work in this order:
    atomic rollback when the final grant fails.
 2. **Finish the API by vertical, not by scaffolding.** Recovery creation and
    restore are complete at `d25ef40` and `2885b43`; next move the remaining
-   platform/governance SQL and handlers. Legal-hold release is complete at
-   `6a43f22`; legal-hold creation, incident creation/assessment, retention-run
-   creation, and privacy-request creation remain. Each of those five root
+   platform/governance SQL and handlers. Legal-hold release and creation are
+   complete at `6a43f22` and `94c006d`; incident creation/assessment,
+   retention-run creation, and privacy-request creation remain. Each of those four root
    mutations currently attempts to store both a command response body and a
    result reference, which the command-table constraint forbids. Correct that
    latent failure inside each tested vertical by retaining the replay body and
