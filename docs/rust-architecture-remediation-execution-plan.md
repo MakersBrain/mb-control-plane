@@ -12,9 +12,10 @@ This plan is complete only when the final gate in this document passes at one
 revision. Passing an earlier tranche does not waive a later compatibility,
 database, Docker, Odoo, or release check.
 
-## Checkpoint status (2026-09-06)
+## Checkpoint status (2026-09-07)
 
-The worker extraction, authentication/error boundary, domain and workshop API
+The release-database rollback consolidation, worker extraction,
+authentication/error boundary, domain and workshop API
 verticals, recovery overview/duplication/download workflows, processor-task
 acknowledgement, worker email/domain/route/onboarding provider cutovers, and
 typed driver orchestration tranche are implemented and independently reviewed.
@@ -38,13 +39,13 @@ must not be read as current counts.
 
 Current measured state:
 
-- The latest production checkpoint is `ccb2c93` (`refactor: remove email and
-  invitation compatibility shims`). Recent checkpoints also extracted recovery
+- The latest production checkpoint is `9254e15` (`test: complete release
+  rollback evidence`). Recent checkpoints also extracted recovery
   duplication/overview/download, removed worker domain/route/onboarding shims,
   removed five driver facades, and retired one registered lexical source test.
-- The last clean full local Rust architecture run passed at `59e7fc0`. Every
-  gate passed. This plan-only follow-up also passes the architecture ledger,
-  compatibility-artifact, source-scan, and diff checks.
+- The last clean full local Rust architecture run passed at `9254e15`. Every
+  gate passed. The rollback PostgreSQL evidence also passed against a fresh
+  disposable PostgreSQL 17 cluster.
 - The source-inspection registry contains 32 tests and 58 literal source reads;
   the baseline was 48 tests and 91 literal reads plus one dynamic scan.
 - The compatibility-artifact checker recognizes 15 tracked artifacts and zero
@@ -63,15 +64,15 @@ Current measured state:
 
 Execute the remaining work in this order:
 
-1. **Finish the rollback consolidation.** Keep one opaque, persistence-minted
-   rollback capability; authenticate the exact adoption, database, recovery
-   point, and prior runtime before restore; retain locks across restore; apply
-   privilege changes atomically; reject expired/unverified recovery points;
-   reauthorize after external effects; and prove that no legacy, public,
-   failed, or unrelated runtime role retains access. Do not add another lexical
-   source-order assertion. Add the missing semantic root effect-order proof as
-   a separate test tranche if it cannot be expressed without a test-only
-   production seam.
+1. **Completed: rollback consolidation (`9254e15`).** The implementation keeps
+   one opaque, persistence-minted rollback capability, authenticates the exact
+   adoption, database, recovery point, and prior runtime before restore, retains
+   locks across restore, applies privilege changes atomically, rejects
+   expired/unverified recovery points, and reauthorizes after external effects.
+   The semantic recording-port suite proves the exact
+   effect order and every failure cutoff; disposable PostgreSQL evidence proves
+   identity substitution rejection, retained locks, exact privileges, and
+   atomic rollback when the final grant fails.
 2. **Finish the API by vertical, not by scaffolding.** Finish recovery creation
    and restore, then move the remaining platform/governance SQL and handlers.
    Finish route-state,
