@@ -39,8 +39,8 @@ must not be read as current counts.
 
 Current measured state:
 
-- The latest production checkpoint is `77672c7` (`refactor: extract privacy
-  export consumption`), following the scoped privacy-restriction fix at
+- The latest production checkpoint is `5506bcf` (`refactor: remove worker
+  privacy facade`), following privacy-export consumption at `77672c7` and the scoped privacy-restriction fix at
   `0363aa4` and privacy-request creation at `2dc4346`. Recent
   checkpoints also completed privacy retention,
   incident creation/assessment, and legal-hold
@@ -121,7 +121,12 @@ Execute the remaining work in this order:
    `control-worker` plus named capabilities. The 17 remaining `src/worker.rs`
    SQL occurrences are inline test fixtures, not production persistence. Preserve the stable
    worker and scheduler binaries and keep `sqlx`/`anyhow` out of the application
-   crate.
+   crate. The root privacy adapter is removed at `5506bcf`: live dispatch now
+   calls canonical `control_worker::privacy` workflows, `PrivacyCrypto`
+   implements the package port directly, and startup constructs the canonical
+   processor client once. Lifecycle is the next smallest root adapter deletion;
+   extraction and release retain the cross-boundary prerequisites described in
+   W4 and W5.
 4. **Finish driver production cutover.** After the 11 release sites, move the
    release-route workflows, recovery, startup, route-set publication/recovery,
    retention, runtime observation, task supervision, application startup, and
