@@ -39,8 +39,10 @@ must not be read as current counts.
 
 Current measured state:
 
-- The latest production checkpoint is `5506bcf` (`refactor: remove worker
-  privacy facade`), following privacy-export consumption at `77672c7` and the scoped privacy-restriction fix at
+- The latest production checkpoint is `2997ef2` (`refactor: extract workshop
+  integrations`), following the worker lifecycle-facade removal at `4103e4e`,
+  worker privacy-facade removal at `5506bcf`, privacy-export consumption at
+  `77672c7`, and the scoped privacy-restriction fix at
   `0363aa4` and privacy-request creation at `2dc4346`. Recent
   checkpoints also completed privacy retention,
   incident creation/assessment, and legal-hold
@@ -75,7 +77,7 @@ Current measured state:
   and all 12 stable executable names. Earlier prose counted 32 before the first
   ten internal rows were retired; the checked TSV is authoritative.
 - Compatibility-source SQL inventory currently contains 17 lexical query
-  constructors in `src/worker.rs` (all inline test fixtures), 47 across
+  constructors in `src/worker.rs` (all inline test fixtures), 45 across
   `src/api.rs` and `src/api/**`, and
   191 across `src/docker_driver.rs` and `src/docker_driver/**`. These are mixed
   production and inline-test counts, not a claim that every occurrence is a
@@ -111,6 +113,10 @@ Execute the remaining work in this order:
    while a scoped request idempotently maintains only its requested workshop
    holds. Its focused unit, strict Clippy, and disposable PostgreSQL 17 semantic
    proof pass.
+   Workshop integrations are complete at `2997ef2`: the authority-revalidating
+   tenant transaction and URL projection are package-owned, the two root SQL
+   constructors and duplicate helper are deleted, and exact disposable
+   PostgreSQL evidence passes.
    Finish route-state,
    router, authentication/error, OpenAPI, application-startup, and binary-facade
    ownership only after their named persistence capabilities exist. Each commit
@@ -124,9 +130,11 @@ Execute the remaining work in this order:
    crate. The root privacy adapter is removed at `5506bcf`: live dispatch now
    calls canonical `control_worker::privacy` workflows, `PrivacyCrypto`
    implements the package port directly, and startup constructs the canonical
-   processor client once. Lifecycle is the next smallest root adapter deletion;
-   extraction and release retain the cross-boundary prerequisites described in
-   W4 and W5.
+   processor client once. The root lifecycle adapter is removed at `4103e4e`:
+   package-owned production effects preserve live trace resolution inside the
+   lifecycle span, and the obsolete deployment-driver forwarding functions are
+   also deleted. Extraction and release retain the cross-boundary prerequisites
+   described in W4 and W5.
 4. **Finish driver production cutover.** After the 11 release sites, move the
    release-route workflows, recovery, startup, route-set publication/recovery,
    retention, runtime observation, task supervision, application startup, and
