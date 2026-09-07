@@ -306,6 +306,46 @@ pub(super) async fn docker_inspect_container(
     response.json().await.map_err(DriverError::internal)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OptionalInspectResponse {
+    Present,
+    Absent,
+}
+
+fn classify_optional_inspect_status(
+    status: StatusCode,
+) -> Result<OptionalInspectResponse, DriverError> {
+    match status {
+        StatusCode::OK => Ok(OptionalInspectResponse::Present),
+        StatusCode::NOT_FOUND => Ok(OptionalInspectResponse::Absent),
+        _ => Err(DriverError::internal(format!(
+            "Docker inspect returned {status}"
+        ))),
+    }
+}
+
+/// Inspect one Docker executor, treating an authoritative 404 as absence.
+pub(super) async fn docker_inspect_optional_container(
+    state: &DriverState,
+    name: &str,
+) -> Result<Option<Value>, DriverError> {
+    let response = state
+        .runtime
+        .client
+        .get(state.runtime.endpoint(&format!("/containers/{name}/json")))
+        .send()
+        .await
+        .map_err(DriverError::internal)?;
+    match classify_optional_inspect_status(response.status())? {
+        OptionalInspectResponse::Present => response
+            .json()
+            .await
+            .map(Some)
+            .map_err(DriverError::internal),
+        OptionalInspectResponse::Absent => Ok(None),
+    }
+}
+
 pub(super) const WORKSPACE_RUNTIME_PAGE_LIMIT: usize = 500;
 const WORKSPACE_RUNTIME_PAGE_MAX_BYTES: usize = 8 * 1024 * 1024;
 
@@ -890,6 +930,25 @@ mod tests {
             DriverBackendKind::Quadlet
         );
         assert!(DriverBackendKind::parse("podman").is_err());
+    }
+
+    #[test]
+    fn optional_executor_inspect_is_absent_only_on_not_found() {
+        assert_eq!(
+            classify_optional_inspect_status(StatusCode::OK).unwrap(),
+            OptionalInspectResponse::Present
+        );
+        assert_eq!(
+            classify_optional_inspect_status(StatusCode::NOT_FOUND).unwrap(),
+            OptionalInspectResponse::Absent
+        );
+        for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ] {
+            assert!(classify_optional_inspect_status(status).is_err());
+        }
     }
 
     #[test]

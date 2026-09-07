@@ -140,19 +140,25 @@ pub fn driver_postgres_application_name(instance_id: Uuid) -> String {
     format!("mb-driver-v1-{instance_id}")
 }
 
-/// Authoritative state of an exact executor identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExecutorState {
-    /// At least one exact executor is still active.
+enum ExecutorState {
     Active,
-    /// Every observed executor is authoritatively absent or terminal.
     Quiescent,
-    /// Observation cannot prove either active or quiescent state.
     Ambiguous,
 }
 
-/// Interprets an exact runtime object inspection without performing I/O.
-pub fn observe_runtime_object(
+/// Result of the ordered fleet-wide quiescence proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseExecutorFleetState {
+    /// The original deployment-driver process still owns non-idle SQL work.
+    OriginalDriverActive,
+    /// A release executor is active or cannot be identified authoritatively.
+    ReleaseExecutorNotQuiescent,
+    /// The original driver and every release executor are quiescent.
+    Quiescent,
+}
+
+fn observe_runtime_object(
     identity: &ReleaseExecutorIdentity,
     inspect: Option<&Value>,
 ) -> ExecutorState {
@@ -169,67 +175,168 @@ pub fn observe_runtime_object(
     }
 }
 
-/// Combines runtime and database observations conservatively.
-pub fn combine_executor_states(states: &[ExecutorState]) -> ExecutorState {
-    if states.contains(&ExecutorState::Active) {
-        ExecutorState::Active
-    } else if states.contains(&ExecutorState::Ambiguous) {
-        ExecutorState::Ambiguous
-    } else {
-        ExecutorState::Quiescent
+/// One runtime executor that must be proven quiescent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseExecutorObservationTarget {
+    container: String,
+    adoption_id: Uuid,
+}
+
+impl ReleaseExecutorObservationTarget {
+    /// Binds a runtime object name to its tenant-adoption identity.
+    #[must_use]
+    pub fn new(container: String, adoption_id: Uuid) -> Self {
+        Self {
+            container,
+            adoption_id,
+        }
+    }
+
+    fn container(&self) -> &str {
+        &self.container
+    }
+
+    fn adoption_id(&self) -> Uuid {
+        self.adoption_id
     }
 }
 
-/// Read-only live observations required to prove executor quiescence.
+/// Runtime transport needed to inspect release executor objects.
 #[async_trait]
-pub trait ExecutorObservationPort: Send + Sync {
+pub trait ExecutorRuntimeObservationPort: Send + Sync {
     /// Loads the exact runtime object, or `None` after authoritative not-found.
     async fn runtime_object(
         &self,
         container: &str,
     ) -> Result<Option<Value>, ExecutorObservationError>;
+}
 
-    /// Reports whether a backend exists for the exact release executor.
+#[async_trait]
+trait ExecutorObservationEffects: Send + Sync {
+    async fn runtime_object(
+        &self,
+        container: &str,
+    ) -> Result<Option<Value>, ExecutorObservationError>;
+
     async fn release_executor_active(
         &self,
         application_name: &str,
     ) -> Result<bool, ExecutorObservationError>;
 
-    /// Reports whether the original driver process still owns non-idle SQL work.
     async fn driver_executor_active(
         &self,
         application_name: &str,
     ) -> Result<bool, ExecutorObservationError>;
 }
 
-/// Observes every executor surface in order and returns a fail-closed result.
-pub async fn observe_release_executor_quiescence<P: ExecutorObservationPort>(
-    port: &P,
-    container: &str,
-    identity: &ReleaseExecutorIdentity,
+struct LiveExecutorObservation<'a, P> {
+    runtime: &'a P,
+    postgres: &'a control_persistence::Store,
+}
+
+#[async_trait]
+impl<P: ExecutorRuntimeObservationPort> ExecutorObservationEffects
+    for LiveExecutorObservation<'_, P>
+{
+    async fn runtime_object(
+        &self,
+        container: &str,
+    ) -> Result<Option<Value>, ExecutorObservationError> {
+        self.runtime.runtime_object(container).await
+    }
+
+    async fn release_executor_active(
+        &self,
+        application_name: &str,
+    ) -> Result<bool, ExecutorObservationError> {
+        control_persistence::driver_executor_quiescence::release_executor_count(
+            self.postgres.pool(),
+            application_name,
+        )
+        .await
+        .map(|count| count != 0)
+        .map_err(|_| ExecutorObservationError::ObservationFailed)
+    }
+
+    async fn driver_executor_active(
+        &self,
+        application_name: &str,
+    ) -> Result<bool, ExecutorObservationError> {
+        control_persistence::driver_executor_quiescence::active_driver_count(
+            self.postgres.pool(),
+            application_name,
+        )
+        .await
+        .map(|count| count != 0)
+        .map_err(|_| ExecutorObservationError::ObservationFailed)
+    }
+}
+
+/// Proves the original driver and every release executor quiescent in strict order.
+///
+/// The original driver's non-idle PostgreSQL sessions are checked first. Each
+/// release executor is then checked at the runtime before its exact PostgreSQL
+/// identity. Any active, ambiguous, or failed observation prevents all later
+/// observations.
+pub async fn observe_release_executor_fleet_quiescence<P: ExecutorRuntimeObservationPort>(
+    runtime: &P,
+    postgres: &control_persistence::Store,
+    fleet_run_id: Uuid,
+    driver_operation_id: Uuid,
+    original_fence_token: i64,
     original_instance_id: Uuid,
-) -> Result<ExecutorState, ExecutorObservationError> {
+    targets: &[ReleaseExecutorObservationTarget],
+) -> Result<ReleaseExecutorFleetState, ExecutorObservationError> {
+    observe_release_executor_fleet(
+        &LiveExecutorObservation { runtime, postgres },
+        fleet_run_id,
+        driver_operation_id,
+        original_fence_token,
+        original_instance_id,
+        targets,
+    )
+    .await
+}
+
+async fn observe_release_executor_fleet<P: ExecutorObservationEffects>(
+    effects: &P,
+    fleet_run_id: Uuid,
+    driver_operation_id: Uuid,
+    original_fence_token: i64,
+    original_instance_id: Uuid,
+    targets: &[ReleaseExecutorObservationTarget],
+) -> Result<ReleaseExecutorFleetState, ExecutorObservationError> {
     if original_instance_id.is_nil() {
         return Err(ExecutorObservationError::InvalidIdentity);
     }
-    let runtime = observe_runtime_object(identity, port.runtime_object(container).await?.as_ref());
-    let release = if port
-        .release_executor_active(&identity.postgres_application_name())
-        .await?
-    {
-        ExecutorState::Active
-    } else {
-        ExecutorState::Quiescent
-    };
-    let driver = if port
+    if effects
         .driver_executor_active(&driver_postgres_application_name(original_instance_id))
         .await?
     {
-        ExecutorState::Active
-    } else {
-        ExecutorState::Quiescent
-    };
-    Ok(combine_executor_states(&[runtime, release, driver]))
+        return Ok(ReleaseExecutorFleetState::OriginalDriverActive);
+    }
+    for target in targets {
+        let identity = ReleaseExecutorIdentity::new(
+            fleet_run_id,
+            driver_operation_id,
+            original_fence_token,
+            target.adoption_id(),
+        )?;
+        let runtime = observe_runtime_object(
+            &identity,
+            effects.runtime_object(target.container()).await?.as_ref(),
+        );
+        if runtime != ExecutorState::Quiescent {
+            return Ok(ReleaseExecutorFleetState::ReleaseExecutorNotQuiescent);
+        }
+        if effects
+            .release_executor_active(&identity.postgres_application_name())
+            .await?
+        {
+            return Ok(ReleaseExecutorFleetState::ReleaseExecutorNotQuiescent);
+        }
+    }
+    Ok(ReleaseExecutorFleetState::Quiescent)
 }
 
 #[cfg(test)]
@@ -333,18 +440,6 @@ mod tests {
     }
 
     #[test]
-    fn combined_state_preserves_active_and_ambiguous_observations() {
-        assert_eq!(
-            combine_executor_states(&[ExecutorState::Quiescent, ExecutorState::Ambiguous]),
-            ExecutorState::Ambiguous
-        );
-        assert_eq!(
-            combine_executor_states(&[ExecutorState::Ambiguous, ExecutorState::Active]),
-            ExecutorState::Active
-        );
-    }
-
-    #[test]
     fn driver_postgres_name_is_exact_and_bounded() {
         let instance = Uuid::parse_str("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").unwrap();
         let name = driver_postgres_application_name(instance);
@@ -352,13 +447,15 @@ mod tests {
         assert!(name.len() <= 63);
     }
 
-    struct RecordingPort {
+    struct RecordingEffects {
         calls: Mutex<Vec<String>>,
-        fail_release: bool,
+        driver_active: bool,
+        runtime_objects: Mutex<Vec<Option<Value>>>,
+        release_results: Mutex<Vec<Result<bool, ExecutorObservationError>>>,
     }
 
     #[async_trait]
-    impl ExecutorObservationPort for RecordingPort {
+    impl ExecutorObservationEffects for RecordingEffects {
         async fn runtime_object(
             &self,
             container: &str,
@@ -367,7 +464,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("runtime:{container}"));
-            Ok(None)
+            Ok(self.runtime_objects.lock().unwrap().remove(0))
         }
 
         async fn release_executor_active(
@@ -375,11 +472,7 @@ mod tests {
             name: &str,
         ) -> Result<bool, ExecutorObservationError> {
             self.calls.lock().unwrap().push(format!("release:{name}"));
-            if self.fail_release {
-                Err(ExecutorObservationError::ObservationFailed)
-            } else {
-                Ok(false)
-            }
+            self.release_results.lock().unwrap().remove(0)
         }
 
         async fn driver_executor_active(
@@ -387,54 +480,188 @@ mod tests {
             name: &str,
         ) -> Result<bool, ExecutorObservationError> {
             self.calls.lock().unwrap().push(format!("driver:{name}"));
-            Ok(false)
+            Ok(self.driver_active)
         }
     }
 
+    fn target(container: &str, adoption_id: Uuid) -> ReleaseExecutorObservationTarget {
+        ReleaseExecutorObservationTarget::new(container.to_owned(), adoption_id)
+    }
+
     #[tokio::test]
-    async fn recording_port_receives_exact_identities_in_order() {
-        let identity = identity();
+    async fn recording_effects_receive_every_exact_identity_in_live_order() {
+        let first = identity();
+        let second = ReleaseExecutorIdentity::new(
+            first.fleet_run_id,
+            first.driver_operation_id,
+            first.original_fence_token,
+            Uuid::parse_str("44444444-4444-4444-8444-444444444444").unwrap(),
+        )
+        .unwrap();
         let original = Uuid::parse_str("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").unwrap();
-        let port = RecordingPort {
+        let effects = RecordingEffects {
             calls: Mutex::new(Vec::new()),
-            fail_release: false,
+            driver_active: false,
+            runtime_objects: Mutex::new(vec![None, None]),
+            release_results: Mutex::new(vec![Ok(false), Ok(false)]),
         };
-        let state =
-            observe_release_executor_quiescence(&port, "release-job", &identity, original).await;
-        assert_eq!(state, Ok(ExecutorState::Quiescent));
+        let state = observe_release_executor_fleet(
+            &effects,
+            first.fleet_run_id,
+            first.driver_operation_id,
+            first.original_fence_token,
+            original,
+            &[
+                target("release-first", first.adoption_id),
+                target("release-second", second.adoption_id),
+            ],
+        )
+        .await;
+        assert_eq!(state, Ok(ReleaseExecutorFleetState::Quiescent));
         assert_eq!(
-            port.calls.into_inner().unwrap(),
+            effects.calls.into_inner().unwrap(),
             vec![
-                "runtime:release-job".to_owned(),
-                format!("release:{}", identity.postgres_application_name()),
                 format!("driver:{}", driver_postgres_application_name(original)),
+                "runtime:release-first".to_owned(),
+                format!("release:{}", first.postgres_application_name()),
+                "runtime:release-second".to_owned(),
+                format!("release:{}", second.postgres_application_name()),
             ]
         );
     }
 
     #[tokio::test]
     async fn observation_failure_prevents_later_effects() {
-        let port = RecordingPort {
+        let effects = RecordingEffects {
             calls: Mutex::new(Vec::new()),
-            fail_release: true,
+            driver_active: false,
+            runtime_objects: Mutex::new(vec![None]),
+            release_results: Mutex::new(vec![Err(ExecutorObservationError::ObservationFailed)]),
         };
-        let result =
-            observe_release_executor_quiescence(&port, "release-job", &identity(), Uuid::new_v4())
-                .await;
+        let result = observe_release_executor_fleet(
+            &effects,
+            identity().fleet_run_id,
+            identity().driver_operation_id,
+            identity().original_fence_token,
+            Uuid::new_v4(),
+            &[target("release-job", identity().adoption_id)],
+        )
+        .await;
         assert_eq!(result, Err(ExecutorObservationError::ObservationFailed));
-        assert_eq!(port.calls.into_inner().unwrap().len(), 2);
+        assert_eq!(effects.calls.into_inner().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn active_driver_and_ambiguous_runtime_stop_before_later_surfaces() {
+        let active = RecordingEffects {
+            calls: Mutex::new(Vec::new()),
+            driver_active: true,
+            runtime_objects: Mutex::new(Vec::new()),
+            release_results: Mutex::new(Vec::new()),
+        };
+        assert_eq!(
+            observe_release_executor_fleet(
+                &active,
+                identity().fleet_run_id,
+                identity().driver_operation_id,
+                identity().original_fence_token,
+                Uuid::new_v4(),
+                &[target("release-job", identity().adoption_id)],
+            )
+            .await,
+            Ok(ReleaseExecutorFleetState::OriginalDriverActive)
+        );
+        assert_eq!(active.calls.into_inner().unwrap().len(), 1);
+
+        let ambiguous = RecordingEffects {
+            calls: Mutex::new(Vec::new()),
+            driver_active: false,
+            runtime_objects: Mutex::new(vec![Some(json!({"State":{"Running":false}}))]),
+            release_results: Mutex::new(Vec::new()),
+        };
+        assert_eq!(
+            observe_release_executor_fleet(
+                &ambiguous,
+                identity().fleet_run_id,
+                identity().driver_operation_id,
+                identity().original_fence_token,
+                Uuid::new_v4(),
+                &[target("release-job", identity().adoption_id)],
+            )
+            .await,
+            Ok(ReleaseExecutorFleetState::ReleaseExecutorNotQuiescent)
+        );
+        assert_eq!(ambiguous.calls.into_inner().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn active_release_and_invalid_later_identity_stop_at_the_exact_target() {
+        let exact = identity();
+        let active = RecordingEffects {
+            calls: Mutex::new(Vec::new()),
+            driver_active: false,
+            runtime_objects: Mutex::new(vec![None]),
+            release_results: Mutex::new(vec![Ok(true)]),
+        };
+        assert_eq!(
+            observe_release_executor_fleet(
+                &active,
+                exact.fleet_run_id,
+                exact.driver_operation_id,
+                exact.original_fence_token,
+                Uuid::new_v4(),
+                &[
+                    target("release-first", exact.adoption_id),
+                    target("release-second", Uuid::new_v4()),
+                ],
+            )
+            .await,
+            Ok(ReleaseExecutorFleetState::ReleaseExecutorNotQuiescent)
+        );
+        assert_eq!(active.calls.into_inner().unwrap().len(), 3);
+
+        let invalid = RecordingEffects {
+            calls: Mutex::new(Vec::new()),
+            driver_active: false,
+            runtime_objects: Mutex::new(vec![None]),
+            release_results: Mutex::new(vec![Ok(false)]),
+        };
+        assert_eq!(
+            observe_release_executor_fleet(
+                &invalid,
+                exact.fleet_run_id,
+                exact.driver_operation_id,
+                exact.original_fence_token,
+                Uuid::new_v4(),
+                &[
+                    target("release-first", exact.adoption_id),
+                    target("release-invalid", Uuid::nil()),
+                ],
+            )
+            .await,
+            Err(ExecutorObservationError::InvalidIdentity)
+        );
+        assert_eq!(invalid.calls.into_inner().unwrap().len(), 3);
     }
 
     #[tokio::test]
     async fn nil_driver_identity_prevents_every_observation() {
-        let port = RecordingPort {
+        let effects = RecordingEffects {
             calls: Mutex::new(Vec::new()),
-            fail_release: false,
+            driver_active: false,
+            runtime_objects: Mutex::new(Vec::new()),
+            release_results: Mutex::new(Vec::new()),
         };
-        let result =
-            observe_release_executor_quiescence(&port, "release-job", &identity(), Uuid::nil())
-                .await;
+        let result = observe_release_executor_fleet(
+            &effects,
+            identity().fleet_run_id,
+            identity().driver_operation_id,
+            identity().original_fence_token,
+            Uuid::nil(),
+            &[target("release-job", identity().adoption_id)],
+        )
+        .await;
         assert_eq!(result, Err(ExecutorObservationError::InvalidIdentity));
-        assert!(port.calls.into_inner().unwrap().is_empty());
+        assert!(effects.calls.into_inner().unwrap().is_empty());
     }
 }

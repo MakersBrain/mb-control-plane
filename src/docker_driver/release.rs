@@ -2,9 +2,8 @@ use super::*;
 
 use async_trait::async_trait;
 
-use super::executor_quiescence::ReleaseExecutorIdentity;
 use crate::outbound_http::TraceRequestBuilderExt as _;
-use control_driver::executor_quiescence::ReleaseExecutorBinding;
+use control_driver::executor_quiescence::{ReleaseExecutorBinding, ReleaseExecutorIdentity};
 
 #[tracing::instrument(
     name = "deployment_driver.release.execute",

@@ -31,7 +31,6 @@ use control_driver::runtime::RuntimeBackendKind as DriverBackendKind;
 use control_persistence::{Store, TenantStore};
 
 mod docker_client;
-mod executor_quiescence;
 mod fleet_reconciliation;
 mod gateway;
 mod generation_retention_scheduler;
@@ -666,9 +665,9 @@ pub async fn build_application(config: DockerDriverConfig) -> anyhow::Result<Dri
     let postgres_options = config
         .postgres_admin_url
         .parse::<PgConnectOptions>()?
-        .application_name(&executor_quiescence::driver_postgres_application_name(
-            instance_id,
-        ));
+        .application_name(
+            &control_driver::executor_quiescence::driver_postgres_application_name(instance_id),
+        );
     let postgres = PgPoolOptions::new()
         .max_connections(2)
         .connect_with(postgres_options)
@@ -845,6 +844,12 @@ impl IntoResponse for DriverError {
 
 impl From<control_driver::route_projection::RouteProjectionError> for DriverError {
     fn from(error: control_driver::route_projection::RouteProjectionError) -> Self {
+        Self::internal(error)
+    }
+}
+
+impl From<control_driver::executor_quiescence::ExecutorObservationError> for DriverError {
+    fn from(error: control_driver::executor_quiescence::ExecutorObservationError) -> Self {
         Self::internal(error)
     }
 }

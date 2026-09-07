@@ -9,9 +9,37 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use control_driver::executor_quiescence::{
+    ExecutorObservationError, ExecutorRuntimeObservationPort, ReleaseExecutorFleetState,
+    ReleaseExecutorObservationTarget, observe_release_executor_fleet_quiescence,
+};
 
-use super::executor_quiescence::{ExecutorState, ReleaseExecutorIdentity};
 use super::*;
+
+struct LiveExecutorRuntimeObservation<'a> {
+    state: &'a DriverState,
+}
+
+#[async_trait]
+impl ExecutorRuntimeObservationPort for LiveExecutorRuntimeObservation<'_> {
+    async fn runtime_object(
+        &self,
+        container: &str,
+    ) -> Result<Option<Value>, ExecutorObservationError> {
+        validate_name(container).map_err(|_| ExecutorObservationError::ObservationFailed)?;
+        match &self.state.backend {
+            RuntimeBackend::Docker => {
+                docker_client::docker_inspect_optional_container(self.state, container)
+                    .await
+                    .map_err(|_| ExecutorObservationError::ObservationFailed)
+            }
+            RuntimeBackend::Quadlet(backend) => backend
+                .inspect_job(container)
+                .await
+                .map_err(|_| ExecutorObservationError::ObservationFailed),
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct ReleaseRuntimeObservationRequest<'a> {
@@ -454,30 +482,35 @@ async fn observe_release_runtime_with_fs<F: ReleaseRuntimeObservationFsPort>(
         files.runtime_password.expose(),
     );
 
-    if super::executor_quiescence::observe_postgres_driver(state, request.original_instance_owner)
-        .await?
-        != ExecutorState::Quiescent
+    let executor_targets = tenants
+        .iter()
+        .map(|tenant| {
+            let job = state.config.docker_resource(format!(
+                "release-upgrade-{}",
+                &tenant.adoption_id.simple().to_string()[..12]
+            ));
+            ReleaseExecutorObservationTarget::new(job, tenant.adoption_id)
+        })
+        .collect::<Vec<_>>();
+    let postgres = Store::from_existing_pool(state.postgres.clone());
+    match observe_release_executor_fleet_quiescence(
+        &LiveExecutorRuntimeObservation { state },
+        &postgres,
+        request.fleet_run_id,
+        request.driver_operation_id,
+        request.original_global_fence_token,
+        request.original_instance_owner,
+        &executor_targets,
+    )
+    .await?
     {
-        return Err(DriverError::internal("original release executor is active"));
-    }
-    for tenant in &tenants {
-        let identity = ReleaseExecutorIdentity::new(
-            request.fleet_run_id,
-            request.driver_operation_id,
-            request.original_global_fence_token,
-            tenant.adoption_id,
-        )?;
-        let job = state.config.docker_resource(format!(
-            "release-upgrade-{}",
-            &tenant.adoption_id.simple().to_string()[..12]
-        ));
-        if super::executor_quiescence::observe_runtime_executor(state, &job, &identity).await?
-            != ExecutorState::Quiescent
-            || super::executor_quiescence::observe_postgres_executor(state, &identity).await?
-                != ExecutorState::Quiescent
-        {
+        ReleaseExecutorFleetState::OriginalDriverActive => {
+            return Err(DriverError::internal("original release executor is active"));
+        }
+        ReleaseExecutorFleetState::ReleaseExecutorNotQuiescent => {
             return Err(DriverError::internal("release executor is not quiescent"));
         }
+        ReleaseExecutorFleetState::Quiescent => {}
     }
 
     let candidate = inspect_container(state, &runtime_container).await?;
