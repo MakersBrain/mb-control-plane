@@ -1105,6 +1105,24 @@ pub struct PrivacyIncidentCreationCommand<'a> {
     pub correlation_id: Uuid,
 }
 
+/// Trusted inputs for one atomic retention-run creation.
+pub struct RetentionRunCreationCommand<'a> {
+    /// Current operator whose durable role must be revalidated.
+    pub actor: Uuid,
+    /// Existing retention-policy version.
+    pub policy_version: i32,
+    /// Whether the run only reports prospective effects.
+    pub dry_run: bool,
+    /// Validated command idempotency key.
+    pub idempotency_key: &'a str,
+    /// Identity allocated for the new retention run.
+    pub run_id: Uuid,
+    /// Request correlation identity.
+    pub correlation_id: Uuid,
+    /// Validated W3C trace context propagated to the operation.
+    pub trace_context: W3cTraceContext,
+}
+
 /// Failure from an atomic platform mutation workflow.
 #[derive(Debug, Error)]
 pub enum PlatformMutationError {
@@ -2059,6 +2077,131 @@ impl PlatformMutationStore {
             version,
             body,
         })
+    }
+
+    /// Atomically admits, enqueues, creates, audits, and completes a retention run.
+    pub async fn create_retention_run(
+        &self,
+        command: RetentionRunCreationCommand<'_>,
+    ) -> Result<PlatformMutationOutcome, PlatformMutationError> {
+        let semantic = json!({
+            "policy_version": command.policy_version,
+            "dry_run": command.dry_run,
+        });
+        let mut tx = self.store.begin().await?;
+        let roles = sqlx::query_scalar::<_, String>(
+            "select role from control.platform_role_assignments where user_id=$1 and revoked_at is null order by role for share",
+        )
+        .bind(command.actor)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?;
+        if !roles
+            .iter()
+            .any(|role| matches!(role.as_str(), "technical_admin" | "privacy_reviewer"))
+        {
+            return Err(PlatformMutationError::Forbidden);
+        }
+        let command_id = match tx
+            .admit_command(NewCommand {
+                actor_user_id: command.actor,
+                scope: "platform:privacy:retention",
+                command_kind: "privacy.retention.start",
+                idempotency_key: command.idempotency_key,
+                semantic_request: &semantic,
+                expected_version: None,
+            })
+            .await?
+        {
+            CommandAdmission::New { command_id } => command_id,
+            CommandAdmission::Replay {
+                response_status,
+                response_body,
+                ..
+            } => {
+                let body = response_body.ok_or(PlatformMutationError::StoredContract)?;
+                tx.commit()
+                    .await
+                    .map_err(|_| PersistenceError::AmbiguousCommit)?;
+                return Ok(PlatformMutationOutcome {
+                    status: response_status,
+                    body,
+                });
+            }
+            CommandAdmission::InProgress {
+                command_id,
+                operation_id,
+            } => {
+                tx.commit()
+                    .await
+                    .map_err(|_| PersistenceError::AmbiguousCommit)?;
+                return Ok(PlatformMutationOutcome {
+                    status: 202,
+                    body: json!({"command_id":command_id,"operation_id":operation_id,"in_progress":true}),
+                });
+            }
+        };
+        let policy_status = sqlx::query_scalar::<_, String>(
+            "select status from control.retention_policy_versions where version=$1 for share",
+        )
+        .bind(command.policy_version)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?
+        .ok_or(PlatformMutationError::NotFound)?;
+        if !command.dry_run && policy_status != "approved" {
+            return Err(PlatformMutationError::Conflict(
+                "live retention requires an approved policy version",
+            ));
+        }
+        let payload = json!({"retention_run_id":command.run_id});
+        let operation_id = Store::enqueue(
+            &mut tx,
+            NewOperation {
+                kind: OperationKind::PrivacyRetention,
+                workshop_id: None,
+                target_user_id: None,
+                desired_epoch: None,
+                payload: &payload,
+                requested_by: Some(command.actor),
+                correlation_id: command.correlation_id,
+                idempotency_key: &format!("command:{command_id}"),
+            },
+            command.trace_context,
+        )
+        .await?;
+        sqlx::query("insert into control.retention_runs(id,policy_version,operation_id,dry_run) values($1,$2,$3,$4)")
+            .bind(command.run_id)
+            .bind(command.policy_version)
+            .bind(operation_id)
+            .bind(command.dry_run)
+            .execute(&mut *tx)
+            .await
+            .map_err(PersistenceError::from)?;
+        sqlx::query("insert into control.audit_events(id,actor_audit_subject_id,workshop_id,action,target_type,target_id,correlation_id,outcome,detail) select $1,(select audit_subject_id from control.users where id=$2),null,'privacy.retention.start','retention_run',$3,$4,'accepted',jsonb_build_object('command_id',$5,'request_digest',encode(c.request_digest,'hex'),'result_class','accepted') from control.commands c where c.id=$5")
+            .bind(Uuid::new_v4()).bind(command.actor).bind(command.run_id.to_string())
+            .bind(command.correlation_id).bind(command_id).execute(&mut *tx).await.map_err(PersistenceError::from)?;
+        let body = json!({
+            "id": command.run_id,
+            "operation_id": operation_id,
+            "policy_version": command.policy_version,
+            "dry_run": command.dry_run,
+            "state": "queued",
+        });
+        tx.complete_command(
+            command_id,
+            CommandResult {
+                operation_id: Some(operation_id),
+                response_status: 202,
+                response_body: Some(&body),
+                result_ref: None,
+            },
+        )
+        .await?;
+        tx.commit()
+            .await
+            .map_err(|_| PersistenceError::AmbiguousCommit)?;
+        Ok(PlatformMutationOutcome { status: 202, body })
     }
 
     /// Atomically admits, validates workshop scope, creates, audits, and completes an incident.

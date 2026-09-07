@@ -427,31 +427,6 @@ async fn revalidate_workshop_scope(
     Ok(())
 }
 
-async fn revalidate_platform_scope(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    scope: &PlatformScope,
-) -> ApiResult<()> {
-    // Row locks keep every currently-authorizing grant active until the
-    // mutation commits. A concurrent revocation therefore either wins before
-    // this query (and is rejected below) or waits until this command finishes.
-    let roles = sqlx::query_scalar::<_, String>(
-        "select role from control.platform_role_assignments
-         where user_id=$1 and revoked_at is null
-         order by role for share",
-    )
-    .bind(scope.principal().user_id)
-    .fetch_all(&mut **tx)
-    .await?;
-    if !platform_scope_is_current(scope, &roles) {
-        return Err(ApiError::Forbidden);
-    }
-    Ok(())
-}
-
-fn platform_scope_is_current(scope: &PlatformScope, current_roles: &[String]) -> bool {
-    scope.permission().allows(current_roles)
-}
-
 fn workshop_scope_is_current(
     scope: &WorkshopScope,
     current_role: WorkshopRole,
@@ -721,15 +696,6 @@ async fn platform_roles(state: &AppState, who: &Principal) -> ApiResult<Vec<Stri
 
 async fn is_operator(state: &AppState, who: &Principal) -> ApiResult<bool> {
     Ok(!platform_roles(state, who).await?.is_empty())
-}
-
-fn require_step_up(who: &Principal) -> ApiResult<()> {
-    if !who.recent_strong_authentication {
-        return Err(ApiError::Precondition(
-            "recent multi-factor or phishing-resistant authentication is required",
-        ));
-    }
-    Ok(())
 }
 
 async fn link_identity(
@@ -1445,10 +1411,9 @@ mod tests {
 
     use super::{
         ApiError, WorkshopRole, api_timestamp, etag, exact_bearer, expected_version,
-        non_operator_can_retry_operation, platform_scope_is_current, valid_gtin14,
-        workshop_scope_is_current,
+        non_operator_can_retry_operation, valid_gtin14, workshop_scope_is_current,
     };
-    use crate::auth::{PlatformPermission, PlatformScope, Principal, WorkshopScope};
+    use crate::auth::WorkshopScope;
     use control_domain::WorkshopPermission;
 
     #[test]
@@ -1471,32 +1436,6 @@ mod tests {
             8
         ));
         assert!(!workshop_scope_is_current(&scope, WorkshopRole::Viewer, 7));
-    }
-
-    #[test]
-    fn platform_mutation_scope_requires_a_current_authorizing_role() {
-        let principal = Principal {
-            user_id: Uuid::new_v4(),
-            issuer: "https://auth.example.test".into(),
-            subject: "operator".into(),
-            email: "operator@example.test".into(),
-            recent_strong_authentication: true,
-        };
-        let scope = PlatformScope::new(principal, PlatformPermission::OperateFleet);
-
-        assert!(platform_scope_is_current(
-            &scope,
-            &["release_operator".into()]
-        ));
-        assert!(platform_scope_is_current(
-            &scope,
-            &["technical_admin".into()]
-        ));
-        assert!(!platform_scope_is_current(&scope, &[]));
-        assert!(!platform_scope_is_current(
-            &scope,
-            &["privacy_reviewer".into()]
-        ));
     }
 
     #[test]

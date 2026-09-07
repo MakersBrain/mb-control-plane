@@ -23,9 +23,10 @@ use crate::contracts::{
     PlatformUserResponse, PlatformWorkshopDetailResponse, PlatformWorkshopResponse,
     PrivacyIncidentResponse, PrivacyOverviewResponse, PrivacyPlatformStateResponse,
     PrivacyPolicyVersionResponse, PrivacyRequestResponse, ProcessorApprovalResponse,
-    ProcessorTaskResponse, QueueStatusResponse, RehearsalStatusResponse, RetentionRunResponse,
-    RuntimeReleaseSlotResponse, ServiceStatusResponse, TenantReleaseAdoptionResponse,
-    UsageCounterResponse, WorkerStatusResponse, WorkshopDeletionResponse,
+    ProcessorTaskResponse, QueueStatusResponse, RehearsalStatusResponse,
+    RetentionRunCommandResponse, RetentionRunResponse, RuntimeReleaseSlotResponse,
+    ServiceStatusResponse, TenantReleaseAdoptionResponse, UsageCounterResponse,
+    WorkerStatusResponse, WorkshopDeletionResponse,
 };
 
 /// Failure while projecting a platform-administration response.
@@ -389,6 +390,41 @@ pub struct PrivacyIncidentCreationCommand {
     pub incident_id: Uuid,
     /// Request correlation identity.
     pub correlation_id: Uuid,
+}
+
+/// Request body for starting one retention-policy run.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateRetentionRun {
+    /// Existing retention-policy version to execute.
+    pub policy_version: i32,
+    /// Whether the worker must only report prospective effects.
+    pub dry_run: bool,
+}
+
+/// Opaque retention-run facts validated before HTTP headers are inspected.
+pub struct ValidatedRetentionRun {
+    policy_version: i32,
+    dry_run: bool,
+}
+
+/// Trusted metadata supplied by the retention-run HTTP boundary.
+pub struct RetentionRunCommand {
+    /// Validated command idempotency key.
+    pub idempotency_key: String,
+    /// Identity allocated for the new run.
+    pub run_id: Uuid,
+    /// Request correlation identity.
+    pub correlation_id: Uuid,
+    /// Validated current W3C trace context.
+    pub trace_context: control_persistence::W3cTraceContext,
+}
+
+/// Typed HTTP-independent result of a retention-run command.
+pub struct RetentionRunReply {
+    /// Persisted response status.
+    pub status: u16,
+    /// Persisted typed response body.
+    pub body: RetentionRunCommandResponse,
 }
 
 /// Optional filters for the platform operation listing.
@@ -1748,6 +1784,51 @@ pub async fn create_privacy_incident(
         .map_err(map_mutation_error)
 }
 
+/// Validates retention-run body semantics before HTTP headers are inspected.
+pub fn validate_retention_run(
+    principal: &Principal,
+    body: CreateRetentionRun,
+) -> Result<ValidatedRetentionRun, PlatformError> {
+    if !body.dry_run && !principal.recent_strong_authentication {
+        return Err(PlatformError::Precondition(
+            "recent multi-factor or phishing-resistant authentication is required",
+        ));
+    }
+    Ok(ValidatedRetentionRun {
+        policy_version: body.policy_version,
+        dry_run: body.dry_run,
+    })
+}
+
+/// Starts a validated retention run through atomic persistence.
+pub async fn create_retention_run(
+    store: &control_persistence::api_platform::PlatformMutationStore,
+    scope: &PlatformAuthority,
+    run: ValidatedRetentionRun,
+    command: RetentionRunCommand,
+) -> Result<RetentionRunReply, PlatformError> {
+    require_permission(scope, PlatformPermission::RunRetention)?;
+    let outcome = store
+        .create_retention_run(
+            control_persistence::api_platform::RetentionRunCreationCommand {
+                actor: scope.principal().user_id,
+                policy_version: run.policy_version,
+                dry_run: run.dry_run,
+                idempotency_key: &command.idempotency_key,
+                run_id: command.run_id,
+                correlation_id: command.correlation_id,
+                trace_context: command.trace_context,
+            },
+        )
+        .await
+        .map_err(map_mutation_error)?;
+    let body = serde_json::from_value(outcome.body).map_err(|_| PlatformError::StoredContract)?;
+    Ok(RetentionRunReply {
+        status: outcome.status,
+        body,
+    })
+}
+
 /// Checks step-up evidence and exact release confirmation before header
 /// validation, preserving the established rejection precedence.
 pub fn confirm_release_adoption(
@@ -2570,5 +2651,49 @@ mod tests {
                 "a new incident must be investigating or contained"
             ))
         ));
+    }
+
+    #[test]
+    fn live_retention_requires_step_up_before_header_validation() {
+        let principal = Principal {
+            user_id: Uuid::new_v4(),
+            issuer: "https://identity.example.test".into(),
+            subject: "privacy-reviewer".into(),
+            email: "privacy-reviewer@example.test".into(),
+            recent_strong_authentication: false,
+        };
+        assert!(matches!(
+            super::validate_retention_run(
+                &principal,
+                super::CreateRetentionRun {
+                    policy_version: 7,
+                    dry_run: false,
+                },
+            ),
+            Err(super::PlatformError::Precondition(
+                "recent multi-factor or phishing-resistant authentication is required"
+            ))
+        ));
+    }
+
+    #[test]
+    fn dry_run_retention_does_not_require_step_up() {
+        let principal = Principal {
+            user_id: Uuid::new_v4(),
+            issuer: "https://identity.example.test".into(),
+            subject: "privacy-reviewer".into(),
+            email: "privacy-reviewer@example.test".into(),
+            recent_strong_authentication: false,
+        };
+        assert!(
+            super::validate_retention_run(
+                &principal,
+                super::CreateRetentionRun {
+                    policy_version: 7,
+                    dry_run: true,
+                },
+            )
+            .is_ok()
+        );
     }
 }

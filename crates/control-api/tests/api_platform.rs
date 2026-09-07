@@ -1,23 +1,24 @@
 use control_api::authentication::{PlatformPermission, Principal};
 use control_api::platform::{
-    AdoptReleaseBody, CreateLegalHold, CreatePrivacyIncident, DeleteWorkshopBody,
-    LegalHoldCreationCommand, LegalHoldReleaseCommand, PlatformAuditQuery, PlatformError,
-    PlatformOperationQuery, PlatformRoleGrant, PlatformRoleGrantCommand, PlatformRoleRevoke,
-    PlatformRoleRevokeCommand, PlatformServiceOrigins, PrivacyDecision, PrivacyDecisionCommand,
-    PrivacyIncidentAssessment, PrivacyIncidentAssessmentCommand, PrivacyIncidentCreationCommand,
-    ProcessorTaskAcknowledgement, ProcessorTaskAcknowledgementCommand, ReleaseAdoptionCommand,
-    ReleaseLegalHold, ReleasePreflightCommand, ReleasePublicationCommand, WorkshopDeletionCommand,
-    acknowledge_processor_task, adopt_release, assess_privacy_incident, audit_events, authorize,
-    confirm_release_adoption, confirm_workshop_deletion, create_legal_hold,
-    create_privacy_incident, decide_privacy_request, email_deliveries, grant_platform_role,
-    operations, overview, platform_privacy_requests, platform_roles, preflight_release,
-    privacy_overview, publish_release, reconcile_workshop, release, release_legal_hold,
-    release_tenants, releases, retry_failed_release, revoke_platform_role,
-    schedule_workshop_deletion, status, subject_privacy_request, subject_privacy_requests, users,
-    validate_legal_hold_creation, validate_legal_hold_release, validate_platform_role_grant,
-    validate_platform_role_revoke, validate_privacy_decision, validate_privacy_incident_assessment,
-    validate_privacy_incident_creation, validate_processor_task_acknowledgement, workshop_detail,
-    workshops,
+    AdoptReleaseBody, CreateLegalHold, CreatePrivacyIncident, CreateRetentionRun,
+    DeleteWorkshopBody, LegalHoldCreationCommand, LegalHoldReleaseCommand, PlatformAuditQuery,
+    PlatformError, PlatformOperationQuery, PlatformRoleGrant, PlatformRoleGrantCommand,
+    PlatformRoleRevoke, PlatformRoleRevokeCommand, PlatformServiceOrigins, PrivacyDecision,
+    PrivacyDecisionCommand, PrivacyIncidentAssessment, PrivacyIncidentAssessmentCommand,
+    PrivacyIncidentCreationCommand, ProcessorTaskAcknowledgement,
+    ProcessorTaskAcknowledgementCommand, ReleaseAdoptionCommand, ReleaseLegalHold,
+    ReleasePreflightCommand, ReleasePublicationCommand, RetentionRunCommand,
+    WorkshopDeletionCommand, acknowledge_processor_task, adopt_release, assess_privacy_incident,
+    audit_events, authorize, confirm_release_adoption, confirm_workshop_deletion,
+    create_legal_hold, create_privacy_incident, create_retention_run, decide_privacy_request,
+    email_deliveries, grant_platform_role, operations, overview, platform_privacy_requests,
+    platform_roles, preflight_release, privacy_overview, publish_release, reconcile_workshop,
+    release, release_legal_hold, release_tenants, releases, retry_failed_release,
+    revoke_platform_role, schedule_workshop_deletion, status, subject_privacy_request,
+    subject_privacy_requests, users, validate_legal_hold_creation, validate_legal_hold_release,
+    validate_platform_role_grant, validate_platform_role_revoke, validate_privacy_decision,
+    validate_privacy_incident_assessment, validate_privacy_incident_creation,
+    validate_processor_task_acknowledgement, validate_retention_run, workshop_detail, workshops,
 };
 use control_persistence::Store;
 use control_persistence::api_platform::PlatformOverviewStore;
@@ -406,6 +407,243 @@ async fn privacy_decision_is_atomic_replayable_and_revalidates_authority() {
     .await
     .expect("read denied state");
     assert_eq!(denied_state, ("received".into(), 1));
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn retention_run_is_atomic_replayable_traceable_and_revalidates_authority() {
+    let fixture = fixture().await;
+    let overview = PlatformOverviewStore::new(fixture.store.clone());
+    let mutations = control_persistence::api_platform::PlatformMutationStore::new(
+        fixture.store.clone(),
+        fixture.tenant_store.clone(),
+    );
+    let principal = Principal {
+        user_id: Uuid::new_v4(),
+        issuer: "https://identity.example.test".into(),
+        subject: "retention-reviewer".into(),
+        email: "retention-reviewer@example.test".into(),
+        recent_strong_authentication: true,
+    };
+    sqlx::query("insert into control.users(id,email) values($1,$2)")
+        .bind(principal.user_id)
+        .bind(&principal.email)
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert retention reviewer");
+    let backup_admin = Uuid::new_v4();
+    sqlx::query("insert into control.users(id,email) values($1,$2)")
+        .bind(backup_admin)
+        .bind(format!("retention-admin-{backup_admin}@example.test"))
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert retention backup administrator");
+    sqlx::query("insert into control.platform_role_assignments(id,user_id,role,granted_by,grant_reason_code) values($1,$2,'technical_admin',$2,'test')")
+        .bind(Uuid::new_v4()).bind(backup_admin).execute(fixture.store.pool()).await.expect("insert required technical administrator");
+    let role_id = Uuid::new_v4();
+    sqlx::query("insert into control.platform_role_assignments(id,user_id,role,granted_by,grant_reason_code) values($1,$2,'privacy_reviewer',$2,'test')")
+        .bind(role_id).bind(principal.user_id).execute(fixture.store.pool()).await.expect("insert retention authority");
+    sqlx::query("insert into control.retention_policy_versions(version,status,policy,policy_digest,controller_ref,created_at) values(71,'draft','{}',concat('sha256:',repeat('7',64)),'controller:test',now())")
+        .execute(fixture.store.pool()).await.expect("insert draft retention policy");
+    let authority = authorize(&overview, &principal, PlatformPermission::RunRetention)
+        .await
+        .expect("mint retention authority");
+    let key = "retention-dry-run".to_owned();
+    let run_id = Uuid::new_v4();
+    let correlation_id = Uuid::new_v4();
+    let trace_parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_owned();
+    let first = create_retention_run(
+        &mutations,
+        &authority,
+        validate_retention_run(
+            &principal,
+            CreateRetentionRun {
+                policy_version: 71,
+                dry_run: true,
+            },
+        )
+        .expect("validate retention dry run"),
+        RetentionRunCommand {
+            idempotency_key: key.clone(),
+            run_id,
+            correlation_id,
+            trace_context: control_persistence::W3cTraceContext {
+                trace_parent: Some(trace_parent.clone()),
+                trace_state: Some("vendor=retention".into()),
+            },
+        },
+    )
+    .await
+    .expect("create retention dry run");
+    assert_eq!(first.status, 202);
+    assert_eq!(first.body.id, Some(run_id));
+    let operation_id = first.body.operation_id.expect("retention operation id");
+    let durable: (i64, i64, i64, Option<String>, Option<String>) = sqlx::query_as(
+        "select (select count(*) from control.retention_runs where id=$1 and operation_id=$2),
+         (select count(*) from control.audit_events where target_id=$3 and action='privacy.retention.start' and correlation_id=$4),
+         (select count(*) from control.commands where scope='platform:privacy:retention' and command_kind='privacy.retention.start' and state='completed' and response_status=202 and result_ref is null and operation_id=$2),
+         (select trace_parent from control.operations where id=$2),
+         (select trace_state from control.operations where id=$2)"
+    ).bind(run_id).bind(operation_id).bind(run_id.to_string()).bind(correlation_id)
+        .fetch_one(fixture.store.pool()).await.expect("read retention effects");
+    assert_eq!(
+        durable,
+        (1, 1, 1, Some(trace_parent), Some("vendor=retention".into()))
+    );
+    let replay = create_retention_run(
+        &mutations,
+        &authority,
+        validate_retention_run(
+            &principal,
+            CreateRetentionRun {
+                policy_version: 71,
+                dry_run: true,
+            },
+        )
+        .expect("validate replay"),
+        RetentionRunCommand {
+            idempotency_key: key,
+            run_id: Uuid::new_v4(),
+            correlation_id: Uuid::new_v4(),
+            trace_context: control_persistence::W3cTraceContext::default(),
+        },
+    )
+    .await
+    .expect("replay retention dry run");
+    assert_eq!(replay.body.id, first.body.id);
+    assert_eq!(replay.body.operation_id, first.body.operation_id);
+    assert!(matches!(
+        create_retention_run(
+            &mutations,
+            &authority,
+            validate_retention_run(
+                &principal,
+                CreateRetentionRun {
+                    policy_version: 71,
+                    dry_run: false
+                },
+            )
+            .expect("validate live draft run"),
+            RetentionRunCommand {
+                idempotency_key: "retention-live-draft".into(),
+                run_id: Uuid::new_v4(),
+                correlation_id: Uuid::new_v4(),
+                trace_context: control_persistence::W3cTraceContext::default()
+            },
+        )
+        .await,
+        Err(PlatformError::Conflict(
+            "live retention requires an approved policy version"
+        ))
+    ));
+    let rejected_policy_effects: i64 = sqlx::query_scalar(
+        "select count(*) from control.commands where idempotency_key='retention-live-draft'",
+    )
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("count draft live effects");
+    assert_eq!(rejected_policy_effects, 0);
+    sqlx::query("insert into control.retention_policy_versions(version,status,policy,policy_digest,controller_ref,approval_ref,approved_by,approved_at,created_at) values(72,'approved','{}',concat('sha256:',repeat('8',64)),'controller:test','approval:test',$1,now(),now())")
+        .bind(backup_admin).execute(fixture.store.pool()).await.expect("insert approved retention policy");
+    let live_id = Uuid::new_v4();
+    let live = create_retention_run(
+        &mutations,
+        &authority,
+        validate_retention_run(
+            &principal,
+            CreateRetentionRun {
+                policy_version: 72,
+                dry_run: false,
+            },
+        )
+        .expect("validate live run"),
+        RetentionRunCommand {
+            idempotency_key: "retention-live".into(),
+            run_id: live_id,
+            correlation_id: Uuid::new_v4(),
+            trace_context: control_persistence::W3cTraceContext::default(),
+        },
+    )
+    .await
+    .expect("create live retention run");
+    assert_eq!(
+        (live.body.id, live.body.dry_run),
+        (Some(live_id), Some(false))
+    );
+    sqlx::query("create function public.reject_retention_audit() returns trigger language plpgsql as 'begin raise exception ''forced retention audit failure''; end'")
+        .execute(fixture.store.pool()).await.expect("install retention audit failure function");
+    sqlx::query("create trigger reject_retention_audit before insert on control.audit_events for each row when (new.action='privacy.retention.start') execute function public.reject_retention_audit()")
+        .execute(fixture.store.pool()).await.expect("install retention audit failure trigger");
+    let failed_id = Uuid::new_v4();
+    assert!(
+        create_retention_run(
+            &mutations,
+            &authority,
+            validate_retention_run(
+                &principal,
+                CreateRetentionRun {
+                    policy_version: 71,
+                    dry_run: true
+                }
+            )
+            .expect("validate failed run"),
+            RetentionRunCommand {
+                idempotency_key: "retention-late-failure".into(),
+                run_id: failed_id,
+                correlation_id: Uuid::new_v4(),
+                trace_context: control_persistence::W3cTraceContext::default()
+            },
+        )
+        .await
+        .is_err()
+    );
+    let failed_effects: (i64, i64, i64) = sqlx::query_as(
+        "select (select count(*) from control.retention_runs where id=$1),
+                (select count(*) from control.commands where idempotency_key='retention-late-failure'),
+                (select count(*) from control.operations where payload->>'retention_run_id'=$2)",
+    ).bind(failed_id).bind(failed_id.to_string()).fetch_one(fixture.store.pool()).await
+        .expect("prove late retention rollback");
+    assert_eq!(failed_effects, (0, 0, 0));
+    sqlx::query("drop trigger reject_retention_audit on control.audit_events")
+        .execute(fixture.store.pool())
+        .await
+        .expect("remove retention audit failure trigger");
+    sqlx::query("drop function public.reject_retention_audit()")
+        .execute(fixture.store.pool())
+        .await
+        .expect("remove retention audit failure function");
+    sqlx::query("update control.platform_role_assignments set revoked_at=now(),revoked_by=$2,revoke_reason_code='test',version=version+1 where id=$1")
+        .bind(role_id).bind(principal.user_id).execute(fixture.store.pool()).await.expect("revoke retention authority");
+    assert!(matches!(
+        create_retention_run(
+            &mutations,
+            &authority,
+            validate_retention_run(
+                &principal,
+                CreateRetentionRun {
+                    policy_version: 71,
+                    dry_run: true
+                }
+            )
+            .expect("validate rejected run"),
+            RetentionRunCommand {
+                idempotency_key: "retention-revoked".into(),
+                run_id: Uuid::new_v4(),
+                correlation_id: Uuid::new_v4(),
+                trace_context: control_persistence::W3cTraceContext::default()
+            },
+        )
+        .await,
+        Err(PlatformError::Forbidden)
+    ));
+    let rejected_effects: i64 = sqlx::query_scalar(
+        "select count(*) from control.commands where idempotency_key='retention-revoked'",
+    )
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("count rejected retention effects");
+    assert_eq!(rejected_effects, 0);
     fixture.cleanup().await;
 }
 

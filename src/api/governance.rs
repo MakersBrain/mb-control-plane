@@ -1,6 +1,8 @@
 use super::*;
+use control_api::contracts::RetentionRunCommandResponse;
 use control_api::platform::{
-    CreateLegalHold, CreatePrivacyIncident, PrivacyIncidentAssessment, ReleaseLegalHold,
+    CreateLegalHold, CreatePrivacyIncident, CreateRetentionRun, PrivacyIncidentAssessment,
+    ReleaseLegalHold,
 };
 
 pub(super) async fn platform_roles_list(
@@ -127,120 +129,6 @@ where
     commit_claim().await?;
     let ciphertext = read_ciphertext()?;
     decrypt(&ciphertext)
-}
-
-#[cfg(test)]
-mod boundary_tests {
-    use std::sync::{Arc, Mutex};
-
-    use super::*;
-
-    #[tokio::test]
-    async fn privacy_scope_authorization_checks_each_requested_workshop_and_stops_on_denial() {
-        let first = Uuid::new_v4();
-        let denied = Uuid::new_v4();
-        let skipped = Uuid::new_v4();
-        let observed = Arc::new(Mutex::new(Vec::new()));
-        let recording = observed.clone();
-
-        let result = authorize_privacy_workshops(&[first, denied, skipped], move |workshop| {
-            let recording = recording.clone();
-            async move {
-                recording.lock().unwrap().push(workshop);
-                Ok(workshop != denied)
-            }
-        })
-        .await;
-
-        assert!(matches!(result, Err(ApiError::Forbidden)));
-        assert_eq!(*observed.lock().unwrap(), vec![first, denied]);
-    }
-
-    #[tokio::test]
-    async fn export_claim_commits_before_read_and_decrypt() {
-        let observed = Arc::new(Mutex::new(Vec::new()));
-        let commit = observed.clone();
-        let read = observed.clone();
-        let decrypt = observed.clone();
-
-        let plaintext = execute_export_boundaries(
-            move || async move {
-                commit.lock().unwrap().push("commit");
-                Ok(())
-            },
-            move || {
-                read.lock().unwrap().push("read");
-                Ok(vec![1, 2, 3])
-            },
-            move |ciphertext| {
-                decrypt.lock().unwrap().push("decrypt");
-                Ok(ciphertext.to_vec())
-            },
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(plaintext, vec![1, 2, 3]);
-        assert_eq!(*observed.lock().unwrap(), vec!["commit", "read", "decrypt"]);
-    }
-
-    #[tokio::test]
-    async fn export_commit_failure_prevents_read_and_decrypt() {
-        let observed = Arc::new(Mutex::new(Vec::new()));
-        let commit = observed.clone();
-        let read = observed.clone();
-        let decrypt = observed.clone();
-
-        let result = execute_export_boundaries(
-            move || async move {
-                commit.lock().unwrap().push("commit");
-                Err(ApiError::Internal(anyhow::anyhow!(
-                    "bounded fixture failure"
-                )))
-            },
-            move || {
-                read.lock().unwrap().push("read");
-                Ok(Vec::new())
-            },
-            move |_| {
-                decrypt.lock().unwrap().push("decrypt");
-                Ok(Vec::new())
-            },
-        )
-        .await;
-
-        assert!(matches!(result, Err(ApiError::Internal(_))));
-        assert_eq!(*observed.lock().unwrap(), vec!["commit"]);
-    }
-
-    #[tokio::test]
-    async fn export_read_failure_prevents_decrypt() {
-        let observed = Arc::new(Mutex::new(Vec::new()));
-        let commit = observed.clone();
-        let read = observed.clone();
-        let decrypt = observed.clone();
-
-        let result = execute_export_boundaries(
-            move || async move {
-                commit.lock().unwrap().push("commit");
-                Ok(())
-            },
-            move || {
-                read.lock().unwrap().push("read");
-                Err(ApiError::Internal(anyhow::anyhow!(
-                    "bounded fixture failure"
-                )))
-            },
-            move |_| {
-                decrypt.lock().unwrap().push("decrypt");
-                Ok(Vec::new())
-            },
-        )
-        .await;
-
-        assert!(matches!(result, Err(ApiError::Internal(_))));
-        assert_eq!(*observed.lock().unwrap(), vec!["commit", "read"]);
-    }
 }
 
 pub(super) async fn create_privacy_request(
@@ -422,12 +310,6 @@ pub(super) async fn platform_privacy_overview(
         .map_err(super::platform::platform_error)
 }
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub(crate) struct CreateRetentionRun {
-    policy_version: i32,
-    dry_run: bool,
-}
-
 pub(super) async fn platform_privacy_retention_run(
     State(state): State<state::PlatformState>,
     headers: HeaderMap,
@@ -435,129 +317,33 @@ pub(super) async fn platform_privacy_retention_run(
     Json(body): Json<CreateRetentionRun>,
 ) -> ApiResult<(StatusCode, Json<RetentionRunCommandResponse>)> {
     let who = scope.principal();
-    if !body.dry_run {
-        require_step_up(who)?;
-    }
+    let run = control_api::platform::validate_retention_run(who, body)
+        .map_err(super::platform::platform_error)?;
     let key = idempotency(&headers)?.to_owned();
-    let semantic = json!({"policy_version":body.policy_version,"dry_run":body.dry_run});
-    let correlation = Uuid::new_v4();
-    let run_id = Uuid::new_v4();
-    let mut tx = state.store().begin().await?;
-    revalidate_platform_scope(&mut tx, &scope).await?;
-    let command_id = match tx
-        .admit_command(NewCommand {
-            actor_user_id: who.user_id,
-            scope: "platform:privacy:retention",
-            command_kind: "privacy.retention.start",
-            idempotency_key: &key,
-            semantic_request: &semantic,
-            expected_version: None,
-        })
-        .await
-        .map_err(command_error)?
-    {
-        CommandAdmission::New { command_id } => command_id,
-        CommandAdmission::Replay {
-            response_status,
-            response_body,
-            ..
-        } => {
-            tx.commit().await?;
-            return Ok((
-                StatusCode::from_u16(response_status).unwrap_or(StatusCode::ACCEPTED),
-                Json(
-                    serde_json::from_value(response_body.ok_or_else(|| {
-                        ApiError::Internal(anyhow::anyhow!(
-                            "stored retention command response is missing"
-                        ))
-                    })?)
-                    .map_err(|error| ApiError::Internal(error.into()))?,
-                ),
-            ));
-        }
-        CommandAdmission::InProgress {
-            command_id,
-            operation_id,
-        } => {
-            tx.commit().await?;
-            return Ok((
-                StatusCode::ACCEPTED,
-                Json(RetentionRunCommandResponse {
-                    id: None,
-                    operation_id,
-                    command_id: Some(command_id),
-                    policy_version: None,
-                    dry_run: None,
-                    state: None,
-                    in_progress: Some(true),
-                }),
-            ));
-        }
-    };
-    let status = sqlx::query_scalar::<_, String>(
-        "select status from control.retention_policy_versions where version=$1",
+    let authority = control_api::platform::authorize(
+        &platform_overview_store(state.store()),
+        who,
+        control_api::authentication::PlatformPermission::RunRetention,
     )
-    .bind(body.policy_version)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(ApiError::NotFound)?;
-    if !body.dry_run && status != "approved" {
-        return Err(ApiError::Conflict(
-            "live retention requires an approved policy version",
-        ));
-    }
-    let payload = json!({"retention_run_id":run_id});
-    let operation_id = Store::enqueue(
-        &mut tx,
-        NewOperation {
-            kind: OperationKind::PrivacyRetention,
-            workshop_id: None,
-            target_user_id: None,
-            desired_epoch: None,
-            payload: &payload,
-            requested_by: Some(who.user_id),
-            correlation_id: correlation,
-            idempotency_key: &format!("command:{command_id}"),
-        },
-        crate::telemetry::current_trace_context(),
-    )
-    .await?;
-    sqlx::query("insert into control.retention_runs(id,policy_version,operation_id,dry_run) values($1,$2,$3,$4)").bind(run_id).bind(body.policy_version).bind(operation_id).bind(body.dry_run).execute(&mut *tx).await?;
-    audit_command(
-        &mut tx,
-        (Some(who.user_id), None),
-        "privacy.retention.start",
-        "retention_run",
-        run_id.to_string(),
-        correlation,
-        command_id,
-    )
-    .await?;
-    let response = RetentionRunCommandResponse {
-        id: Some(run_id),
-        operation_id: Some(operation_id),
-        command_id: None,
-        policy_version: Some(body.policy_version),
-        dry_run: Some(body.dry_run),
-        state: Some("queued".into()),
-        in_progress: None,
-    };
-    let response_value =
-        serde_json::to_value(&response).map_err(|error| ApiError::Internal(error.into()))?;
-    let result_ref = run_id.to_string();
-    tx.complete_command(
-        command_id,
-        CommandResult {
-            operation_id: Some(operation_id),
-            response_status: StatusCode::ACCEPTED.as_u16(),
-            response_body: Some(&response_value),
-            result_ref: Some(&result_ref),
+    .await
+    .map_err(super::platform::platform_error)?;
+    let outcome = control_api::platform::create_retention_run(
+        &platform_mutation_store(state.store(), state.tenant_store()),
+        &authority,
+        run,
+        control_api::platform::RetentionRunCommand {
+            idempotency_key: key,
+            run_id: Uuid::new_v4(),
+            correlation_id: Uuid::new_v4(),
+            trace_context: crate::telemetry::current_trace_context(),
         },
     )
     .await
-    .map_err(command_error)?;
-    tx.commit().await?;
-    Ok((StatusCode::ACCEPTED, Json(response)))
+    .map_err(super::platform::platform_error)?;
+    Ok((
+        StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::ACCEPTED),
+        Json(outcome.body),
+    ))
 }
 
 pub(super) async fn consume_privacy_export(
@@ -888,4 +674,118 @@ pub(super) async fn platform_privacy_legal_hold_release(
     .await
     .map_err(super::platform::platform_error)?;
     Ok((etag(&resource, outcome.version)?, Json(outcome.body)))
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn privacy_scope_authorization_checks_each_requested_workshop_and_stops_on_denial() {
+        let first = Uuid::new_v4();
+        let denied = Uuid::new_v4();
+        let skipped = Uuid::new_v4();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let recording = observed.clone();
+
+        let result = authorize_privacy_workshops(&[first, denied, skipped], move |workshop| {
+            let recording = recording.clone();
+            async move {
+                recording.lock().unwrap().push(workshop);
+                Ok(workshop != denied)
+            }
+        })
+        .await;
+
+        assert!(matches!(result, Err(ApiError::Forbidden)));
+        assert_eq!(*observed.lock().unwrap(), vec![first, denied]);
+    }
+
+    #[tokio::test]
+    async fn export_claim_commits_before_read_and_decrypt() {
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let commit = observed.clone();
+        let read = observed.clone();
+        let decrypt = observed.clone();
+
+        let plaintext = execute_export_boundaries(
+            move || async move {
+                commit.lock().unwrap().push("commit");
+                Ok(())
+            },
+            move || {
+                read.lock().unwrap().push("read");
+                Ok(vec![1, 2, 3])
+            },
+            move |ciphertext| {
+                decrypt.lock().unwrap().push("decrypt");
+                Ok(ciphertext.to_vec())
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(plaintext, vec![1, 2, 3]);
+        assert_eq!(*observed.lock().unwrap(), vec!["commit", "read", "decrypt"]);
+    }
+
+    #[tokio::test]
+    async fn export_commit_failure_prevents_read_and_decrypt() {
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let commit = observed.clone();
+        let read = observed.clone();
+        let decrypt = observed.clone();
+
+        let result = execute_export_boundaries(
+            move || async move {
+                commit.lock().unwrap().push("commit");
+                Err(ApiError::Internal(anyhow::anyhow!(
+                    "bounded fixture failure"
+                )))
+            },
+            move || {
+                read.lock().unwrap().push("read");
+                Ok(Vec::new())
+            },
+            move |_| {
+                decrypt.lock().unwrap().push("decrypt");
+                Ok(Vec::new())
+            },
+        )
+        .await;
+
+        assert!(matches!(result, Err(ApiError::Internal(_))));
+        assert_eq!(*observed.lock().unwrap(), vec!["commit"]);
+    }
+
+    #[tokio::test]
+    async fn export_read_failure_prevents_decrypt() {
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let commit = observed.clone();
+        let read = observed.clone();
+        let decrypt = observed.clone();
+
+        let result = execute_export_boundaries(
+            move || async move {
+                commit.lock().unwrap().push("commit");
+                Ok(())
+            },
+            move || {
+                read.lock().unwrap().push("read");
+                Err(ApiError::Internal(anyhow::anyhow!(
+                    "bounded fixture failure"
+                )))
+            },
+            move |_| {
+                decrypt.lock().unwrap().push("decrypt");
+                Ok(Vec::new())
+            },
+        )
+        .await;
+
+        assert!(matches!(result, Err(ApiError::Internal(_))));
+        assert_eq!(*observed.lock().unwrap(), vec!["commit", "read"]);
+    }
 }
