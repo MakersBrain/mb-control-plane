@@ -458,6 +458,32 @@ mod tests {
         (generation, sealed)
     }
 
+    fn install_publication_marker(root: &Root, sealed: &SealedReleaseGeneration) {
+        let mut bytes = serde_json::to_vec(&sealed.identity).unwrap();
+        bytes.push(b'\n');
+        let marker_path = root
+            .0
+            .join(sealed.selector.target())
+            .join(".release-overlay-publication-started-v1");
+        std::fs::write(&marker_path, bytes).unwrap();
+        std::fs::set_permissions(&marker_path, Permissions::from_mode(0o640)).unwrap();
+        std::fs::File::open(&marker_path)
+            .unwrap()
+            .sync_all()
+            .unwrap();
+        std::fs::File::open(root.0.join(sealed.selector.target()))
+            .unwrap()
+            .sync_all()
+            .unwrap();
+    }
+
+    fn publish_exchange_name(intent: &ReleaseGenerationIntent) -> String {
+        format!(
+            ".current-release-{}-candidate",
+            intent.driver_operation_id.simple()
+        )
+    }
+
     #[tokio::test]
     async fn callback_crash_precedes_marker_and_exchange() {
         let root = Root::new();
@@ -495,6 +521,112 @@ mod tests {
                 publication_started: false
             }
         );
+    }
+
+    #[tokio::test]
+    async fn marker_and_prepared_exchange_resume_forward() {
+        for shape in ["marker", "prepared"] {
+            let root = Root::new();
+            let prior = root.install_plain("boot-live");
+            let candidate_intent = intent(
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                ReleaseOverlayKind::Candidate,
+            );
+            let (generation, sealed) = seal(&root, candidate_intent.clone());
+            install_publication_marker(&root, &sealed);
+            if shape != "marker" {
+                symlink(
+                    sealed.selector.target(),
+                    root.0.join(publish_exchange_name(&candidate_intent)),
+                )
+                .unwrap();
+            }
+            drop(generation);
+            let guard = SharedOdooHostGuard::acquire(&root.0).await.unwrap();
+            let mut authorizations = 0;
+            assert_eq!(
+                publish_release_candidate_forward(
+                    &guard,
+                    &root.0,
+                    ReleasePublicationRecoveryRequest {
+                        phase: ReleaseRecoveryPhase::CandidatePublicationStarted,
+                        intent: candidate_intent,
+                        overlay_identity: &sealed.identity,
+                        route_count: 1,
+                        overlay_selector: &sealed.selector,
+                        prior_selector: &prior,
+                    },
+                    || {
+                        authorizations += 1;
+                        Ok(())
+                    },
+                )
+                .unwrap(),
+                ReleaseMutationOutcome::Applied
+            );
+            assert_eq!(observe_current_selector(&root.0).unwrap(), sealed.selector);
+            assert!(authorizations >= 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn exchanged_artifact_is_authenticated_and_cleaned() {
+        let root = Root::new();
+        let prior = root.install_plain("boot-live");
+        let candidate_intent = intent(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            ReleaseOverlayKind::Candidate,
+        );
+        let (generation, sealed) = seal(&root, candidate_intent.clone());
+        install_publication_marker(&root, &sealed);
+        std::fs::remove_file(root.0.join("current")).unwrap();
+        symlink(sealed.selector.target(), root.0.join("current")).unwrap();
+        symlink(
+            prior.target(),
+            root.0.join(publish_exchange_name(&candidate_intent)),
+        )
+        .unwrap();
+        drop(generation);
+        assert_eq!(observe_current_selector(&root.0).unwrap(), sealed.selector);
+        let guard = SharedOdooHostGuard::acquire(&root.0).await.unwrap();
+        assert_eq!(
+            publish_release_candidate_forward(
+                &guard,
+                &root.0,
+                ReleasePublicationRecoveryRequest {
+                    phase: ReleaseRecoveryPhase::CandidatePublicationStarted,
+                    intent: candidate_intent.clone(),
+                    overlay_identity: &sealed.identity,
+                    route_count: 1,
+                    overlay_selector: &sealed.selector,
+                    prior_selector: &prior,
+                },
+                || Ok(()),
+            )
+            .unwrap(),
+            ReleaseMutationOutcome::Applied
+        );
+        assert_eq!(observe_current_selector(&root.0).unwrap(), sealed.selector);
+        let selected_before = observe_current_selector(&root.0).unwrap();
+        assert!(
+            publish_release_candidate_forward(
+                &guard,
+                &root.0,
+                ReleasePublicationRecoveryRequest {
+                    phase: ReleaseRecoveryPhase::AwaitingWorkerFinalize,
+                    intent: candidate_intent,
+                    overlay_identity: &sealed.identity,
+                    route_count: 1,
+                    overlay_selector: &sealed.selector,
+                    prior_selector: &prior,
+                },
+                || Err(io::Error::other("current claim authorization failed")),
+            )
+            .is_err()
+        );
+        assert_eq!(observe_current_selector(&root.0).unwrap(), selected_before);
     }
 
     #[tokio::test]
