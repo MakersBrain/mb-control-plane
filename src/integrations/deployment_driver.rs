@@ -97,62 +97,6 @@ pub(crate) async fn driver_request(
     .await
 }
 
-pub(crate) async fn driver_request_with_key(
-    operation: &LeasedOperation,
-    workshop: Uuid,
-    action: TenantDriverAction,
-    idempotency_key: &str,
-    payload: &Value,
-    deployment_driver: &DeploymentDriverConfig,
-) -> Result<Value, IntegrationError> {
-    control_worker::deployment_driver::driver_request_with_key(
-        lease(operation),
-        workshop,
-        action,
-        idempotency_key,
-        payload,
-        deployment_driver,
-        traced,
-    )
-    .await
-}
-
-pub(crate) async fn enter_route_maintenance(
-    operation: &LeasedOperation,
-    workshop: Uuid,
-    idempotency_key: &str,
-    payload: &Value,
-    deployment_driver: &DeploymentDriverConfig,
-) -> Result<Value, IntegrationError> {
-    control_worker::deployment_driver::enter_route_maintenance(
-        lease(operation),
-        workshop,
-        idempotency_key,
-        payload,
-        deployment_driver,
-        traced,
-    )
-    .await
-}
-
-pub(crate) async fn exit_route_maintenance(
-    operation: &LeasedOperation,
-    workshop: Uuid,
-    idempotency_key: &str,
-    payload: &Value,
-    deployment_driver: &DeploymentDriverConfig,
-) -> Result<Value, IntegrationError> {
-    control_worker::deployment_driver::exit_route_maintenance(
-        lease(operation),
-        workshop,
-        idempotency_key,
-        payload,
-        deployment_driver,
-        traced,
-    )
-    .await
-}
-
 fn lease(
     operation: &LeasedOperation,
 ) -> control_worker::deployment_driver::DriverOperationLease<'_> {

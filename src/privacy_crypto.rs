@@ -200,6 +200,34 @@ impl control_worker::privacy::PrivacyArtifacts for PrivacyCrypto {
     }
 }
 
+impl control_worker::lifecycle::ErasureSubjectDecryptor for PrivacyCrypto {
+    fn decrypt_subject(
+        &self,
+        replay: &control_persistence::lifecycle::ErasureReplay,
+    ) -> Result<control_worker::lifecycle::ErasureSubject, IntegrationError> {
+        if replay.key_id != self.lookup_key_id() {
+            return Err(IntegrationError::Unauthorized);
+        }
+        let plaintext =
+            self.decrypt_lookup(replay.tombstone_id, &replay.nonce, &replay.ciphertext)?;
+        let lookup: serde_json::Value =
+            serde_json::from_slice(&plaintext).map_err(|_| IntegrationError::ContractDrift)?;
+        Ok(control_worker::lifecycle::ErasureSubject {
+            control_user_id: lookup
+                .get("control_user_id")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|value| Uuid::parse_str(value).ok())
+                .ok_or(IntegrationError::ContractDrift)?,
+            rauthy_subject: lookup
+                .get("rauthy_subject")
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.is_empty() && value.len() <= 255)
+                .ok_or(IntegrationError::ContractDrift)?
+                .to_owned(),
+        })
+    }
+}
+
 fn load_retained_keys(
     path: &PathBuf,
     current: &str,
@@ -668,14 +696,47 @@ mod tests {
         assert_eq!(artifacts.lookup_key_id().unwrap(), "lookup-key-1");
         assert_eq!(artifacts.export_key_id().unwrap(), "export-key-1");
         let tombstone = Uuid::new_v4();
-        let plaintext = br#"{"control_user_id":"subject"}"#;
-        let (nonce, ciphertext) = artifacts.encrypt_lookup(tombstone, plaintext).unwrap();
+        let control_user_id = Uuid::new_v4();
+        let plaintext = serde_json::to_vec(&serde_json::json!({
+            "control_user_id":control_user_id,
+            "rauthy_subject":"subject-1"
+        }))
+        .unwrap();
+        let (nonce, ciphertext) = artifacts.encrypt_lookup(tombstone, &plaintext).unwrap();
         assert_eq!(
             crypto
                 .decrypt_lookup(tombstone, &nonce, &ciphertext)
                 .unwrap(),
             plaintext
         );
+        let mut replay = control_persistence::lifecycle::ErasureReplay {
+            replay_id: Uuid::new_v4(),
+            tombstone_id: tombstone,
+            required_locations: vec!["odoo".into()],
+            completed_locations: Vec::new(),
+            subject_key: Uuid::new_v4(),
+            key_id: "lookup-key-1".into(),
+            nonce,
+            ciphertext,
+        };
+        let subject =
+            control_worker::lifecycle::ErasureSubjectDecryptor::decrypt_subject(&crypto, &replay)
+                .unwrap();
+        assert_eq!(subject.control_user_id, control_user_id);
+        assert_eq!(subject.rauthy_subject, "subject-1");
+        replay.key_id = "retired-key".into();
+        assert!(matches!(
+            control_worker::lifecycle::ErasureSubjectDecryptor::decrypt_subject(&crypto, &replay),
+            Err(IntegrationError::Unauthorized)
+        ));
+        let (nonce, ciphertext) = artifacts.encrypt_lookup(tombstone, b"{}").unwrap();
+        replay.key_id = "lookup-key-1".into();
+        replay.nonce = nonce;
+        replay.ciphertext = ciphertext;
+        assert!(matches!(
+            control_worker::lifecycle::ErasureSubjectDecryptor::decrypt_subject(&crypto, &replay),
+            Err(IntegrationError::ContractDrift)
+        ));
 
         let export = Uuid::new_v4();
         let (_, ciphertext) = artifacts.encrypt_export(export, b"private export").unwrap();

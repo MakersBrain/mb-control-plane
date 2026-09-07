@@ -136,10 +136,10 @@ pub async fn apply(
     .await
 }
 
-struct DeploymentRouteDriver<'a> {
+struct DeploymentRouteDriver<'a, D> {
     config: &'a crate::deployment_driver::DeploymentDriverConfig,
     projection: &'a CommittedRouteProjection,
-    trace: &'a W3cTraceContext,
+    decorate: D,
 }
 
 fn with_route_trace_context(
@@ -150,7 +150,10 @@ fn with_route_trace_context(
 }
 
 #[async_trait]
-impl RouteDriver for DeploymentRouteDriver<'_> {
+impl<D> RouteDriver for DeploymentRouteDriver<'_, D>
+where
+    D: Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder + Sync,
+{
     async fn apply_route(
         &self,
         operation: &LeasedOperation,
@@ -168,7 +171,7 @@ impl RouteDriver for DeploymentRouteDriver<'_> {
             idempotency_key,
             self.projection,
             self.config,
-            |request| with_route_trace_context(request, self.trace),
+            |request| (self.decorate)(request),
         )
         .await
     }
@@ -186,6 +189,28 @@ pub async fn apply_with_driver(
     driver: &crate::deployment_driver::DeploymentDriverConfig,
     trace: &W3cTraceContext,
 ) -> Result<ConfirmedRouteApplication, IntegrationError> {
+    apply_with_driver_decorated(
+        operation,
+        workshop_id,
+        key_prefix,
+        route,
+        driver,
+        |request| with_route_trace_context(request, trace),
+    )
+    .await
+}
+
+pub(crate) async fn apply_with_driver_decorated<D>(
+    operation: &LeasedOperation,
+    workshop_id: Uuid,
+    key_prefix: &str,
+    route: &CommittedRouteProjection,
+    driver: &crate::deployment_driver::DeploymentDriverConfig,
+    decorate: D,
+) -> Result<ConfirmedRouteApplication, IntegrationError>
+where
+    D: Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder + Sync,
+{
     apply(
         operation,
         workshop_id,
@@ -194,7 +219,7 @@ pub async fn apply_with_driver(
         &DeploymentRouteDriver {
             config: driver,
             projection: route,
-            trace,
+            decorate,
         },
     )
     .await

@@ -335,6 +335,15 @@ pub struct ErasureSubject {
     pub rauthy_subject: String,
 }
 
+/// Narrow cryptographic capability required to recover one erased subject.
+///
+/// Implementations retain ownership of encryption keys and return only the
+/// bounded subject fields required by the replay protocol.
+pub trait ErasureSubjectDecryptor: Sync {
+    /// Decrypts and validates the subject bound to one durable replay row.
+    fn decrypt_subject(&self, replay: &ErasureReplay) -> Result<ErasureSubject, IntegrationError>;
+}
+
 /// Narrow external-effect capability for lifecycle orchestration.
 #[async_trait::async_trait]
 pub trait LifecycleEffects: Sync {
@@ -375,6 +384,123 @@ pub trait LifecycleEffects: Sync {
         location: &str,
         subject: &ErasureSubject,
     ) -> Result<(), IntegrationError>;
+}
+
+struct DriverLifecycleEffects<'a, D> {
+    driver: &'a crate::deployment_driver::DeploymentDriverConfig,
+    decorate: fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+    decryptor: &'a D,
+}
+
+fn driver_lease(operation: &LeasedOperation) -> crate::deployment_driver::DriverOperationLease<'_> {
+    crate::deployment_driver::DriverOperationLease::new(
+        operation.id,
+        operation.attempt,
+        &operation.leased_by,
+    )
+}
+
+#[async_trait::async_trait]
+impl<D: ErasureSubjectDecryptor> LifecycleEffects for DriverLifecycleEffects<'_, D> {
+    async fn apply_tombstone(
+        &self,
+        operation: &LeasedOperation,
+        workshop: Uuid,
+        projection: &CommittedRouteProjection,
+    ) -> Result<crate::routes::ConfirmedRouteApplication, IntegrationError> {
+        crate::routes::apply_with_driver_decorated(
+            operation,
+            workshop,
+            "lifecycle-delete-tombstone",
+            projection,
+            self.driver,
+            self.decorate,
+        )
+        .await
+    }
+
+    async fn enter_maintenance(
+        &self,
+        operation: &LeasedOperation,
+        workshop: Uuid,
+    ) -> Result<Value, IntegrationError> {
+        crate::deployment_driver::enter_route_maintenance(
+            driver_lease(operation),
+            workshop,
+            &format!("restore-maintenance-enter:{}", operation.id),
+            &serde_json::json!({"reason":"restore"}),
+            self.driver,
+            self.decorate,
+        )
+        .await
+    }
+
+    async fn exit_maintenance(
+        &self,
+        operation: &LeasedOperation,
+        workshop: Uuid,
+        effect_run_id: Uuid,
+    ) -> Result<Value, IntegrationError> {
+        crate::deployment_driver::exit_route_maintenance(
+            driver_lease(operation),
+            workshop,
+            &format!("restore-maintenance-exit:{}", operation.id),
+            &serde_json::json!({"effect_run_id":effect_run_id}),
+            self.driver,
+            self.decorate,
+        )
+        .await
+    }
+
+    async fn execute(
+        &self,
+        operation: &LeasedOperation,
+        workshop: Uuid,
+    ) -> Result<Value, IntegrationError> {
+        crate::deployment_driver::driver_request_with_key(
+            driver_lease(operation),
+            workshop,
+            crate::deployment_driver::TenantDriverAction::Lifecycle,
+            &operation.id.to_string(),
+            &operation.payload,
+            self.driver,
+            self.decorate,
+        )
+        .await
+    }
+
+    fn decrypt_subject(&self, replay: &ErasureReplay) -> Result<ErasureSubject, IntegrationError> {
+        self.decryptor.decrypt_subject(replay)
+    }
+
+    async fn replay_erasure(
+        &self,
+        operation: &LeasedOperation,
+        workshop: Uuid,
+        replay: &ErasureReplay,
+        location: &str,
+        subject: &ErasureSubject,
+    ) -> Result<(), IntegrationError> {
+        crate::deployment_driver::driver_request_with_key(
+            driver_lease(operation),
+            workshop,
+            crate::deployment_driver::TenantDriverAction::Erasure,
+            &format!("erasure-replay:{}:{location}", replay.tombstone_id),
+            &serde_json::json!({
+                "restore_operation_id":operation.id,
+                "replay_id":replay.replay_id,
+                "tombstone_id":replay.tombstone_id,
+                "location":location,
+                "control_user_id":subject.control_user_id,
+                "rauthy_subject":subject.rauthy_subject,
+                "subject_key":replay.subject_key
+            }),
+            self.driver,
+            self.decorate,
+        )
+        .await?;
+        Ok(())
+    }
 }
 
 fn recovery_receipt(value: &Value) -> Result<lifecycle::RecoveryReceipt<'_>, IntegrationError> {
@@ -739,6 +865,33 @@ pub async fn run(
     run_observed(store, workshop, operation, effects, &NoopLifecycleObserver).await
 }
 
+/// Runs one lifecycle operation through the authenticated production driver.
+///
+/// The caller supplies only the process-owned subject decryptor. Driver lease
+/// identity, idempotency keys, trace injection, route authority, and effect
+/// ordering remain owned by this application package.
+#[tracing::instrument(name = "lifecycle.execute", skip_all, fields(operation = %operation.id))]
+pub async fn run_with_driver(
+    store: &TenantStore,
+    workshop: Uuid,
+    operation: &LeasedOperation,
+    driver: &crate::deployment_driver::DeploymentDriverConfig,
+    decorate: fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+    decryptor: &impl ErasureSubjectDecryptor,
+) -> Result<(), IntegrationError> {
+    run(
+        store,
+        workshop,
+        operation,
+        &DriverLifecycleEffects {
+            driver,
+            decorate,
+            decryptor,
+        },
+    )
+    .await
+}
+
 async fn run_observed(
     store: &TenantStore,
     workshop: Uuid,
@@ -939,6 +1092,7 @@ async fn run_observed(
 }
 
 /// Applies fenced lifecycle failure cleanup.
+#[tracing::instrument(name = "lifecycle.failure_cleanup", skip_all, fields(operation = %operation.id))]
 pub async fn failed(
     store: &TenantStore,
     workshop: Uuid,
@@ -952,11 +1106,130 @@ pub async fn failed(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use serde_json::json;
+    use wiremock::matchers::{body_json, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
+
+    struct FixedDecryptor;
+
+    impl ErasureSubjectDecryptor for FixedDecryptor {
+        fn decrypt_subject(&self, _: &ErasureReplay) -> Result<ErasureSubject, IntegrationError> {
+            Ok(ErasureSubject {
+                control_user_id: Uuid::from_u128(41),
+                rauthy_subject: "subject-41".into(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn production_effects_preserve_driver_protocol_keys_lease_and_trace() {
+        const TRACE_PARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        static DECORATIONS: AtomicUsize = AtomicUsize::new(0);
+        fn decorate(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+            DECORATIONS.fetch_add(1, Ordering::SeqCst);
+            request
+                .header("traceparent", TRACE_PARENT)
+                .header("tracestate", "vendor=value")
+        }
+        DECORATIONS.store(0, Ordering::SeqCst);
+        let server = MockServer::start().await;
+        let workshop = Uuid::from_u128(2);
+        let operation_id = Uuid::from_u128(1);
+        let effect_run_id = Uuid::from_u128(3);
+        let replay = ErasureReplay {
+            replay_id: Uuid::from_u128(4),
+            tombstone_id: Uuid::from_u128(5),
+            required_locations: vec!["odoo".into()],
+            completed_locations: Vec::new(),
+            subject_key: Uuid::from_u128(6),
+            key_id: "lookup-key-1".into(),
+            nonce: vec![0; 12],
+            ciphertext: vec![1],
+        };
+        let payload = json!({"action":"snapshot"});
+        let operation = LeasedOperation {
+            id: operation_id,
+            kind: "tenant.lifecycle".into(),
+            workshop_id: Some(workshop),
+            target_user_id: None,
+            desired_epoch: None,
+            payload: payload.clone(),
+            attempt: 7,
+            max_attempts: 9,
+            leased_by: "worker-1".into(),
+            reconciling: false,
+            trace_parent: Some(TRACE_PARENT.into()),
+            trace_state: Some("vendor=value".into()),
+        };
+        for (action, key, body) in [
+            (
+                "route-maintenance-enter",
+                format!("restore-maintenance-enter:{operation_id}"),
+                json!({"reason":"restore"}),
+            ),
+            (
+                "route-maintenance-exit",
+                format!("restore-maintenance-exit:{operation_id}"),
+                json!({"effect_run_id":effect_run_id}),
+            ),
+            ("lifecycle", operation_id.to_string(), payload),
+            (
+                "erasure",
+                format!("erasure-replay:{}:odoo", replay.tombstone_id),
+                json!({
+                    "restore_operation_id":operation_id,
+                    "replay_id":replay.replay_id,
+                    "tombstone_id":replay.tombstone_id,
+                    "location":"odoo",
+                    "control_user_id":Uuid::from_u128(41),
+                    "rauthy_subject":"subject-41",
+                    "subject_key":replay.subject_key
+                }),
+            ),
+        ] {
+            Mock::given(method("POST"))
+                .and(path(format!("/v1/tenants/{workshop}/{action}")))
+                .and(header("authorization", "Bearer test-driver"))
+                .and(header("idempotency-key", key))
+                .and(header("x-control-operation-id", operation_id.to_string()))
+                .and(header("x-control-operation-attempt", "7"))
+                .and(header("x-control-operation-lease-owner", "worker-1"))
+                .and(header("traceparent", TRACE_PARENT))
+                .and(header("tracestate", "vendor=value"))
+                .and(body_json(body))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let driver = crate::deployment_driver::DeploymentDriverConfig::for_test(&server.uri());
+        let effects = DriverLifecycleEffects {
+            driver: &driver,
+            decorate,
+            decryptor: &FixedDecryptor,
+        };
+
+        effects
+            .enter_maintenance(&operation, workshop)
+            .await
+            .unwrap();
+        effects
+            .exit_maintenance(&operation, workshop, effect_run_id)
+            .await
+            .unwrap();
+        effects.execute(&operation, workshop).await.unwrap();
+        let subject = effects.decrypt_subject(&replay).unwrap();
+        effects
+            .replay_erasure(&operation, workshop, &replay, "odoo", &subject)
+            .await
+            .unwrap();
+        assert_eq!(DECORATIONS.load(Ordering::SeqCst), 4);
+    }
 
     #[test]
     fn ambiguous_persistence_commit_requires_reconciliation() {

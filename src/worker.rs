@@ -496,7 +496,7 @@ impl control_worker::runner::TerminalHandlers for RootWorkerRuntime {
         workshop: Uuid,
         operation: &LeasedOperation,
     ) -> Result<(), OperationExecutionError> {
-        crate::workers::lifecycle::failed(&self.tenant_store, workshop, operation)
+        control_worker::lifecycle::failed(&self.tenant_store, workshop, operation)
             .await
             .map_err(terminal_cleanup_error)
     }
@@ -643,11 +643,12 @@ impl control_worker::runner::OperationHandlers for RootWorkerRuntime {
         workshop: Uuid,
         operation: &LeasedOperation,
     ) -> Result<(), OperationExecutionError> {
-        crate::workers::lifecycle::run(
+        control_worker::lifecycle::run_with_driver(
             &self.tenant_store,
             workshop,
             operation,
             deployment_driver(&self.config)?,
+            crate::integrations::deployment_driver::traced,
             self.config
                 .privacy_crypto()
                 .ok_or(IntegrationError::ContractDrift)?,
@@ -927,17 +928,12 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
+    use crate::integrations::deployment_driver::classify_driver_response;
+    use control_persistence::{CheckpointSaveError, OperationOutcome};
     use tracing::field::{Field, Visit};
     use tracing::{Event, Subscriber};
     use tracing_subscriber::Layer;
     use tracing_subscriber::layer::SubscriberExt as _;
-    use wiremock::matchers::{body_json, header, method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    use crate::integrations::deployment_driver::{
-        classify_driver_response, driver_request_with_key,
-    };
-    use control_persistence::{CheckpointSaveError, OperationOutcome};
 
     use super::*;
 
@@ -1111,58 +1107,6 @@ mod tests {
             ))),
             OperationDisposition::Finish(OperationOutcome::CheckpointConflict)
         ));
-    }
-
-    #[tokio::test]
-    async fn non_release_driver_requests_carry_the_exact_worker_lease_tuple() {
-        let server = MockServer::start().await;
-        let workshop = Uuid::new_v4();
-        let operation = LeasedOperation {
-            id: Uuid::new_v4(),
-            kind: "webshop-domain.reconcile".into(),
-            workshop_id: Some(workshop),
-            target_user_id: None,
-            desired_epoch: None,
-            payload: json!({}),
-            attempt: 7,
-            max_attempts: 12,
-            leased_by: "tenant-reconciliation-worker-a".into(),
-            reconciling: false,
-            trace_parent: None,
-            trace_state: None,
-        };
-        let payload = json!({"route_projection":"test"});
-        let idempotency_key = format!("worker-driver-lease:{}", operation.id);
-        Mock::given(method("POST"))
-            .and(path(format!("/v1/tenants/{workshop}/reconcile")))
-            .and(header("authorization", "Bearer test-driver"))
-            .and(header("idempotency-key", idempotency_key.as_str()))
-            .and(header("x-control-operation-id", operation.id.to_string()))
-            .and(header(
-                "x-control-operation-attempt",
-                operation.attempt.to_string(),
-            ))
-            .and(header(
-                "x-control-operation-lease-owner",
-                operation.leased_by.as_str(),
-            ))
-            .and(body_json(&payload))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"accepted":true})))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let response = driver_request_with_key(
-            &operation,
-            workshop,
-            TenantDriverAction::Reconcile,
-            &idempotency_key,
-            &payload,
-            &DeploymentDriverConfig::for_test(&server.uri()),
-        )
-        .await
-        .unwrap();
-        assert_eq!(response, json!({"accepted":true}));
     }
 
     #[test]
