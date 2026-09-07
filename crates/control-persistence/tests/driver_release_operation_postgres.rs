@@ -1160,19 +1160,60 @@ async fn fleet_runtime_role_is_derived_from_the_fleet_release_subject() {
         .execute(fixture.store.pool())
         .await
         .expect("restore unexpired rollback recovery point");
-    tenant.database_ref = format!("mb_{}", Uuid::new_v4().simple());
-    assert!(matches!(
-        admit_release_database_rollback(
-            &fixture.store,
-            &authority,
-            &tenant,
-            &runtime_role_authority,
-        )
-        .await
-        .expect("reject substituted rollback database"),
-        ReleaseDatabaseRollbackAdmission::IdentityMismatch
-    ));
-    tenant.database_ref.clone_from(&exact_database_ref);
+    for (case, substituted_id, substituted_workshop, substituted_database, substituted_ref) in [
+        (
+            "adoption id",
+            Uuid::new_v4(),
+            workshop_id,
+            database_id,
+            exact_database_ref.clone(),
+        ),
+        (
+            "workshop id",
+            adoption_id,
+            Uuid::new_v4(),
+            database_id,
+            exact_database_ref.clone(),
+        ),
+        (
+            "database id",
+            adoption_id,
+            workshop_id,
+            Uuid::new_v4(),
+            exact_database_ref.clone(),
+        ),
+        (
+            "database ref",
+            adoption_id,
+            workshop_id,
+            database_id,
+            format!("mb_{}", Uuid::new_v4().simple()),
+        ),
+    ] {
+        let substituted = ReleaseTenant {
+            id: substituted_id,
+            workshop_id: substituted_workshop,
+            database_id: substituted_database,
+            database_ref: substituted_ref,
+            public_hostname: tenant.public_hostname.clone(),
+            backup_recovery_id: tenant.backup_recovery_id,
+            component_scope: tenant.component_scope.clone(),
+        };
+        assert!(
+            matches!(
+                admit_release_database_rollback(
+                    &fixture.store,
+                    &authority,
+                    &substituted,
+                    &runtime_role_authority,
+                )
+                .await
+                .unwrap_or_else(|error| panic!("reject substituted rollback {case}: {error}")),
+                ReleaseDatabaseRollbackAdmission::IdentityMismatch
+            ),
+            "substituted rollback {case} must not be admitted"
+        );
+    }
     set_operation_lease(&fixture.store, control_operation_id, false).await;
     assert!(matches!(
         admit_release_database_rollback(
@@ -1186,6 +1227,83 @@ async fn fleet_runtime_role_is_derived_from_the_fleet_release_subject() {
         ReleaseDatabaseRollbackAdmission::AuthorityLost
     ));
     set_operation_lease(&fixture.store, control_operation_id, true).await;
+    sqlx::query(AssertSqlSafe(format!(
+        "alter database \"{database_ref}\" owner to \"{other_role}\""
+    )))
+    .execute(&fixture.admin)
+    .await
+    .expect("seed observable owner before failed rollback mutation");
+    sqlx::query(AssertSqlSafe(format!(
+        "grant connect on database \"{database_ref}\" to public,odoo,\"{expected_role}\""
+    )))
+    .execute(&fixture.admin)
+    .await
+    .expect("seed observable privileges before failed rollback mutation");
+    let failure_admission = match admit_release_database_rollback(
+        &fixture.store,
+        &authority,
+        &tenant,
+        &runtime_role_authority,
+    )
+    .await
+    .expect("admit rollback used to force final grant failure")
+    {
+        ReleaseDatabaseRollbackAdmission::Admitted(admitted) => admitted,
+        _ => panic!("exact rollback authority must be admitted for failure proof"),
+    };
+    sqlx::query(AssertSqlSafe(format!("drop role \"{old_role}\"")))
+        .execute(&fixture.admin)
+        .await
+        .expect("remove prior role to force rollback grant failure");
+    assert!(
+        apply_release_database_rollback(&fixture.admin, failure_admission)
+            .await
+            .is_err(),
+        "missing prior role must fail the final rollback grant"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "select owner.rolname
+               from pg_database database
+               join pg_roles owner on owner.oid=database.datdba
+              where database.datname=$1",
+        )
+        .bind(&database_ref)
+        .fetch_one(&fixture.admin)
+        .await
+        .expect("read database owner after failed rollback mutation"),
+        other_role,
+        "ALTER DATABASE must roll back when the final GRANT fails"
+    );
+    for role in ["public", "odoo", expected_role.as_str()] {
+        assert!(
+            sqlx::query_scalar::<_, bool>("select has_database_privilege($1,$2,'connect')")
+                .bind(role)
+                .bind(&database_ref)
+                .fetch_one(&fixture.admin)
+                .await
+                .unwrap_or_else(|error| panic!(
+                    "read {role} privilege after failed rollback mutation: {error}"
+                )),
+            "REVOKE from {role} must roll back when the final GRANT fails"
+        );
+    }
+    sqlx::query(AssertSqlSafe(format!("create role \"{old_role}\" nologin")))
+        .execute(&fixture.admin)
+        .await
+        .expect("restore prior runtime role after forced grant failure");
+    sqlx::query(AssertSqlSafe(format!(
+        "alter database \"{database_ref}\" owner to postgres"
+    )))
+    .execute(&fixture.admin)
+    .await
+    .expect("restore pre-rollback database owner");
+    sqlx::query(AssertSqlSafe(format!(
+        "revoke connect on database \"{database_ref}\" from public,odoo,\"{expected_role}\""
+    )))
+    .execute(&fixture.admin)
+    .await
+    .expect("restore isolated privileges after forced grant failure");
     let admitted = match admit_release_database_rollback(
         &fixture.store,
         &authority,
@@ -1235,6 +1353,44 @@ async fn fleet_runtime_role_is_derived_from_the_fleet_release_subject() {
         .rollback()
         .await
         .expect("rollback blocked recovery writer");
+    for (field, statement, replacement) in [
+        (
+            "slot",
+            "update control.runtime_release_slots set slot=$2 where runtime_key=$1 and state='active'",
+            "blue".to_owned(),
+        ),
+        (
+            "subject",
+            "update control.runtime_release_slots set odoo_subject_digest=$2 where runtime_key=$1 and state='active'",
+            digest('9'),
+        ),
+    ] {
+        let mut runtime_writer = fixture.store.begin().await.unwrap_or_else(|error| {
+            panic!("begin concurrent prior-runtime {field} writer: {error}")
+        });
+        sqlx::query("set local lock_timeout='250ms'")
+            .execute(&mut *runtime_writer)
+            .await
+            .unwrap_or_else(|error| panic!("bound prior-runtime {field} writer wait: {error}"));
+        let locked_out = sqlx::query(statement)
+            .bind("shared-odoo")
+            .bind(replacement)
+            .execute(&mut *runtime_writer)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            locked_out
+                .as_database_error()
+                .unwrap_or_else(|| panic!("prior-runtime {field} writer database error"))
+                .code()
+                .as_deref(),
+            Some("55P03"),
+            "admission must lock the active prior-runtime {field}"
+        );
+        runtime_writer.rollback().await.unwrap_or_else(|error| {
+            panic!("rollback blocked prior-runtime {field} writer: {error}")
+        });
+    }
     let rollback = apply_release_database_rollback(&fixture.admin, admitted)
         .await
         .expect("restore exact prior runtime privileges");

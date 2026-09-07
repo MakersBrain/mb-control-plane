@@ -367,91 +367,189 @@ pub(super) async fn release_fleet(
     Ok(json!({"evidence":evidence}))
 }
 
+#[async_trait]
+trait ReleaseRollbackEffects: Sync {
+    type Admitted: Send;
+    type Applied: Send + Sync;
+
+    async fn admit(&self) -> Result<Self::Admitted, DriverError>;
+    async fn restore(&self, admitted: &Self::Admitted) -> Result<(), DriverError>;
+    async fn apply(&self, admitted: Self::Admitted) -> Result<Self::Applied, DriverError>;
+    async fn drain(&self, rollback: &Self::Applied) -> Result<(), DriverError>;
+    async fn verify(&self, rollback: &Self::Applied) -> Result<bool, DriverError>;
+    async fn smoke(&self, rollback: &Self::Applied) -> Result<(), DriverError>;
+    async fn read_previous_route(&self, rollback: &Self::Applied) -> Result<Vec<u8>, DriverError>;
+    async fn leave_maintenance(
+        &self,
+        rollback: &Self::Applied,
+        previous_route: &[u8],
+    ) -> Result<(), DriverError>;
+    async fn record(&self, rollback: &Self::Applied) -> Result<bool, DriverError>;
+}
+
+async fn execute_release_rollback<E: ReleaseRollbackEffects>(
+    effects: &E,
+) -> Result<(), DriverError> {
+    let admitted = effects.admit().await?;
+    effects.restore(&admitted).await?;
+    let rollback = effects.apply(admitted).await?;
+    effects.drain(&rollback).await?;
+    if !effects.verify(&rollback).await? {
+        return Err(DriverError::internal(
+            "release rollback database privilege proof failed",
+        ));
+    }
+    effects.smoke(&rollback).await?;
+    let previous_route = effects.read_previous_route(&rollback).await?;
+    effects
+        .leave_maintenance(&rollback, &previous_route)
+        .await?;
+    if !effects.record(&rollback).await? {
+        return Err(DriverError::internal(
+            "scoped release rollback evidence target was lost",
+        ));
+    }
+    Ok(())
+}
+
+struct LiveReleaseRollbackEffects<'a> {
+    state: &'a DriverState,
+    tenant: &'a ReleaseTenant,
+    failed_runtime_role: &'a control_persistence::driver_release_operation::ReleaseRuntimeRole,
+    lease: &'a ReleaseDriverLease,
+}
+
+#[async_trait]
+impl<'a> ReleaseRollbackEffects for LiveReleaseRollbackEffects<'a> {
+    type Admitted =
+        Box<control_persistence::driver_release_operation::AdmittedReleaseDatabaseRollback<'a>>;
+    type Applied = control_persistence::driver_release_operation::ReleaseDatabaseRollback;
+
+    async fn admit(&self) -> Result<Self::Admitted, DriverError> {
+        let store: &'a Store = &self.state.store;
+        match control_persistence::driver_release_operation::admit_release_database_rollback(
+            store,
+            &self.lease.authority,
+            self.tenant,
+            self.failed_runtime_role,
+        )
+        .await
+        .map_err(DriverError::internal)?
+        {
+            control_persistence::driver_release_operation::ReleaseDatabaseRollbackAdmission::Admitted(
+                admitted,
+            ) => Ok(admitted),
+            control_persistence::driver_release_operation::ReleaseDatabaseRollbackAdmission::AuthorityLost => {
+                Err(DriverError::internal("release rollback authority was lost"))
+            }
+            control_persistence::driver_release_operation::ReleaseDatabaseRollbackAdmission::IdentityMismatch => {
+                Err(DriverError::internal("release rollback database identity changed"))
+            }
+        }
+    }
+
+    async fn restore(&self, admitted: &Self::Admitted) -> Result<(), DriverError> {
+        restore_recovery_set(
+            self.state,
+            admitted.workshop_id(),
+            admitted.database_ref(),
+            admitted.recovery_storage_ref(),
+            admitted.recovery_component_scope(),
+            admitted.recovery_format_version(),
+        )
+        .await
+    }
+
+    async fn apply(&self, admitted: Self::Admitted) -> Result<Self::Applied, DriverError> {
+        control_persistence::driver_release_operation::apply_release_database_rollback(
+            &self.state.postgres,
+            admitted,
+        )
+        .await
+        .map_err(DriverError::internal)
+    }
+
+    async fn drain(&self, rollback: &Self::Applied) -> Result<(), DriverError> {
+        drain_database_sessions(self.state, rollback.database_ref()).await
+    }
+
+    async fn verify(&self, rollback: &Self::Applied) -> Result<bool, DriverError> {
+        control_persistence::driver_release_operation::verify_release_database_rollback(
+            &self.state.store,
+            &self.state.postgres,
+            &self.lease.authority,
+            rollback,
+        )
+        .await
+        .map(|proof| {
+            proof
+                == control_persistence::driver_release_operation::ReleaseDatabaseRollbackProof::Verified
+        })
+        .map_err(DriverError::internal)
+    }
+
+    async fn smoke(&self, rollback: &Self::Applied) -> Result<(), DriverError> {
+        let prior_container = self
+            .state
+            .config
+            .docker_resource(format!("odoo-{}", rollback.prior_slot()));
+        smoke_release_runtime_identity(
+            self.state,
+            &prior_container,
+            rollback.workshop_id(),
+            rollback.database_ref(),
+        )
+        .await
+    }
+
+    async fn read_previous_route(&self, rollback: &Self::Applied) -> Result<Vec<u8>, DriverError> {
+        let selected = selected_route_root(&self.state.config.route_root)?;
+        std::fs::read(selected.join(format!("{}.recovery.bak", rollback.workshop_id())))
+            .map_err(DriverError::internal)
+    }
+
+    async fn leave_maintenance(
+        &self,
+        rollback: &Self::Applied,
+        previous_route: &[u8],
+    ) -> Result<(), DriverError> {
+        leave_release_maintenance(
+            self.state,
+            rollback.workshop_id(),
+            previous_route,
+            self.lease,
+        )
+        .await
+    }
+
+    async fn record(&self, rollback: &Self::Applied) -> Result<bool, DriverError> {
+        control_persistence::driver_release_operation::record_release_database_rollback(
+            &self.state.store,
+            &self.lease.authority,
+            rollback,
+        )
+        .await
+        .map(|recording| {
+            recording
+                == control_persistence::driver_release_operation::ReleaseDatabaseRollbackRecording::Recorded
+        })
+        .map_err(DriverError::internal)
+    }
+}
+
 async fn rollback_failed_release_tenant(
     state: &DriverState,
     tenant: &ReleaseTenant,
     failed_runtime_role: &control_persistence::driver_release_operation::ReleaseRuntimeRole,
     lease: &ReleaseDriverLease,
 ) -> Result<(), DriverError> {
-    let admitted = match control_persistence::driver_release_operation::admit_release_database_rollback(
-        &state.store,
-        &lease.authority,
+    execute_release_rollback(&LiveReleaseRollbackEffects {
+        state,
         tenant,
         failed_runtime_role,
-    )
+        lease,
+    })
     .await
-    .map_err(DriverError::internal)?
-    {
-        control_persistence::driver_release_operation::ReleaseDatabaseRollbackAdmission::Admitted(
-            admitted,
-        ) => admitted,
-        control_persistence::driver_release_operation::ReleaseDatabaseRollbackAdmission::AuthorityLost => {
-            return Err(DriverError::internal("release rollback authority was lost"));
-        }
-        control_persistence::driver_release_operation::ReleaseDatabaseRollbackAdmission::IdentityMismatch => {
-            return Err(DriverError::internal("release rollback database identity changed"));
-        }
-    };
-    restore_recovery_set(
-        state,
-        admitted.workshop_id(),
-        admitted.database_ref(),
-        admitted.recovery_storage_ref(),
-        admitted.recovery_component_scope(),
-        admitted.recovery_format_version(),
-    )
-    .await?;
-
-    let rollback = control_persistence::driver_release_operation::apply_release_database_rollback(
-        &state.postgres,
-        admitted,
-    )
-    .await
-    .map_err(DriverError::internal)?;
-    drain_database_sessions(state, rollback.database_ref()).await?;
-    if control_persistence::driver_release_operation::verify_release_database_rollback(
-        &state.store,
-        &state.postgres,
-        &lease.authority,
-        &rollback,
-    )
-    .await
-    .map_err(DriverError::internal)?
-        != control_persistence::driver_release_operation::ReleaseDatabaseRollbackProof::Verified
-    {
-        return Err(DriverError::internal(
-            "release rollback database privilege proof failed",
-        ));
-    }
-
-    let prior_container = state
-        .config
-        .docker_resource(format!("odoo-{}", rollback.prior_slot()));
-    smoke_release_runtime_identity(
-        state,
-        &prior_container,
-        rollback.workshop_id(),
-        rollback.database_ref(),
-    )
-    .await?;
-    let selected = selected_route_root(&state.config.route_root)?;
-    let route_backup = selected.join(format!("{}.recovery.bak", rollback.workshop_id()));
-    let previous_route = std::fs::read(route_backup).map_err(DriverError::internal)?;
-    leave_release_maintenance(state, rollback.workshop_id(), &previous_route, lease).await?;
-    if control_persistence::driver_release_operation::record_release_database_rollback(
-        &state.store,
-        &lease.authority,
-        &rollback,
-    )
-    .await
-    .map_err(DriverError::internal)?
-        != control_persistence::driver_release_operation::ReleaseDatabaseRollbackRecording::Recorded
-    {
-        return Err(DriverError::internal(
-            "scoped release rollback evidence target was lost",
-        ));
-    }
-    Ok(())
 }
 
 async fn prepare_initial_release(
@@ -2161,12 +2259,153 @@ mod tests {
         request: StdMutex<Option<ReleaseUpgradeJobRequest>>,
     }
 
+    const ROLLBACK_STEPS: [&str; 9] = [
+        "admit",
+        "restore",
+        "apply",
+        "drain",
+        "verify",
+        "smoke",
+        "read_previous_route",
+        "leave_maintenance",
+        "record",
+    ];
+
+    struct RecordingRollbackEffects {
+        events: StdMutex<Vec<&'static str>>,
+        fail_at: Option<&'static str>,
+        verified: bool,
+        recorded: bool,
+    }
+
+    impl RecordingRollbackEffects {
+        fn successful() -> Self {
+            Self {
+                events: StdMutex::new(Vec::new()),
+                fail_at: None,
+                verified: true,
+                recorded: true,
+            }
+        }
+
+        fn record_step(&self, step: &'static str) -> Result<(), DriverError> {
+            self.events.lock().unwrap().push(step);
+            if self.fail_at == Some(step) {
+                Err(DriverError::internal("injected rollback effect failure"))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn recorded_events(&self) -> Vec<&'static str> {
+            self.events.lock().unwrap().clone()
+        }
+    }
+
+    struct RecordedAdmission;
+    struct RecordedRollback;
+
+    #[async_trait]
+    impl ReleaseRollbackEffects for RecordingRollbackEffects {
+        type Admitted = RecordedAdmission;
+        type Applied = RecordedRollback;
+
+        async fn admit(&self) -> Result<Self::Admitted, DriverError> {
+            self.record_step("admit")?;
+            Ok(RecordedAdmission)
+        }
+
+        async fn restore(&self, _admitted: &Self::Admitted) -> Result<(), DriverError> {
+            self.record_step("restore")
+        }
+
+        async fn apply(&self, _admitted: Self::Admitted) -> Result<Self::Applied, DriverError> {
+            self.record_step("apply")?;
+            Ok(RecordedRollback)
+        }
+
+        async fn drain(&self, _rollback: &Self::Applied) -> Result<(), DriverError> {
+            self.record_step("drain")
+        }
+
+        async fn verify(&self, _rollback: &Self::Applied) -> Result<bool, DriverError> {
+            self.record_step("verify")?;
+            Ok(self.verified)
+        }
+
+        async fn smoke(&self, _rollback: &Self::Applied) -> Result<(), DriverError> {
+            self.record_step("smoke")
+        }
+
+        async fn read_previous_route(
+            &self,
+            _rollback: &Self::Applied,
+        ) -> Result<Vec<u8>, DriverError> {
+            self.record_step("read_previous_route")?;
+            Ok(b"previous route".to_vec())
+        }
+
+        async fn leave_maintenance(
+            &self,
+            _rollback: &Self::Applied,
+            previous_route: &[u8],
+        ) -> Result<(), DriverError> {
+            assert_eq!(previous_route, b"previous route");
+            self.record_step("leave_maintenance")
+        }
+
+        async fn record(&self, _rollback: &Self::Applied) -> Result<bool, DriverError> {
+            self.record_step("record")?;
+            Ok(self.recorded)
+        }
+    }
+
     #[async_trait]
     impl ReleaseUpgradeDispatcher for RecordingReleaseUpgradeDispatcher {
         async fn dispatch(&self, request: ReleaseUpgradeJobRequest) -> Result<(), DriverError> {
             *self.request.lock().unwrap() = Some(request);
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn rollback_effects_execute_in_exact_reauthenticated_order() {
+        let effects = RecordingRollbackEffects::successful();
+        execute_release_rollback(&effects).await.unwrap();
+        assert_eq!(effects.recorded_events(), ROLLBACK_STEPS);
+    }
+
+    #[tokio::test]
+    async fn rollback_effect_failures_stop_every_later_effect() {
+        for (failure_index, failure) in ROLLBACK_STEPS.into_iter().enumerate() {
+            let effects = RecordingRollbackEffects {
+                fail_at: Some(failure),
+                ..RecordingRollbackEffects::successful()
+            };
+            assert!(execute_release_rollback(&effects).await.is_err());
+            assert_eq!(
+                effects.recorded_events(),
+                ROLLBACK_STEPS[..=failure_index],
+                "rollback continued after {failure} failed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rollback_refuses_unverified_privileges_and_unrecorded_completion() {
+        let unverified = RecordingRollbackEffects {
+            verified: false,
+            ..RecordingRollbackEffects::successful()
+        };
+        assert!(execute_release_rollback(&unverified).await.is_err());
+        assert_eq!(unverified.recorded_events(), ROLLBACK_STEPS[..=4]);
+
+        let unrecorded = RecordingRollbackEffects {
+            recorded: false,
+            ..RecordingRollbackEffects::successful()
+        };
+        assert!(execute_release_rollback(&unrecorded).await.is_err());
+        assert_eq!(unrecorded.recorded_events(), ROLLBACK_STEPS);
     }
 
     #[tokio::test]
