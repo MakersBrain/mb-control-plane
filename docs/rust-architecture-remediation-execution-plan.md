@@ -39,13 +39,13 @@ must not be read as current counts.
 
 Current measured state:
 
-- The latest production checkpoint is `2885b43` (`refactor: extract database
-  restore`). Recent checkpoints also completed rollback and extracted recovery
+- The latest production checkpoint is `6a43f22` (`refactor: extract legal hold
+  release`). Recent checkpoints also completed rollback and extracted recovery
   creation/duplication/overview/download, removed worker
   domain/route/onboarding shims, removed five driver facades, and retired one
   registered lexical source test.
 - The last clean full local Rust architecture run passed on the exact tree
-  committed as `2885b43`. Every gate passed. The rollback,
+  committed as `6a43f22`. Every gate passed. The rollback,
   recovery-creation, and recovery-restore PostgreSQL evidence also passed
   against fresh disposable digest-pinned PostgreSQL 17 clusters. Restore
   evidence includes cross-tenant substitution rejection, late-write atomic
@@ -60,7 +60,7 @@ Current measured state:
   and all 12 stable executable names. Earlier prose counted 32 before the first
   ten internal rows were retired; the checked TSV is authoritative.
 - Compatibility-source SQL inventory currently contains 17 lexical query
-  constructors in `src/worker.rs` (all inline test fixtures), 63 across
+  constructors in `src/worker.rs` (all inline test fixtures), 62 across
   `src/api.rs` and `src/api/**`, and
   191 across `src/docker_driver.rs` and `src/docker_driver/**`. These are mixed
   production and inline-test counts, not a claim that every occurrence is a
@@ -80,7 +80,13 @@ Execute the remaining work in this order:
    atomic rollback when the final grant fails.
 2. **Finish the API by vertical, not by scaffolding.** Recovery creation and
    restore are complete at `d25ef40` and `2885b43`; next move the remaining
-   platform/governance SQL and handlers.
+   platform/governance SQL and handlers. Legal-hold release is complete at
+   `6a43f22`; legal-hold creation, incident creation/assessment, retention-run
+   creation, and privacy-request creation remain. Each of those five root
+   mutations currently attempts to store both a command response body and a
+   result reference, which the command-table constraint forbids. Correct that
+   latent failure inside each tested vertical by retaining the replay body and
+   storing no result reference; do not change the migration.
    Finish route-state,
    router, authentication/error, OpenAPI, application-startup, and binary-facade
    ownership only after their named persistence capabilities exist. Each commit
