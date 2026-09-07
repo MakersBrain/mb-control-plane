@@ -253,6 +253,29 @@ pub struct ProcessorTaskAcknowledgementCommand {
     pub correlation_id: Uuid,
 }
 
+/// Request body for releasing one active legal hold.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ReleaseLegalHold {
+    /// Bounded governance reason for releasing the hold.
+    pub reason_code: String,
+}
+
+/// Opaque proof that step-up and release-reason validation preceded headers.
+pub struct ValidatedLegalHoldRelease {
+    hold_id: Uuid,
+    reason_code: String,
+}
+
+/// Trusted metadata supplied by the legal-hold release HTTP boundary.
+pub struct LegalHoldReleaseCommand {
+    /// Validated command idempotency key.
+    pub idempotency_key: String,
+    /// Parsed positive legal-hold `If-Match` version.
+    pub expected_version: i64,
+    /// Request correlation identity.
+    pub correlation_id: Uuid,
+}
+
 /// Optional filters for the platform operation listing.
 #[derive(Debug, Deserialize)]
 pub struct PlatformOperationQuery {
@@ -1295,6 +1318,49 @@ pub async fn acknowledge_processor_task(
         .map_err(map_mutation_error)
 }
 
+/// Validates step-up and the bounded release reason before HTTP headers are inspected.
+pub fn validate_legal_hold_release(
+    principal: &Principal,
+    hold_id: Uuid,
+    body: ReleaseLegalHold,
+) -> Result<ValidatedLegalHoldRelease, PlatformError> {
+    if !principal.recent_strong_authentication {
+        return Err(PlatformError::Precondition(
+            "recent multi-factor or phishing-resistant authentication is required",
+        ));
+    }
+    if body.reason_code.trim().is_empty() || body.reason_code.len() > 100 {
+        return Err(PlatformError::Validation(
+            "a bounded reason_code is required",
+        ));
+    }
+    Ok(ValidatedLegalHoldRelease {
+        hold_id,
+        reason_code: body.reason_code,
+    })
+}
+
+/// Releases a validated legal hold through the atomic persistence-owned workflow.
+pub async fn release_legal_hold(
+    store: &control_persistence::api_platform::PlatformMutationStore,
+    scope: &PlatformAuthority,
+    release: ValidatedLegalHoldRelease,
+    command: LegalHoldReleaseCommand,
+) -> Result<control_persistence::api_platform::VersionedPlatformMutationOutcome, PlatformError> {
+    require_permission(scope, PlatformPermission::ReviewPrivacy)?;
+    store
+        .release_legal_hold(control_persistence::api_platform::LegalHoldReleaseCommand {
+            actor: scope.principal().user_id,
+            hold_id: release.hold_id,
+            reason_code: &release.reason_code,
+            idempotency_key: &command.idempotency_key,
+            expected_version: command.expected_version,
+            correlation_id: command.correlation_id,
+        })
+        .await
+        .map_err(map_mutation_error)
+}
+
 /// Checks step-up evidence and exact release confirmation before header
 /// validation, preserving the established rejection precedence.
 pub fn confirm_release_adoption(
@@ -1960,6 +2026,53 @@ mod tests {
         ));
         assert!(
             super::validate_processor_task_acknowledgement(&strong, Uuid::new_v4(), body()).is_ok()
+        );
+    }
+
+    #[test]
+    fn legal_hold_release_requires_step_up_before_a_bounded_reason() {
+        let principal = Principal {
+            user_id: Uuid::new_v4(),
+            issuer: "https://identity.example.test".into(),
+            subject: "privacy-reviewer".into(),
+            email: "privacy-reviewer@example.test".into(),
+            recent_strong_authentication: false,
+        };
+        assert!(matches!(
+            super::validate_legal_hold_release(
+                &principal,
+                Uuid::new_v4(),
+                super::ReleaseLegalHold {
+                    reason_code: " ".into(),
+                },
+            ),
+            Err(super::PlatformError::Precondition(_))
+        ));
+        let strong = Principal {
+            recent_strong_authentication: true,
+            ..principal
+        };
+        assert!(matches!(
+            super::validate_legal_hold_release(
+                &strong,
+                Uuid::new_v4(),
+                super::ReleaseLegalHold {
+                    reason_code: " ".into(),
+                },
+            ),
+            Err(super::PlatformError::Validation(
+                "a bounded reason_code is required"
+            ))
+        ));
+        assert!(
+            super::validate_legal_hold_release(
+                &strong,
+                Uuid::new_v4(),
+                super::ReleaseLegalHold {
+                    reason_code: "matter_closed".into(),
+                },
+            )
+            .is_ok()
         );
     }
 }

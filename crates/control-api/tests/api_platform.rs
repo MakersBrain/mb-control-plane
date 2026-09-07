@@ -1,18 +1,18 @@
 use control_api::authentication::{PlatformPermission, Principal};
 use control_api::platform::{
-    AdoptReleaseBody, DeleteWorkshopBody, PlatformAuditQuery, PlatformError,
-    PlatformOperationQuery, PlatformRoleGrant, PlatformRoleGrantCommand, PlatformRoleRevoke,
-    PlatformRoleRevokeCommand, PlatformServiceOrigins, PrivacyDecision, PrivacyDecisionCommand,
-    ProcessorTaskAcknowledgement, ProcessorTaskAcknowledgementCommand, ReleaseAdoptionCommand,
-    ReleasePreflightCommand, ReleasePublicationCommand, WorkshopDeletionCommand,
-    acknowledge_processor_task, adopt_release, audit_events, authorize, confirm_release_adoption,
-    confirm_workshop_deletion, decide_privacy_request, email_deliveries, grant_platform_role,
-    operations, overview, platform_privacy_requests, platform_roles, preflight_release,
-    privacy_overview, publish_release, reconcile_workshop, release, release_tenants, releases,
-    retry_failed_release, revoke_platform_role, schedule_workshop_deletion, status,
-    subject_privacy_request, subject_privacy_requests, users, validate_platform_role_grant,
-    validate_platform_role_revoke, validate_privacy_decision,
-    validate_processor_task_acknowledgement, workshop_detail, workshops,
+    AdoptReleaseBody, DeleteWorkshopBody, LegalHoldReleaseCommand, PlatformAuditQuery,
+    PlatformError, PlatformOperationQuery, PlatformRoleGrant, PlatformRoleGrantCommand,
+    PlatformRoleRevoke, PlatformRoleRevokeCommand, PlatformServiceOrigins, PrivacyDecision,
+    PrivacyDecisionCommand, ProcessorTaskAcknowledgement, ProcessorTaskAcknowledgementCommand,
+    ReleaseAdoptionCommand, ReleaseLegalHold, ReleasePreflightCommand, ReleasePublicationCommand,
+    WorkshopDeletionCommand, acknowledge_processor_task, adopt_release, audit_events, authorize,
+    confirm_release_adoption, confirm_workshop_deletion, decide_privacy_request, email_deliveries,
+    grant_platform_role, operations, overview, platform_privacy_requests, platform_roles,
+    preflight_release, privacy_overview, publish_release, reconcile_workshop, release,
+    release_legal_hold, release_tenants, releases, retry_failed_release, revoke_platform_role,
+    schedule_workshop_deletion, status, subject_privacy_request, subject_privacy_requests, users,
+    validate_legal_hold_release, validate_platform_role_grant, validate_platform_role_revoke,
+    validate_privacy_decision, validate_processor_task_acknowledgement, workshop_detail, workshops,
 };
 use control_persistence::Store;
 use control_persistence::api_platform::PlatformOverviewStore;
@@ -738,6 +738,183 @@ async fn processor_task_acknowledgement_is_atomic_replayable_and_exactly_authori
             .await
             .expect("count commands after authority rejection"),
         1
+    );
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn legal_hold_release_is_atomic_replayable_and_revalidates_authority() {
+    let fixture = fixture().await;
+    let overview = PlatformOverviewStore::new(fixture.store.clone());
+    let mutations = control_persistence::api_platform::PlatformMutationStore::new(
+        fixture.store.clone(),
+        fixture.tenant_store.clone(),
+    );
+    let reviewer = Principal {
+        user_id: Uuid::new_v4(),
+        issuer: "https://identity.example.test".into(),
+        subject: "legal-hold-reviewer".into(),
+        email: "legal-hold-reviewer@example.test".into(),
+        recent_strong_authentication: true,
+    };
+    sqlx::query("insert into control.users(id,email) values($1,$2)")
+        .bind(reviewer.user_id)
+        .bind(&reviewer.email)
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert legal-hold reviewer");
+    sqlx::query("insert into control.platform_role_assignments(id,user_id,role,granted_by,grant_reason_code) values($1,$2,'technical_admin',$2,'test')")
+        .bind(Uuid::new_v4()).bind(reviewer.user_id).execute(fixture.store.pool()).await
+        .expect("insert required technical administrator");
+    let role_id = Uuid::new_v4();
+    sqlx::query("insert into control.platform_role_assignments(id,user_id,role,granted_by,grant_reason_code) values($1,$2,'privacy_reviewer',$2,'test')")
+        .bind(role_id).bind(reviewer.user_id).execute(fixture.store.pool()).await
+        .expect("insert legal-hold authority");
+    let hold = Uuid::new_v4();
+    sqlx::query("insert into control.legal_holds(id,scope,reason_code,approval_ref,imposed_by,expires_at,version) values($1,'{\"datasets\":[\"audit\"]}','legal_claim','approval:test',$2,now()+interval '7 days',4)")
+        .bind(hold).bind(reviewer.user_id).execute(fixture.store.pool()).await
+        .expect("insert active legal hold");
+    let stale_authority = authorize(&overview, &reviewer, PlatformPermission::ReviewPrivacy)
+        .await
+        .expect("mint legal-hold authority");
+    sqlx::query("update control.platform_role_assignments set revoked_at=now(),revoked_by=$2,revoke_reason_code='test',version=version+1 where id=$1")
+        .bind(role_id).bind(reviewer.user_id).execute(fixture.store.pool()).await
+        .expect("revoke legal-hold authority");
+    let revoked = validate_legal_hold_release(
+        &reviewer,
+        hold,
+        ReleaseLegalHold {
+            reason_code: "matter_closed".into(),
+        },
+    )
+    .expect("validate release before authority recheck");
+    assert!(matches!(
+        release_legal_hold(
+            &mutations,
+            &stale_authority,
+            revoked,
+            LegalHoldReleaseCommand {
+                idempotency_key: "legal-hold-revoked".into(),
+                expected_version: 4,
+                correlation_id: Uuid::new_v4(),
+            },
+        )
+        .await,
+        Err(PlatformError::Forbidden)
+    ));
+    sqlx::query("insert into control.platform_role_assignments(id,user_id,role,granted_by,grant_reason_code) values($1,$2,'privacy_reviewer',$2,'test-restored')")
+        .bind(Uuid::new_v4()).bind(reviewer.user_id).execute(fixture.store.pool()).await
+        .expect("restore legal-hold authority");
+    let authority = authorize(&overview, &reviewer, PlatformPermission::ReviewPrivacy)
+        .await
+        .expect("mint current legal-hold authority");
+    let stale = validate_legal_hold_release(
+        &reviewer,
+        hold,
+        ReleaseLegalHold {
+            reason_code: "matter_closed".into(),
+        },
+    )
+    .expect("validate stale release");
+    assert!(matches!(
+        release_legal_hold(
+            &mutations,
+            &authority,
+            stale,
+            LegalHoldReleaseCommand {
+                idempotency_key: "legal-hold-stale".into(),
+                expected_version: 3,
+                correlation_id: Uuid::new_v4(),
+            },
+        )
+        .await,
+        Err(PlatformError::PreconditionFailed(
+            "If-Match is stale or hold is already released"
+        ))
+    ));
+    let correlation = Uuid::new_v4();
+    let key = format!("legal-hold-{hold}");
+    let release = validate_legal_hold_release(
+        &reviewer,
+        hold,
+        ReleaseLegalHold {
+            reason_code: "matter_closed".into(),
+        },
+    )
+    .expect("validate legal-hold release");
+    let outcome = release_legal_hold(
+        &mutations,
+        &authority,
+        release,
+        LegalHoldReleaseCommand {
+            idempotency_key: key.clone(),
+            expected_version: 4,
+            correlation_id: correlation,
+        },
+    )
+    .await
+    .expect("release legal hold");
+    assert_eq!((outcome.status, outcome.version), (200, 5));
+    assert_eq!(
+        outcome.body,
+        serde_json::json!({"id":hold,"released":true,"version":5})
+    );
+    assert_eq!(
+        sqlx::query_as::<_, (bool, Option<Uuid>, Option<String>, i64, Uuid)>(
+            "select h.released_at is not null,h.released_by,h.release_reason_code,h.version,
+                    (select correlation_id from control.audit_events
+                      where action='privacy.legal_hold.release' and target_id=$1)
+               from control.legal_holds h where h.id=$2",
+        )
+        .bind(hold.to_string())
+        .bind(hold)
+        .fetch_one(fixture.store.pool())
+        .await
+        .expect("read legal-hold release effects"),
+        (
+            true,
+            Some(reviewer.user_id),
+            Some("matter_closed".into()),
+            5,
+            correlation,
+        )
+    );
+    let replay = validate_legal_hold_release(
+        &reviewer,
+        hold,
+        ReleaseLegalHold {
+            reason_code: "matter_closed".into(),
+        },
+    )
+    .expect("validate legal-hold replay");
+    let replayed = release_legal_hold(
+        &mutations,
+        &authority,
+        replay,
+        LegalHoldReleaseCommand {
+            idempotency_key: key,
+            expected_version: 4,
+            correlation_id: Uuid::new_v4(),
+        },
+    )
+    .await
+    .expect("replay legal-hold release");
+    assert_eq!(
+        (replayed.status, replayed.version, replayed.body),
+        (outcome.status, outcome.version, outcome.body)
+    );
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64)>(
+            "select (select count(*) from control.commands where scope=$1),
+                    (select count(*) from control.audit_events where action='privacy.legal_hold.release' and target_id=$2)",
+        )
+        .bind(format!("platform:privacy:legal-hold:{hold}"))
+        .bind(hold.to_string())
+        .fetch_one(fixture.store.pool())
+        .await
+        .expect("count replay-stable legal-hold effects"),
+        (1, 1)
     );
     fixture.cleanup().await;
 }

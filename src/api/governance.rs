@@ -1,4 +1,5 @@
 use super::*;
+use control_api::platform::ReleaseLegalHold;
 
 pub(super) async fn platform_roles_list(
     State(state): State<state::PlatformState>,
@@ -1163,11 +1164,6 @@ pub(super) async fn platform_privacy_legal_hold_create(
     Ok((StatusCode::CREATED, Json(response)))
 }
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub(crate) struct ReleaseLegalHold {
-    reason_code: String,
-}
-
 pub(super) async fn platform_privacy_legal_hold_release(
     State(state): State<state::PlatformState>,
     headers: HeaderMap,
@@ -1176,73 +1172,29 @@ pub(super) async fn platform_privacy_legal_hold_release(
     Json(body): Json<ReleaseLegalHold>,
 ) -> ApiResult<(HeaderMap, Json<Value>)> {
     let who = scope.principal();
-    require_step_up(who)?;
-    if body.reason_code.trim().is_empty() || body.reason_code.len() > 100 {
-        return Err(ApiError::Validation("a bounded reason_code is required"));
-    }
+    let release = control_api::platform::validate_legal_hold_release(who, id, body)
+        .map_err(super::platform::platform_error)?;
     let resource = format!("privacy-legal-hold-{id}");
     let expected = expected_version(&headers, &resource)?;
     let key = idempotency(&headers)?.to_owned();
-    let semantic = json!({"reason_code":body.reason_code});
-    let correlation = Uuid::new_v4();
-    let mut tx = state.store().begin().await?;
-    revalidate_platform_scope(&mut tx, &scope).await?;
-    let command_id = match tx
-        .admit_command(NewCommand {
-            actor_user_id: who.user_id,
-            scope: &format!("platform:privacy:legal-hold:{id}"),
-            command_kind: "privacy.legal_hold.release",
-            idempotency_key: &key,
-            semantic_request: &semantic,
-            expected_version: Some(expected),
-        })
-        .await
-        .map_err(command_error)?
-    {
-        CommandAdmission::New { command_id } => command_id,
-        CommandAdmission::Replay { response_body, .. } => {
-            let response = response_body.unwrap_or_else(|| json!({"replayed":true}));
-            let version = response["version"].as_i64().unwrap_or(expected);
-            tx.commit().await?;
-            return Ok((etag(&resource, version)?, Json(response)));
-        }
-        CommandAdmission::InProgress { command_id, .. } => {
-            tx.commit().await?;
-            return Ok((
-                etag(&resource, expected)?,
-                Json(json!({"command_id":command_id,"in_progress":true})),
-            ));
-        }
-    };
-    let changed=sqlx::query("update control.legal_holds set released_at=now(),released_by=$2,release_reason_code=$3,version=version+1 where id=$1 and released_at is null and version=$4").bind(id).bind(who.user_id).bind(&body.reason_code).bind(expected).execute(&mut *tx).await?.rows_affected();
-    if changed != 1 {
-        return Err(ApiError::PreconditionFailed(
-            "If-Match is stale or hold is already released",
-        ));
-    }
-    audit_command(
-        &mut tx,
-        (Some(who.user_id), None),
-        "privacy.legal_hold.release",
-        "legal_hold",
-        id.to_string(),
-        correlation,
-        command_id,
+    let authority = control_api::platform::authorize(
+        &platform_overview_store(state.store()),
+        who,
+        control_api::authentication::PlatformPermission::ReviewPrivacy,
     )
-    .await?;
-    let response = json!({"id":id,"released":true,"version":expected+1});
-    let result_ref = id.to_string();
-    tx.complete_command(
-        command_id,
-        CommandResult {
-            operation_id: None,
-            response_status: StatusCode::OK.as_u16(),
-            response_body: Some(&response),
-            result_ref: Some(&result_ref),
+    .await
+    .map_err(super::platform::platform_error)?;
+    let outcome = control_api::platform::release_legal_hold(
+        &platform_mutation_store(state.store(), state.tenant_store()),
+        &authority,
+        release,
+        control_api::platform::LegalHoldReleaseCommand {
+            idempotency_key: key,
+            expected_version: expected,
+            correlation_id: Uuid::new_v4(),
         },
     )
     .await
-    .map_err(command_error)?;
-    tx.commit().await?;
-    Ok((etag(&resource, expected + 1)?, Json(response)))
+    .map_err(super::platform::platform_error)?;
+    Ok((etag(&resource, outcome.version)?, Json(outcome.body)))
 }
