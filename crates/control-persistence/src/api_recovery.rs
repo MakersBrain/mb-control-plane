@@ -46,6 +46,42 @@ pub struct DuplicateDatabaseCommand<'a> {
     pub trace_context: W3cTraceContext,
 }
 
+/// Closed recovery-point operation selected by the API route.
+#[derive(Clone, Copy)]
+pub enum RecoveryPointKind {
+    /// Fast local recovery point.
+    Snapshot,
+    /// Portable backup archive.
+    Backup,
+}
+
+impl RecoveryPointKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Snapshot => "snapshot",
+            Self::Backup => "backup",
+        }
+    }
+}
+
+/// Validated inputs for one recovery-point creation command.
+pub struct CreateRecoveryPointCommand<'a> {
+    /// Authority that must remain current until commit.
+    pub authority: RecoveryAuthority,
+    /// Route-selected recovery-point kind.
+    pub kind: RecoveryPointKind,
+    /// Normalized public recovery-point label.
+    pub label: &'a str,
+    /// Validated client idempotency key.
+    pub idempotency_key: &'a str,
+    /// Newly allocated recovery-point identity.
+    pub recovery_point_id: Uuid,
+    /// Newly allocated correlation identity.
+    pub correlation_id: Uuid,
+    /// Validated inbound trace context.
+    pub trace_context: W3cTraceContext,
+}
+
 /// Exact durable HTTP outcome, including replay and in-progress responses.
 pub struct RecoveryMutationOutcome {
     /// Stored HTTP status.
@@ -346,6 +382,144 @@ impl RecoveryPersistence {
             .fetch_one(self.store.pool())
             .await
             .map_err(PersistenceError::from)
+    }
+
+    /// Atomically admits, schedules, audits, and completes recovery-point creation.
+    pub async fn create_recovery_point(
+        &self,
+        command: CreateRecoveryPointCommand<'_>,
+    ) -> Result<RecoveryMutationOutcome, RecoveryPersistenceError> {
+        let authority = command.authority;
+        let kind = command.kind.as_str();
+        let semantic = json!({"kind":kind,"label":command.label});
+        let mut transaction = self.tenant_store.begin(authority.workshop_id).await?;
+        revalidate_authority(
+            &mut transaction,
+            authority,
+            WorkshopPermission::ManageDatabase,
+        )
+        .await?;
+        let command_scope = format!("workshop:{}:recovery", authority.workshop_id);
+        let command_kind = format!("database.{kind}");
+        let command_id = match transaction
+            .admit_command(NewCommand {
+                actor_user_id: authority.principal_id,
+                scope: &command_scope,
+                command_kind: &command_kind,
+                idempotency_key: command.idempotency_key,
+                semantic_request: &semantic,
+                expected_version: None,
+            })
+            .await?
+        {
+            CommandAdmission::New { command_id } => command_id,
+            CommandAdmission::Replay {
+                response_status,
+                response_body,
+                ..
+            } => {
+                transaction.commit().await?;
+                return Ok(RecoveryMutationOutcome {
+                    status: response_status,
+                    body: response_body.unwrap_or_else(|| json!({"replayed":true})),
+                });
+            }
+            CommandAdmission::InProgress {
+                command_id,
+                operation_id,
+            } => {
+                transaction.commit().await?;
+                return Ok(RecoveryMutationOutcome {
+                    status: 202,
+                    body: json!({"command_id":command_id,"operation_id":operation_id,"in_progress":true}),
+                });
+            }
+        };
+        sqlx::query("select pg_advisory_xact_lock(hashtextextended($1,0))")
+            .bind(authority.workshop_id.to_string())
+            .execute(&mut *transaction)
+            .await
+            .map_err(PersistenceError::from)?;
+        let database_id = sqlx::query_scalar::<_, Uuid>(
+            "select id from control.odoo_databases
+             where workshop_id=$1 and kind='primary' and deleted_at is null",
+        )
+        .bind(authority.workshop_id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(PersistenceError::from)?
+        .ok_or(RecoveryPersistenceError::Conflict(
+            "Odoo database is not provisioned",
+        ))?;
+        let active = sqlx::query_scalar::<_, bool>(
+            "select exists(select 1 from control.operations where workshop_id=$1 and kind='tenant.lifecycle' and state in ('pending','in_flight','awaiting_reconciliation'))
+                    or exists(select 1 from control.tenant_release_adoptions where workshop_id=$1 and state in ('pending','isolating','backing_up','upgrading','verifying','prepared','failed','restoring'))",
+        )
+        .bind(authority.workshop_id)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(PersistenceError::from)?;
+        if active {
+            return Err(RecoveryPersistenceError::Conflict(
+                "another database operation is already running",
+            ));
+        }
+        let documents_enabled = sqlx::query_scalar::<_, bool>(
+            "select exists(select 1 from control.workshop_modules where workshop_id=$1 and module_key='documents' and state='enabled')",
+        )
+        .bind(authority.workshop_id)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(PersistenceError::from)?;
+        let component_scope = if documents_enabled {
+            vec!["odoo", "paperless"]
+        } else {
+            vec!["odoo"]
+        };
+        let payload = json!({
+            "action": kind,
+            "database_id": database_id,
+            "recovery_point_id": command.recovery_point_id,
+        });
+        let operation_id = Store::enqueue(
+            &mut transaction,
+            NewOperation {
+                kind: OperationKind::TenantLifecycle,
+                workshop_id: Some(authority.workshop_id),
+                target_user_id: None,
+                desired_epoch: None,
+                payload: &payload,
+                requested_by: Some(authority.principal_id),
+                correlation_id: command.correlation_id,
+                idempotency_key: &format!("command:{command_id}"),
+            },
+            command.trace_context,
+        )
+        .await?;
+        sqlx::query("insert into control.workshop_recovery_points(id,workshop_id,database_id,operation_id,kind,label,requested_by,component_scope,format_version) values($1,$2,$3,$4,$5,$6,$7,$8,'mb-workshop-recovery-v2')")
+            .bind(command.recovery_point_id).bind(authority.workshop_id).bind(database_id)
+            .bind(operation_id).bind(kind).bind(command.label).bind(authority.principal_id)
+            .bind(&component_scope).execute(&mut *transaction).await
+            .map_err(PersistenceError::from)?;
+        sqlx::query("insert into control.audit_events(id,actor_audit_subject_id,workshop_id,action,target_type,target_id,correlation_id,outcome,detail) select $1,(select audit_subject_id from control.users where id=$2),$3,$4,'workshop_recovery_point',$5,$6,'accepted',jsonb_build_object('command_id',$7,'request_digest',encode(c.request_digest,'hex'),'result_class','accepted') from control.commands c where c.id=$7")
+            .bind(Uuid::new_v4()).bind(authority.principal_id).bind(authority.workshop_id)
+            .bind(&command_kind).bind(command.recovery_point_id.to_string())
+            .bind(command.correlation_id).bind(command_id).execute(&mut *transaction).await
+            .map_err(PersistenceError::from)?;
+        let body = json!({"id":command.recovery_point_id,"operation_id":operation_id});
+        transaction
+            .complete_command(
+                command_id,
+                CommandResult {
+                    operation_id: Some(operation_id),
+                    response_status: 202,
+                    response_body: Some(&body),
+                    result_ref: None,
+                },
+            )
+            .await?;
+        transaction.commit().await?;
+        Ok(RecoveryMutationOutcome { status: 202, body })
     }
 
     /// Atomically admits, schedules, audits, and completes database duplication.

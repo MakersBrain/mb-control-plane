@@ -3,7 +3,7 @@ use axum::Extension;
 
 use crate::auth::WorkshopScope;
 
-pub(crate) use control_api::recovery::DuplicateBody;
+pub(crate) use control_api::recovery::{DuplicateBody, RecoveryPointBody};
 
 fn recovery_persistence(
     state: &AppState,
@@ -85,18 +85,25 @@ pub(super) async fn download_backup(
     .map_err(recovery_error)
 }
 
-#[derive(Deserialize, ToSchema)]
-pub(crate) struct RecoveryPointBody {
-    label: Option<String>,
-}
-
 pub(super) async fn create_snapshot(
     State(state): State<Arc<AppState>>,
     Extension(scope): Extension<WorkshopScope>,
     headers: HeaderMap,
     Json(body): Json<RecoveryPointBody>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    create_recovery_point(&state, &scope, &headers, body.label, "snapshot").await
+    let client_key = idempotency(&headers)?;
+    let outcome = control_api::recovery::create_snapshot(
+        &recovery_persistence(&state),
+        recovery_scope(&scope),
+        body,
+        client_key,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        crate::telemetry::current_trace_context(),
+    )
+    .await
+    .map_err(recovery_error)?;
+    Ok((outcome.status, Json(outcome.body)))
 }
 
 pub(super) async fn create_backup(
@@ -105,126 +112,19 @@ pub(super) async fn create_backup(
     headers: HeaderMap,
     Json(body): Json<RecoveryPointBody>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    create_recovery_point(&state, &scope, &headers, body.label, "backup").await
-}
-
-async fn create_recovery_point(
-    state: &AppState,
-    scope: &WorkshopScope,
-    headers: &HeaderMap,
-    label: Option<String>,
-    kind: &'static str,
-) -> ApiResult<(StatusCode, Json<Value>)> {
-    let workshop = scope.workshop_id;
-    let principal_id = scope.principal_id;
-    let client_key = idempotency(headers)?.to_owned();
-    let label = lifecycle_label(
-        label,
-        if kind == "snapshot" {
-            "Manual snapshot"
-        } else {
-            "Portable backup"
-        },
-    )?;
-    let recovery_id = Uuid::new_v4();
-    let correlation = Uuid::new_v4();
-    let semantic = json!({"kind":kind,"label":label});
-    let mut tx = state.tenant_store.begin(scope.workshop_id).await?;
-    revalidate_workshop_scope(&mut tx, scope).await?;
-    let command_id = match tx
-        .admit_command(NewCommand {
-            actor_user_id: principal_id,
-            scope: &format!("workshop:{workshop}:recovery"),
-            command_kind: &format!("database.{kind}"),
-            idempotency_key: &client_key,
-            semantic_request: &semantic,
-            expected_version: None,
-        })
-        .await
-        .map_err(command_error)?
-    {
-        CommandAdmission::New { command_id } => command_id,
-        CommandAdmission::Replay {
-            response_status,
-            response_body,
-            ..
-        } => {
-            tx.commit().await?;
-            return Ok((
-                StatusCode::from_u16(response_status).unwrap_or(StatusCode::ACCEPTED),
-                Json(response_body.unwrap_or_else(|| json!({"replayed":true}))),
-            ));
-        }
-        CommandAdmission::InProgress {
-            command_id,
-            operation_id,
-        } => {
-            tx.commit().await?;
-            return Ok((
-                StatusCode::ACCEPTED,
-                Json(
-                    json!({"command_id":command_id,"operation_id":operation_id,"in_progress":true}),
-                ),
-            ));
-        }
-    };
-    lock_lifecycle(&mut tx, workshop).await?;
-    let database_id = primary_database(&mut tx, workshop).await?;
-    ensure_lifecycle_idle(&mut tx, workshop).await?;
-    let documents_enabled = sqlx::query_scalar::<_, bool>(
-        "select exists(select 1 from control.workshop_modules where workshop_id=$1 and module_key='documents' and state='enabled')",
-    )
-    .bind(workshop)
-    .fetch_one(&mut *tx)
-    .await?;
-    let component_scope = if documents_enabled {
-        vec!["odoo", "paperless"]
-    } else {
-        vec!["odoo"]
-    };
-    let payload = json!({"action":kind,"database_id":database_id,"recovery_point_id":recovery_id});
-    let operation_id = Store::enqueue(
-        &mut tx,
-        NewOperation {
-            kind: OperationKind::TenantLifecycle,
-            workshop_id: Some(workshop),
-            target_user_id: None,
-            desired_epoch: None,
-            payload: &payload,
-            requested_by: Some(principal_id),
-            correlation_id: correlation,
-            idempotency_key: &format!("command:{command_id}"),
-        },
+    let client_key = idempotency(&headers)?;
+    let outcome = control_api::recovery::create_backup(
+        &recovery_persistence(&state),
+        recovery_scope(&scope),
+        body,
+        client_key,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
         crate::telemetry::current_trace_context(),
     )
-    .await?;
-    sqlx::query("insert into control.workshop_recovery_points(id,workshop_id,database_id,operation_id,kind,label,requested_by,component_scope,format_version) values($1,$2,$3,$4,$5,$6,$7,$8,'mb-workshop-recovery-v2')")
-        .bind(recovery_id).bind(workshop).bind(database_id).bind(operation_id).bind(kind).bind(label).bind(principal_id).bind(&component_scope).execute(&mut *tx).await?;
-    audit_command(
-        &mut tx,
-        (Some(principal_id), Some(workshop)),
-        &format!("database.{kind}"),
-        "workshop_recovery_point",
-        recovery_id.to_string(),
-        correlation,
-        command_id,
-    )
-    .await?;
-    let response = json!({"id":recovery_id,"operation_id":operation_id});
-    let result_ref = recovery_id.to_string();
-    tx.complete_command(
-        command_id,
-        CommandResult {
-            operation_id: Some(operation_id),
-            response_status: StatusCode::ACCEPTED.as_u16(),
-            response_body: Some(&response),
-            result_ref: Some(&result_ref),
-        },
-    )
     .await
-    .map_err(command_error)?;
-    tx.commit().await?;
-    Ok((StatusCode::ACCEPTED, Json(response)))
+    .map_err(recovery_error)?;
+    Ok((outcome.status, Json(outcome.body)))
 }
 
 pub(super) async fn restore_database(
@@ -455,17 +355,6 @@ pub(super) async fn confirm_slug(
         ));
     }
     Ok(())
-}
-
-fn lifecycle_label(value: Option<String>, fallback: &str) -> ApiResult<String> {
-    let value = value.unwrap_or_else(|| fallback.to_owned());
-    let value = value.trim();
-    if value.is_empty() || value.len() > 120 {
-        return Err(ApiError::Validation(
-            "label must contain 1 to 120 characters",
-        ));
-    }
-    Ok(value.to_owned())
 }
 
 pub(super) async fn lock_lifecycle(

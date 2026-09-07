@@ -1,6 +1,7 @@
 use control_api::recovery::{
-    BackupDownloadDriver, DuplicateBody, RecoveryError, RecoveryScope, database_overview,
-    download_backup, duplicate_database, validate_duplicate,
+    BackupDownloadDriver, DuplicateBody, RecoveryError, RecoveryPointBody, RecoveryScope,
+    create_backup, create_snapshot, database_overview, download_backup, duplicate_database,
+    validate_duplicate,
 };
 use control_domain::{WorkshopPermission, WorkshopRole, opaque_database_ref};
 use control_persistence::api_recovery::RecoveryPersistence;
@@ -447,6 +448,238 @@ async fn database_overview_preserves_permission_order_and_downloadability_projec
         .await,
         Err(RecoveryError::NotFound)
     ));
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn recovery_point_creation_is_atomic_replayable_and_preserves_route_semantics() {
+    let fixture = fixture().await;
+    let actor = Uuid::new_v4();
+    let workshop = Uuid::new_v4();
+    let database = Uuid::new_v4();
+    sqlx::query("insert into control.users(id,email) values($1,$2)")
+        .bind(actor)
+        .bind(format!("recovery-create-{actor}@example.test"))
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert recovery-point actor");
+    sqlx::query("insert into control.workshops(id,slug,display_name,time_zone) values($1,$2,'Recovery creation','Europe/Paris')")
+        .bind(workshop).bind(format!("recovery-create-{}", workshop.simple()))
+        .execute(fixture.store.pool()).await.expect("insert recovery-point workshop");
+    sqlx::query("insert into control.memberships(workshop_id,user_id,role,status,authority_epoch) values($1,$2,'owner','active',5)")
+        .bind(workshop).bind(actor).execute(fixture.store.pool()).await
+        .expect("insert recovery-point authority");
+    sqlx::query("insert into control.odoo_databases(id,workshop_id,kind,database_ref,public_hostname,label,state,routable) values($1,$2,'primary',$3,$4,'Primary','ready',true)")
+        .bind(database).bind(workshop).bind(opaque_database_ref(database))
+        .bind(format!("{}.example.test", workshop.simple())).execute(fixture.store.pool()).await
+        .expect("insert recovery-point primary database");
+    let persistence = RecoveryPersistence::new(fixture.store.clone(), fixture.tenant_store.clone());
+    let scope = RecoveryScope {
+        workshop_id: workshop,
+        principal_id: actor,
+        role: WorkshopRole::Owner,
+        authority_epoch: 5,
+        permission: WorkshopPermission::ManageDatabase,
+    };
+    assert!(matches!(
+        create_snapshot(
+            &persistence,
+            RecoveryScope {
+                role: WorkshopRole::StudioManager,
+                ..scope
+            },
+            RecoveryPointBody { label: None },
+            "forbidden-snapshot",
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            W3cTraceContext::default(),
+        )
+        .await,
+        Err(RecoveryError::Forbidden)
+    ));
+    let trace = W3cTraceContext {
+        trace_parent: Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".into()),
+        trace_state: Some("recovery=create".into()),
+    };
+    let snapshot = Uuid::new_v4();
+    let correlation = Uuid::new_v4();
+    let created = create_snapshot(
+        &persistence,
+        scope,
+        RecoveryPointBody { label: None },
+        "recovery-snapshot",
+        snapshot,
+        correlation,
+        trace.clone(),
+    )
+    .await
+    .expect("schedule recovery snapshot");
+    assert_eq!(created.status, axum::http::StatusCode::ACCEPTED);
+    assert_eq!(created.body["id"], snapshot.to_string());
+    let stored = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            Vec<String>,
+            String,
+            serde_json::Value,
+            Option<String>,
+            Option<String>,
+            Uuid,
+            String,
+            String,
+            String,
+        ),
+    >(
+        "select recovery.kind,recovery.label,recovery.component_scope,recovery.format_version,
+                operation.payload,operation.trace_parent,operation.trace_state,
+                operation.correlation_id,operation.idempotency_key,audit.action,audit.target_type
+           from control.workshop_recovery_points recovery
+           join control.operations operation on operation.id=recovery.operation_id
+           join control.audit_events audit on audit.workshop_id=recovery.workshop_id
+             and audit.target_id=recovery.id::text
+          where recovery.id=$1 and recovery.workshop_id=$2",
+    )
+    .bind(snapshot)
+    .bind(workshop)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("read atomic recovery snapshot effects");
+    assert_eq!(stored.0, "snapshot");
+    assert_eq!(stored.1, "Manual snapshot");
+    assert_eq!(stored.2, ["odoo"]);
+    assert_eq!(stored.3, "mb-workshop-recovery-v2");
+    assert_eq!(
+        stored.4,
+        serde_json::json!({"action":"snapshot","database_id":database,"recovery_point_id":snapshot})
+    );
+    assert_eq!(stored.5, trace.trace_parent);
+    assert_eq!(stored.6, trace.trace_state);
+    assert_eq!(stored.7, correlation);
+    assert!(stored.8.starts_with("command:"));
+    assert_eq!(stored.9, "database.snapshot");
+    assert_eq!(stored.10, "workshop_recovery_point");
+    let replay = create_snapshot(
+        &persistence,
+        scope,
+        RecoveryPointBody { label: None },
+        "recovery-snapshot",
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        W3cTraceContext::default(),
+    )
+    .await
+    .expect("replay recovery snapshot");
+    assert_eq!(replay.body, created.body);
+    assert!(matches!(
+        create_backup(
+            &persistence,
+            scope,
+            RecoveryPointBody { label: None },
+            "recovery-backup-active",
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            W3cTraceContext::default(),
+        )
+        .await,
+        Err(RecoveryError::Conflict(
+            "another database operation is already running"
+        ))
+    ));
+    let operation_id = Uuid::parse_str(
+        created.body["operation_id"]
+            .as_str()
+            .expect("operation response UUID string"),
+    )
+    .expect("parse operation response UUID");
+    sqlx::query("update control.operations set state='succeeded',finished_at=now() where id=$1")
+        .bind(operation_id)
+        .execute(fixture.store.pool())
+        .await
+        .expect("finish recovery snapshot operation");
+    sqlx::query(
+        "insert into control.capability_registry_versions(version,source_digest,active)
+         values(1,$1,true)",
+    )
+    .bind(format!("sha256:{}", "1".repeat(64)))
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert recovery documents registry version");
+    sqlx::query("insert into control.capability_registry_entries(registry_version,capability_key,odoo_modules,minimum_release,enforcement_adapter) values(1,'documents',array['mb_control_bridge'],'test','odoo_modules')")
+        .execute(fixture.store.pool()).await.expect("insert recovery documents registry entry");
+    sqlx::query("insert into control.workshop_modules(workshop_id,module_key,state,requested_by,enabled_at,registry_version) values($1,'documents','enabled',$2,now(),1)")
+        .bind(workshop).bind(actor).execute(fixture.store.pool()).await
+        .expect("enable documents for recovery backup");
+    let backup = Uuid::new_v4();
+    create_backup(
+        &persistence,
+        scope,
+        RecoveryPointBody {
+            label: Some("  Off-site archive  ".into()),
+        },
+        "recovery-backup",
+        backup,
+        Uuid::new_v4(),
+        W3cTraceContext::default(),
+    )
+    .await
+    .expect("schedule portable recovery backup");
+    assert_eq!(
+        sqlx::query_as::<_, (String, String, Vec<String>, serde_json::Value)>(
+            "select recovery.kind,recovery.label,recovery.component_scope,operation.payload
+               from control.workshop_recovery_points recovery
+               join control.operations operation on operation.id=recovery.operation_id
+              where recovery.id=$1 and recovery.workshop_id=$2",
+        )
+        .bind(backup)
+        .bind(workshop)
+        .fetch_one(fixture.store.pool())
+        .await
+        .expect("read portable recovery backup"),
+        (
+            "backup".into(),
+            "Off-site archive".into(),
+            vec!["odoo".into(), "paperless".into()],
+            serde_json::json!({"action":"backup","database_id":database,"recovery_point_id":backup}),
+        )
+    );
+    sqlx::query(
+        "update control.memberships set authority_epoch=6 where workshop_id=$1 and user_id=$2",
+    )
+    .bind(workshop)
+    .bind(actor)
+    .execute(fixture.store.pool())
+    .await
+    .expect("rotate recovery-point authority");
+    assert!(matches!(
+        create_backup(
+            &persistence,
+            scope,
+            RecoveryPointBody { label: None },
+            "stale-recovery-backup",
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            W3cTraceContext::default(),
+        )
+        .await,
+        Err(RecoveryError::Forbidden)
+    ));
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64, i64, i64)>(
+            "select (select count(*) from control.commands where scope=$1),
+                    (select count(*) from control.operations where workshop_id=$2),
+                    (select count(*) from control.workshop_recovery_points where workshop_id=$2),
+                    (select count(*) from control.audit_events where workshop_id=$2 and action like 'database.%')",
+        )
+        .bind(format!("workshop:{workshop}:recovery"))
+        .bind(workshop)
+        .fetch_one(fixture.store.pool())
+        .await
+        .expect("count paired recovery-point effects"),
+        (2, 2, 2, 2)
+    );
     fixture.cleanup().await;
 }
 

@@ -4,8 +4,8 @@ use axum::http::StatusCode;
 use control_domain::{WorkshopPermission, WorkshopRole};
 use control_persistence::W3cTraceContext;
 use control_persistence::api_recovery::{
-    DatabaseProjection, DuplicateDatabaseCommand, RecoveryAuthority, RecoveryPersistence,
-    RecoveryPersistenceError, backup_is_downloadable,
+    CreateRecoveryPointCommand, DatabaseProjection, DuplicateDatabaseCommand, RecoveryAuthority,
+    RecoveryPersistence, RecoveryPersistenceError, RecoveryPointKind, backup_is_downloadable,
 };
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use serde::Deserialize;
@@ -44,6 +44,13 @@ pub struct DuplicateBody {
     pub label: String,
     /// Exact current workshop slug.
     pub confirmation: String,
+}
+
+/// Request body for scheduling a snapshot or portable backup.
+#[derive(Deserialize, ToSchema)]
+pub struct RecoveryPointBody {
+    /// Optional human-readable label; route-specific defaults apply when omitted.
+    pub label: Option<String>,
 }
 
 /// Validated duplication input whose fields cannot be substituted by callers.
@@ -364,6 +371,109 @@ pub async fn download_backup(
         .await
 }
 
+/// Schedules or replays one local recovery snapshot.
+pub async fn create_snapshot(
+    persistence: &RecoveryPersistence,
+    scope: RecoveryScope,
+    body: RecoveryPointBody,
+    idempotency_key: &str,
+    recovery_point_id: Uuid,
+    correlation_id: Uuid,
+    trace_context: W3cTraceContext,
+) -> Result<RecoveryReply, RecoveryError> {
+    create_recovery_point(
+        persistence,
+        scope,
+        body,
+        RecoveryPointKind::Snapshot,
+        idempotency_key,
+        recovery_point_id,
+        correlation_id,
+        trace_context,
+    )
+    .await
+}
+
+/// Schedules or replays one portable recovery backup.
+pub async fn create_backup(
+    persistence: &RecoveryPersistence,
+    scope: RecoveryScope,
+    body: RecoveryPointBody,
+    idempotency_key: &str,
+    recovery_point_id: Uuid,
+    correlation_id: Uuid,
+    trace_context: W3cTraceContext,
+) -> Result<RecoveryReply, RecoveryError> {
+    create_recovery_point(
+        persistence,
+        scope,
+        body,
+        RecoveryPointKind::Backup,
+        idempotency_key,
+        recovery_point_id,
+        correlation_id,
+        trace_context,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the command boundary retains exact identities"
+)]
+async fn create_recovery_point(
+    persistence: &RecoveryPersistence,
+    scope: RecoveryScope,
+    body: RecoveryPointBody,
+    kind: RecoveryPointKind,
+    idempotency_key: &str,
+    recovery_point_id: Uuid,
+    correlation_id: Uuid,
+    trace_context: W3cTraceContext,
+) -> Result<RecoveryReply, RecoveryError> {
+    if scope.permission != WorkshopPermission::ManageDatabase
+        || !scope.role.allows(WorkshopPermission::ManageDatabase)
+    {
+        return Err(RecoveryError::Forbidden);
+    }
+    let fallback = match kind {
+        RecoveryPointKind::Snapshot => "Manual snapshot",
+        RecoveryPointKind::Backup => "Portable backup",
+    };
+    let label = recovery_point_label(body.label, fallback)?;
+    let outcome = persistence
+        .create_recovery_point(CreateRecoveryPointCommand {
+            authority: persistence_authority(scope),
+            kind,
+            label: &label,
+            idempotency_key,
+            recovery_point_id,
+            correlation_id,
+            trace_context,
+        })
+        .await
+        .map_err(map_persistence_error)?;
+    let status = StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::ACCEPTED);
+    Ok(RecoveryReply {
+        status,
+        body: outcome.body,
+    })
+}
+
+fn recovery_point_label(
+    label: Option<String>,
+    fallback: &'static str,
+) -> Result<String, RecoveryError> {
+    let label = label.unwrap_or_else(|| fallback.to_owned());
+    let label = label.trim();
+    if label.is_empty() || label.len() > 120 {
+        return Err(RecoveryError::Validation(
+            "label must contain 1 to 120 characters",
+        ));
+    }
+    Ok(label.to_owned())
+}
+
 fn map_persistence_error(error: RecoveryPersistenceError) -> RecoveryError {
     match error {
         RecoveryPersistenceError::NotFound => RecoveryError::NotFound,
@@ -450,6 +560,26 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
+
+    #[test]
+    fn recovery_point_labels_default_trim_and_reject_invalid_values() {
+        assert_eq!(
+            recovery_point_label(None, "Manual snapshot").unwrap(),
+            "Manual snapshot"
+        );
+        assert_eq!(
+            recovery_point_label(Some("  Month end  ".into()), "Portable backup").unwrap(),
+            "Month end"
+        );
+        for invalid in [String::new(), " ".into(), "x".repeat(121)] {
+            assert!(matches!(
+                recovery_point_label(Some(invalid), "Portable backup"),
+                Err(RecoveryError::Validation(
+                    "label must contain 1 to 120 characters"
+                ))
+            ));
+        }
+    }
 
     async fn mock_driver(response: String) -> (Url, oneshot::Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0")
