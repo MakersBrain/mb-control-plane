@@ -39,9 +39,11 @@ must not be read as current counts.
 
 Current measured state:
 
-- The latest production checkpoint is `2997ef2` (`refactor: extract workshop
-  integrations`), following the worker lifecycle-facade removal at `4103e4e`,
-  worker privacy-facade removal at `5506bcf`, privacy-export consumption at
+- The latest production checkpoint is `bc16551` (`refactor: extract operation
+  detail`), following executor-quiescence at `e0b4461`, extraction-policy input
+  consolidation at `72dfb2b`, workshop integrations at `2997ef2`, the worker
+  lifecycle-facade removal at `4103e4e`, worker privacy-facade removal at
+  `5506bcf`, privacy-export consumption at
   `77672c7`, and the scoped privacy-restriction fix at
   `0363aa4` and privacy-request creation at `2dc4346`. Recent
   checkpoints also completed privacy retention,
@@ -50,8 +52,9 @@ Current measured state:
   creation/duplication/overview/download, removed worker
   domain/route/onboarding shims, removed five driver facades, and retired one
   registered lexical source test.
-- The last clean full local Rust architecture run passed with the privacy-request
-  creation cutover now committed as `2dc4346`. Every gate passed. The rollback,
+- The last clean full local Rust architecture run passed on exact checkpoint
+  `081b39e`, including lifecycle, workshop-integration, privacy-export, and
+  privacy-worker cutovers. Every gate passed. The rollback,
   recovery-creation, and recovery-restore PostgreSQL evidence also passed
   against fresh disposable digest-pinned PostgreSQL 17 clusters. Restore
   evidence includes cross-tenant substitution rejection, late-write atomic
@@ -77,7 +80,7 @@ Current measured state:
   and all 12 stable executable names. Earlier prose counted 32 before the first
   ten internal rows were retired; the checked TSV is authoritative.
 - Compatibility-source SQL inventory currently contains 17 lexical query
-  constructors in `src/worker.rs` (all inline test fixtures), 45 across
+  constructors in `src/worker.rs` (all inline test fixtures), 43 across
   `src/api.rs` and `src/api/**`, and
   191 across `src/docker_driver.rs` and `src/docker_driver/**`. These are mixed
   production and inline-test counts, not a claim that every occurrence is a
@@ -117,6 +120,11 @@ Execute the remaining work in this order:
    tenant transaction and URL projection are package-owned, the two root SQL
    constructors and duplicate helper are deleted, and exact disposable
    PostgreSQL evidence passes.
+   Operation detail is complete at `bc16551`: package-owned persistence now
+   preserves unknown-operation precedence and revalidates current workshop or
+   platform visibility under the final locked read; the two root SQL sites and
+   duplicate timestamp projection are removed, with exact disposable
+   PostgreSQL evidence passing.
    Finish route-state,
    router, authentication/error, OpenAPI, application-startup, and binary-facade
    ownership only after their named persistence capabilities exist. Each commit
@@ -135,12 +143,19 @@ Execute the remaining work in this order:
    lifecycle span, and the obsolete deployment-driver forwarding functions are
    also deleted. Extraction and release retain the cross-boundary prerequisites
    described in W4 and W5.
+   Extraction-policy inputs and PDF page estimation are consolidated at
+   `72dfb2b`, deleting the duplicate root config types, normalization mapping,
+   estimator, and test-only forwarding surface. The shared Paperless and invoice
+   capabilities still gate deletion of the remaining extraction adapter.
 4. **Finish driver production cutover.** After the 11 release sites, move the
    release-route workflows, recovery, startup, route-set publication/recovery,
    retention, runtime observation, task supervision, application startup, and
    both driver binary facades. Dormant route-set modules must be activated,
    feature-isolated outside the default graph, or deleted; merely wrapping them
-   is not completion.
+   is not completion. Executor quiescence is complete at `e0b4461`: the package
+   owns exact driver-first and per-tenant runtime-before-PostgreSQL ordering and
+   fail-closed cutoffs, while the root facade is deleted and only unavoidable
+   Docker/Quadlet transport remains. Fleet/runtime observation remains.
 5. **Retire the 32 source-inspection tests with semantic evidence.** Delete each
    allowlist row in the same commit as its executable PostgreSQL, filesystem,
    recording-port, compile-fail, graph, activation, or deletion proof. Never
