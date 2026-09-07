@@ -1,23 +1,25 @@
 use control_api::authentication::{PlatformPermission, Principal};
 use control_api::platform::{
-    AdoptReleaseBody, CreateLegalHold, CreatePrivacyIncident, CreateRetentionRun,
-    DeleteWorkshopBody, LegalHoldCreationCommand, LegalHoldReleaseCommand, PlatformAuditQuery,
-    PlatformError, PlatformOperationQuery, PlatformRoleGrant, PlatformRoleGrantCommand,
-    PlatformRoleRevoke, PlatformRoleRevokeCommand, PlatformServiceOrigins, PrivacyDecision,
-    PrivacyDecisionCommand, PrivacyIncidentAssessment, PrivacyIncidentAssessmentCommand,
-    PrivacyIncidentCreationCommand, ProcessorTaskAcknowledgement,
+    AdoptReleaseBody, CreateLegalHold, CreatePrivacyIncident, CreatePrivacyRequest,
+    CreateRetentionRun, DeleteWorkshopBody, LegalHoldCreationCommand, LegalHoldReleaseCommand,
+    PlatformAuditQuery, PlatformError, PlatformOperationQuery, PlatformRoleGrant,
+    PlatformRoleGrantCommand, PlatformRoleRevoke, PlatformRoleRevokeCommand,
+    PlatformServiceOrigins, PrivacyDecision, PrivacyDecisionCommand, PrivacyIncidentAssessment,
+    PrivacyIncidentAssessmentCommand, PrivacyIncidentCreationCommand,
+    PrivacyRequestCreationCommand, ProcessorTaskAcknowledgement,
     ProcessorTaskAcknowledgementCommand, ReleaseAdoptionCommand, ReleaseLegalHold,
     ReleasePreflightCommand, ReleasePublicationCommand, RetentionRunCommand,
     WorkshopDeletionCommand, acknowledge_processor_task, adopt_release, assess_privacy_incident,
-    audit_events, authorize, confirm_release_adoption, confirm_workshop_deletion,
-    create_legal_hold, create_privacy_incident, create_retention_run, decide_privacy_request,
-    email_deliveries, grant_platform_role, operations, overview, platform_privacy_requests,
-    platform_roles, preflight_release, privacy_overview, publish_release, reconcile_workshop,
-    release, release_legal_hold, release_tenants, releases, retry_failed_release,
-    revoke_platform_role, schedule_workshop_deletion, status, subject_privacy_request,
-    subject_privacy_requests, users, validate_legal_hold_creation, validate_legal_hold_release,
-    validate_platform_role_grant, validate_platform_role_revoke, validate_privacy_decision,
-    validate_privacy_incident_assessment, validate_privacy_incident_creation,
+    audit_events, authorize, authorize_privacy_request_creation, confirm_release_adoption,
+    confirm_workshop_deletion, create_legal_hold, create_privacy_incident, create_privacy_request,
+    create_retention_run, decide_privacy_request, email_deliveries, grant_platform_role,
+    operations, overview, platform_privacy_requests, platform_roles, preflight_release,
+    privacy_overview, publish_release, reconcile_workshop, release, release_legal_hold,
+    release_tenants, releases, retry_failed_release, revoke_platform_role,
+    schedule_workshop_deletion, status, subject_privacy_request, subject_privacy_requests, users,
+    validate_legal_hold_creation, validate_legal_hold_release, validate_platform_role_grant,
+    validate_platform_role_revoke, validate_privacy_decision, validate_privacy_incident_assessment,
+    validate_privacy_incident_creation, validate_privacy_request_creation,
     validate_processor_task_acknowledgement, validate_retention_run, workshop_detail, workshops,
 };
 use control_persistence::Store;
@@ -407,6 +409,254 @@ async fn privacy_decision_is_atomic_replayable_and_revalidates_authority() {
     .await
     .expect("read denied state");
     assert_eq!(denied_state, ("received".into(), 1));
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn privacy_request_creation_locks_scope_replays_and_rolls_back_atomically() {
+    let fixture = fixture().await;
+    let mutations = control_persistence::api_platform::PlatformMutationStore::new(
+        fixture.store.clone(),
+        fixture.tenant_store.clone(),
+    );
+    let subject = Principal {
+        user_id: Uuid::new_v4(),
+        issuer: "https://identity.example.test".into(),
+        subject: "privacy-subject".into(),
+        email: "privacy-subject-create@example.test".into(),
+        recent_strong_authentication: false,
+    };
+    sqlx::query("insert into control.users(id,email) values($1,$2)")
+        .bind(subject.user_id)
+        .bind(&subject.email)
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert privacy subject");
+    let workshop = Uuid::new_v4();
+    sqlx::query("insert into control.workshops(id,slug,display_name,time_zone) values($1,$2,'Privacy request tenant','Europe/Paris')")
+        .bind(workshop).bind(format!("privacy-request-{}", workshop.simple())).execute(fixture.store.pool()).await.expect("insert privacy workshop");
+    let owner = Uuid::new_v4();
+    sqlx::query("insert into control.users(id,email) values($1,$2)")
+        .bind(owner)
+        .bind(format!("privacy-owner-{owner}@example.test"))
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert privacy workshop owner");
+    sqlx::query("insert into control.memberships(workshop_id,user_id,role) values($1,$2,'owner')")
+        .bind(workshop)
+        .bind(owner)
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert privacy owner membership");
+    sqlx::query("insert into control.memberships(workshop_id,user_id,role) values($1,$2,'viewer')")
+        .bind(workshop)
+        .bind(subject.user_id)
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert privacy membership");
+    let unauthorized = validate_privacy_request_creation(CreatePrivacyRequest {
+        request_type: "access".into(),
+        workshop_ids: Some(vec![Uuid::new_v4()]),
+    })
+    .expect("validate unauthorized scope");
+    assert!(matches!(
+        authorize_privacy_request_creation(&mutations, &subject, &unauthorized).await,
+        Err(PlatformError::Forbidden)
+    ));
+    let validated = validate_privacy_request_creation(CreatePrivacyRequest {
+        request_type: "restriction".into(),
+        workshop_ids: Some(vec![workshop]),
+    })
+    .expect("validate scoped restriction");
+    authorize_privacy_request_creation(&mutations, &subject, &validated)
+        .await
+        .expect("preflight current membership");
+    let request_id = Uuid::new_v4();
+    let correlation_id = Uuid::new_v4();
+    let first = create_privacy_request(
+        &mutations,
+        &subject,
+        validated,
+        PrivacyRequestCreationCommand {
+            idempotency_key: "privacy-request-scoped".into(),
+            request_id,
+            correlation_id,
+        },
+    )
+    .await
+    .expect("create scoped restriction");
+    let control_api::platform::PrivacyRequestCreationReply::Completed { body } = first else {
+        panic!("new request must complete")
+    };
+    assert_eq!((body.id, body.version), (request_id, 1));
+    let durable: (i64, i64, i64, i64, Option<String>) = sqlx::query_as(
+        "select (select count(*) from control.data_subject_requests where id=$1 and subject_user_id=$2 and request_type='restriction' and scope->'workshop_ids'=$3),
+                (select count(*) from control.processing_holds where data_subject_request_id=$1 and subject_user_id=$2 and workshop_id=$4),
+                (select count(*) from control.audit_events where target_id=$5 and action='privacy.request.create' and correlation_id=$6),
+                (select count(*) from control.commands where idempotency_key='privacy-request-scoped' and state='completed' and response_status=201 and result_ref is null),
+                (select response_body->>'id' from control.commands where idempotency_key='privacy-request-scoped')"
+    ).bind(request_id).bind(subject.user_id).bind(serde_json::json!([workshop])).bind(workshop)
+        .bind(request_id.to_string()).bind(correlation_id).fetch_one(fixture.store.pool()).await.expect("read privacy request effects");
+    assert_eq!(durable, (1, 1, 1, 1, Some(request_id.to_string())));
+
+    let replay_validated = validate_privacy_request_creation(CreatePrivacyRequest {
+        request_type: "restriction".into(),
+        workshop_ids: Some(vec![workshop]),
+    })
+    .expect("validate replay");
+    authorize_privacy_request_creation(&mutations, &subject, &replay_validated)
+        .await
+        .expect("preflight replay membership");
+    let replay = create_privacy_request(
+        &mutations,
+        &subject,
+        replay_validated,
+        PrivacyRequestCreationCommand {
+            idempotency_key: "privacy-request-scoped".into(),
+            request_id: Uuid::new_v4(),
+            correlation_id: Uuid::new_v4(),
+        },
+    )
+    .await
+    .expect("replay scoped restriction");
+    let control_api::platform::PrivacyRequestCreationReply::Completed {
+        body: replay_body, ..
+    } = replay
+    else {
+        panic!("replay must complete")
+    };
+    assert_eq!(replay_body.id, request_id);
+
+    let access_id = Uuid::new_v4();
+    let access = validate_privacy_request_creation(CreatePrivacyRequest {
+        request_type: "access".into(),
+        workshop_ids: Some(vec![workshop]),
+    })
+    .expect("validate scoped access");
+    authorize_privacy_request_creation(&mutations, &subject, &access)
+        .await
+        .expect("preflight scoped access");
+    assert!(matches!(
+        create_privacy_request(
+            &mutations,
+            &subject,
+            access,
+            PrivacyRequestCreationCommand {
+                idempotency_key: "privacy-request-access".into(),
+                request_id: access_id,
+                correlation_id: Uuid::new_v4(),
+            },
+        )
+        .await,
+        Ok(control_api::platform::PrivacyRequestCreationReply::Completed { .. })
+    ));
+    let access_holds: i64 = sqlx::query_scalar(
+        "select count(*) from control.processing_holds where data_subject_request_id=$1",
+    )
+    .bind(access_id)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("count access holds");
+    assert_eq!(access_holds, 0);
+
+    let global_id = Uuid::new_v4();
+    let global = validate_privacy_request_creation(CreatePrivacyRequest {
+        request_type: "restriction".into(),
+        workshop_ids: None,
+    })
+    .expect("validate global restriction");
+    authorize_privacy_request_creation(&mutations, &subject, &global)
+        .await
+        .expect("preflight global restriction");
+    assert!(matches!(
+        create_privacy_request(
+            &mutations,
+            &subject,
+            global,
+            PrivacyRequestCreationCommand {
+                idempotency_key: "privacy-request-global".into(),
+                request_id: global_id,
+                correlation_id: Uuid::new_v4(),
+            },
+        )
+        .await,
+        Ok(control_api::platform::PrivacyRequestCreationReply::Completed { .. })
+    ));
+    let global_holds: i64 = sqlx::query_scalar(
+        "select count(*) from control.processing_holds where data_subject_request_id=$1 and workshop_id is null",
+    )
+    .bind(global_id)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("count global restriction holds");
+    assert_eq!(global_holds, 1);
+
+    let stale = validate_privacy_request_creation(CreatePrivacyRequest {
+        request_type: "access".into(),
+        workshop_ids: Some(vec![workshop]),
+    })
+    .expect("validate stale scope");
+    authorize_privacy_request_creation(&mutations, &subject, &stale)
+        .await
+        .expect("preflight before revocation");
+    sqlx::query("update control.memberships set status='revoked',revoked_at=now(),authority_epoch=authority_epoch+1 where workshop_id=$1 and user_id=$2")
+        .bind(workshop).bind(subject.user_id).execute(fixture.store.pool()).await.expect("revoke membership after preflight");
+    assert!(matches!(
+        create_privacy_request(
+            &mutations,
+            &subject,
+            stale,
+            PrivacyRequestCreationCommand {
+                idempotency_key: "privacy-request-stale-scope".into(),
+                request_id: Uuid::new_v4(),
+                correlation_id: Uuid::new_v4()
+            }
+        )
+        .await,
+        Err(PlatformError::Forbidden)
+    ));
+    let stale_effects: i64 = sqlx::query_scalar(
+        "select count(*) from control.commands where idempotency_key='privacy-request-stale-scope'",
+    )
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("count stale scope effects");
+    assert_eq!(stale_effects, 0);
+
+    sqlx::query("create function public.reject_privacy_request_audit() returns trigger language plpgsql as 'begin raise exception ''forced privacy request audit failure''; end'")
+        .execute(fixture.store.pool()).await.expect("install privacy-request audit failure function");
+    sqlx::query("create trigger reject_privacy_request_audit before insert on control.audit_events for each row when (new.action='privacy.request.create') execute function public.reject_privacy_request_audit()")
+        .execute(fixture.store.pool()).await.expect("install privacy-request audit failure trigger");
+    let failed_id = Uuid::new_v4();
+    let unscoped = validate_privacy_request_creation(CreatePrivacyRequest {
+        request_type: "restriction".into(),
+        workshop_ids: None,
+    })
+    .expect("validate unscoped restriction");
+    authorize_privacy_request_creation(&mutations, &subject, &unscoped)
+        .await
+        .expect("preflight unscoped restriction");
+    assert!(
+        create_privacy_request(
+            &mutations,
+            &subject,
+            unscoped,
+            PrivacyRequestCreationCommand {
+                idempotency_key: "privacy-request-late-failure".into(),
+                request_id: failed_id,
+                correlation_id: Uuid::new_v4()
+            }
+        )
+        .await
+        .is_err()
+    );
+    let failed_effects: (i64, i64, i64) = sqlx::query_as(
+        "select (select count(*) from control.data_subject_requests where id=$1),
+                (select count(*) from control.processing_holds where data_subject_request_id=$1),
+                (select count(*) from control.commands where idempotency_key='privacy-request-late-failure')"
+    ).bind(failed_id).fetch_one(fixture.store.pool()).await.expect("prove privacy-request rollback");
+    assert_eq!(failed_effects, (0, 0, 0));
     fixture.cleanup().await;
 }
 

@@ -1123,6 +1123,22 @@ pub struct RetentionRunCreationCommand<'a> {
     pub trace_context: W3cTraceContext,
 }
 
+/// Trusted inputs for one atomic data-subject request creation.
+pub struct PrivacyRequestCreationCommand<'a> {
+    /// Authenticated data subject.
+    pub actor: Uuid,
+    /// Validated request category.
+    pub request_type: &'a str,
+    /// Authorized workshop scope.
+    pub workshop_ids: &'a [Uuid],
+    /// Validated command idempotency key.
+    pub idempotency_key: &'a str,
+    /// Identity allocated for the new request.
+    pub request_id: Uuid,
+    /// Request correlation identity.
+    pub correlation_id: Uuid,
+}
+
 /// Failure from an atomic platform mutation workflow.
 #[derive(Debug, Error)]
 pub enum PlatformMutationError {
@@ -1896,7 +1912,9 @@ impl PlatformMutationStore {
                 ..
             } => {
                 let body = response_body.unwrap_or_else(|| json!({"replayed":true}));
-                let version = body["version"].as_i64().unwrap_or(1);
+                let version = body["version"]
+                    .as_i64()
+                    .ok_or(PlatformMutationError::StoredContract)?;
                 tx.commit()
                     .await
                     .map_err(|_| PersistenceError::AmbiguousCommit)?;
@@ -2077,6 +2095,128 @@ impl PlatformMutationStore {
             version,
             body,
         })
+    }
+
+    /// Confirms current active membership in every requested tenant scope.
+    pub async fn preflight_subject_workshops(
+        &self,
+        actor: Uuid,
+        workshop_ids: &[Uuid],
+    ) -> Result<(), PlatformMutationError> {
+        for &workshop_id in workshop_ids {
+            let mut tx = self.tenant_store.begin(workshop_id).await?;
+            let authorized = sqlx::query_scalar::<_, bool>(
+                "select exists(select 1 from control.memberships where workshop_id=$1 and user_id=$2 and status='active')",
+            )
+            .bind(workshop_id)
+            .bind(actor)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(PersistenceError::from)?;
+            tx.commit()
+                .await
+                .map_err(|_| PersistenceError::AmbiguousCommit)?;
+            if !authorized {
+                return Err(PlatformMutationError::Forbidden);
+            }
+        }
+        Ok(())
+    }
+
+    /// Atomically admits, creates restriction holds, audits, and completes a request.
+    pub async fn create_privacy_request(
+        &self,
+        command: PrivacyRequestCreationCommand<'_>,
+    ) -> Result<PlatformMutationOutcome, PlatformMutationError> {
+        let semantic = json!({
+            "request_type": command.request_type,
+            "workshop_ids": command.workshop_ids,
+        });
+        let command_scope = format!("privacy:subject:{}", command.actor);
+        let mut tx = self.store.begin().await?;
+        let locked = sqlx::query_scalar::<_, Uuid>(
+            "select workshop_id from control.memberships where workshop_id=any($1) and user_id=$2 and status='active' order by workshop_id for share",
+        )
+        .bind(command.workshop_ids)
+        .bind(command.actor)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?;
+        if locked.len() != command.workshop_ids.len()
+            || locked.iter().any(|id| !command.workshop_ids.contains(id))
+        {
+            return Err(PlatformMutationError::Forbidden);
+        }
+        let command_id = match tx
+            .admit_command(NewCommand {
+                actor_user_id: command.actor,
+                scope: &command_scope,
+                command_kind: "privacy.request.create",
+                idempotency_key: command.idempotency_key,
+                semantic_request: &semantic,
+                expected_version: None,
+            })
+            .await?
+        {
+            CommandAdmission::New { command_id } => command_id,
+            CommandAdmission::Replay {
+                response_status,
+                response_body,
+                ..
+            } => {
+                let body = response_body.ok_or(PlatformMutationError::StoredContract)?;
+                tx.commit()
+                    .await
+                    .map_err(|_| PersistenceError::AmbiguousCommit)?;
+                return Ok(PlatformMutationOutcome {
+                    status: response_status,
+                    body,
+                });
+            }
+            CommandAdmission::InProgress { command_id, .. } => {
+                tx.commit()
+                    .await
+                    .map_err(|_| PersistenceError::AmbiguousCommit)?;
+                return Ok(PlatformMutationOutcome {
+                    status: 202,
+                    body: json!({"command_id":command_id,"in_progress":true}),
+                });
+            }
+        };
+        sqlx::query("insert into control.data_subject_requests(id,subject_user_id,request_type,scope) values($1,$2,$3,$4)")
+            .bind(command.request_id).bind(command.actor).bind(command.request_type).bind(&semantic)
+            .execute(&mut *tx).await.map_err(PersistenceError::from)?;
+        if command.request_type == "restriction" {
+            if command.workshop_ids.is_empty() {
+                sqlx::query("insert into control.processing_holds(id,data_subject_request_id,subject_user_id) values($1,$2,$3)")
+                    .bind(Uuid::new_v4()).bind(command.request_id).bind(command.actor)
+                    .execute(&mut *tx).await.map_err(PersistenceError::from)?;
+            } else {
+                for &workshop_id in command.workshop_ids {
+                    sqlx::query("insert into control.processing_holds(id,data_subject_request_id,subject_user_id,workshop_id) values($1,$2,$3,$4)")
+                        .bind(Uuid::new_v4()).bind(command.request_id).bind(command.actor).bind(workshop_id)
+                        .execute(&mut *tx).await.map_err(PersistenceError::from)?;
+                }
+            }
+        }
+        sqlx::query("insert into control.audit_events(id,actor_audit_subject_id,workshop_id,action,target_type,target_id,correlation_id,outcome,detail) select $1,(select audit_subject_id from control.users where id=$2),null,'privacy.request.create','data_subject_request',$3,$4,'accepted',jsonb_build_object('command_id',$5,'request_digest',encode(c.request_digest,'hex'),'result_class','accepted') from control.commands c where c.id=$5")
+            .bind(Uuid::new_v4()).bind(command.actor).bind(command.request_id.to_string())
+            .bind(command.correlation_id).bind(command_id).execute(&mut *tx).await.map_err(PersistenceError::from)?;
+        let body = json!({"id":command.request_id,"request_type":command.request_type,"status":"received","version":1});
+        tx.complete_command(
+            command_id,
+            CommandResult {
+                operation_id: None,
+                response_status: 201,
+                response_body: Some(&body),
+                result_ref: None,
+            },
+        )
+        .await?;
+        tx.commit()
+            .await
+            .map_err(|_| PersistenceError::AmbiguousCommit)?;
+        Ok(PlatformMutationOutcome { status: 201, body })
     }
 
     /// Atomically admits, enqueues, creates, audits, and completes a retention run.

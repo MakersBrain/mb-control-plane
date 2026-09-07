@@ -3,8 +3,8 @@ use utoipa::OpenApi;
 
 use control_api::contracts::RetentionRunCommandResponse;
 use control_api::platform::{
-    CreateLegalHold, CreatePrivacyIncident, CreateRetentionRun, PrivacyIncidentAssessment,
-    ReleaseLegalHold,
+    CreateLegalHold, CreatePrivacyIncident, CreatePrivacyRequest, CreateRetentionRun,
+    PrivacyIncidentAssessment, ReleaseLegalHold,
 };
 
 use crate::api::carrier_secrets::{
@@ -43,8 +43,7 @@ use crate::api::contracts::{
 use crate::api::domains::{CustomDomainCreateBody, WebshopDomainResponse};
 use crate::api::email_domains::{EmailDomainCreateBody, EmailDomainResponse};
 use crate::api::governance::{
-    CreatePrivacyRequest, PlatformRoleGrant, PlatformRoleRevoke, PrivacyDecision,
-    ProcessorTaskAcknowledgement,
+    PlatformRoleGrant, PlatformRoleRevoke, PrivacyDecision, ProcessorTaskAcknowledgement,
 };
 use crate::api::smtp::{WebshopSmtpBody, WebshopSmtpResponse};
 use crate::api::webshop::{

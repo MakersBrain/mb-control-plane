@@ -1,8 +1,8 @@
 use super::*;
 use control_api::contracts::RetentionRunCommandResponse;
 use control_api::platform::{
-    CreateLegalHold, CreatePrivacyIncident, CreateRetentionRun, PrivacyIncidentAssessment,
-    ReleaseLegalHold,
+    CreateLegalHold, CreatePrivacyIncident, CreatePrivacyRequest, CreateRetentionRun,
+    PrivacyIncidentAssessment, ReleaseLegalHold,
 };
 
 pub(super) async fn platform_roles_list(
@@ -96,25 +96,6 @@ pub(super) async fn platform_role_revoke(
     Ok((etag(&resource, outcome.version)?, Json(outcome.body)))
 }
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub(crate) struct CreatePrivacyRequest {
-    request_type: String,
-    workshop_ids: Option<Vec<Uuid>>,
-}
-
-async fn authorize_privacy_workshops<F, Fut>(workshops: &[Uuid], mut authorize: F) -> ApiResult<()>
-where
-    F: FnMut(Uuid) -> Fut,
-    Fut: std::future::Future<Output = ApiResult<bool>>,
-{
-    for &workshop in workshops {
-        if !authorize(workshop).await? {
-            return Err(ApiError::Forbidden);
-        }
-    }
-    Ok(())
-}
-
 async fn execute_export_boundaries<C, CommitFuture, R, D>(
     commit_claim: C,
     read_ciphertext: R,
@@ -137,130 +118,41 @@ pub(super) async fn create_privacy_request(
     Extension(who): Extension<Principal>,
     Json(body): Json<CreatePrivacyRequest>,
 ) -> ApiResult<(StatusCode, HeaderMap, Json<Value>)> {
-    if !matches!(
-        body.request_type.as_str(),
-        "access" | "rectification" | "erasure" | "restriction" | "portability" | "objection"
-    ) {
-        return Err(ApiError::Validation("unknown data-subject request type"));
-    }
-    let workshops = body.workshop_ids.unwrap_or_default();
-    if workshops.len() > 50 {
-        return Err(ApiError::Validation("too many workshop scopes"));
-    }
-    let unique = workshops
-        .iter()
-        .copied()
-        .collect::<std::collections::HashSet<_>>();
-    if unique.len() != workshops.len() {
-        return Err(ApiError::Validation("workshop scopes must be unique"));
-    }
-    if !workshops.is_empty() {
-        let authority_state = state.clone();
-        authorize_privacy_workshops(&workshops, move |workshop| {
-            let state = authority_state.clone();
-            async move {
-                let mut tx = state.tenant_store().begin(workshop).await?;
-                let authorized = sqlx::query_scalar::<_, bool>(
-                    "select exists(select 1 from control.memberships
-                 where workshop_id=$1 and user_id=$2 and status='active')",
-                )
-                .bind(workshop)
-                .bind(who.user_id)
-                .fetch_one(&mut *tx)
-                .await?;
-                tx.commit().await?;
-                Ok(authorized)
-            }
-        })
-        .await?;
-    }
+    let creation = control_api::platform::validate_privacy_request_creation(body)
+        .map_err(super::platform::platform_error)?;
+    let store = platform_mutation_store(state.store(), state.tenant_store());
+    control_api::platform::authorize_privacy_request_creation(&store, &who, &creation)
+        .await
+        .map_err(super::platform::platform_error)?;
     let client_key = idempotency(&headers)?.to_owned();
     let request_id = Uuid::new_v4();
-    let semantic = json!({"request_type":body.request_type,"workshop_ids":workshops});
-    let correlation = Uuid::new_v4();
-    let mut tx = state.store().begin().await?;
-    let command_id = match tx
-        .admit_command(NewCommand {
-            actor_user_id: who.user_id,
-            scope: &format!("privacy:subject:{}", who.user_id),
-            command_kind: "privacy.request.create",
-            idempotency_key: &client_key,
-            semantic_request: &semantic,
-            expected_version: None,
-        })
-        .await
-        .map_err(command_error)?
-    {
-        CommandAdmission::New { command_id } => command_id,
-        CommandAdmission::Replay {
-            response_status,
-            response_body,
-            ..
-        } => {
-            let response = response_body.unwrap_or_else(|| json!({"replayed":true}));
-            let version = response["version"].as_i64().unwrap_or(1);
-            tx.commit().await?;
-            return Ok((
-                StatusCode::from_u16(response_status).unwrap_or(StatusCode::CREATED),
-                etag(
-                    &format!(
-                        "privacy-request-{}",
-                        response["id"].as_str().unwrap_or("unknown")
-                    ),
-                    version,
-                )?,
-                Json(response),
-            ));
-        }
-        CommandAdmission::InProgress { command_id, .. } => {
-            tx.commit().await?;
-            return Ok((
-                StatusCode::ACCEPTED,
-                HeaderMap::new(),
-                Json(json!({"command_id":command_id,"in_progress":true})),
-            ));
-        }
-    };
-    sqlx::query("insert into control.data_subject_requests(id,subject_user_id,request_type,scope) values($1,$2,$3,$4)")
-        .bind(request_id).bind(who.user_id).bind(&body.request_type).bind(&semantic).execute(&mut *tx).await?;
-    if body.request_type == "restriction" {
-        if workshops.is_empty() {
-            sqlx::query("insert into control.processing_holds(id,data_subject_request_id,subject_user_id) values($1,$2,$3)").bind(Uuid::new_v4()).bind(request_id).bind(who.user_id).execute(&mut *tx).await?;
-        } else {
-            for workshop in &workshops {
-                sqlx::query("insert into control.processing_holds(id,data_subject_request_id,subject_user_id,workshop_id) values($1,$2,$3,$4)").bind(Uuid::new_v4()).bind(request_id).bind(who.user_id).bind(workshop).execute(&mut *tx).await?;
-            }
-        }
-    }
-    audit_command(
-        &mut tx,
-        (Some(who.user_id), None),
-        "privacy.request.create",
-        "data_subject_request",
-        request_id.to_string(),
-        correlation,
-        command_id,
-    )
-    .await?;
-    let response =
-        json!({"id":request_id,"request_type":body.request_type,"status":"received","version":1});
-    tx.complete_command(
-        command_id,
-        CommandResult {
-            operation_id: None,
-            response_status: StatusCode::CREATED.as_u16(),
-            response_body: Some(&response),
-            result_ref: Some(&request_id.to_string()),
+    let outcome = control_api::platform::create_privacy_request(
+        &store,
+        &who,
+        creation,
+        control_api::platform::PrivacyRequestCreationCommand {
+            idempotency_key: client_key,
+            request_id,
+            correlation_id: Uuid::new_v4(),
         },
     )
     .await
-    .map_err(command_error)?;
-    tx.commit().await?;
-    Ok((
-        StatusCode::CREATED,
-        etag(&format!("privacy-request-{request_id}"), 1)?,
-        Json(response),
-    ))
+    .map_err(super::platform::platform_error)?;
+    match outcome {
+        control_api::platform::PrivacyRequestCreationReply::Completed { body } => {
+            let headers = etag(&format!("privacy-request-{}", body.id), body.version)?;
+            Ok((
+                StatusCode::CREATED,
+                headers,
+                Json(serde_json::to_value(body).map_err(|error| ApiError::Internal(error.into()))?),
+            ))
+        }
+        control_api::platform::PrivacyRequestCreationReply::InProgress { command_id } => Ok((
+            StatusCode::ACCEPTED,
+            HeaderMap::new(),
+            Json(json!({"command_id":command_id,"in_progress":true})),
+        )),
+    }
 }
 
 pub(super) async fn privacy_requests(
@@ -681,27 +573,6 @@ mod boundary_tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-
-    #[tokio::test]
-    async fn privacy_scope_authorization_checks_each_requested_workshop_and_stops_on_denial() {
-        let first = Uuid::new_v4();
-        let denied = Uuid::new_v4();
-        let skipped = Uuid::new_v4();
-        let observed = Arc::new(Mutex::new(Vec::new()));
-        let recording = observed.clone();
-
-        let result = authorize_privacy_workshops(&[first, denied, skipped], move |workshop| {
-            let recording = recording.clone();
-            async move {
-                recording.lock().unwrap().push(workshop);
-                Ok(workshop != denied)
-            }
-        })
-        .await;
-
-        assert!(matches!(result, Err(ApiError::Forbidden)));
-        assert_eq!(*observed.lock().unwrap(), vec![first, denied]);
-    }
 
     #[tokio::test]
     async fn export_claim_commits_before_read_and_decrypt() {

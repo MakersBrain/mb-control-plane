@@ -22,8 +22,8 @@ use crate::contracts::{
     PlatformRoleResponse, PlatformServiceInstanceResponse, PlatformStatusResponse,
     PlatformUserResponse, PlatformWorkshopDetailResponse, PlatformWorkshopResponse,
     PrivacyIncidentResponse, PrivacyOverviewResponse, PrivacyPlatformStateResponse,
-    PrivacyPolicyVersionResponse, PrivacyRequestResponse, ProcessorApprovalResponse,
-    ProcessorTaskResponse, QueueStatusResponse, RehearsalStatusResponse,
+    PrivacyPolicyVersionResponse, PrivacyRequestCommandResponse, PrivacyRequestResponse,
+    ProcessorApprovalResponse, ProcessorTaskResponse, QueueStatusResponse, RehearsalStatusResponse,
     RetentionRunCommandResponse, RetentionRunResponse, RuntimeReleaseSlotResponse,
     ServiceStatusResponse, TenantReleaseAdoptionResponse, UsageCounterResponse,
     WorkerStatusResponse, WorkshopDeletionResponse,
@@ -425,6 +425,45 @@ pub struct RetentionRunReply {
     pub status: u16,
     /// Persisted typed response body.
     pub body: RetentionRunCommandResponse,
+}
+
+/// Request body for creating one data-subject privacy request.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreatePrivacyRequest {
+    /// Exact supported request category.
+    pub request_type: String,
+    /// Optional bounded workshop scope.
+    pub workshop_ids: Option<Vec<Uuid>>,
+}
+
+/// Opaque validated privacy-request semantics.
+pub struct ValidatedPrivacyRequestCreation {
+    request_type: String,
+    workshop_ids: Vec<Uuid>,
+}
+
+/// Trusted metadata supplied by the privacy-request HTTP boundary.
+pub struct PrivacyRequestCreationCommand {
+    /// Validated command idempotency key.
+    pub idempotency_key: String,
+    /// Identity allocated for the new request.
+    pub request_id: Uuid,
+    /// Request correlation identity.
+    pub correlation_id: Uuid,
+}
+
+/// Exact application result for a new/replayed or still-admitted request.
+pub enum PrivacyRequestCreationReply {
+    /// A completed command with a canonical resource response.
+    Completed {
+        /// Canonical typed response.
+        body: PrivacyRequestCommandResponse,
+    },
+    /// A command whose first execution has not completed.
+    InProgress {
+        /// Admitted command identity.
+        command_id: Uuid,
+    },
 }
 
 /// Optional filters for the platform operation listing.
@@ -1829,6 +1868,87 @@ pub async fn create_retention_run(
     })
 }
 
+/// Validates privacy-request semantics before authority or header inspection.
+pub fn validate_privacy_request_creation(
+    body: CreatePrivacyRequest,
+) -> Result<ValidatedPrivacyRequestCreation, PlatformError> {
+    if !matches!(
+        body.request_type.as_str(),
+        "access" | "rectification" | "erasure" | "restriction" | "portability" | "objection"
+    ) {
+        return Err(PlatformError::Validation(
+            "unknown data-subject request type",
+        ));
+    }
+    let workshop_ids = body.workshop_ids.unwrap_or_default();
+    if workshop_ids.len() > 50 {
+        return Err(PlatformError::Validation("too many workshop scopes"));
+    }
+    if workshop_ids
+        .iter()
+        .copied()
+        .collect::<std::collections::HashSet<_>>()
+        .len()
+        != workshop_ids.len()
+    {
+        return Err(PlatformError::Validation("workshop scopes must be unique"));
+    }
+    Ok(ValidatedPrivacyRequestCreation {
+        request_type: body.request_type,
+        workshop_ids,
+    })
+}
+
+/// Revalidates current membership in every requested tenant scope.
+pub async fn authorize_privacy_request_creation(
+    store: &control_persistence::api_platform::PlatformMutationStore,
+    principal: &Principal,
+    creation: &ValidatedPrivacyRequestCreation,
+) -> Result<(), PlatformError> {
+    store
+        .preflight_subject_workshops(principal.user_id, &creation.workshop_ids)
+        .await
+        .map_err(map_mutation_error)?;
+    Ok(())
+}
+
+/// Creates one authorized privacy request through atomic persistence.
+pub async fn create_privacy_request(
+    store: &control_persistence::api_platform::PlatformMutationStore,
+    principal: &Principal,
+    creation: ValidatedPrivacyRequestCreation,
+    command: PrivacyRequestCreationCommand,
+) -> Result<PrivacyRequestCreationReply, PlatformError> {
+    let outcome = store
+        .create_privacy_request(
+            control_persistence::api_platform::PrivacyRequestCreationCommand {
+                actor: principal.user_id,
+                request_type: &creation.request_type,
+                workshop_ids: &creation.workshop_ids,
+                idempotency_key: &command.idempotency_key,
+                request_id: command.request_id,
+                correlation_id: command.correlation_id,
+            },
+        )
+        .await
+        .map_err(map_mutation_error)?;
+    if outcome.body["in_progress"].as_bool() == Some(true) {
+        if outcome.status != 202 {
+            return Err(PlatformError::StoredContract);
+        }
+        let command_id = outcome.body["command_id"]
+            .as_str()
+            .and_then(|value| Uuid::parse_str(value).ok())
+            .ok_or(PlatformError::StoredContract)?;
+        return Ok(PrivacyRequestCreationReply::InProgress { command_id });
+    }
+    if outcome.status != 201 {
+        return Err(PlatformError::StoredContract);
+    }
+    let body = serde_json::from_value(outcome.body).map_err(|_| PlatformError::StoredContract)?;
+    Ok(PrivacyRequestCreationReply::Completed { body })
+}
+
 /// Checks step-up evidence and exact release confirmation before header
 /// validation, preserving the established rejection precedence.
 pub fn confirm_release_adoption(
@@ -2695,5 +2815,39 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn privacy_request_rejects_unknown_type_before_scope_validation() {
+        assert!(matches!(
+            super::validate_privacy_request_creation(super::CreatePrivacyRequest {
+                request_type: "unknown".into(),
+                workshop_ids: Some(vec![Uuid::nil(); 51]),
+            }),
+            Err(super::PlatformError::Validation(
+                "unknown data-subject request type"
+            ))
+        ));
+    }
+
+    #[test]
+    fn privacy_request_scope_is_unique_and_bounded() {
+        let repeated = Uuid::new_v4();
+        assert!(matches!(
+            super::validate_privacy_request_creation(super::CreatePrivacyRequest {
+                request_type: "restriction".into(),
+                workshop_ids: Some(vec![repeated, repeated]),
+            }),
+            Err(super::PlatformError::Validation(
+                "workshop scopes must be unique"
+            ))
+        ));
+        assert!(matches!(
+            super::validate_privacy_request_creation(super::CreatePrivacyRequest {
+                request_type: "access".into(),
+                workshop_ids: Some((0..51).map(|_| Uuid::new_v4()).collect()),
+            }),
+            Err(super::PlatformError::Validation("too many workshop scopes"))
+        ));
     }
 }
