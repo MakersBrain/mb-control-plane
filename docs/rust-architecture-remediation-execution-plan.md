@@ -16,7 +16,7 @@ database, Docker, Odoo, or release check.
 
 The release-database rollback consolidation, worker extraction,
 authentication/error boundary, domain and workshop API
-verticals, recovery overview/duplication/download workflows, processor-task
+verticals, recovery overview/duplication/download/creation workflows, processor-task
 acknowledgement, worker email/domain/route/onboarding provider cutovers, and
 typed driver orchestration tranche are implemented and independently reviewed.
 The root invitation facade and the simple driver host/filesystem projection
@@ -39,13 +39,13 @@ must not be read as current counts.
 
 Current measured state:
 
-- The latest production checkpoint is `9254e15` (`test: complete release
-  rollback evidence`). Recent checkpoints also extracted recovery
+- The latest production checkpoint is `d25ef40` (`refactor: extract recovery
+  point creation`). Recent checkpoints also completed rollback and extracted recovery
   duplication/overview/download, removed worker domain/route/onboarding shims,
   removed five driver facades, and retired one registered lexical source test.
-- The last clean full local Rust architecture run passed at `9254e15`. Every
-  gate passed. The rollback PostgreSQL evidence also passed against a fresh
-  disposable PostgreSQL 17 cluster.
+- The last clean full local Rust architecture run passed at `d25ef40`. Every
+  gate passed. The rollback and recovery-creation PostgreSQL evidence also
+  passed against fresh disposable PostgreSQL 17 clusters.
 - The source-inspection registry contains 32 tests and 58 literal source reads;
   the baseline was 48 tests and 91 literal reads plus one dynamic scan.
 - The compatibility-artifact checker recognizes 15 tracked artifacts and zero
@@ -55,7 +55,7 @@ Current measured state:
   and all 12 stable executable names. Earlier prose counted 32 before the first
   ten internal rows were retired; the checked TSV is authoritative.
 - Compatibility-source SQL inventory currently contains 17 lexical query
-  constructors in `src/worker.rs` (all inline test fixtures), 73 across
+  constructors in `src/worker.rs` (all inline test fixtures), 71 across
   `src/api.rs` and `src/api/**`, and
   191 across `src/docker_driver.rs` and `src/docker_driver/**`. These are mixed
   production and inline-test counts, not a claim that every occurrence is a
@@ -73,8 +73,9 @@ Execute the remaining work in this order:
    effect order and every failure cutoff; disposable PostgreSQL evidence proves
    identity substitution rejection, retained locks, exact privileges, and
    atomic rollback when the final grant fails.
-2. **Finish the API by vertical, not by scaffolding.** Finish recovery creation
-   and restore, then move the remaining platform/governance SQL and handlers.
+2. **Finish the API by vertical, not by scaffolding.** Recovery creation is
+   complete at `d25ef40`; finish restore, then move the remaining
+   platform/governance SQL and handlers.
    Finish route-state,
    router, authentication/error, OpenAPI, application-startup, and binary-facade
    ownership only after their named persistence capabilities exist. Each commit
