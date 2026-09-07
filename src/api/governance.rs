@@ -1,5 +1,7 @@
 use super::*;
-use control_api::platform::{CreateLegalHold, PrivacyIncidentAssessment, ReleaseLegalHold};
+use control_api::platform::{
+    CreateLegalHold, CreatePrivacyIncident, PrivacyIncidentAssessment, ReleaseLegalHold,
+};
 
 pub(super) async fn platform_roles_list(
     State(state): State<state::PlatformState>,
@@ -748,23 +750,6 @@ pub(super) async fn platform_privacy_processor_task_acknowledge(
     Ok((etag(&resource, outcome.version)?, Json(outcome.body)))
 }
 
-fn bounded_privacy_key(value: &str) -> bool {
-    (1..=64).contains(&value.len())
-        && value.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
-        })
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub(crate) struct CreatePrivacyIncident {
-    discovered_at: OffsetDateTime,
-    affected_categories: Vec<String>,
-    affected_workshop_ids: Option<Vec<Uuid>>,
-    estimated_subject_count: Option<i64>,
-    containment_state: String,
-    risk_level: Option<String>,
-}
-
 pub(super) async fn platform_privacy_incident_create(
     State(state): State<state::PlatformState>,
     headers: HeaderMap,
@@ -772,125 +757,32 @@ pub(super) async fn platform_privacy_incident_create(
     Json(body): Json<CreatePrivacyIncident>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let who = scope.principal();
-    if body.affected_categories.is_empty()
-        || body.affected_categories.len() > 50
-        || body
-            .affected_categories
-            .iter()
-            .any(|value| !bounded_privacy_key(value))
-    {
-        return Err(ApiError::Validation(
-            "affected_categories must contain 1 to 50 bounded category keys",
-        ));
-    }
-    if !matches!(
-        body.containment_state.as_str(),
-        "investigating" | "contained"
-    ) {
-        return Err(ApiError::Validation(
-            "a new incident must be investigating or contained",
-        ));
-    }
-    if body
-        .risk_level
-        .as_deref()
-        .is_some_and(|value| !matches!(value, "undetermined" | "low" | "medium" | "high"))
-    {
-        return Err(ApiError::Validation("unknown incident risk level"));
-    }
-    if body.estimated_subject_count.is_some_and(|value| value < 0) {
-        return Err(ApiError::Validation(
-            "estimated_subject_count cannot be negative",
-        ));
-    }
-    let workshops = body.affected_workshop_ids.unwrap_or_default();
-    if workshops.len() > 100
-        || workshops
-            .iter()
-            .copied()
-            .collect::<std::collections::HashSet<_>>()
-            .len()
-            != workshops.len()
-    {
-        return Err(ApiError::Validation(
-            "affected workshop scope must be unique and bounded",
-        ));
-    }
+    let creation = control_api::platform::validate_privacy_incident_creation(body)
+        .map_err(super::platform::platform_error)?;
     let key = idempotency(&headers)?.to_owned();
-    let semantic = json!({"discovered_at":body.discovered_at,"affected_categories":body.affected_categories,"affected_workshop_ids":workshops,"estimated_subject_count":body.estimated_subject_count,"containment_state":body.containment_state,"risk_level":body.risk_level});
-    let id = Uuid::new_v4();
-    let correlation = Uuid::new_v4();
-    let mut tx = state.store().begin().await?;
-    revalidate_platform_scope(&mut tx, &scope).await?;
-    let command_id = match tx
-        .admit_command(NewCommand {
-            actor_user_id: who.user_id,
-            scope: "platform:privacy:incidents",
-            command_kind: "privacy.incident.create",
-            idempotency_key: &key,
-            semantic_request: &semantic,
-            expected_version: None,
-        })
-        .await
-        .map_err(command_error)?
-    {
-        CommandAdmission::New { command_id } => command_id,
-        CommandAdmission::Replay {
-            response_status,
-            response_body,
-            ..
-        } => {
-            tx.commit().await?;
-            return Ok((
-                StatusCode::from_u16(response_status).unwrap_or(StatusCode::CREATED),
-                Json(response_body.unwrap_or_else(|| json!({"replayed":true}))),
-            ));
-        }
-        CommandAdmission::InProgress { command_id, .. } => {
-            tx.commit().await?;
-            return Ok((
-                StatusCode::ACCEPTED,
-                Json(json!({"command_id":command_id,"in_progress":true})),
-            ));
-        }
-    };
-    if !workshops.is_empty() {
-        let known =
-            sqlx::query_scalar::<_, i64>("select count(*) from control.workshops where id=any($1)")
-                .bind(&workshops)
-                .fetch_one(&mut *tx)
-                .await?;
-        if usize::try_from(known).ok() != Some(workshops.len()) {
-            return Err(ApiError::Validation("an affected workshop does not exist"));
-        }
-    }
-    sqlx::query("insert into control.privacy_incidents(id,discovered_at,affected_categories,affected_workshop_ids,estimated_subject_count,containment_state,risk_level,created_by) values($1,$2,$3,$4,$5,$6,$7,$8)")
-        .bind(id).bind(body.discovered_at).bind(&body.affected_categories).bind(&workshops).bind(body.estimated_subject_count).bind(&body.containment_state).bind(&body.risk_level).bind(who.user_id).execute(&mut *tx).await?;
-    audit_command(
-        &mut tx,
-        (Some(who.user_id), None),
-        "privacy.incident.create",
-        "privacy_incident",
-        id.to_string(),
-        correlation,
-        command_id,
+    let authority = control_api::platform::authorize(
+        &platform_overview_store(state.store()),
+        who,
+        control_api::authentication::PlatformPermission::RespondSecurity,
     )
-    .await?;
-    let response = json!({"id":id,"version":1,"containment_state":body.containment_state});
-    let result_ref = id.to_string();
-    tx.complete_command(
-        command_id,
-        CommandResult {
-            operation_id: None,
-            response_status: StatusCode::CREATED.as_u16(),
-            response_body: Some(&response),
-            result_ref: Some(&result_ref),
+    .await
+    .map_err(super::platform::platform_error)?;
+    let outcome = control_api::platform::create_privacy_incident(
+        &platform_mutation_store(state.store(), state.tenant_store()),
+        &authority,
+        creation,
+        control_api::platform::PrivacyIncidentCreationCommand {
+            idempotency_key: key,
+            incident_id: Uuid::new_v4(),
+            correlation_id: Uuid::new_v4(),
         },
     )
     .await
-    .map_err(command_error)?;
-    tx.commit().await?;
-    Ok((StatusCode::CREATED, Json(response)))
+    .map_err(super::platform::platform_error)?;
+    Ok((
+        StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::CREATED),
+        Json(outcome.body),
+    ))
 }
 
 pub(super) async fn platform_privacy_incident_assess(

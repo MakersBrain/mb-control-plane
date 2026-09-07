@@ -1081,6 +1081,30 @@ pub struct PrivacyIncidentAssessmentCommand<'a> {
     pub correlation_id: Uuid,
 }
 
+/// Trusted inputs for one atomic privacy-incident creation.
+pub struct PrivacyIncidentCreationCommand<'a> {
+    /// Current security responder whose durable role must be revalidated.
+    pub actor: Uuid,
+    /// Validated discovery timestamp.
+    pub discovered_at: OffsetDateTime,
+    /// Validated affected data categories.
+    pub affected_categories: &'a [String],
+    /// Validated affected workshop scope.
+    pub affected_workshop_ids: &'a [Uuid],
+    /// Optional non-negative estimated subject count.
+    pub estimated_subject_count: Option<i64>,
+    /// Validated initial containment state.
+    pub containment_state: &'a str,
+    /// Optional validated risk classification.
+    pub risk_level: Option<&'a str>,
+    /// Validated command idempotency key.
+    pub idempotency_key: &'a str,
+    /// Identity allocated for the new incident.
+    pub incident_id: Uuid,
+    /// Request correlation identity.
+    pub correlation_id: Uuid,
+}
+
 /// Failure from an atomic platform mutation workflow.
 #[derive(Debug, Error)]
 pub enum PlatformMutationError {
@@ -2033,6 +2057,104 @@ impl PlatformMutationStore {
         Ok(VersionedPlatformMutationOutcome {
             status: 200,
             version,
+            body,
+        })
+    }
+
+    /// Atomically admits, validates workshop scope, creates, audits, and completes an incident.
+    pub async fn create_privacy_incident(
+        &self,
+        command: PrivacyIncidentCreationCommand<'_>,
+    ) -> Result<VersionedPlatformMutationOutcome, PlatformMutationError> {
+        let semantic = json!({"discovered_at":command.discovered_at,"affected_categories":command.affected_categories,"affected_workshop_ids":command.affected_workshop_ids,"estimated_subject_count":command.estimated_subject_count,"containment_state":command.containment_state,"risk_level":command.risk_level});
+        let mut tx = self.store.begin().await?;
+        let roles = sqlx::query_scalar::<_, String>("select role from control.platform_role_assignments where user_id=$1 and revoked_at is null order by role for share")
+            .bind(command.actor).fetch_all(&mut *tx).await.map_err(PersistenceError::from)?;
+        if !roles.iter().any(|role| role == "security_responder") {
+            return Err(PlatformMutationError::Forbidden);
+        }
+        let command_id = match tx
+            .admit_command(NewCommand {
+                actor_user_id: command.actor,
+                scope: "platform:privacy:incidents",
+                command_kind: "privacy.incident.create",
+                idempotency_key: command.idempotency_key,
+                semantic_request: &semantic,
+                expected_version: None,
+            })
+            .await?
+        {
+            CommandAdmission::New { command_id } => command_id,
+            CommandAdmission::Replay {
+                response_status,
+                response_body,
+                ..
+            } => {
+                let body = response_body.unwrap_or_else(|| json!({"replayed":true}));
+                let version = body["version"].as_i64().unwrap_or(1);
+                tx.commit()
+                    .await
+                    .map_err(|_| PersistenceError::AmbiguousCommit)?;
+                return Ok(VersionedPlatformMutationOutcome {
+                    status: response_status,
+                    version,
+                    body,
+                });
+            }
+            CommandAdmission::InProgress { command_id, .. } => {
+                tx.commit()
+                    .await
+                    .map_err(|_| PersistenceError::AmbiguousCommit)?;
+                return Ok(VersionedPlatformMutationOutcome {
+                    status: 202,
+                    version: 1,
+                    body: json!({"command_id":command_id,"in_progress":true}),
+                });
+            }
+        };
+        if !command.affected_workshop_ids.is_empty() {
+            let locked = sqlx::query_scalar::<_, Uuid>(
+                "select id from control.workshops where id=any($1) order by id for share",
+            )
+            .bind(command.affected_workshop_ids)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(PersistenceError::from)?;
+            if locked.len() != command.affected_workshop_ids.len()
+                || locked
+                    .iter()
+                    .any(|id| !command.affected_workshop_ids.contains(id))
+            {
+                return Err(PlatformMutationError::Validation(
+                    "an affected workshop does not exist",
+                ));
+            }
+        }
+        sqlx::query("insert into control.privacy_incidents(id,discovered_at,affected_categories,affected_workshop_ids,estimated_subject_count,containment_state,risk_level,created_by) values($1,$2,$3,$4,$5,$6,$7,$8)")
+            .bind(command.incident_id).bind(command.discovered_at).bind(command.affected_categories)
+            .bind(command.affected_workshop_ids).bind(command.estimated_subject_count)
+            .bind(command.containment_state).bind(command.risk_level).bind(command.actor)
+            .execute(&mut *tx).await.map_err(PersistenceError::from)?;
+        sqlx::query("insert into control.audit_events(id,actor_audit_subject_id,workshop_id,action,target_type,target_id,correlation_id,outcome,detail) select $1,(select audit_subject_id from control.users where id=$2),null,'privacy.incident.create','privacy_incident',$3,$4,'accepted',jsonb_build_object('command_id',$5,'request_digest',encode(c.request_digest,'hex'),'result_class','accepted') from control.commands c where c.id=$5")
+            .bind(Uuid::new_v4()).bind(command.actor).bind(command.incident_id.to_string())
+            .bind(command.correlation_id).bind(command_id).execute(&mut *tx).await.map_err(PersistenceError::from)?;
+        let body = json!({"id":command.incident_id,"version":1,"containment_state":command.containment_state});
+        tx.complete_command(
+            command_id,
+            CommandResult {
+                operation_id: None,
+                response_status: 201,
+                response_body: Some(&body),
+                result_ref: None,
+            },
+        )
+        .await?;
+        tx.commit()
+            .await
+            .map_err(|_| PersistenceError::AmbiguousCommit)?;
+        Ok(VersionedPlatformMutationOutcome {
+            status: 201,
+            version: 1,
             body,
         })
     }

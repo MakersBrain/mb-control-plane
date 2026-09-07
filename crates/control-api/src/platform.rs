@@ -354,6 +354,43 @@ pub struct PrivacyIncidentAssessmentCommand {
     pub correlation_id: Uuid,
 }
 
+/// Request body for creating one privacy incident.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreatePrivacyIncident {
+    /// When the incident was discovered.
+    pub discovered_at: OffsetDateTime,
+    /// Bounded affected data-category keys.
+    pub affected_categories: Vec<String>,
+    /// Optional bounded workshop scope.
+    pub affected_workshop_ids: Option<Vec<Uuid>>,
+    /// Optional non-negative estimated subject count.
+    pub estimated_subject_count: Option<i64>,
+    /// Initial containment state.
+    pub containment_state: String,
+    /// Optional initial risk classification.
+    pub risk_level: Option<String>,
+}
+
+/// Opaque validated privacy-incident creation facts.
+pub struct ValidatedPrivacyIncidentCreation {
+    discovered_at: OffsetDateTime,
+    affected_categories: Vec<String>,
+    affected_workshop_ids: Vec<Uuid>,
+    estimated_subject_count: Option<i64>,
+    containment_state: String,
+    risk_level: Option<String>,
+}
+
+/// Trusted metadata supplied by the incident-creation HTTP boundary.
+pub struct PrivacyIncidentCreationCommand {
+    /// Validated command idempotency key.
+    pub idempotency_key: String,
+    /// Identity allocated for the new incident.
+    pub incident_id: Uuid,
+    /// Request correlation identity.
+    pub correlation_id: Uuid,
+}
+
 /// Optional filters for the platform operation listing.
 #[derive(Debug, Deserialize)]
 pub struct PlatformOperationQuery {
@@ -1626,6 +1663,91 @@ pub async fn assess_privacy_incident(
         .map_err(map_mutation_error)
 }
 
+/// Validates privacy-incident creation before HTTP headers are inspected.
+pub fn validate_privacy_incident_creation(
+    body: CreatePrivacyIncident,
+) -> Result<ValidatedPrivacyIncidentCreation, PlatformError> {
+    if body.affected_categories.is_empty()
+        || body.affected_categories.len() > 50
+        || body
+            .affected_categories
+            .iter()
+            .any(|value| !bounded_privacy_key(value))
+    {
+        return Err(PlatformError::Validation(
+            "affected_categories must contain 1 to 50 bounded category keys",
+        ));
+    }
+    if !matches!(
+        body.containment_state.as_str(),
+        "investigating" | "contained"
+    ) {
+        return Err(PlatformError::Validation(
+            "a new incident must be investigating or contained",
+        ));
+    }
+    if body
+        .risk_level
+        .as_deref()
+        .is_some_and(|value| !matches!(value, "undetermined" | "low" | "medium" | "high"))
+    {
+        return Err(PlatformError::Validation("unknown incident risk level"));
+    }
+    if body.estimated_subject_count.is_some_and(|value| value < 0) {
+        return Err(PlatformError::Validation(
+            "estimated_subject_count cannot be negative",
+        ));
+    }
+    let workshops = body.affected_workshop_ids.unwrap_or_default();
+    if workshops.len() > 100
+        || workshops
+            .iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            != workshops.len()
+    {
+        return Err(PlatformError::Validation(
+            "affected workshop scope must be unique and bounded",
+        ));
+    }
+    Ok(ValidatedPrivacyIncidentCreation {
+        discovered_at: body.discovered_at,
+        affected_categories: body.affected_categories,
+        affected_workshop_ids: workshops,
+        estimated_subject_count: body.estimated_subject_count,
+        containment_state: body.containment_state,
+        risk_level: body.risk_level,
+    })
+}
+
+/// Creates a validated privacy incident through atomic persistence.
+pub async fn create_privacy_incident(
+    store: &control_persistence::api_platform::PlatformMutationStore,
+    scope: &PlatformAuthority,
+    creation: ValidatedPrivacyIncidentCreation,
+    command: PrivacyIncidentCreationCommand,
+) -> Result<control_persistence::api_platform::VersionedPlatformMutationOutcome, PlatformError> {
+    require_permission(scope, PlatformPermission::RespondSecurity)?;
+    store
+        .create_privacy_incident(
+            control_persistence::api_platform::PrivacyIncidentCreationCommand {
+                actor: scope.principal().user_id,
+                discovered_at: creation.discovered_at,
+                affected_categories: &creation.affected_categories,
+                affected_workshop_ids: &creation.affected_workshop_ids,
+                estimated_subject_count: creation.estimated_subject_count,
+                containment_state: &creation.containment_state,
+                risk_level: creation.risk_level.as_deref(),
+                idempotency_key: &command.idempotency_key,
+                incident_id: command.incident_id,
+                correlation_id: command.correlation_id,
+            },
+        )
+        .await
+        .map_err(map_mutation_error)
+}
+
 /// Checks step-up evidence and exact release confirmation before header
 /// validation, preserving the established rejection precedence.
 pub fn confirm_release_adoption(
@@ -2422,6 +2544,30 @@ mod tests {
             ),
             Err(super::PlatformError::Validation(
                 "controller awareness time is required when notification is required"
+            ))
+        ));
+    }
+
+    #[test]
+    fn incident_creation_preserves_validation_precedence() {
+        let body = |categories| super::CreatePrivacyIncident {
+            discovered_at: time::OffsetDateTime::now_utc(),
+            affected_categories: categories,
+            affected_workshop_ids: None,
+            estimated_subject_count: None,
+            containment_state: "invalid".into(),
+            risk_level: None,
+        };
+        assert!(matches!(
+            super::validate_privacy_incident_creation(body(Vec::new())),
+            Err(super::PlatformError::Validation(
+                "affected_categories must contain 1 to 50 bounded category keys"
+            ))
+        ));
+        assert!(matches!(
+            super::validate_privacy_incident_creation(body(vec!["contact".into()])),
+            Err(super::PlatformError::Validation(
+                "a new incident must be investigating or contained"
             ))
         ));
     }

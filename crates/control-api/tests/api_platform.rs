@@ -1,21 +1,22 @@
 use control_api::authentication::{PlatformPermission, Principal};
 use control_api::platform::{
-    AdoptReleaseBody, CreateLegalHold, DeleteWorkshopBody, LegalHoldCreationCommand,
-    LegalHoldReleaseCommand, PlatformAuditQuery, PlatformError, PlatformOperationQuery,
-    PlatformRoleGrant, PlatformRoleGrantCommand, PlatformRoleRevoke, PlatformRoleRevokeCommand,
-    PlatformServiceOrigins, PrivacyDecision, PrivacyDecisionCommand, PrivacyIncidentAssessment,
-    PrivacyIncidentAssessmentCommand, ProcessorTaskAcknowledgement,
-    ProcessorTaskAcknowledgementCommand, ReleaseAdoptionCommand, ReleaseLegalHold,
-    ReleasePreflightCommand, ReleasePublicationCommand, WorkshopDeletionCommand,
+    AdoptReleaseBody, CreateLegalHold, CreatePrivacyIncident, DeleteWorkshopBody,
+    LegalHoldCreationCommand, LegalHoldReleaseCommand, PlatformAuditQuery, PlatformError,
+    PlatformOperationQuery, PlatformRoleGrant, PlatformRoleGrantCommand, PlatformRoleRevoke,
+    PlatformRoleRevokeCommand, PlatformServiceOrigins, PrivacyDecision, PrivacyDecisionCommand,
+    PrivacyIncidentAssessment, PrivacyIncidentAssessmentCommand, PrivacyIncidentCreationCommand,
+    ProcessorTaskAcknowledgement, ProcessorTaskAcknowledgementCommand, ReleaseAdoptionCommand,
+    ReleaseLegalHold, ReleasePreflightCommand, ReleasePublicationCommand, WorkshopDeletionCommand,
     acknowledge_processor_task, adopt_release, assess_privacy_incident, audit_events, authorize,
-    confirm_release_adoption, confirm_workshop_deletion, create_legal_hold, decide_privacy_request,
-    email_deliveries, grant_platform_role, operations, overview, platform_privacy_requests,
-    platform_roles, preflight_release, privacy_overview, publish_release, reconcile_workshop,
-    release, release_legal_hold, release_tenants, releases, retry_failed_release,
-    revoke_platform_role, schedule_workshop_deletion, status, subject_privacy_request,
-    subject_privacy_requests, users, validate_legal_hold_creation, validate_legal_hold_release,
-    validate_platform_role_grant, validate_platform_role_revoke, validate_privacy_decision,
-    validate_privacy_incident_assessment, validate_processor_task_acknowledgement, workshop_detail,
+    confirm_release_adoption, confirm_workshop_deletion, create_legal_hold,
+    create_privacy_incident, decide_privacy_request, email_deliveries, grant_platform_role,
+    operations, overview, platform_privacy_requests, platform_roles, preflight_release,
+    privacy_overview, publish_release, reconcile_workshop, release, release_legal_hold,
+    release_tenants, releases, retry_failed_release, revoke_platform_role,
+    schedule_workshop_deletion, status, subject_privacy_request, subject_privacy_requests, users,
+    validate_legal_hold_creation, validate_legal_hold_release, validate_platform_role_grant,
+    validate_platform_role_revoke, validate_privacy_decision, validate_privacy_incident_assessment,
+    validate_privacy_incident_creation, validate_processor_task_acknowledgement, workshop_detail,
     workshops,
 };
 use control_persistence::Store;
@@ -748,7 +749,7 @@ async fn processor_task_acknowledgement_is_atomic_replayable_and_exactly_authori
 
 #[tokio::test]
 #[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
-async fn privacy_incident_assessment_is_atomic_replayable_and_exactly_authorized() {
+async fn privacy_incident_creation_and_assessment_are_atomic_and_replayable() {
     let fixture = fixture().await;
     let overview = PlatformOverviewStore::new(fixture.store.clone());
     let mutations = control_persistence::api_platform::PlatformMutationStore::new(
@@ -775,6 +776,123 @@ async fn privacy_incident_assessment_is_atomic_replayable_and_exactly_authorized
     sqlx::query("insert into control.platform_role_assignments(id,user_id,role,granted_by,grant_reason_code) values($1,$2,'security_responder',$2,'test')")
         .bind(role_id).bind(assessor.user_id).execute(fixture.store.pool()).await
         .expect("insert incident authority");
+    let respond = authorize(&overview, &assessor, PlatformPermission::RespondSecurity)
+        .await
+        .expect("mint incident-create authority");
+    let view = authorize(&overview, &assessor, PlatformPermission::ViewPlatform)
+        .await
+        .expect("mint substituted view authority");
+    let workshop = Uuid::new_v4();
+    sqlx::query("insert into control.workshops(id,slug,display_name,time_zone) values($1,$2,'Incident scope','Europe/Paris')")
+        .bind(workshop).bind(format!("incident-{}", workshop.simple()))
+        .execute(fixture.store.pool()).await.expect("insert incident workshop scope");
+    let discovered_at = time::OffsetDateTime::now_utc();
+    let creation = |workshops| CreatePrivacyIncident {
+        discovered_at,
+        affected_categories: vec!["contact".into()],
+        affected_workshop_ids: Some(workshops),
+        estimated_subject_count: Some(7),
+        containment_state: "investigating".into(),
+        risk_level: Some("undetermined".into()),
+    };
+    let substituted_id = Uuid::new_v4();
+    assert!(matches!(
+        create_privacy_incident(
+            &mutations,
+            &view,
+            validate_privacy_incident_creation(creation(vec![workshop])).unwrap(),
+            PrivacyIncidentCreationCommand {
+                idempotency_key: "incident-create-substituted".into(),
+                incident_id: substituted_id,
+                correlation_id: Uuid::new_v4()
+            }
+        )
+        .await,
+        Err(PlatformError::Forbidden)
+    ));
+    let unknown_id = Uuid::new_v4();
+    assert!(matches!(
+        create_privacy_incident(
+            &mutations,
+            &respond,
+            validate_privacy_incident_creation(creation(vec![Uuid::new_v4()])).unwrap(),
+            PrivacyIncidentCreationCommand {
+                idempotency_key: "incident-create-unknown".into(),
+                incident_id: unknown_id,
+                correlation_id: Uuid::new_v4()
+            }
+        )
+        .await,
+        Err(PlatformError::Validation(
+            "an affected workshop does not exist"
+        ))
+    ));
+    let created_id = Uuid::new_v4();
+    let create_key = format!("incident-create-{created_id}");
+    let create_correlation = Uuid::new_v4();
+    let created = create_privacy_incident(
+        &mutations,
+        &respond,
+        validate_privacy_incident_creation(creation(vec![workshop])).unwrap(),
+        PrivacyIncidentCreationCommand {
+            idempotency_key: create_key.clone(),
+            incident_id: created_id,
+            correlation_id: create_correlation,
+        },
+    )
+    .await
+    .expect("create privacy incident");
+    assert_eq!((created.status, created.version), (201, 1));
+    assert_eq!(
+        sqlx::query_as::<_,(Vec<Uuid>,String,i64,String,Option<i32>,Option<serde_json::Value>,Option<String>,Uuid)>(
+            "select i.affected_workshop_ids,i.containment_state,i.version,c.state,c.response_status,c.response_body,c.result_ref,
+                    (select correlation_id from control.audit_events where action='privacy.incident.create' and target_id=i.id::text)
+               from control.privacy_incidents i join control.commands c on c.idempotency_key=$1 where i.id=$2")
+            .bind(&create_key).bind(created_id).fetch_one(fixture.store.pool()).await.unwrap(),
+        (vec![workshop],"investigating".into(),1,"completed".into(),Some(201),Some(created.body.clone()),None,create_correlation)
+    );
+    let replayed = create_privacy_incident(
+        &mutations,
+        &respond,
+        validate_privacy_incident_creation(creation(vec![workshop])).unwrap(),
+        PrivacyIncidentCreationCommand {
+            idempotency_key: create_key,
+            incident_id: Uuid::new_v4(),
+            correlation_id: Uuid::new_v4(),
+        },
+    )
+    .await
+    .expect("replay incident creation");
+    assert_eq!(replayed.body, created.body);
+    sqlx::query("create function public.reject_incident_create_audit() returns trigger language plpgsql as 'begin raise exception ''forced incident create audit failure''; end'")
+        .execute(fixture.store.pool()).await.unwrap();
+    sqlx::query("create trigger reject_incident_create_audit before insert on control.audit_events for each row when (new.action='privacy.incident.create') execute function public.reject_incident_create_audit()")
+        .execute(fixture.store.pool()).await.unwrap();
+    let failed_id = Uuid::new_v4();
+    assert!(
+        create_privacy_incident(
+            &mutations,
+            &respond,
+            validate_privacy_incident_creation(creation(Vec::new())).unwrap(),
+            PrivacyIncidentCreationCommand {
+                idempotency_key: "incident-create-failed".into(),
+                incident_id: failed_id,
+                correlation_id: Uuid::new_v4()
+            }
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from control.privacy_incidents where id=$1),(select count(*) from control.commands where idempotency_key='incident-create-failed')")
+        .bind(failed_id).fetch_one(fixture.store.pool()).await.unwrap(), (0,0));
+    sqlx::query("drop trigger reject_incident_create_audit on control.audit_events")
+        .execute(fixture.store.pool())
+        .await
+        .unwrap();
+    sqlx::query("drop function public.reject_incident_create_audit()")
+        .execute(fixture.store.pool())
+        .await
+        .unwrap();
     let incident = Uuid::new_v4();
     sqlx::query("insert into control.privacy_incidents(id,discovered_at,affected_categories,containment_state,risk_level,version,created_by) values($1,now(),array['contact'],'investigating','undetermined',3,$2)")
         .bind(incident).bind(assessor.user_id).execute(fixture.store.pool()).await
@@ -782,9 +900,6 @@ async fn privacy_incident_assessment_is_atomic_replayable_and_exactly_authorized
     let authority = authorize(&overview, &assessor, PlatformPermission::AssessIncident)
         .await
         .expect("mint incident authority");
-    let view = authorize(&overview, &assessor, PlatformPermission::ViewPlatform)
-        .await
-        .expect("mint substituted view authority");
     let awareness_at = time::OffsetDateTime::now_utc();
     let body = || PrivacyIncidentAssessment {
         controller_awareness_at: Some(awareness_at),
@@ -978,6 +1093,32 @@ async fn privacy_incident_assessment_is_atomic_replayable_and_exactly_authorized
         .await,
         Err(PlatformError::Forbidden)
     ));
+    let revoked_create_id = Uuid::new_v4();
+    assert!(matches!(
+        create_privacy_incident(
+            &mutations,
+            &respond,
+            validate_privacy_incident_creation(creation(Vec::new())).unwrap(),
+            PrivacyIncidentCreationCommand {
+                idempotency_key: "incident-create-revoked".into(),
+                incident_id: revoked_create_id,
+                correlation_id: Uuid::new_v4(),
+            }
+        )
+        .await,
+        Err(PlatformError::Forbidden)
+    ));
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64)>(
+            "select (select count(*) from control.privacy_incidents where id=$1),
+                    (select count(*) from control.commands where idempotency_key='incident-create-revoked')",
+        )
+        .bind(revoked_create_id)
+        .fetch_one(fixture.store.pool())
+        .await
+        .expect("prove revoked creation rollback"),
+        (0, 0)
+    );
     assert_eq!(
         sqlx::query_as::<_, (String, i64, i64)>(
             "select containment_state,version,
