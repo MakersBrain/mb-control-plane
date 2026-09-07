@@ -41,6 +41,9 @@ pub enum PlatformError {
     /// The requested durable platform object does not exist.
     #[error("platform object was not found")]
     NotFound,
+    /// The addressed export existed but is no longer consumable.
+    #[error("platform object is gone")]
+    Gone(&'static str),
     /// Required durable state could not be read.
     #[error("platform persistence failed")]
     Persistence(#[source] PersistenceError),
@@ -452,6 +455,66 @@ pub struct PrivacyRequestCreationCommand {
     pub correlation_id: Uuid,
 }
 
+/// Bounded failures from the export artifact and cryptography boundary.
+#[derive(Debug, Error)]
+pub enum PrivacyExportArtifactError {
+    /// The external artifact is unavailable.
+    #[error("privacy export artifact is unavailable")]
+    Unavailable,
+    /// Storage metadata violates the supported artifact contract.
+    #[error("privacy export storage contract is invalid")]
+    Contract,
+    /// AEAD authentication or retained-key selection failed.
+    #[error("privacy export authentication failed")]
+    Authentication,
+}
+
+impl PrivacyExportArtifactError {
+    /// Stable privacy-safe class for boundary logging.
+    #[must_use]
+    pub const fn failure_class(&self) -> &'static str {
+        match self {
+            Self::Unavailable => "unavailable",
+            Self::Contract => "contract_drift",
+            Self::Authentication => "authentication_failed",
+        }
+    }
+}
+
+/// Narrow artifact and decryption capability used after durable claim commit.
+pub trait PrivacyExportArtifacts {
+    /// Reads one bounded file-backed ciphertext artifact.
+    fn read(
+        &self,
+        export_id: Uuid,
+        storage_ref: &str,
+    ) -> Result<Vec<u8>, PrivacyExportArtifactError>;
+    /// Authenticates and decrypts one bounded ciphertext.
+    fn decrypt(
+        &self,
+        export_id: Uuid,
+        key_id: &str,
+        nonce: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<Vec<u8>, PrivacyExportArtifactError>;
+    /// Best-effort removal of a successfully consumed file artifact.
+    fn delete(&self, export_id: Uuid, storage_ref: &str) -> Result<(), PrivacyExportArtifactError>;
+}
+
+/// Fully verified privacy export ready for exact HTTP projection.
+pub struct ConsumedPrivacyExport {
+    /// Claimed export identity.
+    pub export_id: Uuid,
+    /// Authenticated plaintext.
+    pub plaintext: Vec<u8>,
+    /// Stored media type.
+    pub content_type: String,
+    /// Stored download filename.
+    pub filename: String,
+    /// Whether best-effort file cleanup failed after successful verification.
+    pub cleanup_error: Option<PrivacyExportArtifactError>,
+}
+
 /// Exact application result for a new/replayed or still-admitted request.
 pub enum PrivacyRequestCreationReply {
     /// A completed command with a canonical resource response.
@@ -536,6 +599,9 @@ fn map_mutation_error(
         }
         control_persistence::api_platform::PlatformMutationError::NotFound => {
             PlatformError::NotFound
+        }
+        control_persistence::api_platform::PlatformMutationError::Gone(message) => {
+            PlatformError::Gone(message)
         }
         control_persistence::api_platform::PlatformMutationError::PreconditionFailed(message) => {
             PlatformError::PreconditionFailed(message)
@@ -822,6 +888,9 @@ pub async fn reconcile_workshop(
             }
             control_persistence::api_platform::PlatformMutationError::NotFound => {
                 PlatformError::NotFound
+            }
+            control_persistence::api_platform::PlatformMutationError::Gone(message) => {
+                PlatformError::Gone(message)
             }
             control_persistence::api_platform::PlatformMutationError::Command(
                 control_persistence::api_commands::CommandError::PayloadMismatch,
@@ -1949,6 +2018,77 @@ pub async fn create_privacy_request(
     Ok(PrivacyRequestCreationReply::Completed { body })
 }
 
+const MAX_PRIVACY_EXPORT_BYTES: usize = 128 * 1024 * 1024;
+const AEAD_TAG_BYTES: usize = 16;
+
+/// Durably claims, authenticates, verifies, and best-effort cleans one export.
+pub async fn consume_privacy_export(
+    store: &control_persistence::api_platform::PlatformMutationStore,
+    principal: &Principal,
+    request_id: Uuid,
+    artifacts: &impl PrivacyExportArtifacts,
+) -> Result<ConsumedPrivacyExport, PlatformError> {
+    let claim = store
+        .claim_privacy_export(request_id, principal.user_id)
+        .await
+        .map_err(map_mutation_error)?;
+    open_claimed_privacy_export(claim, artifacts)
+}
+
+fn open_claimed_privacy_export(
+    claim: control_persistence::api_platform::ClaimedPrivacyExport,
+    artifacts: &impl PrivacyExportArtifacts,
+) -> Result<ConsumedPrivacyExport, PlatformError> {
+    let postgres_ref = claim
+        .storage_ref
+        .strip_prefix("postgres:aead:")
+        .is_some_and(|suffix| {
+            (1..=100).contains(&suffix.len())
+                && suffix.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'/' | b'-')
+                })
+        });
+    let file_ref = claim.storage_ref == format!("file:{}.aead", claim.export_id);
+    let ciphertext = match (postgres_ref, file_ref, claim.ciphertext) {
+        (true, false, Some(value)) => value,
+        (false, true, None) => artifacts
+            .read(claim.export_id, &claim.storage_ref)
+            .map_err(|_| PlatformError::StoredContract)?,
+        _ => return Err(PlatformError::StoredContract),
+    };
+    if !(AEAD_TAG_BYTES + 1..=MAX_PRIVACY_EXPORT_BYTES + AEAD_TAG_BYTES).contains(&ciphertext.len())
+    {
+        return Err(PlatformError::StoredContract);
+    }
+    let plaintext = artifacts
+        .decrypt(
+            claim.export_id,
+            &claim.encryption_key_ref,
+            &claim.nonce,
+            &ciphertext,
+        )
+        .map_err(|_| PlatformError::StoredContract)?;
+    if plaintext.is_empty()
+        || plaintext.len() > MAX_PRIVACY_EXPORT_BYTES
+        || i64::try_from(plaintext.len()).ok() != Some(claim.plaintext_size)
+        || format!("sha256:{:x}", Sha256::digest(&plaintext)) != claim.manifest_digest
+    {
+        return Err(PlatformError::StoredContract);
+    }
+    let cleanup_error = claim
+        .storage_ref
+        .starts_with("file:")
+        .then(|| artifacts.delete(claim.export_id, &claim.storage_ref).err())
+        .flatten();
+    Ok(ConsumedPrivacyExport {
+        export_id: claim.export_id,
+        plaintext,
+        content_type: claim.content_type,
+        filename: claim.filename,
+        cleanup_error,
+    })
+}
+
 /// Checks step-up evidence and exact release confirmation before header
 /// validation, preserving the established rejection precedence.
 pub fn confirm_release_adoption(
@@ -2022,6 +2162,9 @@ pub async fn preflight_release(
             control_persistence::api_platform::PlatformMutationError::NotFound => {
                 PlatformError::NotFound
             }
+            control_persistence::api_platform::PlatformMutationError::Gone(message) => {
+                PlatformError::Gone(message)
+            }
             control_persistence::api_platform::PlatformMutationError::PreconditionFailed(
                 message,
             ) => PlatformError::PreconditionFailed(message),
@@ -2075,6 +2218,9 @@ pub async fn retry_failed_release(
             }
             control_persistence::api_platform::PlatformMutationError::NotFound => {
                 PlatformError::NotFound
+            }
+            control_persistence::api_platform::PlatformMutationError::Gone(message) => {
+                PlatformError::Gone(message)
             }
             control_persistence::api_platform::PlatformMutationError::PreconditionFailed(
                 message,
@@ -2145,6 +2291,9 @@ pub async fn schedule_workshop_deletion(
             }
             control_persistence::api_platform::PlatformMutationError::NotFound => {
                 PlatformError::NotFound
+            }
+            control_persistence::api_platform::PlatformMutationError::Gone(message) => {
+                PlatformError::Gone(message)
             }
             control_persistence::api_platform::PlatformMutationError::PreconditionFailed(
                 message,
@@ -2849,5 +2998,148 @@ mod tests {
             }),
             Err(super::PlatformError::Validation("too many workshop scopes"))
         ));
+    }
+
+    struct RecordingExportArtifacts {
+        events: std::cell::RefCell<Vec<&'static str>>,
+        plaintext: Vec<u8>,
+        failure: Option<&'static str>,
+    }
+
+    impl super::PrivacyExportArtifacts for RecordingExportArtifacts {
+        fn read(
+            &self,
+            _export_id: Uuid,
+            _storage_ref: &str,
+        ) -> Result<Vec<u8>, super::PrivacyExportArtifactError> {
+            self.events.borrow_mut().push("read");
+            if self.failure == Some("read") {
+                return Err(super::PrivacyExportArtifactError::Unavailable);
+            }
+            Ok(vec![7; 17])
+        }
+
+        fn decrypt(
+            &self,
+            _export_id: Uuid,
+            _key_id: &str,
+            _nonce: &[u8],
+            _ciphertext: &[u8],
+        ) -> Result<Vec<u8>, super::PrivacyExportArtifactError> {
+            self.events.borrow_mut().push("decrypt");
+            if self.failure == Some("decrypt") {
+                return Err(super::PrivacyExportArtifactError::Authentication);
+            }
+            Ok(self.plaintext.clone())
+        }
+
+        fn delete(
+            &self,
+            _export_id: Uuid,
+            _storage_ref: &str,
+        ) -> Result<(), super::PrivacyExportArtifactError> {
+            self.events.borrow_mut().push("delete");
+            if self.failure == Some("delete") {
+                return Err(super::PrivacyExportArtifactError::Unavailable);
+            }
+            Ok(())
+        }
+    }
+
+    fn export_claim(plaintext: &[u8]) -> control_persistence::api_platform::ClaimedPrivacyExport {
+        let export_id = Uuid::new_v4();
+        control_persistence::api_platform::ClaimedPrivacyExport {
+            export_id,
+            encryption_key_ref: "key:test".into(),
+            storage_ref: format!("file:{export_id}.aead"),
+            nonce: vec![0; 12],
+            ciphertext: None,
+            manifest_digest: format!(
+                "sha256:{:x}",
+                <sha2::Sha256 as sha2::Digest>::digest(plaintext)
+            ),
+            content_type: "application/zip".into(),
+            filename: "export.zip".into(),
+            plaintext_size: i64::try_from(plaintext.len()).unwrap(),
+        }
+    }
+
+    #[test]
+    fn claimed_file_export_reads_decrypts_then_cleans_after_integrity() {
+        let plaintext = b"verified export".to_vec();
+        let artifacts = RecordingExportArtifacts {
+            events: std::cell::RefCell::new(Vec::new()),
+            plaintext: plaintext.clone(),
+            failure: None,
+        };
+        let opened = super::open_claimed_privacy_export(export_claim(&plaintext), &artifacts)
+            .expect("open verified export");
+        assert_eq!(opened.plaintext, plaintext);
+        assert_eq!(
+            *artifacts.events.borrow(),
+            vec!["read", "decrypt", "delete"]
+        );
+    }
+
+    #[test]
+    fn integrity_failure_never_deletes_the_claimed_artifact() {
+        let artifacts = RecordingExportArtifacts {
+            events: std::cell::RefCell::new(Vec::new()),
+            plaintext: b"tampered".to_vec(),
+            failure: None,
+        };
+        assert!(matches!(
+            super::open_claimed_privacy_export(export_claim(b"expected"), &artifacts),
+            Err(super::PlatformError::StoredContract)
+        ));
+        assert_eq!(*artifacts.events.borrow(), vec!["read", "decrypt"]);
+    }
+
+    #[test]
+    fn artifact_read_failure_stops_before_decrypt_and_cleanup() {
+        let artifacts = RecordingExportArtifacts {
+            events: std::cell::RefCell::new(Vec::new()),
+            plaintext: b"unused".to_vec(),
+            failure: Some("read"),
+        };
+        assert!(matches!(
+            super::open_claimed_privacy_export(export_claim(b"expected"), &artifacts),
+            Err(super::PlatformError::StoredContract)
+        ));
+        assert_eq!(*artifacts.events.borrow(), vec!["read"]);
+    }
+
+    #[test]
+    fn decrypt_failure_stops_before_cleanup() {
+        let artifacts = RecordingExportArtifacts {
+            events: std::cell::RefCell::new(Vec::new()),
+            plaintext: b"unused".to_vec(),
+            failure: Some("decrypt"),
+        };
+        assert!(matches!(
+            super::open_claimed_privacy_export(export_claim(b"expected"), &artifacts),
+            Err(super::PlatformError::StoredContract)
+        ));
+        assert_eq!(*artifacts.events.borrow(), vec!["read", "decrypt"]);
+    }
+
+    #[test]
+    fn cleanup_failure_preserves_success_and_bounded_evidence() {
+        let plaintext = b"verified export".to_vec();
+        let artifacts = RecordingExportArtifacts {
+            events: std::cell::RefCell::new(Vec::new()),
+            plaintext: plaintext.clone(),
+            failure: Some("delete"),
+        };
+        let opened = super::open_claimed_privacy_export(export_claim(&plaintext), &artifacts)
+            .expect("cleanup is best effort");
+        assert!(matches!(
+            opened.cleanup_error,
+            Some(super::PrivacyExportArtifactError::Unavailable)
+        ));
+        assert_eq!(
+            *artifacts.events.borrow(),
+            vec!["read", "decrypt", "delete"]
+        );
     }
 }

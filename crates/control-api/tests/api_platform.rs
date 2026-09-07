@@ -2856,7 +2856,7 @@ async fn platform_privacy_overview_is_exactly_authorized_and_preserves_projectio
 
 #[tokio::test]
 #[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
-async fn privacy_request_reads_are_exactly_authorized_subject_scoped_and_purge_before_read() {
+async fn privacy_request_reads_and_export_claim_preserve_subject_scope_and_expiry() {
     let fixture = fixture().await;
     let subject = Principal {
         user_id: Uuid::new_v4(),
@@ -2916,14 +2916,137 @@ async fn privacy_request_reads_are_exactly_authorized_subject_scoped_and_purge_b
         platform_privacy_requests(&store, &administer).await,
         Err(PlatformError::Forbidden)
     ));
-    let state_before_view = sqlx::query_scalar::<_, String>(
-        "select state from control.data_subject_exports where id=$1",
+    let mutations = control_persistence::api_platform::PlatformMutationStore::new(
+        fixture.store.clone(),
+        fixture.tenant_store.clone(),
+    );
+    assert!(matches!(
+        mutations
+            .claim_privacy_export(subject_request_id, other.user_id)
+            .await,
+        Err(control_persistence::api_platform::PlatformMutationError::NotFound)
+    ));
+    assert!(matches!(
+        mutations
+            .claim_privacy_export(subject_request_id, subject.user_id)
+            .await,
+        Err(
+            control_persistence::api_platform::PlatformMutationError::Gone(
+                "the export is expired, consumed, or unavailable"
+            )
+        )
+    ));
+    let expired_claim = sqlx::query_as::<_, (String, Option<Vec<u8>>, Option<Vec<u8>>)>(
+        "select state,nonce,ciphertext from control.data_subject_exports where id=$1",
     )
     .bind(export_id)
     .fetch_one(fixture.store.pool())
     .await
-    .expect("read export state before authorized view");
-    assert_eq!(state_before_view, "ready");
+    .expect("read durably expired export claim");
+    assert_eq!(expired_claim, ("expired".into(), None, None));
+    let consumable_export = Uuid::new_v4();
+    let consumable_filename = format!("privacy-export-{consumable_export}.json");
+    sqlx::query("insert into control.data_subject_exports(id,data_subject_request_id,storage_ref,encryption_key_ref,manifest_digest,state,ready_at,expires_at,created_at,nonce,ciphertext,plaintext_size,filename) values($1,$2,'postgres:aead:test','key:test',concat('sha256:',repeat('b',64)),'ready',now(),now()+interval '1 day',now(),$3,$4,17,$5)")
+        .bind(consumable_export).bind(other_request_id).bind(vec![2_u8; 12]).bind(vec![3_u8; 17])
+        .bind(&consumable_filename).execute(fixture.store.pool()).await.expect("insert consumable export");
+    let claimed = mutations
+        .claim_privacy_export(other_request_id, other.user_id)
+        .await
+        .expect("claim ready export");
+    assert_eq!(claimed.export_id, consumable_export);
+    assert_eq!(claimed.filename, consumable_filename);
+    assert_eq!(claimed.ciphertext, Some(vec![3_u8; 17]));
+    let consumed_state: String =
+        sqlx::query_scalar("select state from control.data_subject_exports where id=$1")
+            .bind(consumable_export)
+            .fetch_one(fixture.store.pool())
+            .await
+            .expect("read consumed export state");
+    assert_eq!(consumed_state, "consumed");
+    assert!(matches!(
+        mutations
+            .claim_privacy_export(other_request_id, other.user_id)
+            .await,
+        Err(control_persistence::api_platform::PlatformMutationError::Gone(_))
+    ));
+    struct RejectDecrypt;
+    impl control_api::platform::PrivacyExportArtifacts for RejectDecrypt {
+        fn read(
+            &self,
+            _export_id: Uuid,
+            _storage_ref: &str,
+        ) -> Result<Vec<u8>, control_api::platform::PrivacyExportArtifactError> {
+            Err(control_api::platform::PrivacyExportArtifactError::Unavailable)
+        }
+        fn decrypt(
+            &self,
+            _export_id: Uuid,
+            _key_id: &str,
+            _nonce: &[u8],
+            _ciphertext: &[u8],
+        ) -> Result<Vec<u8>, control_api::platform::PrivacyExportArtifactError> {
+            Err(control_api::platform::PrivacyExportArtifactError::Authentication)
+        }
+        fn delete(
+            &self,
+            _export_id: Uuid,
+            _storage_ref: &str,
+        ) -> Result<(), control_api::platform::PrivacyExportArtifactError> {
+            Ok(())
+        }
+    }
+    let failed_request = Uuid::new_v4();
+    let failed_export = Uuid::new_v4();
+    sqlx::query("insert into control.data_subject_requests(id,subject_user_id,request_type,status,completed_at) values($1,$2,'access','completed',now())")
+        .bind(failed_request).bind(subject.user_id).execute(fixture.store.pool()).await.expect("insert failed-open request");
+    sqlx::query("insert into control.data_subject_exports(id,data_subject_request_id,storage_ref,encryption_key_ref,manifest_digest,state,ready_at,expires_at,nonce,ciphertext,plaintext_size,filename) values($1,$2,'postgres:aead:test','key:test',concat('sha256:',repeat('c',64)),'ready',now(),now()+interval '1 day',$3,$4,1,$5)")
+        .bind(failed_export).bind(failed_request).bind(vec![4_u8; 12]).bind(vec![5_u8; 17])
+        .bind(format!("privacy-export-{failed_export}.json")).execute(fixture.store.pool()).await.expect("insert failed-open export");
+    assert!(matches!(
+        control_api::platform::consume_privacy_export(
+            &mutations,
+            &subject,
+            failed_request,
+            &RejectDecrypt,
+        )
+        .await,
+        Err(PlatformError::StoredContract)
+    ));
+    let failed_open_state: String =
+        sqlx::query_scalar("select state from control.data_subject_exports where id=$1")
+            .bind(failed_export)
+            .fetch_one(fixture.store.pool())
+            .await
+            .expect("read failed-open consumed state");
+    assert_eq!(failed_open_state, "consumed");
+    assert!(matches!(
+        mutations
+            .claim_privacy_export(failed_request, subject.user_id)
+            .await,
+        Err(control_persistence::api_platform::PlatformMutationError::Gone(_))
+    ));
+    let concurrent_request = Uuid::new_v4();
+    let concurrent_export = Uuid::new_v4();
+    sqlx::query("insert into control.data_subject_requests(id,subject_user_id,request_type,status,completed_at) values($1,$2,'access','completed',now())")
+        .bind(concurrent_request).bind(subject.user_id).execute(fixture.store.pool()).await.expect("insert concurrent-claim request");
+    sqlx::query("insert into control.data_subject_exports(id,data_subject_request_id,storage_ref,encryption_key_ref,manifest_digest,state,ready_at,expires_at,nonce,ciphertext,plaintext_size,filename) values($1,$2,'postgres:aead:test','key:test',concat('sha256:',repeat('d',64)),'ready',now(),now()+interval '1 day',$3,$4,1,$5)")
+        .bind(concurrent_export).bind(concurrent_request).bind(vec![6_u8; 12]).bind(vec![7_u8; 17])
+        .bind(format!("privacy-export-{concurrent_export}.json")).execute(fixture.store.pool()).await.expect("insert concurrent-claim export");
+    let (left, right) = tokio::join!(
+        mutations.claim_privacy_export(concurrent_request, subject.user_id),
+        mutations.claim_privacy_export(concurrent_request, subject.user_id),
+    );
+    assert_eq!(usize::from(left.is_ok()) + usize::from(right.is_ok()), 1);
+    assert!(matches!(
+        (&left, &right),
+        (
+            Ok(_),
+            Err(control_persistence::api_platform::PlatformMutationError::Gone(_))
+        ) | (
+            Err(control_persistence::api_platform::PlatformMutationError::Gone(_)),
+            Ok(_)
+        )
+    ));
 
     let view = authorize(&store, &subject, PlatformPermission::ViewPlatform)
         .await
@@ -2931,8 +3054,15 @@ async fn privacy_request_reads_are_exactly_authorized_subject_scoped_and_purge_b
     let platform_rows = platform_privacy_requests(&store, &view)
         .await
         .expect("list platform privacy requests");
+    assert_eq!(platform_rows.len(), 4);
+    assert!(platform_rows.iter().any(|row| row.id == failed_request));
+    assert!(platform_rows.iter().any(|row| row.id == concurrent_request));
     assert_eq!(
-        platform_rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+        platform_rows
+            .iter()
+            .map(|row| row.id)
+            .filter(|id| *id == other_request_id || *id == subject_request_id)
+            .collect::<Vec<_>>(),
         [other_request_id, subject_request_id]
     );
     let platform_subject = platform_rows
@@ -2969,8 +3099,10 @@ async fn privacy_request_reads_are_exactly_authorized_subject_scoped_and_purge_b
     let subject_rows = subject_privacy_requests(&store, &subject)
         .await
         .expect("list subject privacy requests");
-    assert_eq!(subject_rows.len(), 1);
-    assert_eq!(subject_rows[0].id, subject_request_id);
+    assert_eq!(subject_rows.len(), 3);
+    assert!(subject_rows.iter().any(|row| row.id == subject_request_id));
+    assert!(subject_rows.iter().any(|row| row.id == failed_request));
+    assert!(subject_rows.iter().any(|row| row.id == concurrent_request));
     let detail = subject_privacy_request(&store, &subject, subject_request_id)
         .await
         .expect("read subject privacy request detail");

@@ -13,7 +13,6 @@ use axum::{Extension, Json, Router};
 use opentelemetry::trace::TraceContextExt as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::Digest;
 use time::OffsetDateTime;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::cors::CorsLayer;

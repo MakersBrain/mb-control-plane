@@ -96,22 +96,6 @@ pub(super) async fn platform_role_revoke(
     Ok((etag(&resource, outcome.version)?, Json(outcome.body)))
 }
 
-async fn execute_export_boundaries<C, CommitFuture, R, D>(
-    commit_claim: C,
-    read_ciphertext: R,
-    decrypt: D,
-) -> ApiResult<Vec<u8>>
-where
-    C: FnOnce() -> CommitFuture,
-    CommitFuture: std::future::Future<Output = ApiResult<()>>,
-    R: FnOnce() -> ApiResult<Vec<u8>>,
-    D: FnOnce(&[u8]) -> ApiResult<Vec<u8>>,
-{
-    commit_claim().await?;
-    let ciphertext = read_ciphertext()?;
-    decrypt(&ciphertext)
-}
-
 pub(super) async fn create_privacy_request(
     State(state): State<state::PlatformState>,
     headers: HeaderMap,
@@ -243,74 +227,30 @@ pub(super) async fn consume_privacy_export(
     Extension(who): Extension<Principal>,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Response> {
-    let mut tx = state.store().begin().await?;
-    let export_id = sqlx::query_scalar::<_, Uuid>(
-        "select e.id from control.data_subject_export_status e
-         join control.data_subject_requests r on r.id=e.data_subject_request_id
-         where r.id=$1 and r.subject_user_id=$2",
+    let export = control_api::platform::consume_privacy_export(
+        &platform_mutation_store(state.store(), state.tenant_store()),
+        &who,
+        id,
+        &RootPrivacyExportArtifacts,
     )
-    .bind(id)
-    .bind(who.user_id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(ApiError::NotFound)?;
-    let row = sqlx::query_as::<_, (Uuid,String,String,Vec<u8>,Option<Vec<u8>>,String,String,String,i64)>(
-        "select export_id,encryption_key_ref,storage_ref,nonce,ciphertext,manifest_digest,content_type,filename,plaintext_size
-         from control.consume_data_subject_export($1,$2)",
-    )
-    .bind(export_id)
-    .bind(who.user_id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(ApiError::Gone("the export is expired, consumed, or unavailable"))?;
-    let plaintext = execute_export_boundaries(
-        || async move {
-            tx.commit().await?;
-            Ok(())
-        },
-        || match row.4.as_ref() {
-            Some(value) if row.2.starts_with("postgres:aead:") => Ok(value.clone()),
-            None if row.2.starts_with("file:") => {
-                crate::privacy_crypto::read_export_artifact(row.0, &row.2).map_err(|_| {
-                    ApiError::Internal(anyhow::anyhow!("privacy export artifact is unavailable"))
-                })
-            }
-            _ => Err(ApiError::Internal(anyhow::anyhow!(
-                "privacy export storage contract is invalid"
-            ))),
-        },
-        |ciphertext| {
-            crate::privacy_crypto::decrypt_export_with_key_id(row.0, &row.1, &row.3, ciphertext)
-                .map_err(|_| {
-                    ApiError::Internal(anyhow::anyhow!("privacy export authentication failed"))
-                })
-        },
-    )
-    .await?;
-    if i64::try_from(plaintext.len()).ok() != Some(row.8)
-        || format!("sha256:{:x}", sha2::Sha256::digest(&plaintext)) != row.5
-    {
-        return Err(ApiError::Internal(anyhow::anyhow!(
-            "privacy export integrity check failed"
-        )));
-    }
-    if row.2.starts_with("file:")
-        && let Err(error) = crate::privacy_crypto::delete_export_artifact(row.0, &row.2)
-    {
+    .await
+    .map_err(super::platform::platform_error)?;
+    if let Some(error) = export.cleanup_error {
         tracing::error!(
-            export_id = %row.0,
-            error_class = crate::error_reporting::safe_error_class(&error),
+            export_id = %export.export_id,
+            error_class = error.failure_class(),
             "consumed privacy export artifact cleanup failed"
         );
     }
-    let mut response = Response::new(Body::from(plaintext));
+    let mut response = Response::new(Body::from(export.plaintext));
     response.headers_mut().insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_str(&row.6).map_err(|error| ApiError::Internal(error.into()))?,
+        HeaderValue::from_str(&export.content_type)
+            .map_err(|error| ApiError::Internal(error.into()))?,
     );
     response.headers_mut().insert(
         header::CONTENT_DISPOSITION,
-        HeaderValue::from_str(&format!("attachment; filename=\"{}\"", row.7))
+        HeaderValue::from_str(&format!("attachment; filename=\"{}\"", export.filename))
             .map_err(|error| ApiError::Internal(error.into()))?,
     );
     response
@@ -324,6 +264,51 @@ pub(super) async fn consume_privacy_export(
         HeaderValue::from_static("no-referrer"),
     );
     Ok(response)
+}
+
+struct RootPrivacyExportArtifacts;
+
+impl control_api::platform::PrivacyExportArtifacts for RootPrivacyExportArtifacts {
+    fn read(
+        &self,
+        export_id: Uuid,
+        storage_ref: &str,
+    ) -> Result<Vec<u8>, control_api::platform::PrivacyExportArtifactError> {
+        crate::privacy_crypto::read_export_artifact(export_id, storage_ref).map_err(|error| {
+            match error {
+                control_domain::IntegrationError::ContractDrift => {
+                    control_api::platform::PrivacyExportArtifactError::Contract
+                }
+                _ => control_api::platform::PrivacyExportArtifactError::Unavailable,
+            }
+        })
+    }
+
+    fn decrypt(
+        &self,
+        export_id: Uuid,
+        key_id: &str,
+        nonce: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<Vec<u8>, control_api::platform::PrivacyExportArtifactError> {
+        crate::privacy_crypto::decrypt_export_with_key_id(export_id, key_id, nonce, ciphertext)
+            .map_err(|_| control_api::platform::PrivacyExportArtifactError::Authentication)
+    }
+
+    fn delete(
+        &self,
+        export_id: Uuid,
+        storage_ref: &str,
+    ) -> Result<(), control_api::platform::PrivacyExportArtifactError> {
+        crate::privacy_crypto::delete_export_artifact(export_id, storage_ref).map_err(|error| {
+            match error {
+                control_domain::IntegrationError::ContractDrift => {
+                    control_api::platform::PrivacyExportArtifactError::Contract
+                }
+                _ => control_api::platform::PrivacyExportArtifactError::Unavailable,
+            }
+        })
+    }
 }
 
 pub(super) async fn privacy_request(
@@ -566,97 +551,4 @@ pub(super) async fn platform_privacy_legal_hold_release(
     .await
     .map_err(super::platform::platform_error)?;
     Ok((etag(&resource, outcome.version)?, Json(outcome.body)))
-}
-
-#[cfg(test)]
-mod boundary_tests {
-    use std::sync::{Arc, Mutex};
-
-    use super::*;
-
-    #[tokio::test]
-    async fn export_claim_commits_before_read_and_decrypt() {
-        let observed = Arc::new(Mutex::new(Vec::new()));
-        let commit = observed.clone();
-        let read = observed.clone();
-        let decrypt = observed.clone();
-
-        let plaintext = execute_export_boundaries(
-            move || async move {
-                commit.lock().unwrap().push("commit");
-                Ok(())
-            },
-            move || {
-                read.lock().unwrap().push("read");
-                Ok(vec![1, 2, 3])
-            },
-            move |ciphertext| {
-                decrypt.lock().unwrap().push("decrypt");
-                Ok(ciphertext.to_vec())
-            },
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(plaintext, vec![1, 2, 3]);
-        assert_eq!(*observed.lock().unwrap(), vec!["commit", "read", "decrypt"]);
-    }
-
-    #[tokio::test]
-    async fn export_commit_failure_prevents_read_and_decrypt() {
-        let observed = Arc::new(Mutex::new(Vec::new()));
-        let commit = observed.clone();
-        let read = observed.clone();
-        let decrypt = observed.clone();
-
-        let result = execute_export_boundaries(
-            move || async move {
-                commit.lock().unwrap().push("commit");
-                Err(ApiError::Internal(anyhow::anyhow!(
-                    "bounded fixture failure"
-                )))
-            },
-            move || {
-                read.lock().unwrap().push("read");
-                Ok(Vec::new())
-            },
-            move |_| {
-                decrypt.lock().unwrap().push("decrypt");
-                Ok(Vec::new())
-            },
-        )
-        .await;
-
-        assert!(matches!(result, Err(ApiError::Internal(_))));
-        assert_eq!(*observed.lock().unwrap(), vec!["commit"]);
-    }
-
-    #[tokio::test]
-    async fn export_read_failure_prevents_decrypt() {
-        let observed = Arc::new(Mutex::new(Vec::new()));
-        let commit = observed.clone();
-        let read = observed.clone();
-        let decrypt = observed.clone();
-
-        let result = execute_export_boundaries(
-            move || async move {
-                commit.lock().unwrap().push("commit");
-                Ok(())
-            },
-            move || {
-                read.lock().unwrap().push("read");
-                Err(ApiError::Internal(anyhow::anyhow!(
-                    "bounded fixture failure"
-                )))
-            },
-            move |_| {
-                decrypt.lock().unwrap().push("decrypt");
-                Ok(Vec::new())
-            },
-        )
-        .await;
-
-        assert!(matches!(result, Err(ApiError::Internal(_))));
-        assert_eq!(*observed.lock().unwrap(), vec!["commit", "read"]);
-    }
 }

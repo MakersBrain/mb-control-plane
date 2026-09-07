@@ -1139,6 +1139,28 @@ pub struct PrivacyRequestCreationCommand<'a> {
     pub correlation_id: Uuid,
 }
 
+/// Claimed single-use export material and exact response metadata.
+pub struct ClaimedPrivacyExport {
+    /// Export identity used as AEAD associated data.
+    pub export_id: Uuid,
+    /// Encryption key identity, including retained-key selection.
+    pub encryption_key_ref: String,
+    /// Exact supported storage reference.
+    pub storage_ref: String,
+    /// AEAD nonce.
+    pub nonce: Vec<u8>,
+    /// Inline ciphertext for PostgreSQL storage.
+    pub ciphertext: Option<Vec<u8>>,
+    /// Expected plaintext SHA-256 digest.
+    pub manifest_digest: String,
+    /// Exact response media type.
+    pub content_type: String,
+    /// Exact response filename.
+    pub filename: String,
+    /// Expected plaintext length.
+    pub plaintext_size: i64,
+}
+
 /// Failure from an atomic platform mutation workflow.
 #[derive(Debug, Error)]
 pub enum PlatformMutationError {
@@ -1148,6 +1170,9 @@ pub enum PlatformMutationError {
     /// The workshop or its primary tenant no longer exists.
     #[error("platform workshop was not found")]
     NotFound,
+    /// The addressed object existed but can no longer be consumed.
+    #[error("platform object is gone")]
+    Gone(&'static str),
     /// A caller-supplied optimistic version no longer matches durable state.
     #[error("platform precondition no longer matches")]
     PreconditionFailed(&'static str),
@@ -2094,6 +2119,49 @@ impl PlatformMutationStore {
             status: 200,
             version,
             body,
+        })
+    }
+
+    /// Claims one subject-owned export and commits its single-use transition.
+    pub async fn claim_privacy_export(
+        &self,
+        request_id: Uuid,
+        subject_user_id: Uuid,
+    ) -> Result<ClaimedPrivacyExport, PlatformMutationError> {
+        let mut tx = self.store.begin().await?;
+        let export_id = sqlx::query_scalar::<_, Uuid>(
+            "select e.id from control.data_subject_export_status e join control.data_subject_requests r on r.id=e.data_subject_request_id where r.id=$1 and r.subject_user_id=$2",
+        )
+        .bind(request_id)
+        .bind(subject_user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?
+        .ok_or(PlatformMutationError::NotFound)?;
+        let row = sqlx::query_as::<_, (Uuid, String, String, Vec<u8>, Option<Vec<u8>>, String, String, String, i64)>(
+            "select export_id,encryption_key_ref,storage_ref,nonce,ciphertext,manifest_digest,content_type,filename,plaintext_size from control.consume_data_subject_export($1,$2)",
+        )
+        .bind(export_id)
+        .bind(subject_user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?;
+        tx.commit()
+            .await
+            .map_err(|_| PersistenceError::AmbiguousCommit)?;
+        let row = row.ok_or(PlatformMutationError::Gone(
+            "the export is expired, consumed, or unavailable",
+        ))?;
+        Ok(ClaimedPrivacyExport {
+            export_id: row.0,
+            encryption_key_ref: row.1,
+            storage_ref: row.2,
+            nonce: row.3,
+            ciphertext: row.4,
+            manifest_digest: row.5,
+            content_type: row.6,
+            filename: row.7,
+            plaintext_size: row.8,
         })
     }
 
