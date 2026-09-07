@@ -3,18 +3,20 @@ use control_api::platform::{
     AdoptReleaseBody, CreateLegalHold, DeleteWorkshopBody, LegalHoldCreationCommand,
     LegalHoldReleaseCommand, PlatformAuditQuery, PlatformError, PlatformOperationQuery,
     PlatformRoleGrant, PlatformRoleGrantCommand, PlatformRoleRevoke, PlatformRoleRevokeCommand,
-    PlatformServiceOrigins, PrivacyDecision, PrivacyDecisionCommand, ProcessorTaskAcknowledgement,
+    PlatformServiceOrigins, PrivacyDecision, PrivacyDecisionCommand, PrivacyIncidentAssessment,
+    PrivacyIncidentAssessmentCommand, ProcessorTaskAcknowledgement,
     ProcessorTaskAcknowledgementCommand, ReleaseAdoptionCommand, ReleaseLegalHold,
     ReleasePreflightCommand, ReleasePublicationCommand, WorkshopDeletionCommand,
-    acknowledge_processor_task, adopt_release, audit_events, authorize, confirm_release_adoption,
-    confirm_workshop_deletion, create_legal_hold, decide_privacy_request, email_deliveries,
-    grant_platform_role, operations, overview, platform_privacy_requests, platform_roles,
-    preflight_release, privacy_overview, publish_release, reconcile_workshop, release,
-    release_legal_hold, release_tenants, releases, retry_failed_release, revoke_platform_role,
-    schedule_workshop_deletion, status, subject_privacy_request, subject_privacy_requests, users,
-    validate_legal_hold_creation, validate_legal_hold_release, validate_platform_role_grant,
-    validate_platform_role_revoke, validate_privacy_decision,
-    validate_processor_task_acknowledgement, workshop_detail, workshops,
+    acknowledge_processor_task, adopt_release, assess_privacy_incident, audit_events, authorize,
+    confirm_release_adoption, confirm_workshop_deletion, create_legal_hold, decide_privacy_request,
+    email_deliveries, grant_platform_role, operations, overview, platform_privacy_requests,
+    platform_roles, preflight_release, privacy_overview, publish_release, reconcile_workshop,
+    release, release_legal_hold, release_tenants, releases, retry_failed_release,
+    revoke_platform_role, schedule_workshop_deletion, status, subject_privacy_request,
+    subject_privacy_requests, users, validate_legal_hold_creation, validate_legal_hold_release,
+    validate_platform_role_grant, validate_platform_role_revoke, validate_privacy_decision,
+    validate_privacy_incident_assessment, validate_processor_task_acknowledgement, workshop_detail,
+    workshops,
 };
 use control_persistence::Store;
 use control_persistence::api_platform::PlatformOverviewStore;
@@ -740,6 +742,253 @@ async fn processor_task_acknowledgement_is_atomic_replayable_and_exactly_authori
             .await
             .expect("count commands after authority rejection"),
         1
+    );
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn privacy_incident_assessment_is_atomic_replayable_and_exactly_authorized() {
+    let fixture = fixture().await;
+    let overview = PlatformOverviewStore::new(fixture.store.clone());
+    let mutations = control_persistence::api_platform::PlatformMutationStore::new(
+        fixture.store.clone(),
+        fixture.tenant_store.clone(),
+    );
+    let assessor = Principal {
+        user_id: Uuid::new_v4(),
+        issuer: "https://identity.example.test".into(),
+        subject: "incident-assessor".into(),
+        email: "incident-assessor@example.test".into(),
+        recent_strong_authentication: true,
+    };
+    sqlx::query("insert into control.users(id,email) values($1,$2)")
+        .bind(assessor.user_id)
+        .bind(&assessor.email)
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert incident assessor");
+    sqlx::query("insert into control.platform_role_assignments(id,user_id,role,granted_by,grant_reason_code) values($1,$2,'technical_admin',$2,'test')")
+        .bind(Uuid::new_v4()).bind(assessor.user_id).execute(fixture.store.pool()).await
+        .expect("insert required technical administrator");
+    let role_id = Uuid::new_v4();
+    sqlx::query("insert into control.platform_role_assignments(id,user_id,role,granted_by,grant_reason_code) values($1,$2,'security_responder',$2,'test')")
+        .bind(role_id).bind(assessor.user_id).execute(fixture.store.pool()).await
+        .expect("insert incident authority");
+    let incident = Uuid::new_v4();
+    sqlx::query("insert into control.privacy_incidents(id,discovered_at,affected_categories,containment_state,risk_level,version,created_by) values($1,now(),array['contact'],'investigating','undetermined',3,$2)")
+        .bind(incident).bind(assessor.user_id).execute(fixture.store.pool()).await
+        .expect("insert privacy incident");
+    let authority = authorize(&overview, &assessor, PlatformPermission::AssessIncident)
+        .await
+        .expect("mint incident authority");
+    let view = authorize(&overview, &assessor, PlatformPermission::ViewPlatform)
+        .await
+        .expect("mint substituted view authority");
+    let awareness_at = time::OffsetDateTime::now_utc();
+    let body = || PrivacyIncidentAssessment {
+        controller_awareness_at: Some(awareness_at),
+        containment_state: "contained".into(),
+        risk_level: "high".into(),
+        notification_required: true,
+        decision_ref: "assessment:test".into(),
+        authority_notification_ref: Some("authority:receipt".into()),
+        subject_notification_ref: None,
+    };
+    let substituted = validate_privacy_incident_assessment(&assessor, incident, body())
+        .expect("validate substituted assessment");
+    assert!(matches!(
+        assess_privacy_incident(
+            &mutations,
+            &view,
+            substituted,
+            PrivacyIncidentAssessmentCommand {
+                idempotency_key: "incident-substituted".into(),
+                expected_version: 3,
+                correlation_id: Uuid::new_v4(),
+            }
+        )
+        .await,
+        Err(PlatformError::Forbidden)
+    ));
+    let stale = validate_privacy_incident_assessment(&assessor, incident, body())
+        .expect("validate stale assessment");
+    assert!(matches!(
+        assess_privacy_incident(
+            &mutations,
+            &authority,
+            stale,
+            PrivacyIncidentAssessmentCommand {
+                idempotency_key: "incident-stale".into(),
+                expected_version: 2,
+                correlation_id: Uuid::new_v4(),
+            }
+        )
+        .await,
+        Err(PlatformError::PreconditionFailed("If-Match is stale"))
+    ));
+    let correlation = Uuid::new_v4();
+    let key = format!("incident-assess-{incident}");
+    let assessment = validate_privacy_incident_assessment(&assessor, incident, body())
+        .expect("validate incident assessment");
+    let outcome = assess_privacy_incident(
+        &mutations,
+        &authority,
+        assessment,
+        PrivacyIncidentAssessmentCommand {
+            idempotency_key: key.clone(),
+            expected_version: 3,
+            correlation_id: correlation,
+        },
+    )
+    .await
+    .expect("assess privacy incident");
+    assert_eq!((outcome.status, outcome.version), (200, 4));
+    assert_eq!(
+        outcome.body,
+        serde_json::json!({
+            "id":incident,"containment_state":"contained","notification_required":true,"version":4
+        })
+    );
+    assert_eq!(
+        sqlx::query_as::<
+            _,
+            (
+                String,
+                String,
+                bool,
+                String,
+                Option<String>,
+                i64,
+                String,
+                Option<i32>,
+                Option<serde_json::Value>,
+                Option<String>,
+                Option<Uuid>,
+                Uuid
+            ),
+        >(
+            "select i.containment_state,i.risk_level,i.notification_required,i.decision_ref,
+                    i.authority_notification_ref,i.version,c.state,c.response_status,c.response_body,
+                    c.result_ref,c.operation_id,
+                    (select correlation_id from control.audit_events
+                      where action='privacy.incident.assess' and target_id=i.id::text)
+               from control.privacy_incidents i join control.commands c on c.idempotency_key=$1
+              where i.id=$2",
+        )
+        .bind(&key)
+        .bind(incident)
+        .fetch_one(fixture.store.pool())
+        .await
+        .expect("read atomic incident effects"),
+        (
+            "contained".into(),
+            "high".into(),
+            true,
+            "assessment:test".into(),
+            Some("authority:receipt".into()),
+            4,
+            "completed".into(),
+            Some(200),
+            Some(outcome.body.clone()),
+            None,
+            None,
+            correlation
+        )
+    );
+    let replay = validate_privacy_incident_assessment(&assessor, incident, body())
+        .expect("validate incident replay");
+    let replayed = assess_privacy_incident(
+        &mutations,
+        &authority,
+        replay,
+        PrivacyIncidentAssessmentCommand {
+            idempotency_key: key,
+            expected_version: 3,
+            correlation_id: Uuid::new_v4(),
+        },
+    )
+    .await
+    .expect("replay incident assessment");
+    assert_eq!(replayed.body, outcome.body);
+    let rollback_incident = Uuid::new_v4();
+    sqlx::query("insert into control.privacy_incidents(id,discovered_at,affected_categories,containment_state,risk_level,created_by) values($1,now(),array['contact'],'investigating','undetermined',$2)")
+        .bind(rollback_incident).bind(assessor.user_id).execute(fixture.store.pool()).await
+        .expect("insert rollback incident");
+    sqlx::query("create function public.reject_incident_assessment_audit() returns trigger language plpgsql as 'begin raise exception ''forced incident audit failure''; end'")
+        .execute(fixture.store.pool()).await.expect("install incident audit failure function");
+    sqlx::query("create trigger reject_incident_assessment_audit before insert on control.audit_events for each row when (new.action='privacy.incident.assess') execute function public.reject_incident_assessment_audit()")
+        .execute(fixture.store.pool()).await.expect("install incident audit failure trigger");
+    let failed = validate_privacy_incident_assessment(&assessor, rollback_incident, body())
+        .expect("validate forced-failure assessment");
+    assert!(
+        assess_privacy_incident(
+            &mutations,
+            &authority,
+            failed,
+            PrivacyIncidentAssessmentCommand {
+                idempotency_key: "incident-forced-failure".into(),
+                expected_version: 1,
+                correlation_id: Uuid::new_v4(),
+            },
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        sqlx::query_as::<_, (String, i64, i64)>(
+            "select containment_state,version,
+                    (select count(*) from control.commands where idempotency_key='incident-forced-failure')
+               from control.privacy_incidents where id=$1",
+        )
+        .bind(rollback_incident)
+        .fetch_one(fixture.store.pool())
+        .await
+        .expect("prove late incident rollback"),
+        ("investigating".into(), 1, 0)
+    );
+    sqlx::query("drop trigger reject_incident_assessment_audit on control.audit_events")
+        .execute(fixture.store.pool())
+        .await
+        .expect("remove incident audit failure trigger");
+    sqlx::query("drop function public.reject_incident_assessment_audit()")
+        .execute(fixture.store.pool())
+        .await
+        .expect("remove incident audit failure function");
+    sqlx::query("update control.platform_role_assignments set revoked_at=now(),revoked_by=$2,revoke_reason_code='test',version=version+1 where id=$1")
+        .bind(role_id).bind(assessor.user_id).execute(fixture.store.pool()).await
+        .expect("revoke incident authority");
+    let other = Uuid::new_v4();
+    sqlx::query("insert into control.privacy_incidents(id,discovered_at,affected_categories,containment_state,risk_level,created_by) values($1,now(),array['contact'],'investigating','undetermined',$2)")
+        .bind(other).bind(assessor.user_id).execute(fixture.store.pool()).await
+        .expect("insert second incident");
+    let revoked = validate_privacy_incident_assessment(&assessor, other, body())
+        .expect("validate assessment before authority recheck");
+    assert!(matches!(
+        assess_privacy_incident(
+            &mutations,
+            &authority,
+            revoked,
+            PrivacyIncidentAssessmentCommand {
+                idempotency_key: "incident-revoked".into(),
+                expected_version: 1,
+                correlation_id: Uuid::new_v4(),
+            }
+        )
+        .await,
+        Err(PlatformError::Forbidden)
+    ));
+    assert_eq!(
+        sqlx::query_as::<_, (String, i64, i64)>(
+            "select containment_state,version,
+                    (select count(*) from control.commands where idempotency_key='incident-revoked')
+               from control.privacy_incidents where id=$1",
+        )
+        .bind(other)
+        .fetch_one(fixture.store.pool())
+        .await
+        .expect("prove revoked rollback"),
+        ("investigating".into(), 1, 0)
     );
     fixture.cleanup().await;
 }

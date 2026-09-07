@@ -1,5 +1,5 @@
 use super::*;
-use control_api::platform::{CreateLegalHold, ReleaseLegalHold};
+use control_api::platform::{CreateLegalHold, PrivacyIncidentAssessment, ReleaseLegalHold};
 
 pub(super) async fn platform_roles_list(
     State(state): State<state::PlatformState>,
@@ -893,17 +893,6 @@ pub(super) async fn platform_privacy_incident_create(
     Ok((StatusCode::CREATED, Json(response)))
 }
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub(crate) struct PrivacyIncidentAssessment {
-    controller_awareness_at: Option<OffsetDateTime>,
-    containment_state: String,
-    risk_level: String,
-    notification_required: bool,
-    decision_ref: String,
-    authority_notification_ref: Option<String>,
-    subject_notification_ref: Option<String>,
-}
-
 pub(super) async fn platform_privacy_incident_assess(
     State(state): State<state::PlatformState>,
     headers: HeaderMap,
@@ -912,104 +901,31 @@ pub(super) async fn platform_privacy_incident_assess(
     Json(body): Json<PrivacyIncidentAssessment>,
 ) -> ApiResult<(HeaderMap, Json<Value>)> {
     let who = scope.principal();
-    require_step_up(who)?;
-    if !matches!(
-        body.containment_state.as_str(),
-        "investigating" | "contained" | "eradicated" | "monitoring" | "closed"
-    ) {
-        return Err(ApiError::Validation("unknown containment state"));
-    }
-    if !matches!(
-        body.risk_level.as_str(),
-        "undetermined" | "low" | "medium" | "high"
-    ) {
-        return Err(ApiError::Validation("unknown incident risk level"));
-    }
-    if body.decision_ref.trim().is_empty() || body.decision_ref.len() > 500 {
-        return Err(ApiError::Validation("a bounded decision_ref is required"));
-    }
-    if body.notification_required && body.controller_awareness_at.is_none() {
-        return Err(ApiError::Validation(
-            "controller awareness time is required when notification is required",
-        ));
-    }
-    for evidence in [
-        &body.authority_notification_ref,
-        &body.subject_notification_ref,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if evidence.trim().is_empty() || evidence.len() > 500 {
-            return Err(ApiError::Validation(
-                "notification evidence references must be bounded",
-            ));
-        }
-    }
+    let assessment = control_api::platform::validate_privacy_incident_assessment(who, id, body)
+        .map_err(super::platform::platform_error)?;
     let resource = format!("privacy-incident-{id}");
     let expected = expected_version(&headers, &resource)?;
     let key = idempotency(&headers)?.to_owned();
-    let semantic = json!({"controller_awareness_at":body.controller_awareness_at,"containment_state":body.containment_state,"risk_level":body.risk_level,"notification_required":body.notification_required,"decision_ref":body.decision_ref,"authority_notification_ref":body.authority_notification_ref,"subject_notification_ref":body.subject_notification_ref});
-    let correlation = Uuid::new_v4();
-    let mut tx = state.store().begin().await?;
-    revalidate_platform_scope(&mut tx, &scope).await?;
-    let command_id = match tx
-        .admit_command(NewCommand {
-            actor_user_id: who.user_id,
-            scope: &format!("platform:privacy:incident:{id}"),
-            command_kind: "privacy.incident.assess",
-            idempotency_key: &key,
-            semantic_request: &semantic,
-            expected_version: Some(expected),
-        })
-        .await
-        .map_err(command_error)?
-    {
-        CommandAdmission::New { command_id } => command_id,
-        CommandAdmission::Replay { response_body, .. } => {
-            let response = response_body.unwrap_or_else(|| json!({"replayed":true}));
-            let version = response["version"].as_i64().unwrap_or(expected);
-            tx.commit().await?;
-            return Ok((etag(&resource, version)?, Json(response)));
-        }
-        CommandAdmission::InProgress { command_id, .. } => {
-            tx.commit().await?;
-            return Ok((
-                etag(&resource, expected)?,
-                Json(json!({"command_id":command_id,"in_progress":true})),
-            ));
-        }
-    };
-    let changed=sqlx::query("update control.privacy_incidents set controller_awareness_at=coalesce($2,controller_awareness_at),containment_state=$3,risk_level=$4,notification_required=$5,decision_ref=$6,authority_notification_ref=$7,subject_notification_ref=$8,version=version+1 where id=$1 and version=$9")
-        .bind(id).bind(body.controller_awareness_at).bind(&body.containment_state).bind(&body.risk_level).bind(body.notification_required).bind(&body.decision_ref).bind(&body.authority_notification_ref).bind(&body.subject_notification_ref).bind(expected).execute(&mut *tx).await?.rows_affected();
-    if changed != 1 {
-        return Err(ApiError::PreconditionFailed("If-Match is stale"));
-    }
-    audit_command(
-        &mut tx,
-        (Some(who.user_id), None),
-        "privacy.incident.assess",
-        "privacy_incident",
-        id.to_string(),
-        correlation,
-        command_id,
+    let authority = control_api::platform::authorize(
+        &platform_overview_store(state.store()),
+        who,
+        control_api::authentication::PlatformPermission::AssessIncident,
     )
-    .await?;
-    let response = json!({"id":id,"containment_state":body.containment_state,"notification_required":body.notification_required,"version":expected+1});
-    let result_ref = id.to_string();
-    tx.complete_command(
-        command_id,
-        CommandResult {
-            operation_id: None,
-            response_status: StatusCode::OK.as_u16(),
-            response_body: Some(&response),
-            result_ref: Some(&result_ref),
+    .await
+    .map_err(super::platform::platform_error)?;
+    let outcome = control_api::platform::assess_privacy_incident(
+        &platform_mutation_store(state.store(), state.tenant_store()),
+        &authority,
+        assessment,
+        control_api::platform::PrivacyIncidentAssessmentCommand {
+            idempotency_key: key,
+            expected_version: expected,
+            correlation_id: Uuid::new_v4(),
         },
     )
     .await
-    .map_err(command_error)?;
-    tx.commit().await?;
-    Ok((etag(&resource, expected + 1)?, Json(response)))
+    .map_err(super::platform::platform_error)?;
+    Ok((etag(&resource, outcome.version)?, Json(outcome.body)))
 }
 
 pub(super) async fn platform_privacy_legal_hold_create(

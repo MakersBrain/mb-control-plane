@@ -313,6 +313,47 @@ pub struct LegalHoldCreationCommand {
     pub correlation_id: Uuid,
 }
 
+/// Request body for recording a privacy-incident assessment.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct PrivacyIncidentAssessment {
+    /// Optional first controller-awareness timestamp.
+    pub controller_awareness_at: Option<OffsetDateTime>,
+    /// Current bounded containment state.
+    pub containment_state: String,
+    /// Current bounded risk classification.
+    pub risk_level: String,
+    /// Whether authority or subject notification is required.
+    pub notification_required: bool,
+    /// Bounded assessment decision evidence.
+    pub decision_ref: String,
+    /// Optional bounded authority-notification evidence.
+    pub authority_notification_ref: Option<String>,
+    /// Optional bounded subject-notification evidence.
+    pub subject_notification_ref: Option<String>,
+}
+
+/// Opaque proof that assessment semantics and step-up preceded headers.
+pub struct ValidatedPrivacyIncidentAssessment {
+    incident_id: Uuid,
+    controller_awareness_at: Option<OffsetDateTime>,
+    containment_state: String,
+    risk_level: String,
+    notification_required: bool,
+    decision_ref: String,
+    authority_notification_ref: Option<String>,
+    subject_notification_ref: Option<String>,
+}
+
+/// Trusted metadata supplied by the incident-assessment HTTP boundary.
+pub struct PrivacyIncidentAssessmentCommand {
+    /// Validated command idempotency key.
+    pub idempotency_key: String,
+    /// Parsed positive incident `If-Match` version.
+    pub expected_version: i64,
+    /// Request correlation identity.
+    pub correlation_id: Uuid,
+}
+
 /// Optional filters for the platform operation listing.
 #[derive(Debug, Deserialize)]
 pub struct PlatformOperationQuery {
@@ -1498,6 +1539,93 @@ pub async fn create_legal_hold(
         .map_err(map_mutation_error)
 }
 
+/// Validates incident assessment and step-up before HTTP headers are inspected.
+pub fn validate_privacy_incident_assessment(
+    principal: &Principal,
+    incident_id: Uuid,
+    body: PrivacyIncidentAssessment,
+) -> Result<ValidatedPrivacyIncidentAssessment, PlatformError> {
+    if !principal.recent_strong_authentication {
+        return Err(PlatformError::Precondition(
+            "recent multi-factor or phishing-resistant authentication is required",
+        ));
+    }
+    if !matches!(
+        body.containment_state.as_str(),
+        "investigating" | "contained" | "eradicated" | "monitoring" | "closed"
+    ) {
+        return Err(PlatformError::Validation("unknown containment state"));
+    }
+    if !matches!(
+        body.risk_level.as_str(),
+        "undetermined" | "low" | "medium" | "high"
+    ) {
+        return Err(PlatformError::Validation("unknown incident risk level"));
+    }
+    if body.decision_ref.trim().is_empty() || body.decision_ref.len() > 500 {
+        return Err(PlatformError::Validation(
+            "a bounded decision_ref is required",
+        ));
+    }
+    if body.notification_required && body.controller_awareness_at.is_none() {
+        return Err(PlatformError::Validation(
+            "controller awareness time is required when notification is required",
+        ));
+    }
+    for evidence in [
+        &body.authority_notification_ref,
+        &body.subject_notification_ref,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if evidence.trim().is_empty() || evidence.len() > 500 {
+            return Err(PlatformError::Validation(
+                "notification evidence references must be bounded",
+            ));
+        }
+    }
+    Ok(ValidatedPrivacyIncidentAssessment {
+        incident_id,
+        controller_awareness_at: body.controller_awareness_at,
+        containment_state: body.containment_state,
+        risk_level: body.risk_level,
+        notification_required: body.notification_required,
+        decision_ref: body.decision_ref,
+        authority_notification_ref: body.authority_notification_ref,
+        subject_notification_ref: body.subject_notification_ref,
+    })
+}
+
+/// Applies a validated incident assessment through the atomic persistence workflow.
+pub async fn assess_privacy_incident(
+    store: &control_persistence::api_platform::PlatformMutationStore,
+    scope: &PlatformAuthority,
+    assessment: ValidatedPrivacyIncidentAssessment,
+    command: PrivacyIncidentAssessmentCommand,
+) -> Result<control_persistence::api_platform::VersionedPlatformMutationOutcome, PlatformError> {
+    require_permission(scope, PlatformPermission::AssessIncident)?;
+    store
+        .assess_privacy_incident(
+            control_persistence::api_platform::PrivacyIncidentAssessmentCommand {
+                actor: scope.principal().user_id,
+                incident_id: assessment.incident_id,
+                controller_awareness_at: assessment.controller_awareness_at,
+                containment_state: &assessment.containment_state,
+                risk_level: &assessment.risk_level,
+                notification_required: assessment.notification_required,
+                decision_ref: &assessment.decision_ref,
+                authority_notification_ref: assessment.authority_notification_ref.as_deref(),
+                subject_notification_ref: assessment.subject_notification_ref.as_deref(),
+                idempotency_key: &command.idempotency_key,
+                expected_version: command.expected_version,
+                correlation_id: command.correlation_id,
+            },
+        )
+        .await
+        .map_err(map_mutation_error)
+}
+
 /// Checks step-up evidence and exact release confirmation before header
 /// validation, preserving the established rejection precedence.
 pub fn confirm_release_adoption(
@@ -2252,5 +2380,49 @@ mod tests {
             ))
         ));
         assert!(super::validate_legal_hold_creation(&strong, valid()).is_ok());
+    }
+
+    #[test]
+    fn incident_assessment_requires_step_up_before_exact_semantics() {
+        let principal = Principal {
+            user_id: Uuid::new_v4(),
+            issuer: "https://identity.example.test".into(),
+            subject: "incident-assessor".into(),
+            email: "incident-assessor@example.test".into(),
+            recent_strong_authentication: false,
+        };
+        let body = || super::PrivacyIncidentAssessment {
+            controller_awareness_at: Some(time::OffsetDateTime::now_utc()),
+            containment_state: "contained".into(),
+            risk_level: "high".into(),
+            notification_required: true,
+            decision_ref: "assessment:test".into(),
+            authority_notification_ref: None,
+            subject_notification_ref: None,
+        };
+        assert!(matches!(
+            super::validate_privacy_incident_assessment(&principal, Uuid::new_v4(), body()),
+            Err(super::PlatformError::Precondition(_))
+        ));
+        let strong = Principal {
+            recent_strong_authentication: true,
+            ..principal
+        };
+        assert!(
+            super::validate_privacy_incident_assessment(&strong, Uuid::new_v4(), body()).is_ok()
+        );
+        assert!(matches!(
+            super::validate_privacy_incident_assessment(
+                &strong,
+                Uuid::new_v4(),
+                super::PrivacyIncidentAssessment {
+                    controller_awareness_at: None,
+                    ..body()
+                },
+            ),
+            Err(super::PlatformError::Validation(
+                "controller awareness time is required when notification is required"
+            ))
+        ));
     }
 }
