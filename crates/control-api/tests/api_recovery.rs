@@ -1,7 +1,7 @@
 use control_api::recovery::{
     BackupDownloadDriver, DuplicateBody, RecoveryError, RecoveryPointBody, RecoveryScope,
-    create_backup, create_snapshot, database_overview, download_backup, duplicate_database,
-    validate_duplicate,
+    RestoreBody, create_backup, create_snapshot, database_overview, download_backup,
+    duplicate_database, restore_database, validate_duplicate, validate_restore,
 };
 use control_domain::{WorkshopPermission, WorkshopRole, opaque_database_ref};
 use control_persistence::api_recovery::RecoveryPersistence;
@@ -448,6 +448,569 @@ async fn database_overview_preserves_permission_order_and_downloadability_projec
         .await,
         Err(RecoveryError::NotFound)
     ));
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn database_restore_revalidates_every_identity_and_records_atomic_replay() {
+    let fixture = fixture().await;
+    let actor = Uuid::new_v4();
+    let workshop = Uuid::new_v4();
+    let database = Uuid::new_v4();
+    let recovery = Uuid::new_v4();
+    let other_workshop = Uuid::new_v4();
+    let other_database = Uuid::new_v4();
+    let other_recovery = Uuid::new_v4();
+    let slug = format!("restore-{}", workshop.simple());
+    sqlx::query("insert into control.users(id,email) values($1,$2)")
+        .bind(actor)
+        .bind(format!("restore-{actor}@example.test"))
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert restore actor");
+    sqlx::query("insert into control.workshops(id,slug,display_name,time_zone) values($1,$2,'Restore test','Europe/Paris')")
+        .bind(workshop).bind(&slug).execute(fixture.store.pool()).await
+        .expect("insert restore workshop");
+    sqlx::query("insert into control.memberships(workshop_id,user_id,role,status,authority_epoch) values($1,$2,'owner','active',9)")
+        .bind(workshop).bind(actor).execute(fixture.store.pool()).await
+        .expect("insert restore authority");
+    sqlx::query("insert into control.odoo_databases(id,workshop_id,kind,database_ref,public_hostname,label,state,routable) values($1,$2,'primary',$3,$4,'Primary','ready',true)")
+        .bind(database).bind(workshop).bind(opaque_database_ref(database))
+        .bind(format!("{slug}.example.test")).execute(fixture.store.pool()).await
+        .expect("insert restore primary database");
+    sqlx::query("insert into control.workshop_recovery_points(id,workshop_id,database_id,kind,label,state,storage_ref,requested_by,created_at,ready_at,component_scope,verification_state,verified_at) values($1,$2,$3,'backup','Restore source','ready','file:///restore.tar',$4,now()-interval '2 days',now()-interval '1 day',array['odoo'],'verified',now()-interval '1 day')")
+        .bind(recovery).bind(workshop).bind(database).bind(actor)
+        .execute(fixture.store.pool()).await.expect("insert ready restore source");
+    sqlx::query("insert into control.workshops(id,slug,display_name,time_zone) values($1,$2,'Other restore test','Europe/Paris')")
+        .bind(other_workshop).bind(format!("other-restore-{}", other_workshop.simple()))
+        .execute(fixture.store.pool()).await.expect("insert other restore workshop");
+    sqlx::query("insert into control.odoo_databases(id,workshop_id,kind,database_ref,public_hostname,label,state,routable) values($1,$2,'primary',$3,$4,'Primary','ready',true)")
+        .bind(other_database).bind(other_workshop).bind(opaque_database_ref(other_database))
+        .bind(format!("{}.example.test", other_workshop.simple()))
+        .execute(fixture.store.pool()).await.expect("insert other restore database");
+    sqlx::query("insert into control.workshop_recovery_points(id,workshop_id,database_id,kind,label,state,storage_ref,requested_by,created_at,ready_at,component_scope,verification_state,verified_at) values($1,$2,$3,'backup','Other restore source','ready','file:///other-restore.tar',$4,now()-interval '2 days',now()-interval '1 day',array['odoo'],'verified',now()-interval '1 day')")
+        .bind(other_recovery).bind(other_workshop).bind(other_database).bind(actor)
+        .execute(fixture.store.pool()).await.expect("insert other tenant restore source");
+    let persistence = RecoveryPersistence::new(fixture.store.clone(), fixture.tenant_store.clone());
+    let scope = RecoveryScope {
+        workshop_id: workshop,
+        principal_id: actor,
+        role: WorkshopRole::Owner,
+        authority_epoch: 9,
+        permission: WorkshopPermission::ManageDatabase,
+    };
+    assert!(matches!(
+        validate_restore(
+            &persistence,
+            RecoveryScope {
+                role: WorkshopRole::StudioManager,
+                ..scope
+            },
+            false,
+            RestoreBody {
+                recovery_point_id: recovery,
+                confirmation: "wrong".into(),
+            },
+        )
+        .await,
+        Err(RecoveryError::Forbidden)
+    ));
+    assert!(matches!(
+        validate_restore(
+            &persistence,
+            scope,
+            false,
+            RestoreBody {
+                recovery_point_id: recovery,
+                confirmation: "wrong".into(),
+            },
+        )
+        .await,
+        Err(RecoveryError::Precondition(_))
+    ));
+    assert!(matches!(
+        validate_restore(
+            &persistence,
+            scope,
+            true,
+            RestoreBody {
+                recovery_point_id: recovery,
+                confirmation: "wrong".into(),
+            },
+        )
+        .await,
+        Err(RecoveryError::Validation(
+            "confirmation must exactly match the workshop slug"
+        ))
+    ));
+    let cross_tenant = validate_restore(
+        &persistence,
+        scope,
+        true,
+        RestoreBody {
+            recovery_point_id: other_recovery,
+            confirmation: slug.clone(),
+        },
+    )
+    .await
+    .expect("validate cross-tenant restore preflight");
+    assert!(matches!(
+        restore_database(
+            &persistence,
+            cross_tenant,
+            "restore-cross-tenant",
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            W3cTraceContext::default(),
+        )
+        .await,
+        Err(RecoveryError::Validation(
+            "recovery point is not ready and verified"
+        ))
+    ));
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64)>(
+            "select (select count(*) from control.commands where scope=$1),
+                    (select count(*) from control.operations where workshop_id=any($2))",
+        )
+        .bind(format!("workshop:{workshop}:database"))
+        .bind(vec![workshop, other_workshop])
+        .fetch_one(fixture.store.pool())
+        .await
+        .expect("count cross-tenant restore effects"),
+        (0, 0)
+    );
+    let stale_confirmation = validate_restore(
+        &persistence,
+        scope,
+        true,
+        RestoreBody {
+            recovery_point_id: recovery,
+            confirmation: slug.clone(),
+        },
+    )
+    .await
+    .expect("validate restore before slug change");
+    let changed_slug = format!("changed-{}", workshop.simple());
+    sqlx::query("update control.workshops set slug=$2 where id=$1")
+        .bind(workshop)
+        .bind(&changed_slug)
+        .execute(fixture.store.pool())
+        .await
+        .expect("change restore workshop slug");
+    assert!(matches!(
+        restore_database(
+            &persistence,
+            stale_confirmation,
+            "restore-stale-slug",
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            W3cTraceContext::default(),
+        )
+        .await,
+        Err(RecoveryError::Validation(
+            "confirmation must exactly match the workshop slug"
+        ))
+    ));
+    sqlx::query("update control.workshops set slug=$2 where id=$1")
+        .bind(workshop)
+        .bind(&slug)
+        .execute(fixture.store.pool())
+        .await
+        .expect("restore workshop slug");
+    sqlx::query("update control.workshop_recovery_points set verification_state='pending',verified_at=null where id=$1")
+        .bind(recovery).execute(fixture.store.pool()).await
+        .expect("make restore source unverified");
+    let unverified = validate_restore(
+        &persistence,
+        scope,
+        true,
+        RestoreBody {
+            recovery_point_id: recovery,
+            confirmation: slug.clone(),
+        },
+    )
+    .await
+    .expect("validate unverified restore preflight");
+    assert!(matches!(
+        restore_database(
+            &persistence,
+            unverified,
+            "restore-unverified",
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            W3cTraceContext::default(),
+        )
+        .await,
+        Err(RecoveryError::Validation(
+            "recovery point is not ready and verified"
+        ))
+    ));
+    sqlx::query("update control.workshop_recovery_points set verification_state='verified',verified_at=now(),expires_at=now()-interval '1 day' where id=$1")
+        .bind(recovery).execute(fixture.store.pool()).await.expect("expire restore source");
+    let expired = validate_restore(
+        &persistence,
+        scope,
+        true,
+        RestoreBody {
+            recovery_point_id: recovery,
+            confirmation: slug.clone(),
+        },
+    )
+    .await
+    .expect("validate expired restore preflight");
+    assert!(matches!(
+        restore_database(
+            &persistence,
+            expired,
+            "restore-expired",
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            W3cTraceContext::default(),
+        )
+        .await,
+        Err(RecoveryError::Validation(
+            "recovery point is not ready and verified"
+        ))
+    ));
+    sqlx::query("update control.workshop_recovery_points set expires_at=null,component_scope=array['odoo','paperless'] where id=$1")
+        .bind(recovery).execute(fixture.store.pool()).await.expect("mismatch restore module scope");
+    let scope_mismatch = validate_restore(
+        &persistence,
+        scope,
+        true,
+        RestoreBody {
+            recovery_point_id: recovery,
+            confirmation: slug.clone(),
+        },
+    )
+    .await
+    .expect("validate module-mismatched restore preflight");
+    assert!(matches!(
+        restore_database(
+            &persistence,
+            scope_mismatch,
+            "restore-module-mismatch",
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            W3cTraceContext::default(),
+        )
+        .await,
+        Err(RecoveryError::Validation(
+            "recovery point module scope does not match the workshop"
+        ))
+    ));
+    sqlx::query(
+        "update control.workshop_recovery_points set component_scope=array['odoo'] where id=$1",
+    )
+    .bind(recovery)
+    .execute(fixture.store.pool())
+    .await
+    .expect("restore matching module scope");
+    let request = Uuid::new_v4();
+    sqlx::query("insert into control.data_subject_requests(id,subject_user_id,request_type) values($1,$2,'erasure')")
+        .bind(request).bind(actor).execute(fixture.store.pool()).await
+        .expect("insert restore erasure request");
+    let subject_key =
+        sqlx::query_scalar::<_, Uuid>("select audit_subject_id from control.users where id=$1")
+            .bind(actor)
+            .fetch_one(fixture.store.pool())
+            .await
+            .expect("read restore erasure subject");
+    let tombstone = Uuid::new_v4();
+    sqlx::query("insert into control.erasure_tombstones(id,subject_key,subject_user_id,workshop_id,source_request_id,applies_before,required_locations) values($1,$2,$3,$4,$5,now()+interval '1 day',array['odoo','backups'])")
+        .bind(tombstone).bind(subject_key).bind(actor).bind(workshop).bind(request)
+        .execute(fixture.store.pool()).await.expect("insert restore erasure tombstone");
+    let unavailable = validate_restore(
+        &persistence,
+        scope,
+        true,
+        RestoreBody {
+            recovery_point_id: recovery,
+            confirmation: slug.clone(),
+        },
+    )
+    .await
+    .expect("validate protected-lookup restore preflight");
+    assert!(matches!(
+        restore_database(
+            &persistence,
+            unavailable,
+            "restore-unavailable-lookup",
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            W3cTraceContext::default(),
+        )
+        .await,
+        Err(RecoveryError::Conflict(
+            "this recovery point predates an erasure whose protected processor lookup is unavailable"
+        ))
+    ));
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "select (select count(*) from control.commands where scope=$1),
+                    (select count(*) from control.operations where workshop_id=$2),
+                    (select count(*) from control.erasure_restore_replays where workshop_id=$2)",
+        )
+        .bind(format!("workshop:{workshop}:database"))
+        .bind(workshop)
+        .fetch_one(fixture.store.pool())
+        .await
+        .expect("count rejected restore effects"),
+        (0, 0, 0)
+    );
+    sqlx::query("insert into control.erasure_subject_lookups(tombstone_id,key_id,nonce,ciphertext) values($1,'restore-test',$2,$3)")
+        .bind(tombstone).bind(vec![0_u8;12]).bind(vec![0_u8;32])
+        .execute(fixture.store.pool()).await.expect("make restore erasure lookup available");
+    let late_failure = validate_restore(
+        &persistence,
+        scope,
+        true,
+        RestoreBody {
+            recovery_point_id: recovery,
+            confirmation: slug.clone(),
+        },
+    )
+    .await
+    .expect("validate restore used for late failure");
+    assert!(matches!(
+        restore_database(
+            &persistence,
+            late_failure,
+            "restore-late-failure",
+            recovery,
+            Uuid::new_v4(),
+            W3cTraceContext::default(),
+        )
+        .await,
+        Err(RecoveryError::Persistence(_))
+    ));
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64, i64, i64, i64, String)>(
+            "select (select count(*) from control.commands where scope=$1),
+                    (select count(*) from control.operations where workshop_id=$2),
+                    (select count(*) from control.workshop_recovery_points where workshop_id=$2),
+                    (select count(*) from control.erasure_restore_replays where workshop_id=$2),
+                    (select count(*) from control.audit_events where workshop_id=$2 and action='database.restore'),
+                    (select state from control.odoo_databases where id=$3 and workshop_id=$2)",
+        )
+        .bind(format!("workshop:{workshop}:database"))
+        .bind(workshop)
+        .bind(database)
+        .fetch_one(fixture.store.pool())
+        .await
+        .expect("read effects after late restore failure"),
+        (0, 0, 1, 0, 0, "ready".into())
+    );
+    let restore = validate_restore(
+        &persistence,
+        scope,
+        true,
+        RestoreBody {
+            recovery_point_id: recovery,
+            confirmation: slug.clone(),
+        },
+    )
+    .await
+    .expect("validate exact restore");
+    let safety = Uuid::new_v4();
+    let correlation = Uuid::new_v4();
+    let trace = W3cTraceContext {
+        trace_parent: Some("00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01".into()),
+        trace_state: Some("restore=one".into()),
+    };
+    let outcome = restore_database(
+        &persistence,
+        restore,
+        "restore-exact",
+        safety,
+        correlation,
+        trace.clone(),
+    )
+    .await
+    .expect("schedule exact restore");
+    assert_eq!(outcome.status, axum::http::StatusCode::ACCEPTED);
+    assert_eq!(outcome.body["safety_recovery_point_id"], safety.to_string());
+    let operation_id = Uuid::parse_str(
+        outcome.body["operation_id"]
+            .as_str()
+            .expect("restore operation UUID string"),
+    )
+    .expect("parse restore operation UUID");
+    let effects = sqlx::query_as::<_, (String, serde_json::Value, Option<String>, Option<String>, String, Vec<String>, Vec<String>, Uuid)>(
+        "select database.state,operation.payload,operation.trace_parent,operation.trace_state,
+                safety.label,safety.component_scope,replay.required_locations,
+                (select correlation_id from control.audit_events
+                  where action='database.restore' and target_type='workshop_recovery_point'
+                    and target_id=$4)
+           from control.odoo_databases database
+           join control.operations operation on operation.id=$1 and operation.workshop_id=database.workshop_id
+           join control.workshop_recovery_points safety on safety.id=$2 and safety.operation_id=operation.id
+           join control.erasure_restore_replays replay on replay.operation_id=operation.id
+          where database.id=$3 and database.workshop_id=$5",
+    )
+    .bind(operation_id).bind(safety).bind(database).bind(recovery.to_string()).bind(workshop)
+    .fetch_one(fixture.store.pool()).await.expect("read atomic restore effects");
+    assert_eq!(effects.0, "restoring");
+    assert_eq!(
+        effects.1,
+        serde_json::json!({
+            "action":"restore","database_id":database,"recovery_point_id":recovery,
+            "safety_recovery_point_id":safety,"erasure_replay_required":true,
+            "erasure_tombstone_ids":[tombstone]
+        })
+    );
+    assert_eq!(effects.2, trace.trace_parent);
+    assert_eq!(effects.3, trace.trace_state);
+    assert_eq!(effects.4, "Automatic pre-restore safety backup");
+    assert_eq!(effects.5, ["odoo"]);
+    assert_eq!(effects.6, ["odoo"]);
+    assert_eq!(effects.7, correlation);
+    assert_eq!(
+        sqlx::query_as::<_, (String, String, i32, serde_json::Value, Uuid, Option<String>)>(
+            "select command_kind,state,response_status,response_body,operation_id,result_ref
+               from control.commands
+              where scope=$1 and idempotency_key='restore-exact'",
+        )
+        .bind(format!("workshop:{workshop}:database"))
+        .fetch_one(fixture.store.pool())
+        .await
+        .expect("read completed restore command"),
+        (
+            "database.restore".into(),
+            "completed".into(),
+            202,
+            outcome.body.clone(),
+            operation_id,
+            None,
+        )
+    );
+    let replay = validate_restore(
+        &persistence,
+        scope,
+        true,
+        RestoreBody {
+            recovery_point_id: recovery,
+            confirmation: slug.clone(),
+        },
+    )
+    .await
+    .expect("validate exact restore replay");
+    let replayed = restore_database(
+        &persistence,
+        replay,
+        "restore-exact",
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        W3cTraceContext::default(),
+    )
+    .await
+    .expect("replay exact restore");
+    assert_eq!(replayed.status, outcome.status);
+    assert_eq!(replayed.body, outcome.body);
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64, i64, i64)>(
+            "select (select count(*) from control.commands where scope=$1),
+                    (select count(*) from control.operations where workshop_id=$2),
+                    (select count(*) from control.workshop_recovery_points where workshop_id=$2),
+                    (select count(*) from control.erasure_restore_replays where workshop_id=$2)",
+        )
+        .bind(format!("workshop:{workshop}:database"))
+        .bind(workshop)
+        .fetch_one(fixture.store.pool())
+        .await
+        .expect("count replay-stable restore effects"),
+        (1, 1, 2, 1)
+    );
+    let conflicting = validate_restore(
+        &persistence,
+        scope,
+        true,
+        RestoreBody {
+            recovery_point_id: recovery,
+            confirmation: slug.clone(),
+        },
+    )
+    .await
+    .expect("validate restore during active lifecycle operation");
+    assert!(matches!(
+        restore_database(
+            &persistence,
+            conflicting,
+            "restore-active-operation",
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            W3cTraceContext::default(),
+        )
+        .await,
+        Err(RecoveryError::Conflict(
+            "another database operation is already running"
+        ))
+    ));
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64, i64, i64, i64)>(
+            "select (select count(*) from control.commands where scope=$1),
+                    (select count(*) from control.operations where workshop_id=$2),
+                    (select count(*) from control.workshop_recovery_points where workshop_id=$2),
+                    (select count(*) from control.erasure_restore_replays where workshop_id=$2),
+                    (select count(*) from control.audit_events where workshop_id=$2 and action='database.restore')",
+        )
+        .bind(format!("workshop:{workshop}:database"))
+        .bind(workshop)
+        .fetch_one(fixture.store.pool())
+        .await
+        .expect("count effects after active restore conflict"),
+        (1, 1, 2, 1, 1)
+    );
+    sqlx::query(
+        "update control.memberships set authority_epoch=10 where workshop_id=$1 and user_id=$2",
+    )
+    .bind(workshop)
+    .bind(actor)
+    .execute(fixture.store.pool())
+    .await
+    .expect("rotate restore authority");
+    let stale_authority = validate_restore(
+        &persistence,
+        scope,
+        true,
+        RestoreBody {
+            recovery_point_id: recovery,
+            confirmation: slug,
+        },
+    )
+    .await
+    .expect("validate restore before authority recheck");
+    assert!(matches!(
+        restore_database(
+            &persistence,
+            stale_authority,
+            "restore-stale-authority",
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            W3cTraceContext::default(),
+        )
+        .await,
+        Err(RecoveryError::Forbidden)
+    ));
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64, i64, i64, i64, String)>(
+            "select (select count(*) from control.commands where scope=$1),
+                    (select count(*) from control.operations where workshop_id=$2),
+                    (select count(*) from control.workshop_recovery_points where workshop_id=$2),
+                    (select count(*) from control.erasure_restore_replays where workshop_id=$2),
+                    (select count(*) from control.audit_events where workshop_id=$2 and action='database.restore'),
+                    (select state from control.odoo_databases where id=$3 and workshop_id=$2)",
+        )
+        .bind(format!("workshop:{workshop}:database"))
+        .bind(workshop)
+        .bind(database)
+        .fetch_one(fixture.store.pool())
+        .await
+        .expect("count effects after stale restore authority"),
+        (1, 1, 2, 1, 1, "restoring".into())
+    );
     fixture.cleanup().await;
 }
 

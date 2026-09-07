@@ -22,7 +22,6 @@ use tower_http::sensitive_headers::SetSensitiveRequestHeadersLayer;
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
-use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::api_error::ApiError;
@@ -49,7 +48,6 @@ pub(crate) mod email_domains;
 pub(crate) mod recovery;
 pub(crate) mod smtp;
 pub(crate) mod webshop;
-pub(crate) use recovery::{DuplicateBody, RecoveryPointBody, RestoreBody};
 use recovery::{ensure_lifecycle_idle, lock_lifecycle};
 pub(crate) mod internal;
 #[cfg(test)]

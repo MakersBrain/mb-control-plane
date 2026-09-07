@@ -3,7 +3,7 @@ use axum::Extension;
 
 use crate::auth::WorkshopScope;
 
-pub(crate) use control_api::recovery::{DuplicateBody, RecoveryPointBody};
+use control_api::recovery::{DuplicateBody, RecoveryPointBody, RestoreBody};
 
 fn recovery_persistence(
     state: &AppState,
@@ -134,181 +134,26 @@ pub(super) async fn restore_database(
     headers: HeaderMap,
     Json(body): Json<RestoreBody>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let id = scope.workshop_id;
-    let principal_id = scope.principal_id;
-    require_step_up(&principal)?;
-    confirm_slug(&state, id, &body.confirmation).await?;
-    let client_key = idempotency(&headers)?.to_owned();
-    let correlation = Uuid::new_v4();
-    let safety_id = Uuid::new_v4();
-    let semantic =
-        json!({"recovery_point_id":body.recovery_point_id,"confirmation":body.confirmation});
-    let mut tx = state.tenant_store.begin(scope.workshop_id).await?;
-    revalidate_workshop_scope(&mut tx, &scope).await?;
-    let command_id = match tx
-        .admit_command(NewCommand {
-            actor_user_id: principal_id,
-            scope: &format!("workshop:{id}:database"),
-            command_kind: "database.restore",
-            idempotency_key: &client_key,
-            semantic_request: &semantic,
-            expected_version: None,
-        })
-        .await
-        .map_err(command_error)?
-    {
-        CommandAdmission::New { command_id } => command_id,
-        CommandAdmission::Replay {
-            response_status,
-            response_body,
-            ..
-        } => {
-            tx.commit().await?;
-            return Ok((
-                StatusCode::from_u16(response_status).unwrap_or(StatusCode::ACCEPTED),
-                Json(response_body.unwrap_or_else(|| json!({"replayed":true}))),
-            ));
-        }
-        CommandAdmission::InProgress {
-            command_id,
-            operation_id,
-        } => {
-            tx.commit().await?;
-            return Ok((
-                StatusCode::ACCEPTED,
-                Json(
-                    json!({"command_id":command_id,"operation_id":operation_id,"in_progress":true}),
-                ),
-            ));
-        }
-    };
-    lock_lifecycle(&mut tx, id).await?;
-    let database_id = primary_database(&mut tx, id).await?;
-    ensure_lifecycle_idle(&mut tx, id).await?;
-    let recovery = sqlx::query_as::<_,(Vec<String>,OffsetDateTime)>("select component_scope,created_at from control.workshop_recovery_points where id=$1 and workshop_id=$2 and database_id=$3 and state='ready' and verification_state='verified' and storage_ref is not null and (expires_at is null or expires_at > now())")
-        .bind(body.recovery_point_id).bind(id).bind(database_id).fetch_optional(&mut *tx).await?.ok_or(ApiError::Validation("recovery point is not ready and verified"))?;
-    let recovery_scope = recovery.0;
-    let tombstones = sqlx::query_as::<_, (Uuid, Vec<String>, bool)>(
-        "select t.id,t.required_locations,control.erasure_lookup_available(t.id)
-         from control.erasure_tombstones t
-         where t.workshop_id=$1 and t.applies_before>$2
-           and 'backups'=any(t.required_locations)
-         order by t.sequence",
-    )
-    .bind(id)
-    .bind(recovery.1)
-    .fetch_all(&mut *tx)
-    .await?;
-    if tombstones.iter().any(|row| !row.2) {
-        return Err(ApiError::Conflict(
-            "this recovery point predates an erasure whose protected processor lookup is unavailable",
-        ));
-    }
-    let documents_enabled = sqlx::query_scalar::<_, bool>(
-        "select exists(select 1 from control.workshop_modules where workshop_id=$1 and module_key='documents' and state='enabled')",
-    )
-    .bind(id)
-    .fetch_one(&mut *tx)
-    .await?;
-    if recovery_scope.iter().any(|item| item == "paperless") != documents_enabled {
-        return Err(ApiError::Validation(
-            "recovery point module scope does not match the workshop",
-        ));
-    }
-    let safety_scope = if documents_enabled {
-        vec!["odoo", "paperless"]
-    } else {
-        vec!["odoo"]
-    };
-    let replay_required = !tombstones.is_empty();
-    let payload = json!({
-        "action":"restore",
-        "database_id":database_id,
-        "recovery_point_id":body.recovery_point_id,
-        "safety_recovery_point_id":safety_id,
-        "erasure_replay_required":replay_required,
-        "erasure_tombstone_ids":tombstones.iter().map(|row|row.0).collect::<Vec<_>>()
-    });
-    let operation_id = Store::enqueue(
-        &mut tx,
-        NewOperation {
-            kind: OperationKind::TenantLifecycle,
-            workshop_id: Some(id),
-            target_user_id: None,
-            desired_epoch: None,
-            payload: &payload,
-            requested_by: Some(principal_id),
-            correlation_id: correlation,
-            idempotency_key: &format!("command:{command_id}"),
-        },
-        crate::telemetry::current_trace_context(),
-    )
-    .await?;
-    for (tombstone_id, required_locations, _) in &tombstones {
-        let restored_locations = required_locations
-            .iter()
-            .filter(|location| recovery_scope.contains(location))
-            .cloned()
-            .collect::<Vec<_>>();
-        if restored_locations.is_empty() {
-            return Err(ApiError::Internal(anyhow::anyhow!(
-                "erasure tombstone has no restored processor location"
-            )));
-        }
-        sqlx::query(
-            "insert into control.erasure_restore_replays(
-                 id,workshop_id,tombstone_id,recovery_point_id,operation_id,required_locations
-             ) values($1,$2,$3,$4,$5,$6)",
-        )
-        .bind(Uuid::new_v4())
-        .bind(id)
-        .bind(tombstone_id)
-        .bind(body.recovery_point_id)
-        .bind(operation_id)
-        .bind(restored_locations)
-        .execute(&mut *tx)
-        .await?;
-    }
-    sqlx::query("insert into control.workshop_recovery_points(id,workshop_id,database_id,operation_id,kind,label,requested_by,component_scope,format_version) values($1,$2,$3,$4,'backup','Automatic pre-restore safety backup',$5,$6,'mb-workshop-recovery-v2')")
-        .bind(safety_id).bind(id).bind(database_id).bind(operation_id).bind(principal_id).bind(&safety_scope).execute(&mut *tx).await?;
-    sqlx::query(
-        "update control.odoo_databases set state='restoring' where id=$1 and workshop_id=$2",
-    )
-    .bind(database_id)
-    .bind(id)
-    .execute(&mut *tx)
-    .await?;
-    audit_command(
-        &mut tx,
-        (Some(principal_id), Some(id)),
-        "database.restore",
-        "workshop_recovery_point",
-        body.recovery_point_id.to_string(),
-        correlation,
-        command_id,
-    )
-    .await?;
-    let response = json!({"operation_id":operation_id,"safety_recovery_point_id":safety_id});
-    let result_ref = body.recovery_point_id.to_string();
-    tx.complete_command(
-        command_id,
-        CommandResult {
-            operation_id: Some(operation_id),
-            response_status: StatusCode::ACCEPTED.as_u16(),
-            response_body: Some(&response),
-            result_ref: Some(&result_ref),
-        },
+    let restore = control_api::recovery::validate_restore(
+        &recovery_persistence(&state),
+        recovery_scope(&scope),
+        principal.recent_strong_authentication,
+        body,
     )
     .await
-    .map_err(command_error)?;
-    tx.commit().await?;
-    Ok((StatusCode::ACCEPTED, Json(response)))
-}
-
-#[derive(Deserialize, ToSchema)]
-pub(crate) struct RestoreBody {
-    recovery_point_id: Uuid,
-    confirmation: String,
+    .map_err(recovery_error)?;
+    let client_key = idempotency(&headers)?;
+    let outcome = control_api::recovery::restore_database(
+        &recovery_persistence(&state),
+        restore,
+        client_key,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        crate::telemetry::current_trace_context(),
+    )
+    .await
+    .map_err(recovery_error)?;
+    Ok((outcome.status, Json(outcome.body)))
 }
 
 pub(super) async fn duplicate_database(
@@ -340,23 +185,6 @@ pub(super) async fn duplicate_database(
     Ok((outcome.status, Json(outcome.body)))
 }
 
-pub(super) async fn confirm_slug(
-    state: &AppState,
-    workshop: Uuid,
-    confirmation: &str,
-) -> ApiResult<()> {
-    let slug = sqlx::query_scalar::<_, String>("select slug from control.workshops where id=$1")
-        .bind(workshop)
-        .fetch_one(state.store.pool())
-        .await?;
-    if confirmation != slug {
-        return Err(ApiError::Validation(
-            "confirmation must exactly match the workshop slug",
-        ));
-    }
-    Ok(())
-}
-
 pub(super) async fn lock_lifecycle(
     tx: &mut sqlx::postgres::PgConnection,
     workshop: Uuid,
@@ -366,14 +194,6 @@ pub(super) async fn lock_lifecycle(
         .execute(&mut *tx)
         .await?;
     Ok(())
-}
-
-pub(super) async fn primary_database(
-    tx: &mut sqlx::postgres::PgConnection,
-    workshop: Uuid,
-) -> ApiResult<Uuid> {
-    sqlx::query_scalar::<_, Uuid>("select id from control.odoo_databases where workshop_id=$1 and kind='primary' and deleted_at is null")
-        .bind(workshop).fetch_optional(&mut *tx).await?.ok_or(ApiError::Conflict("Odoo database is not provisioned"))
 }
 
 pub(super) async fn ensure_lifecycle_idle(

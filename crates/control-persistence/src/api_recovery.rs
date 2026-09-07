@@ -82,6 +82,24 @@ pub struct CreateRecoveryPointCommand<'a> {
     pub trace_context: W3cTraceContext,
 }
 
+/// Validated inputs for one database-restore command.
+pub struct RestoreDatabaseCommand<'a> {
+    /// Authority that must remain current until commit.
+    pub authority: RecoveryAuthority,
+    /// Exact ready recovery point selected by the caller.
+    pub recovery_point_id: Uuid,
+    /// Workshop slug confirmed during application preflight and transaction admission.
+    pub confirmation: &'a str,
+    /// Validated client idempotency key.
+    pub idempotency_key: &'a str,
+    /// Newly allocated pre-restore safety backup identity.
+    pub safety_recovery_point_id: Uuid,
+    /// Newly allocated correlation identity.
+    pub correlation_id: Uuid,
+    /// Validated inbound trace context.
+    pub trace_context: W3cTraceContext,
+}
+
 /// Exact durable HTTP outcome, including replay and in-progress responses.
 pub struct RecoveryMutationOutcome {
     /// Stored HTTP status.
@@ -435,11 +453,7 @@ impl RecoveryPersistence {
                 });
             }
         };
-        sqlx::query("select pg_advisory_xact_lock(hashtextextended($1,0))")
-            .bind(authority.workshop_id.to_string())
-            .execute(&mut *transaction)
-            .await
-            .map_err(PersistenceError::from)?;
+        lock_recovery_lifecycle(&mut transaction, authority.workshop_id).await?;
         let database_id = sqlx::query_scalar::<_, Uuid>(
             "select id from control.odoo_databases
              where workshop_id=$1 and kind='primary' and deleted_at is null",
@@ -451,19 +465,7 @@ impl RecoveryPersistence {
         .ok_or(RecoveryPersistenceError::Conflict(
             "Odoo database is not provisioned",
         ))?;
-        let active = sqlx::query_scalar::<_, bool>(
-            "select exists(select 1 from control.operations where workshop_id=$1 and kind='tenant.lifecycle' and state in ('pending','in_flight','awaiting_reconciliation'))
-                    or exists(select 1 from control.tenant_release_adoptions where workshop_id=$1 and state in ('pending','isolating','backing_up','upgrading','verifying','prepared','failed','restoring'))",
-        )
-        .bind(authority.workshop_id)
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(PersistenceError::from)?;
-        if active {
-            return Err(RecoveryPersistenceError::Conflict(
-                "another database operation is already running",
-            ));
-        }
+        ensure_recovery_lifecycle_idle(&mut transaction, authority.workshop_id).await?;
         let documents_enabled = sqlx::query_scalar::<_, bool>(
             "select exists(select 1 from control.workshop_modules where workshop_id=$1 and module_key='documents' and state='enabled')",
         )
@@ -507,6 +509,225 @@ impl RecoveryPersistence {
             .bind(command.correlation_id).bind(command_id).execute(&mut *transaction).await
             .map_err(PersistenceError::from)?;
         let body = json!({"id":command.recovery_point_id,"operation_id":operation_id});
+        transaction
+            .complete_command(
+                command_id,
+                CommandResult {
+                    operation_id: Some(operation_id),
+                    response_status: 202,
+                    response_body: Some(&body),
+                    result_ref: None,
+                },
+            )
+            .await?;
+        transaction.commit().await?;
+        Ok(RecoveryMutationOutcome { status: 202, body })
+    }
+
+    /// Atomically admits, schedules, audits, and records a database restore.
+    pub async fn restore_database(
+        &self,
+        command: RestoreDatabaseCommand<'_>,
+    ) -> Result<RecoveryMutationOutcome, RecoveryPersistenceError> {
+        let authority = command.authority;
+        let semantic = json!({
+            "recovery_point_id": command.recovery_point_id,
+            "confirmation": command.confirmation,
+        });
+        let mut transaction = self.tenant_store.begin(authority.workshop_id).await?;
+        revalidate_authority(
+            &mut transaction,
+            authority,
+            WorkshopPermission::ManageDatabase,
+        )
+        .await?;
+        let confirmation_matches = sqlx::query_scalar::<_, bool>(
+            "select slug=$2 from control.workshops where id=$1 for share",
+        )
+        .bind(authority.workshop_id)
+        .bind(command.confirmation)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(PersistenceError::from)?
+        .ok_or(RecoveryPersistenceError::NotFound)?;
+        if !confirmation_matches {
+            return Err(RecoveryPersistenceError::Validation(
+                "confirmation must exactly match the workshop slug",
+            ));
+        }
+        let command_scope = format!("workshop:{}:database", authority.workshop_id);
+        let command_id = match transaction
+            .admit_command(NewCommand {
+                actor_user_id: authority.principal_id,
+                scope: &command_scope,
+                command_kind: "database.restore",
+                idempotency_key: command.idempotency_key,
+                semantic_request: &semantic,
+                expected_version: None,
+            })
+            .await?
+        {
+            CommandAdmission::New { command_id } => command_id,
+            CommandAdmission::Replay {
+                response_status,
+                response_body,
+                ..
+            } => {
+                transaction.commit().await?;
+                return Ok(RecoveryMutationOutcome {
+                    status: response_status,
+                    body: response_body.unwrap_or_else(|| json!({"replayed":true})),
+                });
+            }
+            CommandAdmission::InProgress {
+                command_id,
+                operation_id,
+            } => {
+                transaction.commit().await?;
+                return Ok(RecoveryMutationOutcome {
+                    status: 202,
+                    body: json!({"command_id":command_id,"operation_id":operation_id,"in_progress":true}),
+                });
+            }
+        };
+        lock_recovery_lifecycle(&mut transaction, authority.workshop_id).await?;
+        let database_id = sqlx::query_scalar::<_, Uuid>(
+            "select id from control.odoo_databases
+             where workshop_id=$1 and kind='primary' and deleted_at is null for share",
+        )
+        .bind(authority.workshop_id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(PersistenceError::from)?
+        .ok_or(RecoveryPersistenceError::Conflict(
+            "Odoo database is not provisioned",
+        ))?;
+        ensure_recovery_lifecycle_idle(&mut transaction, authority.workshop_id).await?;
+        let recovery = sqlx::query_as::<_, (Vec<String>, OffsetDateTime)>(
+            "select component_scope,created_at from control.workshop_recovery_points
+             where id=$1 and workshop_id=$2 and database_id=$3 and state='ready'
+               and verification_state='verified' and storage_ref is not null
+               and (expires_at is null or expires_at > now()) for share",
+        )
+        .bind(command.recovery_point_id)
+        .bind(authority.workshop_id)
+        .bind(database_id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(PersistenceError::from)?
+        .ok_or(RecoveryPersistenceError::Validation(
+            "recovery point is not ready and verified",
+        ))?;
+        let recovery_scope = recovery.0;
+        let tombstones = sqlx::query_as::<_, (Uuid, Vec<String>, bool)>(
+            "select t.id,t.required_locations,control.erasure_lookup_available(t.id)
+             from control.erasure_tombstones t
+             where t.workshop_id=$1 and t.applies_before>$2
+               and 'backups'=any(t.required_locations)
+             order by t.sequence for share",
+        )
+        .bind(authority.workshop_id)
+        .bind(recovery.1)
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(PersistenceError::from)?;
+        if tombstones.iter().any(|row| !row.2) {
+            return Err(RecoveryPersistenceError::Conflict(
+                "this recovery point predates an erasure whose protected processor lookup is unavailable",
+            ));
+        }
+        let documents_state = sqlx::query_scalar::<_, String>(
+            "select state from control.workshop_modules
+             where workshop_id=$1 and module_key='documents' for share",
+        )
+        .bind(authority.workshop_id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(PersistenceError::from)?;
+        let documents_enabled = documents_state.as_deref() == Some("enabled");
+        if recovery_scope.iter().any(|item| item == "paperless") != documents_enabled {
+            return Err(RecoveryPersistenceError::Validation(
+                "recovery point module scope does not match the workshop",
+            ));
+        }
+        let safety_scope = if documents_enabled {
+            vec!["odoo", "paperless"]
+        } else {
+            vec!["odoo"]
+        };
+        let replay_required = !tombstones.is_empty();
+        let tombstone_ids = tombstones.iter().map(|row| row.0).collect::<Vec<_>>();
+        let payload = json!({
+            "action": "restore",
+            "database_id": database_id,
+            "recovery_point_id": command.recovery_point_id,
+            "safety_recovery_point_id": command.safety_recovery_point_id,
+            "erasure_replay_required": replay_required,
+            "erasure_tombstone_ids": tombstone_ids,
+        });
+        let operation_id = Store::enqueue(
+            &mut transaction,
+            NewOperation {
+                kind: OperationKind::TenantLifecycle,
+                workshop_id: Some(authority.workshop_id),
+                target_user_id: None,
+                desired_epoch: None,
+                payload: &payload,
+                requested_by: Some(authority.principal_id),
+                correlation_id: command.correlation_id,
+                idempotency_key: &format!("command:{command_id}"),
+            },
+            command.trace_context,
+        )
+        .await?;
+        for (tombstone_id, required_locations, _) in &tombstones {
+            let restored_locations = required_locations
+                .iter()
+                .filter(|location| recovery_scope.contains(location))
+                .cloned()
+                .collect::<Vec<_>>();
+            if restored_locations.is_empty() {
+                return Err(RecoveryPersistenceError::ContractDrift);
+            }
+            sqlx::query(
+                "insert into control.erasure_restore_replays(
+                   id,workshop_id,tombstone_id,recovery_point_id,operation_id,required_locations)
+                 values($1,$2,$3,$4,$5,$6)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(authority.workshop_id)
+            .bind(tombstone_id)
+            .bind(command.recovery_point_id)
+            .bind(operation_id)
+            .bind(restored_locations)
+            .execute(&mut *transaction)
+            .await
+            .map_err(PersistenceError::from)?;
+        }
+        sqlx::query("insert into control.workshop_recovery_points(id,workshop_id,database_id,operation_id,kind,label,requested_by,component_scope,format_version) values($1,$2,$3,$4,'backup','Automatic pre-restore safety backup',$5,$6,'mb-workshop-recovery-v2')")
+            .bind(command.safety_recovery_point_id).bind(authority.workshop_id).bind(database_id)
+            .bind(operation_id).bind(authority.principal_id).bind(&safety_scope)
+            .execute(&mut *transaction).await.map_err(PersistenceError::from)?;
+        let updated = sqlx::query(
+            "update control.odoo_databases set state='restoring' where id=$1 and workshop_id=$2",
+        )
+        .bind(database_id)
+        .bind(authority.workshop_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(PersistenceError::from)?
+        .rows_affected();
+        if updated != 1 {
+            return Err(RecoveryPersistenceError::ContractDrift);
+        }
+        sqlx::query("insert into control.audit_events(id,actor_audit_subject_id,workshop_id,action,target_type,target_id,correlation_id,outcome,detail) select $1,(select audit_subject_id from control.users where id=$2),$3,'database.restore','workshop_recovery_point',$4,$5,'accepted',jsonb_build_object('command_id',$6,'request_digest',encode(c.request_digest,'hex'),'result_class','accepted') from control.commands c where c.id=$6")
+            .bind(Uuid::new_v4()).bind(authority.principal_id).bind(authority.workshop_id)
+            .bind(command.recovery_point_id.to_string()).bind(command.correlation_id).bind(command_id)
+            .execute(&mut *transaction).await.map_err(PersistenceError::from)?;
+        let body = json!({
+            "operation_id": operation_id,
+            "safety_recovery_point_id": command.safety_recovery_point_id,
+        });
         transaction
             .complete_command(
                 command_id,
@@ -589,11 +810,7 @@ impl RecoveryPersistence {
                 });
             }
         };
-        sqlx::query("select pg_advisory_xact_lock(hashtextextended($1,0))")
-            .bind(authority.workshop_id.to_string())
-            .execute(&mut *transaction)
-            .await
-            .map_err(PersistenceError::from)?;
+        lock_recovery_lifecycle(&mut transaction, authority.workshop_id).await?;
         let source_id = sqlx::query_scalar::<_, Uuid>(
             "select id from control.odoo_databases where workshop_id=$1 and kind='primary'
              and deleted_at is null and state='ready' and routable=true",
@@ -605,19 +822,7 @@ impl RecoveryPersistence {
         .ok_or(RecoveryPersistenceError::Conflict(
             "Odoo database is not provisioned",
         ))?;
-        let active = sqlx::query_scalar::<_, bool>(
-            "select exists(select 1 from control.operations where workshop_id=$1 and kind='tenant.lifecycle' and state in ('pending','in_flight','awaiting_reconciliation'))
-                    or exists(select 1 from control.tenant_release_adoptions where workshop_id=$1 and state in ('pending','isolating','backing_up','upgrading','verifying','prepared','failed','restoring'))",
-        )
-        .bind(authority.workshop_id)
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(PersistenceError::from)?;
-        if active {
-            return Err(RecoveryPersistenceError::Conflict(
-                "another database operation is already running",
-            ));
-        }
+        ensure_recovery_lifecycle_idle(&mut transaction, authority.workshop_id).await?;
         sqlx::query("insert into control.odoo_databases(id,workshop_id,kind,database_ref,label,state,source_database_id,routable) values($1,$2,'duplicate',$3,$4,'duplicating',$5,false)")
             .bind(command.duplicate_id).bind(authority.workshop_id).bind(&duplicate_ref)
             .bind(command.label).bind(source_id).execute(&mut *transaction).await
@@ -662,6 +867,38 @@ impl RecoveryPersistence {
         transaction.commit().await?;
         Ok(RecoveryMutationOutcome { status: 202, body })
     }
+}
+
+async fn lock_recovery_lifecycle(
+    transaction: &mut WorkshopTransaction<'_>,
+    workshop_id: Uuid,
+) -> Result<(), RecoveryPersistenceError> {
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended($1,0))")
+        .bind(workshop_id.to_string())
+        .execute(&mut **transaction)
+        .await
+        .map_err(PersistenceError::from)?;
+    Ok(())
+}
+
+async fn ensure_recovery_lifecycle_idle(
+    transaction: &mut WorkshopTransaction<'_>,
+    workshop_id: Uuid,
+) -> Result<(), RecoveryPersistenceError> {
+    let active = sqlx::query_scalar::<_, bool>(
+        "select exists(select 1 from control.operations where workshop_id=$1 and kind='tenant.lifecycle' and state in ('pending','in_flight','awaiting_reconciliation'))
+                or exists(select 1 from control.tenant_release_adoptions where workshop_id=$1 and state in ('pending','isolating','backing_up','upgrading','verifying','prepared','failed','restoring'))",
+    )
+    .bind(workshop_id)
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(PersistenceError::from)?;
+    if active {
+        return Err(RecoveryPersistenceError::Conflict(
+            "another database operation is already running",
+        ));
+    }
+    Ok(())
 }
 
 async fn revalidate_authority(

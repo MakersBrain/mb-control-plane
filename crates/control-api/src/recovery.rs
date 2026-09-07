@@ -5,7 +5,8 @@ use control_domain::{WorkshopPermission, WorkshopRole};
 use control_persistence::W3cTraceContext;
 use control_persistence::api_recovery::{
     CreateRecoveryPointCommand, DatabaseProjection, DuplicateDatabaseCommand, RecoveryAuthority,
-    RecoveryPersistence, RecoveryPersistenceError, RecoveryPointKind, backup_is_downloadable,
+    RecoveryPersistence, RecoveryPersistenceError, RecoveryPointKind, RestoreDatabaseCommand,
+    backup_is_downloadable,
 };
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use serde::Deserialize;
@@ -53,10 +54,26 @@ pub struct RecoveryPointBody {
     pub label: Option<String>,
 }
 
+/// Request body for restoring the primary database from a recovery point.
+#[derive(Deserialize, ToSchema)]
+pub struct RestoreBody {
+    /// Exact recovery point selected for restore.
+    pub recovery_point_id: Uuid,
+    /// Exact current workshop slug.
+    pub confirmation: String,
+}
+
 /// Validated duplication input whose fields cannot be substituted by callers.
 pub struct ValidatedDuplicate {
     scope: RecoveryScope,
     label: String,
+    confirmation: String,
+}
+
+/// Restore input that passed authorization, step-up, and confirmation preflight.
+pub struct ValidatedRestore {
+    scope: RecoveryScope,
+    recovery_point_id: Uuid,
     confirmation: String,
 }
 
@@ -472,6 +489,67 @@ fn recovery_point_label(
         ));
     }
     Ok(label.to_owned())
+}
+
+/// Validates authorization, step-up, and exact confirmation before the
+/// idempotency header is inspected.
+pub async fn validate_restore(
+    persistence: &RecoveryPersistence,
+    scope: RecoveryScope,
+    recent_strong_authentication: bool,
+    body: RestoreBody,
+) -> Result<ValidatedRestore, RecoveryError> {
+    if scope.permission != WorkshopPermission::ManageDatabase
+        || !scope.role.allows(WorkshopPermission::ManageDatabase)
+    {
+        return Err(RecoveryError::Forbidden);
+    }
+    if !recent_strong_authentication {
+        return Err(RecoveryError::Precondition(
+            "recent multi-factor or phishing-resistant authentication is required",
+        ));
+    }
+    if !persistence
+        .confirmation_matches(scope.workshop_id, &body.confirmation)
+        .await?
+    {
+        return Err(RecoveryError::Validation(
+            "confirmation must exactly match the workshop slug",
+        ));
+    }
+    Ok(ValidatedRestore {
+        scope,
+        recovery_point_id: body.recovery_point_id,
+        confirmation: body.confirmation,
+    })
+}
+
+/// Schedules or replays one validated primary-database restore.
+pub async fn restore_database(
+    persistence: &RecoveryPersistence,
+    restore: ValidatedRestore,
+    idempotency_key: &str,
+    safety_recovery_point_id: Uuid,
+    correlation_id: Uuid,
+    trace_context: W3cTraceContext,
+) -> Result<RecoveryReply, RecoveryError> {
+    let outcome = persistence
+        .restore_database(RestoreDatabaseCommand {
+            authority: persistence_authority(restore.scope),
+            recovery_point_id: restore.recovery_point_id,
+            confirmation: &restore.confirmation,
+            idempotency_key,
+            safety_recovery_point_id,
+            correlation_id,
+            trace_context,
+        })
+        .await
+        .map_err(map_persistence_error)?;
+    let status = StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::ACCEPTED);
+    Ok(RecoveryReply {
+        status,
+        body: outcome.body,
+    })
 }
 
 fn map_persistence_error(error: RecoveryPersistenceError) -> RecoveryError {

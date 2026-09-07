@@ -47,9 +47,10 @@ use crate::api::webshop::{
     WebshopOnboardingCommandResponse,
 };
 use crate::api::{
-    AdoptReleaseBody, CreateWorkshop, DeleteWorkshopBody, DuplicateBody, InvitationTokenBody,
-    InviteBody, RecoveryPointBody, RestoreBody, RoleBody, TransferBody,
+    AdoptReleaseBody, CreateWorkshop, DeleteWorkshopBody, InvitationTokenBody, InviteBody,
+    RoleBody, TransferBody,
 };
+use control_api::recovery::{DuplicateBody, RecoveryPointBody, RestoreBody};
 
 #[derive(OpenApi)]
 #[openapi(components(schemas(
