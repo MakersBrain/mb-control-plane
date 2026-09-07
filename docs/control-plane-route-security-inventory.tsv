@@ -80,7 +80,7 @@ public	POST	/v1/workshops/{id}/database/backups	Workshop(ManageDatabase)	recover
 public	POST	/v1/workshops/{id}/database/backups/{recovery_id}/download	Workshop(ManageDatabase)	recovery::download_backup
 public	POST	/v1/workshops/{id}/database/restores	Workshop(ManageDatabase)	recovery::restore_database
 public	POST	/v1/workshops/{id}/database/duplicates	Workshop(ManageDatabase)	recovery::duplicate_database
-public	GET	/v1/operations/{id}	Authenticated	operation
+public	GET	/v1/operations/{id}	Authenticated	operations::operation
 public	POST	/v1/operations/{id}/retry	Authenticated	retry_operation
 internal	POST	/internal/v1/paperless/{workshop_id}/events	TenantBridgePath	internal::paperless_event
 internal	POST	/internal/v1/workshops/{workshop_id}/inventory-captures	TenantBridgePath	internal::inventory_capture

@@ -1,7 +1,7 @@
 use serde_json::{Map, Value, json};
 use utoipa::OpenApi;
 
-use control_api::contracts::RetentionRunCommandResponse;
+use control_api::contracts::{OperationResponse, RetentionRunCommandResponse};
 use control_api::platform::{
     CreateLegalHold, CreatePrivacyIncident, CreatePrivacyRequest, CreateRetentionRun,
     PrivacyIncidentAssessment, ReleaseLegalHold,
@@ -21,19 +21,18 @@ use crate::api::contracts::{
     InvitationResponse, InvitationValidationResponse, LegalHoldCreateResponse, LegalHoldResponse,
     LegalHoldScopeResponse, MeResponse, MemberDetailResponse, MemberResponse,
     MemberUpdateCommandResponse, ModuleEnableCommandResponse, ModuleResponse,
-    OperationCommandResponse, OperationResponse, OperationRetryResponse,
-    OwnershipTransferAcceptResponse, OwnershipTransferCreateResponse, OwnershipTransferResponse,
-    PlatformMemberResponse, PlatformOperationResponse, PlatformOverviewResponse,
-    PlatformReleaseIdentityResponse, PlatformRoleResponse, PlatformServiceInstanceResponse,
-    PlatformStatusResponse, PlatformUserResponse, PlatformWorkshopDetailResponse,
-    PlatformWorkshopResponse, PrimaryDatabaseResponse, PrivacyDecisionCommandResponse,
-    PrivacyIncidentAssessmentResponse, PrivacyIncidentCreateResponse, PrivacyIncidentResponse,
-    PrivacyOverviewResponse, PrivacyPlatformStateResponse, PrivacyPolicyVersionResponse,
-    PrivacyRequestCommandResponse, PrivacyRequestResponse, ProcessorApprovalResponse,
-    ProcessorTaskResponse, QueueStatusResponse, RecoveryPointCommandResponse,
-    RecoveryPointResponse, RehearsalStatusResponse, ReleaseAdoptionCommandResponse,
-    ReleasePreflightCommandResponse, ReleasedCommandResponse, ReplayResponse,
-    RestoreCommandResponse, RetentionRunResponse, RoleGrantCommandResponse,
+    OperationCommandResponse, OperationRetryResponse, OwnershipTransferAcceptResponse,
+    OwnershipTransferCreateResponse, OwnershipTransferResponse, PlatformMemberResponse,
+    PlatformOperationResponse, PlatformOverviewResponse, PlatformReleaseIdentityResponse,
+    PlatformRoleResponse, PlatformServiceInstanceResponse, PlatformStatusResponse,
+    PlatformUserResponse, PlatformWorkshopDetailResponse, PlatformWorkshopResponse,
+    PrimaryDatabaseResponse, PrivacyDecisionCommandResponse, PrivacyIncidentAssessmentResponse,
+    PrivacyIncidentCreateResponse, PrivacyIncidentResponse, PrivacyOverviewResponse,
+    PrivacyPlatformStateResponse, PrivacyPolicyVersionResponse, PrivacyRequestCommandResponse,
+    PrivacyRequestResponse, ProcessorApprovalResponse, ProcessorTaskResponse, QueueStatusResponse,
+    RecoveryPointCommandResponse, RecoveryPointResponse, RehearsalStatusResponse,
+    ReleaseAdoptionCommandResponse, ReleasePreflightCommandResponse, ReleasedCommandResponse,
+    ReplayResponse, RestoreCommandResponse, RetentionRunResponse, RoleGrantCommandResponse,
     RoleRevokeCommandResponse, RuntimeReleaseSlotResponse, ServiceStatusResponse,
     StateCommandResponse, TargetStateResponse, TenantReleaseAdoptionResponse, UsageCounterResponse,
     VersionedOperationCommandResponse, WorkerStatusResponse, WorkshopCreateCommandResponse,

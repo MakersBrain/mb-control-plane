@@ -30,6 +30,8 @@ pub mod internal;
 pub mod invitation;
 /// Stable OpenAPI document construction from executable route metadata.
 pub mod openapi;
+/// Authenticated operation-detail application workflow.
+pub mod operations;
 /// Platform administration application workflows.
 pub mod platform;
 /// Workshop database-recovery application workflows.

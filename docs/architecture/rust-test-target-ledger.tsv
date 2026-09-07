@@ -2,6 +2,7 @@
 target	destination	tranche	kind	source_inspection
 crates/control-api/tests/api_domains.rs	control-api	A2	postgres	no
 crates/control-api/tests/api_internal.rs	control-api	A3	postgres	no
+crates/control-api/tests/api_operations.rs	control-api	A3	postgres	no
 crates/control-api/tests/api_platform.rs	control-api	A4	postgres	no
 crates/control-api/tests/api_recovery.rs	control-api	A4	postgres	no
 crates/control-api/tests/api_workshops.rs	control-api	A3	postgres	no

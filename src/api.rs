@@ -51,6 +51,7 @@ use recovery::{ensure_lifecycle_idle, lock_lifecycle};
 pub(crate) mod internal;
 #[cfg(test)]
 use internal::valid_gtin14;
+pub(crate) mod operations;
 pub(crate) mod platform;
 pub(crate) mod routes;
 pub mod state;
@@ -91,11 +92,6 @@ async fn record_http_metric(request: Request<Body>, next: Next) -> Response {
             .saturating_add(started.elapsed().as_micros());
     }
     response
-}
-
-fn api_timestamp(value: OffsetDateTime) -> ApiResult<String> {
-    control_api::timestamp::format_api_timestamp(value)
-        .map_err(|error| ApiError::Internal(error.into()))
 }
 
 #[derive(Clone)]
@@ -1165,41 +1161,6 @@ async fn enable_module(
     ))
 }
 
-async fn operation(
-    State(state): State<Arc<AppState>>,
-    Extension(who): Extension<Principal>,
-    Path(id): Path<Uuid>,
-) -> ApiResult<Json<OperationResponse>> {
-    let row=sqlx::query_as::<_,(String,String,Option<Uuid>,i32,i32,Option<String>,OffsetDateTime,Option<OffsetDateTime>,i16,Option<String>,Option<String>,Option<OffsetDateTime>)>("select kind,state,workshop_id,attempt,max_attempts,failure_class,created_at,finished_at,progress_percent,progress_phase,progress_message,progress_updated_at from control.operations where id=$1").bind(id).fetch_optional(state.store.pool()).await?.ok_or(ApiError::NotFound)?;
-    if let Some(workshop) = row.2 {
-        if !is_operator(&state, &who).await? {
-            authority(&state, who.user_id, workshop).await?;
-        }
-    } else if who.user_id
-        != sqlx::query_scalar::<_, Uuid>("select requested_by from control.operations where id=$1")
-            .bind(id)
-            .fetch_one(state.store.pool())
-            .await?
-    {
-        return Err(ApiError::NotFound);
-    }
-    Ok(Json(OperationResponse {
-        id,
-        kind: row.0,
-        state: row.1,
-        workshop_id: row.2,
-        attempt: row.3,
-        max_attempts: row.4,
-        failure_class: row.5,
-        created_at: api_timestamp(row.6)?,
-        finished_at: row.7.map(api_timestamp).transpose()?,
-        progress_percent: row.8,
-        progress_phase: row.9,
-        progress_message: row.10,
-        progress_updated_at: row.11.map(api_timestamp).transpose()?,
-    }))
-}
-
 async fn retry_operation(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1347,12 +1308,11 @@ async fn audit_command(
 
 #[cfg(test)]
 mod tests {
-    use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-    use axum::response::IntoResponse as _;
+    use axum::http::{HeaderMap, HeaderValue, header};
     use uuid::Uuid;
 
     use super::{
-        ApiError, WorkshopRole, api_timestamp, etag, exact_bearer, expected_version,
+        ApiError, WorkshopRole, etag, exact_bearer, expected_version,
         non_operator_can_retry_operation, valid_gtin14, workshop_scope_is_current,
     };
     use crate::auth::WorkshopScope;
@@ -1378,13 +1338,6 @@ mod tests {
             8
         ));
         assert!(!workshop_scope_is_current(&scope, WorkshopRole::Viewer, 7));
-    }
-
-    #[test]
-    fn extreme_api_timestamp_returns_bounded_internal_error() {
-        let extreme = time::Date::MIN.midnight().assume_utc();
-        let response = api_timestamp(extreme).unwrap_err().into_response();
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[test]

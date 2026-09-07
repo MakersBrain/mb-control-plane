@@ -522,7 +522,7 @@ public_routes! {
     "/v1/workshops/{id}/database/backups/{recovery_id}/download" => [post(recovery::download_backup) => Workshop(ManageDatabase)];
     "/v1/workshops/{id}/database/restores" => [post(recovery::restore_database) => Workshop(ManageDatabase)];
     "/v1/workshops/{id}/database/duplicates" => [post(recovery::duplicate_database) => Workshop(ManageDatabase)];
-    "/v1/operations/{id}" => [get(operation) => Authenticated];
+    "/v1/operations/{id}" => [get(operations::operation) => Authenticated];
     "/v1/operations/{id}/retry" => [post(retry_operation) => Authenticated];
 }
 
@@ -1031,6 +1031,16 @@ mod tests {
             route.access,
             RouteAccess::Workshop(WorkshopPermission::ViewWorkshop)
         );
+    }
+
+    #[test]
+    fn operation_detail_route_uses_canonical_handler_and_authenticated_access() {
+        let route = specs()
+            .into_iter()
+            .find(|route| route.method == "get" && route.path == "/v1/operations/{id}")
+            .expect("operation detail route");
+        assert_eq!(route.handler, "operations::operation");
+        assert_eq!(route.access, RouteAccess::Authenticated);
     }
 
     #[test]
