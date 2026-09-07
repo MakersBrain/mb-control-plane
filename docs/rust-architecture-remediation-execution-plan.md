@@ -39,8 +39,9 @@ must not be read as current counts.
 
 Current measured state:
 
-- The latest production checkpoint is `0363aa4` (`fix: preserve scoped privacy
-  restriction holds`), following privacy-request creation at `2dc4346`. Recent
+- The latest production checkpoint is `77672c7` (`refactor: extract privacy
+  export consumption`), following the scoped privacy-restriction fix at
+  `0363aa4` and privacy-request creation at `2dc4346`. Recent
   checkpoints also completed privacy retention,
   incident creation/assessment, and legal-hold
   creation/release, rollback, and extracted recovery
@@ -74,7 +75,7 @@ Current measured state:
   and all 12 stable executable names. Earlier prose counted 32 before the first
   ten internal rows were retired; the checked TSV is authoritative.
 - Compatibility-source SQL inventory currently contains 17 lexical query
-  constructors in `src/worker.rs` (all inline test fixtures), 49 across
+  constructors in `src/worker.rs` (all inline test fixtures), 47 across
   `src/api.rs` and `src/api/**`, and
   191 across `src/docker_driver.rs` and `src/docker_driver/**`. These are mixed
   production and inline-test counts, not a claim that every occurrence is a
@@ -98,11 +99,15 @@ Execute the remaining work in this order:
    complete at `6a43f22` and `94c006d`, and incident assessment is complete at
    `a417eb2`, incident creation is complete at `a7dab1f`, and retention-run
    creation is complete at `e199a07`, and privacy-request creation is complete
-   at `2dc4346`. The next bounded governance vertical is privacy-export
-   consumption, which is the last production SQL owner in
-   `src/api/governance.rs`; preserve its commit-before-artifact-read single-use
-   boundary and exact not-found versus gone taxonomy. The worker restriction
-   defect is fixed at `0363aa4`: an empty scope produces the single global hold,
+   at `2dc4346`. Privacy-export consumption is complete at `77672c7`, removing
+   the last production SQL and duplicate orchestration from
+   `src/api/governance.rs`. It preserves the commit-before-artifact-read
+   single-use boundary, exact not-found versus gone taxonomy, durable expiry
+   wiping, storage and integrity checks, and best-effort cleanup. Its disposable
+   PostgreSQL evidence proves foreign-subject rejection, durable expiry wiping,
+   successful single use, post-claim failure remaining consumed, and exactly
+   one winner under concurrent claims. The worker restriction defect is fixed
+   at `0363aa4`: an empty scope produces the single global hold,
    while a scoped request idempotently maintains only its requested workshop
    holds. Its focused unit, strict Clippy, and disposable PostgreSQL 17 semantic
    proof pass.
