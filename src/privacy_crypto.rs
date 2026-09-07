@@ -159,6 +159,47 @@ impl PrivacyCrypto {
     }
 }
 
+impl control_worker::privacy::PrivacyArtifacts for PrivacyCrypto {
+    fn maximum_export_bytes(&self) -> usize {
+        MAX_EXPORT_BYTES
+    }
+
+    fn export_key_id(&self) -> Result<String, IntegrationError> {
+        PrivacyCrypto::export_key_id(self).map(str::to_owned)
+    }
+
+    fn encrypt_export(
+        &self,
+        export_id: Uuid,
+        plaintext: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u8>), IntegrationError> {
+        PrivacyCrypto::encrypt_export(self, export_id, plaintext)
+    }
+
+    fn store_export(&self, export_id: Uuid, ciphertext: &[u8]) -> Result<String, IntegrationError> {
+        PrivacyCrypto::store_export(self, export_id, ciphertext)
+    }
+
+    fn delete_export(
+        &self,
+        artifact: &control_persistence::worker_privacy::ExportArtifact,
+    ) -> Result<(), IntegrationError> {
+        PrivacyCrypto::delete_export(self, artifact.id, &artifact.storage_ref)
+    }
+
+    fn lookup_key_id(&self) -> Result<String, IntegrationError> {
+        Ok(PrivacyCrypto::lookup_key_id(self).to_owned())
+    }
+
+    fn encrypt_lookup(
+        &self,
+        tombstone_id: Uuid,
+        plaintext: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u8>), IntegrationError> {
+        PrivacyCrypto::encrypt_lookup(self, tombstone_id, plaintext)
+    }
+}
+
 fn load_retained_keys(
     path: &PathBuf,
     current: &str,
@@ -601,6 +642,53 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn startup_crypto_directly_satisfies_the_worker_artifact_capability() {
+        fn assert_capability<T: control_worker::privacy::PrivacyArtifacts>() {}
+        assert_capability::<PrivacyCrypto>();
+
+        let root = std::env::temp_dir().join(format!("mb-direct-artifacts-{}", Uuid::new_v4()));
+        let crypto = PrivacyCrypto::from_inputs(PrivacyCryptoInputs {
+            lookup_key_id: "lookup-key-1".into(),
+            lookup_key: control_runtime_secrets::SecretString::new(
+                base64::engine::general_purpose::STANDARD.encode([7_u8; 32]),
+            ),
+            export_key_id: Some("export-key-1".into()),
+            export_key: Some(control_runtime_secrets::SecretString::new(
+                base64::engine::general_purpose::STANDARD.encode([9_u8; 32]),
+            )),
+            export_root: Some(root.clone()),
+            retained_export_keys_file: None,
+        })
+        .unwrap();
+        let artifacts: &dyn control_worker::privacy::PrivacyArtifacts = &crypto;
+        assert_eq!(artifacts.maximum_export_bytes(), 128 * 1024 * 1024);
+        assert_eq!(artifacts.lookup_key_id().unwrap(), "lookup-key-1");
+        assert_eq!(artifacts.export_key_id().unwrap(), "export-key-1");
+        let tombstone = Uuid::new_v4();
+        let plaintext = br#"{"control_user_id":"subject"}"#;
+        let (nonce, ciphertext) = artifacts.encrypt_lookup(tombstone, plaintext).unwrap();
+        assert_eq!(
+            crypto
+                .decrypt_lookup(tombstone, &nonce, &ciphertext)
+                .unwrap(),
+            plaintext
+        );
+
+        let export = Uuid::new_v4();
+        let (_, ciphertext) = artifacts.encrypt_export(export, b"private export").unwrap();
+        let storage_ref = artifacts.store_export(export, &ciphertext).unwrap();
+        assert!(root.join(format!("{export}.aead")).is_file());
+        artifacts
+            .delete_export(&control_persistence::worker_privacy::ExportArtifact {
+                id: export,
+                storage_ref,
+            })
+            .unwrap();
+        assert!(!root.join(format!("{export}.aead")).exists());
+        fs::remove_dir(root).unwrap();
     }
 
     #[test]

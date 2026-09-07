@@ -1,6 +1,9 @@
+#[cfg(test)]
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(test)]
 use url::Url;
 
 use control_worker::config::{
@@ -16,7 +19,9 @@ use control_worker::queue_policy::{
 use crate::config::ConfigError;
 use crate::integrations::extraction::ExtractionBrokerClient;
 use crate::integrations::rauthy::RauthyClient;
+use crate::outbound_http::TraceRequestBuilderExt as _;
 use control_worker::domains::CloudflareCustomHostnameClient;
+use control_worker::privacy_client::PrivacyProcessorClient;
 
 pub use control_worker::deployment_driver::DeploymentDriverConfig;
 
@@ -33,7 +38,7 @@ pub struct WorkerConfig {
     extraction_broker: Option<ExtractionBrokerClient>,
     email_delivery: Option<EmailDeliveryConfig>,
     deployment_driver: Option<DeploymentDriverConfig>,
-    privacy_driver: Option<PrivacyDriverConfig>,
+    privacy_processor: Option<PrivacyProcessorClient>,
     custom_hostname_provider: Option<CloudflareCustomHostnameClient>,
     rauthy: Option<RauthyClient>,
     release_provenance: Option<ReleaseProvenanceInputs>,
@@ -51,16 +56,6 @@ pub struct InventoryExtractionConfig {
     azure_monthly_image_limit: i64,
     ai_monthly_image_limit: i64,
     azure_min_interval: Duration,
-}
-
-/// Privacy processor transport settings. This type intentionally does not
-/// implement `Debug`, so the bearer token cannot be exposed through routine
-/// configuration logging.
-pub struct PrivacyDriverConfig {
-    url: Url,
-    authorization: reqwest::header::HeaderValue,
-    socket: Option<PathBuf>,
-    client: reqwest::Client,
 }
 
 impl WorkerConfig {
@@ -101,9 +96,7 @@ impl WorkerConfig {
                 .transpose()
                 .map_err(map_email_delivery_config)?,
             deployment_driver: deployment_driver.map(build_deployment_driver).transpose()?,
-            privacy_driver: privacy_driver
-                .map(PrivacyDriverConfig::from_inputs)
-                .transpose()?,
+            privacy_processor: privacy_driver.map(build_privacy_processor).transpose()?,
             custom_hostname_provider: custom_hostname_provider
                 .map(|input| {
                     CloudflareCustomHostnameClient::new(
@@ -185,8 +178,8 @@ impl WorkerConfig {
         let deployment_driver = requires_deployment_driver(queue)
             .then(|| deployment_driver_config(configuration, secret))
             .transpose()?;
-        let privacy_driver = requires_privacy_driver(queue)
-            .then(|| PrivacyDriverConfig::load(configuration, secret))
+        let privacy_processor = requires_privacy_driver(queue)
+            .then(|| privacy_processor_config(configuration, secret))
             .transpose()?;
         let custom_hostname_provider = requires_custom_hostname_provider(queue)
             .then(|| {
@@ -222,7 +215,7 @@ impl WorkerConfig {
             extraction_broker,
             email_delivery,
             deployment_driver,
-            privacy_driver,
+            privacy_processor,
             custom_hostname_provider,
             rauthy,
             release_provenance: None,
@@ -261,8 +254,8 @@ impl WorkerConfig {
         self.deployment_driver.as_ref()
     }
 
-    pub fn privacy_driver(&self) -> Option<&PrivacyDriverConfig> {
-        self.privacy_driver.as_ref()
+    pub(crate) fn privacy_processor(&self) -> Option<&PrivacyProcessorClient> {
+        self.privacy_processor.as_ref()
     }
 
     pub fn custom_hostname_provider(&self) -> Option<&CloudflareCustomHostnameClient> {
@@ -387,78 +380,56 @@ impl InventoryExtractionConfig {
     }
 }
 
-impl PrivacyDriverConfig {
-    fn from_inputs(inputs: AuthenticatedEndpointInputs) -> Result<Self, ConfigError> {
-        let authorization = sensitive_bearer(
+fn build_privacy_processor(
+    inputs: AuthenticatedEndpointInputs,
+) -> Result<PrivacyProcessorClient, ConfigError> {
+    let authorization = sensitive_bearer(
+        "CONTROL_PRIVACY_DRIVER_TOKEN",
+        inputs.token.expose_for_construction(),
+    )?;
+    let client = crate::integrations::deployment_driver::client(
+        Duration::from_secs(300),
+        inputs.socket.as_deref(),
+    )
+    .map_err(|error| ConfigError::Invalid {
+        name: "CONTROL_PRIVACY_DRIVER_URL",
+        reason: format!("could not initialize the privacy driver transport: {error}"),
+    })?;
+    PrivacyProcessorClient::from_sensitive_parts(
+        client,
+        inputs.url,
+        authorization,
+        Duration::from_secs(300),
+        Arc::new(|request| request.with_current_trace_context()),
+    )
+    .map_err(|_| ConfigError::Invalid {
+        name: "CONTROL_PRIVACY_DRIVER_URL",
+        reason: "could not initialize the privacy driver capability".into(),
+    })
+}
+
+#[cfg(test)]
+fn privacy_processor_config(
+    configuration: &dyn Fn(&'static str) -> Result<Option<String>, ConfigError>,
+    secret: &dyn Fn(&'static str) -> Result<Option<String>, ConfigError>,
+) -> Result<PrivacyProcessorClient, ConfigError> {
+    let value = required(configuration, "CONTROL_PRIVACY_DRIVER_URL")?;
+    let url = absolute_http_url("CONTROL_PRIVACY_DRIVER_URL", &value)?;
+    let socket = optional(configuration, "CONTROL_DEPLOYMENT_DRIVER_SOCKET")?.map(PathBuf::from);
+    if socket.as_ref().is_some_and(|path| !path.is_absolute()) {
+        return Err(ConfigError::Invalid {
+            name: "CONTROL_DEPLOYMENT_DRIVER_SOCKET",
+            reason: "must be an absolute path".into(),
+        });
+    }
+    build_privacy_processor(AuthenticatedEndpointInputs {
+        url,
+        socket,
+        token: control_runtime_secrets::SecretString::new(required(
+            secret,
             "CONTROL_PRIVACY_DRIVER_TOKEN",
-            inputs.token.expose_for_construction(),
-        )?;
-        let client = crate::integrations::deployment_driver::client(
-            Duration::from_secs(300),
-            inputs.socket.as_deref(),
-        )
-        .map_err(|error| ConfigError::Invalid {
-            name: "CONTROL_PRIVACY_DRIVER_URL",
-            reason: format!("could not initialize the privacy driver transport: {error}"),
-        })?;
-        Ok(Self {
-            url: inputs.url,
-            authorization,
-            socket: inputs.socket,
-            client,
-        })
-    }
-
-    #[cfg(test)]
-    fn load(
-        configuration: &dyn Fn(&'static str) -> Result<Option<String>, ConfigError>,
-        secret: &dyn Fn(&'static str) -> Result<Option<String>, ConfigError>,
-    ) -> Result<Self, ConfigError> {
-        let value = required(configuration, "CONTROL_PRIVACY_DRIVER_URL")?;
-        let url = absolute_http_url("CONTROL_PRIVACY_DRIVER_URL", &value)?;
-        let authorization = sensitive_bearer(
-            "CONTROL_PRIVACY_DRIVER_TOKEN",
-            required(secret, "CONTROL_PRIVACY_DRIVER_TOKEN")?,
-        )?;
-        let socket =
-            optional(configuration, "CONTROL_DEPLOYMENT_DRIVER_SOCKET")?.map(PathBuf::from);
-        if socket.as_ref().is_some_and(|path| !path.is_absolute()) {
-            return Err(ConfigError::Invalid {
-                name: "CONTROL_DEPLOYMENT_DRIVER_SOCKET",
-                reason: "must be an absolute path".into(),
-            });
-        }
-        let client = crate::integrations::deployment_driver::client(
-            Duration::from_secs(300),
-            socket.as_deref(),
-        )
-        .map_err(|error| ConfigError::Invalid {
-            name: "CONTROL_PRIVACY_DRIVER_URL",
-            reason: format!("could not initialize the privacy driver transport: {error}"),
-        })?;
-        Ok(Self {
-            url,
-            authorization,
-            socket,
-            client,
-        })
-    }
-
-    pub fn url(&self) -> &Url {
-        &self.url
-    }
-
-    pub fn authorization(&self) -> &reqwest::header::HeaderValue {
-        &self.authorization
-    }
-
-    pub fn socket(&self) -> Option<&Path> {
-        self.socket.as_deref()
-    }
-
-    pub fn client(&self) -> &reqwest::Client {
-        &self.client
-    }
+        )?),
+    })
 }
 
 #[cfg(test)]
@@ -672,6 +643,9 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+    use uuid::Uuid;
+    use wiremock::matchers::{body_json, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn load(queue: &str, values: &[(&'static str, &str)]) -> Result<WorkerConfig, ConfigError> {
         let mut values = values.iter().copied().collect::<HashMap<_, _>>();
@@ -834,7 +808,7 @@ mod tests {
         assert!(config.extraction_broker().is_none());
         assert!(config.email_delivery().is_none());
         assert!(config.deployment_driver().is_none());
-        assert!(config.privacy_driver().is_none());
+        assert!(config.privacy_processor().is_none());
         assert!(config.custom_hostname_provider().is_none());
         assert!(config.rauthy().is_some());
     }
@@ -1040,7 +1014,7 @@ mod tests {
     }
 
     #[test]
-    fn privacy_transport_is_validated_once_and_keeps_its_secret_private() {
+    fn privacy_transport_is_validated_once_and_cached_as_a_canonical_client() {
         let config = load(
             "privacy-operations",
             &[
@@ -1051,21 +1025,10 @@ mod tests {
             ],
         )
         .unwrap();
-        let privacy = config.privacy_driver().unwrap();
-        assert_eq!(privacy.url().as_str(), "http://driver:8080/");
-        assert!(privacy.authorization().is_sensitive());
-        assert!(std::ptr::eq(privacy.client(), privacy.client()));
-        assert_eq!(privacy.socket(), Some(Path::new("/run/driver.sock")));
-        let unauthenticated = privacy
-            .client()
-            .post(privacy.url().clone())
-            .build()
-            .unwrap();
-        assert!(
-            !unauthenticated
-                .headers()
-                .contains_key(reqwest::header::AUTHORIZATION)
-        );
+        assert!(std::ptr::eq(
+            config.privacy_processor().unwrap(),
+            config.privacy_processor().unwrap()
+        ));
 
         for (name, value) in [
             ("CONTROL_PRIVACY_DRIVER_URL", "ftp://driver"),
@@ -1095,6 +1058,42 @@ mod tests {
                 ],
             )
             .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_constructed_privacy_client_sends_exact_authenticated_request() {
+        let server = MockServer::start().await;
+        let workshop = Uuid::new_v4();
+        let request = Uuid::new_v4();
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/privacy/{workshop}/export")))
+            .and(header("authorization", "Bearer private-token"))
+            .and(body_json(serde_json::json!({"request_id":request})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "records": []
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let config = load(
+            "privacy-operations",
+            &[
+                ("CONTROL_RELEASE_ID", "release-1"),
+                ("CONTROL_PRIVACY_DRIVER_URL", &server.uri()),
+                ("CONTROL_PRIVACY_DRIVER_TOKEN", "private-token"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            config
+                .privacy_processor()
+                .unwrap()
+                .export(workshop, request, 1024)
+                .await
+                .unwrap(),
+            serde_json::json!({"records":[]})
         );
     }
 

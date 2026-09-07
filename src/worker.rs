@@ -453,7 +453,7 @@ impl control_worker::runner::WorkerRuntime for RootWorkerRuntime {
             }
         }
         if due.privacy_cleanup {
-            let deleted = crate::workers::privacy::cleanup_export_artifacts(
+            let deleted = control_worker::privacy::cleanup_export_artifacts(
                 &self.store,
                 worker_id,
                 self.config
@@ -762,7 +762,7 @@ impl control_worker::runner::OperationHandlers for RootWorkerRuntime {
         &self,
         operation: &LeasedOperation,
     ) -> Result<(), OperationExecutionError> {
-        crate::workers::privacy::retention(&self.store, operation)
+        control_worker::privacy::retention(&self.store, operation)
             .await
             .map_err(Into::into)
     }
@@ -770,12 +770,12 @@ impl control_worker::runner::OperationHandlers for RootWorkerRuntime {
         &self,
         operation: &LeasedOperation,
     ) -> Result<(), OperationExecutionError> {
-        crate::workers::privacy::data_subject_request(
+        control_worker::privacy::data_subject_request(
             &self.store,
             &self.tenant_store,
             operation,
             self.config
-                .privacy_driver()
+                .privacy_processor()
                 .ok_or(IntegrationError::ContractDrift)?,
             self.config
                 .privacy_crypto()

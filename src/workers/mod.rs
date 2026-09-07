@@ -3,5 +3,4 @@ pub(crate) use control_worker::service_secret::resolve_service_secret;
 
 pub(crate) mod extraction;
 pub(crate) mod lifecycle;
-pub(crate) mod privacy;
 pub(crate) mod release;
