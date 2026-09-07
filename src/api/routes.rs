@@ -498,7 +498,7 @@ public_routes! {
     ];
     "/v1/workshops/{id}/ownership-transfers" => [get(workshops::ownership_transfers) => Workshop(ViewWorkshop), post(workshops::create_ownership_transfer) => Workshop(TransferOwnership)];
     "/v1/ownership-transfers/{id}/accept" => [post(workshops::accept_ownership_transfer) => Authenticated];
-    "/v1/workshops/{id}/integrations" => [get(integrations) => Workshop(ViewWorkshop)];
+    "/v1/workshops/{id}/integrations" => [get(workshops::integrations) => Workshop(ViewWorkshop)];
     "/v1/workshops/{id}/modules" => [get(modules) => Workshop(ViewWorkshop)];
     "/v1/workshops/{id}/modules/{module_key}/enable" => [post(enable_module) => Workshop(ManageModules)];
     "/v1/workshops/{id}/webshop" => [get(webshop::get) => Workshop(ViewWorkshop)];
@@ -1018,6 +1018,19 @@ mod tests {
         let workshop = Uuid::new_v4();
         let (lookup, _) = fake_lookup(workshop, Some(WorkshopRole::Owner));
         let _router = build(lookup);
+    }
+
+    #[test]
+    fn workshop_integrations_route_uses_canonical_handler_and_view_authority() {
+        let route = specs()
+            .into_iter()
+            .find(|route| route.method == "get" && route.path == "/v1/workshops/{id}/integrations")
+            .expect("workshop integrations route");
+        assert_eq!(route.handler, "workshops::integrations");
+        assert_eq!(
+            route.access,
+            RouteAccess::Workshop(WorkshopPermission::ViewWorkshop)
+        );
     }
 
     #[test]

@@ -1,9 +1,9 @@
 use control_api::invitation::{InvitationVerifier, VerifiedInvitation};
 use control_api::workshops::{
-    CreateWorkshop, InviteBody, RoleBody, WorkshopError, WorkshopState, accept_invitation,
-    accept_ownership_transfer, create_ownership_transfer, create_workshop, invite,
-    prepare_ownership_acceptance, remove_member, resend_invitation, revoke_invitation,
-    update_member,
+    CreateWorkshop, IntegrationOrigins, InviteBody, RoleBody, WorkshopError, WorkshopState,
+    accept_invitation, accept_ownership_transfer, create_ownership_transfer, create_workshop,
+    integrations, invite, prepare_ownership_acceptance, remove_member, resend_invitation,
+    revoke_invitation, update_member,
 };
 use control_domain::{WorkshopPermission, WorkshopRole};
 use control_persistence::Store;
@@ -235,6 +235,167 @@ async fn workshop_reads_are_tenant_scoped_and_exclude_cross_tenant_members() {
     assert!(matches!(
         control_api::workshops::members(&state, claim).await,
         Err(WorkshopError::Forbidden)
+    ));
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn integration_projection_is_tenant_scoped_and_revalidates_exact_authority() {
+    let fixture = fixture().await;
+    let actor = user(&fixture.store, "integration-reader").await;
+    let owner = user(&fixture.store, "integration-owner").await;
+    let tenant = workshop(&fixture.store, "integration-projection").await;
+    let other = workshop(&fixture.store, "other-integration-projection").await;
+    membership(&fixture.store, tenant, owner, "owner", 1).await;
+    membership(&fixture.store, tenant, actor, "viewer", 7).await;
+    let database = Uuid::new_v4();
+    sqlx::query(
+        "insert into control.odoo_databases(
+           id,workshop_id,kind,database_ref,public_hostname,label,state,routable
+         ) values($1,$2,'primary',$3,$4,'Failed but selected primary','failed',true)",
+    )
+    .bind(database)
+    .bind(tenant)
+    .bind(format!("mb_{}", database.simple()))
+    .bind("odoo.integration.example.test")
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert primary database");
+    for (owned_workshop, service, base_url, health, desired, applied, error) in [
+        (
+            tenant,
+            "paperless",
+            "http://paperless.internal:8000",
+            "degraded",
+            5,
+            3,
+            Some("probe_failed"),
+        ),
+        (
+            tenant,
+            "odoo",
+            "http://odoo.internal:8069",
+            "ready",
+            4,
+            4,
+            None,
+        ),
+        (
+            other,
+            "odoo",
+            "http://other.internal:8069",
+            "ready",
+            1,
+            1,
+            None,
+        ),
+    ] {
+        sqlx::query(
+            "insert into control.service_instances(
+               id,workshop_id,service,base_url,secret_ref,health,
+               desired_epoch,applied_epoch,safe_error_class
+             ) values($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(owned_workshop)
+        .bind(service)
+        .bind(base_url)
+        .bind(format!("docker/test/{service}"))
+        .bind(health)
+        .bind(desired)
+        .bind(applied)
+        .bind(error)
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert service instance");
+    }
+    let state = state(&fixture);
+    let authority = state
+        .authorize(
+            tenant,
+            actor,
+            WorkshopRole::Viewer,
+            7,
+            WorkshopPermission::ViewWorkshop,
+        )
+        .await
+        .expect("authorize integration reader");
+    let rows = integrations(
+        &state,
+        authority,
+        &IntegrationOrigins {
+            scheme: "https".into(),
+            tenant_domain: "example.test".into(),
+            tenant_public_port: Some(8443),
+        },
+    )
+    .await
+    .expect("project integrations");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].service, "odoo");
+    assert_eq!(rows[0].url, "http://odoo.internal:8069");
+    assert_eq!(
+        rows[0].external_url.as_deref(),
+        Some("https://odoo.integration.example.test")
+    );
+    assert_eq!(rows[0].health, "ready");
+    assert_eq!((rows[0].desired_epoch, rows[0].applied_epoch), (4, 4));
+    assert_eq!(rows[0].error, None);
+    assert_eq!(rows[1].service, "paperless");
+    let paperless_url = format!(
+        "https://docs-integration-projection-{}.example.test",
+        tenant.simple()
+    );
+    assert_eq!(
+        rows[1].external_url.as_deref(),
+        Some(paperless_url.as_str())
+    );
+    assert_eq!(rows[1].error.as_deref(), Some("probe_failed"));
+
+    sqlx::query(
+        "update control.memberships set authority_epoch=8
+         where workshop_id=$1 and user_id=$2",
+    )
+    .bind(tenant)
+    .bind(actor)
+    .execute(fixture.store.pool())
+    .await
+    .expect("rotate authority");
+    assert!(matches!(
+        integrations(
+            &state,
+            authority,
+            &IntegrationOrigins {
+                scheme: "https".into(),
+                tenant_domain: "example.test".into(),
+                tenant_public_port: None,
+            },
+        )
+        .await,
+        Err(WorkshopError::Forbidden)
+    ));
+    sqlx::query(
+        "update control.memberships set status='revoked',revoked_at=now()
+         where workshop_id=$1 and user_id=$2",
+    )
+    .bind(tenant)
+    .bind(actor)
+    .execute(fixture.store.pool())
+    .await
+    .expect("deactivate authority");
+    assert!(matches!(
+        integrations(
+            &state,
+            authority,
+            &IntegrationOrigins {
+                scheme: "https".into(),
+                tenant_domain: "example.test".into(),
+                tenant_public_port: None,
+            },
+        )
+        .await,
+        Err(WorkshopError::NotFound)
     ));
     fixture.cleanup().await;
 }

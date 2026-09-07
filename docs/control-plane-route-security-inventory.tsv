@@ -51,7 +51,7 @@ public	DELETE	/v1/workshops/{id}/members/{user_id}	Workshop(ManageMembers)	works
 public	GET	/v1/workshops/{id}/ownership-transfers	Workshop(ViewWorkshop)	workshops::ownership_transfers
 public	POST	/v1/workshops/{id}/ownership-transfers	Workshop(TransferOwnership)	workshops::create_ownership_transfer
 public	POST	/v1/ownership-transfers/{id}/accept	Authenticated	workshops::accept_ownership_transfer
-public	GET	/v1/workshops/{id}/integrations	Workshop(ViewWorkshop)	integrations
+public	GET	/v1/workshops/{id}/integrations	Workshop(ViewWorkshop)	workshops::integrations
 public	GET	/v1/workshops/{id}/modules	Workshop(ViewWorkshop)	modules
 public	POST	/v1/workshops/{id}/modules/{module_key}/enable	Workshop(ManageModules)	enable_module
 public	GET	/v1/workshops/{id}/webshop	Workshop(ViewWorkshop)	webshop::get

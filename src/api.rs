@@ -821,63 +821,6 @@ async fn link_identity(
     Ok((status, Json(response)))
 }
 
-async fn integrations(
-    State(state): State<Arc<AppState>>,
-    Extension(scope): Extension<WorkshopScope>,
-) -> ApiResult<Json<Vec<IntegrationResponse>>> {
-    let id = scope.workshop_id;
-    let mut tx = state.tenant_store.begin(id).await?;
-    let route = sqlx::query_as::<_, (String, Option<String>)>(
-        "select w.slug,d.public_hostname from control.workshops w
-         left join control.odoo_databases d on d.workshop_id=w.id and d.kind='primary'
-           and d.deleted_at is null
-         where w.id=$1",
-    )
-    .bind(id)
-    .fetch_one(&mut *tx)
-    .await?;
-    let rows=sqlx::query_as::<_,(String,String,String,i32,i32,Option<String>)>("select service,base_url,health,desired_epoch,applied_epoch,safe_error_class from control.service_instances where workshop_id=$1 order by service").bind(id).fetch_all(&mut *tx).await?;
-    tx.commit().await?;
-    Ok(Json(
-        rows.into_iter()
-            .map(|row| {
-                let external_url =
-                    service_external_url(state.as_ref(), &row.0, &route.0, route.1.as_deref());
-                IntegrationResponse {
-                    service: row.0,
-                    url: row.1,
-                    external_url,
-                    health: row.2,
-                    desired_epoch: row.3,
-                    applied_epoch: row.4,
-                    error: row.5,
-                }
-            })
-            .collect(),
-    ))
-}
-
-fn service_external_url(
-    state: &AppState,
-    service: &str,
-    workshop_slug: &str,
-    primary_hostname: Option<&str>,
-) -> Option<String> {
-    let hostname = match service {
-        "odoo" => primary_hostname?.to_owned(),
-        "paperless" => format!("docs-{workshop_slug}.{}", state.tenant_domain),
-        _ => return None,
-    };
-    let port = (state.tenant_domain == "localhost")
-        .then_some(state.tenant_public_port)
-        .flatten();
-    let mut origin = format!("{}://{hostname}", state.public_origin.scheme());
-    if let Some(port) = port {
-        origin.push_str(&format!(":{port}"));
-    }
-    Some(origin)
-}
-
 async fn modules(
     State(state): State<Arc<AppState>>,
     Extension(scope): Extension<WorkshopScope>,

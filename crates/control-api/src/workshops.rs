@@ -1,8 +1,8 @@
 //! Workshop, invitation, membership, and ownership-transfer request contracts.
 
 use crate::contracts::{
-    InvitationResponse, MemberDetailResponse, MemberResponse, OwnershipTransferResponse,
-    WorkshopSummaryResponse,
+    IntegrationResponse, InvitationResponse, MemberDetailResponse, MemberResponse,
+    OwnershipTransferResponse, WorkshopSummaryResponse,
 };
 use axum::http::StatusCode;
 use control_domain::{WorkshopPermission, WorkshopRole, normalize_email};
@@ -85,6 +85,16 @@ pub struct WorkshopMutation {
     pub status: StatusCode,
     /// JSON response.
     pub body: Value,
+}
+
+/// Public-origin inputs used to project tenant service URLs.
+pub struct IntegrationOrigins {
+    /// Scheme of the configured public origin.
+    pub scheme: String,
+    /// Tenant routing domain.
+    pub tenant_domain: String,
+    /// Optional public port used only for localhost tenant routing.
+    pub tenant_public_port: Option<u16>,
 }
 
 /// Least-capability application state for workshop routes.
@@ -185,6 +195,58 @@ pub async fn workshop(
         role,
         authority_epoch,
     })
+}
+
+/// Projects the service integrations visible to one already-authorized workshop member.
+pub async fn integrations(
+    state: &WorkshopState,
+    authority: WorkshopAuthority,
+    origins: &IntegrationOrigins,
+) -> Result<Vec<IntegrationResponse>, WorkshopError> {
+    let snapshot = state
+        .persistence
+        .integrations(authority.claim)
+        .await
+        .map_err(workflow_error)?;
+    Ok(snapshot
+        .integrations
+        .into_iter()
+        .map(|row| IntegrationResponse {
+            external_url: integration_external_url(
+                origins,
+                &row.service,
+                &snapshot.workshop_slug,
+                snapshot.primary_hostname.as_deref(),
+            ),
+            service: row.service,
+            url: row.base_url,
+            health: row.health,
+            desired_epoch: row.desired_epoch,
+            applied_epoch: row.applied_epoch,
+            error: row.safe_error_class,
+        })
+        .collect())
+}
+
+fn integration_external_url(
+    origins: &IntegrationOrigins,
+    service: &str,
+    workshop_slug: &str,
+    primary_hostname: Option<&str>,
+) -> Option<String> {
+    let hostname = match service {
+        "odoo" => primary_hostname?.to_owned(),
+        "paperless" => format!("docs-{workshop_slug}.{}", origins.tenant_domain),
+        _ => return None,
+    };
+    let port = (origins.tenant_domain == "localhost")
+        .then_some(origins.tenant_public_port)
+        .flatten();
+    let mut origin = format!("{}://{hostname}", origins.scheme);
+    if let Some(port) = port {
+        origin.push_str(&format!(":{port}"));
+    }
+    Some(origin)
 }
 
 /// Projects members and reconciliation state in one already-authorized workshop.
@@ -727,6 +789,41 @@ mod tests {
         assert_eq!(
             malformed_locale.validate(),
             Err(WorkshopRequestError::Validation("locale must be en or fr"))
+        );
+    }
+
+    #[test]
+    fn integration_urls_preserve_service_selection_and_localhost_port_policy() {
+        let public = IntegrationOrigins {
+            scheme: "https".into(),
+            tenant_domain: "example.test".into(),
+            tenant_public_port: Some(8443),
+        };
+        assert_eq!(
+            integration_external_url(&public, "odoo", "studio", Some("studio.example.test")),
+            Some("https://studio.example.test".into())
+        );
+        assert_eq!(
+            integration_external_url(&public, "paperless", "studio", None),
+            Some("https://docs-studio.example.test".into())
+        );
+        assert_eq!(
+            integration_external_url(&public, "odoo", "studio", None),
+            None
+        );
+        assert_eq!(
+            integration_external_url(&public, "unknown", "studio", Some("ignored.example.test")),
+            None
+        );
+
+        let local = IntegrationOrigins {
+            scheme: "http".into(),
+            tenant_domain: "localhost".into(),
+            tenant_public_port: Some(8080),
+        };
+        assert_eq!(
+            integration_external_url(&local, "paperless", "studio", None),
+            Some("http://docs-studio.localhost:8080".into())
         );
     }
 }

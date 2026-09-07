@@ -1120,6 +1120,40 @@ impl WorkshopPersistence {
         Ok(row)
     }
 
+    /// Loads the tenant-scoped service and public-route projection atomically.
+    pub async fn integrations(
+        &self,
+        claim: AuthorityClaim,
+    ) -> Result<WorkshopIntegrationsSnapshot, WorkshopWorkflowError> {
+        let workshop = claim.workshop_id;
+        let mut tx = self.tenant_store.begin(workshop).await?;
+        require_claim(&mut tx, claim, WorkshopPermission::ViewWorkshop).await?;
+        let (workshop_slug, primary_hostname) = sqlx::query_as(
+            "select w.slug,d.public_hostname from control.workshops w
+             left join control.odoo_databases d on d.workshop_id=w.id and d.kind='primary'
+               and d.deleted_at is null
+             where w.id=$1",
+        )
+        .bind(workshop)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?;
+        let integrations = sqlx::query_as::<_, WorkshopIntegrationRow>(
+            "select service,base_url,health,desired_epoch,applied_epoch,safe_error_class
+             from control.service_instances where workshop_id=$1 order by service",
+        )
+        .bind(workshop)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?;
+        tx.commit().await?;
+        Ok(WorkshopIntegrationsSnapshot {
+            workshop_slug,
+            primary_hostname,
+            integrations,
+        })
+    }
+
     /// Loads tenant-scoped workshop members and their reconciliation projection.
     pub async fn members(
         &self,
@@ -1442,6 +1476,33 @@ pub struct WorkshopRow {
     pub plan: String,
     /// Optimistic version.
     pub version: i64,
+}
+
+/// Tenant-scoped service projection and the routing inputs needed to expose it.
+pub struct WorkshopIntegrationsSnapshot {
+    /// Stable workshop slug used by the document-service hostname convention.
+    pub workshop_slug: String,
+    /// Public hostname of the current non-deleted primary database, when present.
+    pub primary_hostname: Option<String>,
+    /// Service instances ordered by their stable service name.
+    pub integrations: Vec<WorkshopIntegrationRow>,
+}
+
+/// One tenant-scoped service instance.
+#[derive(sqlx::FromRow)]
+pub struct WorkshopIntegrationRow {
+    /// Stable service name.
+    pub service: String,
+    /// Internal service base URL.
+    pub base_url: String,
+    /// Last projected health state.
+    pub health: String,
+    /// Desired reconciliation epoch.
+    pub desired_epoch: i32,
+    /// Applied reconciliation epoch.
+    pub applied_epoch: i32,
+    /// Safe error class exposed to the tenant.
+    pub safe_error_class: Option<String>,
 }
 
 /// Tenant-scoped member projection.
