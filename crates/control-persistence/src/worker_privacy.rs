@@ -10,6 +10,7 @@ use crate::{LeasedOperation, PersistenceError, Store, TenantStore};
 const EXPORT_PLACEHOLDER_DIGEST: &str =
     "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 const MAX_PROCESSOR_RECEIPT_BYTES: usize = 134_217_728;
+const MAX_RESTRICTION_WORKSHOPS: usize = 50;
 
 /// Failure from a privacy persistence workflow.
 #[derive(Debug, Error)]
@@ -410,26 +411,31 @@ pub async fn start_data_subject_request(
     transaction.commit().await.map_err(ambiguous)
 }
 
-/// Atomically installs a global restriction hold and acknowledges its task.
+/// Atomically installs the request-scoped restriction holds and acknowledges its task.
 pub async fn apply_restriction(
     store: &Store,
     operation: &LeasedOperation,
     request: &DataSubjectRequest,
 ) -> Result<(), PrivacyPersistenceError> {
+    let hold_scopes = restriction_hold_scopes(&request.scope)?;
     let mut transaction = store.begin().await?;
     lock_operation(&mut transaction, operation).await?;
-    sqlx::query(
-        "insert into control.processing_holds(id,data_subject_request_id,subject_user_id)
-         select $1,$2,$3 where not exists(
-           select 1 from control.processing_holds
-            where subject_user_id=$3 and workshop_id is null and active)",
-    )
-    .bind(Uuid::new_v4())
-    .bind(request.id)
-    .bind(request.subject_user_id)
-    .execute(&mut *transaction)
-    .await
-    .map_err(database)?;
+    for workshop_id in hold_scopes {
+        sqlx::query(
+            "insert into control.processing_holds(
+               id,data_subject_request_id,subject_user_id,workshop_id)
+             select $1,$2,$3,$4 where not exists(
+               select 1 from control.processing_holds
+                where subject_user_id=$3 and workshop_id is not distinct from $4 and active)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(request.id)
+        .bind(request.subject_user_id)
+        .bind(workshop_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(database)?;
+    }
     sqlx::query(
         "update control.data_subject_processor_tasks
             set state='acknowledged',acknowledgement_ref='control:processing-hold',version=version+1
@@ -559,6 +565,15 @@ fn requested_workshops(
         return Err(PrivacyPersistenceError::ContractDrift);
     }
     Ok(workshops)
+}
+
+fn restriction_hold_scopes(scope: &Value) -> Result<Vec<Option<Uuid>>, PrivacyPersistenceError> {
+    let workshops = requested_workshops(scope, MAX_RESTRICTION_WORKSHOPS)?;
+    if workshops.is_empty() {
+        Ok(vec![None])
+    } else {
+        Ok(workshops.into_iter().map(Some).collect())
+    }
 }
 
 async fn subject_workshops(
@@ -1216,6 +1231,179 @@ mod tests {
     #[test]
     fn processor_receipt_protocol_limit_remains_exactly_128_mib() {
         assert_eq!(MAX_PROCESSOR_RECEIPT_BYTES, 128 * 1024 * 1024);
+    }
+
+    #[test]
+    fn restriction_scope_is_global_only_when_no_workshops_were_requested() {
+        let first = Uuid::from_u128(1);
+        let second = Uuid::from_u128(2);
+
+        assert_eq!(
+            restriction_hold_scopes(&json!({"workshop_ids": []})).unwrap(),
+            vec![None]
+        );
+        assert_eq!(
+            restriction_hold_scopes(&json!({"workshop_ids": [second, first]})).unwrap(),
+            vec![Some(first), Some(second)]
+        );
+    }
+
+    #[test]
+    fn restriction_scope_rejects_missing_duplicate_or_oversized_workshop_sets() {
+        assert!(matches!(
+            restriction_hold_scopes(&json!({})),
+            Err(PrivacyPersistenceError::ContractDrift)
+        ));
+        let workshop = Uuid::new_v4();
+        assert!(matches!(
+            restriction_hold_scopes(&json!({"workshop_ids": [workshop, workshop]})),
+            Err(PrivacyPersistenceError::ContractDrift)
+        ));
+        assert!(matches!(
+            restriction_hold_scopes(&json!({"workshop_ids": (0..=MAX_RESTRICTION_WORKSHOPS)
+                    .map(|_| Uuid::new_v4())
+                    .collect::<Vec<_>>() })),
+            Err(PrivacyPersistenceError::Conflict)
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a migrated disposable CONTROL_TEST_DATABASE_URL"]
+    async fn scoped_restriction_maintains_only_its_workshop_holds() {
+        let url = std::env::var("CONTROL_TEST_DATABASE_URL")
+            .expect("CONTROL_TEST_DATABASE_URL is required for this ignored test");
+        let store = Store::connect(&url).await.expect("connect test database");
+        let user = Uuid::new_v4();
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let operation_id = Uuid::new_v4();
+        let request_id = Uuid::new_v4();
+        let owner = format!("privacy-restriction-{operation_id}");
+        sqlx::query("insert into control.users(id,email) values($1,$2)")
+            .bind(user)
+            .bind(format!("{user}@privacy.invalid"))
+            .execute(store.pool())
+            .await
+            .expect("insert restriction subject");
+        for workshop in [first, second] {
+            sqlx::query(
+                "insert into control.workshops(id,slug,display_name,time_zone)
+                 values($1,$2,'Restriction fixture','Europe/Paris')",
+            )
+            .bind(workshop)
+            .bind(format!("restriction-{}", workshop.simple()))
+            .execute(store.pool())
+            .await
+            .expect("insert restriction workshop");
+        }
+        sqlx::query(
+            "insert into control.operations(
+               id,kind,queue,target_user_id,payload,state,attempt,leased_by,lease_expires_at,
+               correlation_id,idempotency_key)
+             values($1,'privacy.data_subject_request','privacy-operations',$2,$3,
+               'in_flight',1,$4,now()+interval '10 minutes',$5,$6)",
+        )
+        .bind(operation_id)
+        .bind(user)
+        .bind(json!({"request_id":request_id}))
+        .bind(&owner)
+        .bind(Uuid::new_v4())
+        .bind(format!("privacy-restriction:{operation_id}"))
+        .execute(store.pool())
+        .await
+        .expect("insert restriction operation");
+        let scope = json!({"request_type":"restriction","workshop_ids":[second,first]});
+        sqlx::query(
+            "insert into control.data_subject_requests(
+               id,subject_user_id,request_type,scope,status,operation_id)
+             values($1,$2,'restriction',$3,'executing',$4)",
+        )
+        .bind(request_id)
+        .bind(user)
+        .bind(&scope)
+        .bind(operation_id)
+        .execute(store.pool())
+        .await
+        .expect("insert restriction request");
+        sqlx::query(
+            "insert into control.processing_holds(
+               id,data_subject_request_id,subject_user_id,workshop_id)
+             values($1,$2,$3,$4)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(request_id)
+        .bind(user)
+        .bind(first)
+        .execute(store.pool())
+        .await
+        .expect("insert existing scoped hold");
+        sqlx::query(
+            "insert into control.data_subject_processor_tasks(
+               id,data_subject_request_id,processor_key,action)
+             values($1,$2,'control','restrict')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(request_id)
+        .execute(store.pool())
+        .await
+        .expect("insert restriction task");
+        let operation = LeasedOperation {
+            id: operation_id,
+            kind: "privacy.data_subject_request".to_owned(),
+            workshop_id: None,
+            target_user_id: Some(user),
+            desired_epoch: None,
+            payload: json!({"request_id":request_id}),
+            attempt: 1,
+            max_attempts: 8,
+            leased_by: owner,
+            reconciling: false,
+            trace_parent: None,
+            trace_state: None,
+        };
+        let request = DataSubjectRequest {
+            id: request_id,
+            subject_user_id: user,
+            kind: DataSubjectRequestKind::Restriction,
+            status: DataSubjectRequestStatus::Executing,
+            scope,
+        };
+
+        apply_restriction(&store, &operation, &request)
+            .await
+            .expect("apply scoped restriction");
+        apply_restriction(&store, &operation, &request)
+            .await
+            .expect("replay scoped restriction");
+
+        let mut holds = sqlx::query_scalar::<_, Option<Uuid>>(
+            "select workshop_id from control.processing_holds
+              where subject_user_id=$1 and active order by workshop_id nulls first",
+        )
+        .bind(user)
+        .fetch_all(store.pool())
+        .await
+        .expect("read scoped holds");
+        holds.sort_unstable();
+        let mut expected = vec![Some(first), Some(second)];
+        expected.sort_unstable();
+        assert_eq!(holds, expected);
+        assert_eq!(
+            sqlx::query_as::<_, (String, Option<String>, i64)>(
+                "select state,acknowledgement_ref,version
+                   from control.data_subject_processor_tasks
+                  where data_subject_request_id=$1 and processor_key='control' and action='restrict'",
+            )
+            .bind(request_id)
+            .fetch_one(store.pool())
+            .await
+            .expect("read restriction task"),
+            (
+                "acknowledged".to_owned(),
+                Some("control:processing-hold".to_owned()),
+                2,
+            )
+        );
     }
 
     #[tokio::test]
