@@ -45,6 +45,20 @@ pub struct InventoryAsset {
     pub computed_digest: String,
 }
 
+/// Estimates invoice pages using the legacy bounded PDF marker probe.
+#[must_use]
+pub fn estimated_pages(source: &[u8], mimetype: &str) -> i64 {
+    if mimetype == "application/pdf" {
+        source
+            .windows(11)
+            .filter(|window| *window == b"/Type /Page")
+            .count()
+            .max(1) as i64
+    } else {
+        1
+    }
+}
+
 /// Startup-validated invoice extraction policy.
 pub struct InvoiceExtractionPolicy<'a> {
     /// Public tenant-domain suffix.
@@ -711,6 +725,23 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+
+    #[test]
+    fn page_estimate_preserves_legacy_pdf_marker_semantics() {
+        assert_eq!(estimated_pages(b"", "application/pdf"), 1);
+        assert_eq!(
+            estimated_pages(b"/Type /Page anything /Type /Page", "application/pdf"),
+            2
+        );
+        assert_eq!(
+            estimated_pages(b"/Type /Pages anything /Type /Pages", "application/pdf"),
+            2
+        );
+        assert_eq!(
+            estimated_pages(b"/Type /Page anything /Type /Page", "image/png"),
+            1
+        );
+    }
 
     struct RecordingPersistence {
         events: Arc<Mutex<Vec<&'static str>>>,

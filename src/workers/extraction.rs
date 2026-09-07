@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use control_worker::extraction::{
     ExtractionEffects, InventoryAsset, InventoryExtractionPolicy, InvoiceExtractionPolicy,
-    InvoiceSource,
+    InvoiceSource, estimated_pages,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -14,9 +14,9 @@ use uuid::Uuid;
 use crate::integrations::extraction::ExtractionBrokerClient;
 use crate::integrations::odoo::OdooClient;
 use crate::integrations::paperless::PaperlessClient;
-use crate::worker_config::{InventoryExtractionConfig, InvoiceExtractionConfig};
 use control_domain::IntegrationError;
 use control_persistence::{LeasedOperation, Store, service_instances};
+use control_worker::config::{InventoryExtractionInputs, InvoiceExtractionInputs};
 
 use super::{OperationExecutionError, resolve_service_secret};
 
@@ -197,7 +197,7 @@ pub(crate) async fn invoice(
     store: &Store,
     operation: &LeasedOperation,
     tenant_domain: &str,
-    config: &InvoiceExtractionConfig,
+    config: &InvoiceExtractionInputs,
     extraction_broker: &ExtractionBrokerClient,
 ) -> Result<(), IntegrationError> {
     let effects = RootExtractionEffects::new(store, extraction_broker);
@@ -206,9 +206,9 @@ pub(crate) async fn invoice(
         operation,
         InvoiceExtractionPolicy {
             tenant_domain,
-            captured_tag_ids: config.captured_tag_ids(),
-            monthly_page_limit: config.monthly_page_limit(),
-            azure_min_interval: config.azure_min_interval(),
+            captured_tag_ids: config.captured_tag_ids.as_deref(),
+            monthly_page_limit: config.monthly_page_limit,
+            azure_min_interval: config.azure_min_interval,
         },
         &effects,
     )
@@ -218,7 +218,7 @@ pub(crate) async fn invoice(
 pub(crate) async fn inventory_capture(
     store: &Store,
     operation: &LeasedOperation,
-    config: &InventoryExtractionConfig,
+    config: &InventoryExtractionInputs,
     extraction_broker: &ExtractionBrokerClient,
 ) -> Result<(), OperationExecutionError> {
     let effects = RootExtractionEffects::new(store, extraction_broker);
@@ -226,26 +226,11 @@ pub(crate) async fn inventory_capture(
         store,
         operation,
         &InventoryExtractionPolicy {
-            azure_monthly_image_limit: config.azure_monthly_image_limit(),
-            ai_monthly_image_limit: config.ai_monthly_image_limit(),
-            azure_min_interval: config.azure_min_interval(),
+            azure_monthly_image_limit: config.azure_monthly_image_limit,
+            ai_monthly_image_limit: config.ai_monthly_image_limit,
+            azure_min_interval: config.azure_min_interval,
         },
         &effects,
     )
     .await
-}
-
-#[cfg(test)]
-pub(crate) use control_worker::extraction::inventory_needs_vision;
-
-pub(crate) fn estimated_pages(source: &[u8], mimetype: &str) -> i64 {
-    if mimetype == "application/pdf" {
-        source
-            .windows(11)
-            .filter(|window| *window == b"/Type /Page")
-            .count()
-            .max(1) as i64
-    } else {
-        1
-    }
 }

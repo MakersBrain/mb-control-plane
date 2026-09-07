@@ -1713,22 +1713,22 @@ mod tests {
     #[test]
     fn pdf_page_estimate_is_bounded_below() {
         assert_eq!(
-            crate::workers::extraction::estimated_pages(b"not a pdf", "application/pdf"),
+            control_worker::extraction::estimated_pages(b"not a pdf", "application/pdf"),
             1
         );
     }
     #[test]
     fn resolved_lot_crop_does_not_spend_a_multimodal_call() {
-        assert!(!crate::workers::extraction::inventory_needs_vision(
+        assert!(!control_worker::extraction::inventory_needs_vision(
             true, false, true
         ));
-        assert!(crate::workers::extraction::inventory_needs_vision(
+        assert!(control_worker::extraction::inventory_needs_vision(
             true, false, false
         ));
-        assert!(crate::workers::extraction::inventory_needs_vision(
+        assert!(control_worker::extraction::inventory_needs_vision(
             false, false, true
         ));
-        assert!(!crate::workers::extraction::inventory_needs_vision(
+        assert!(!control_worker::extraction::inventory_needs_vision(
             false, true, true
         ));
     }

@@ -7,7 +7,8 @@ use std::time::Duration;
 use url::Url;
 
 use control_worker::config::{
-    AuthenticatedEndpointInputs, RauthyInputs, ReleaseProvenanceInputs, WorkerRuntimeInputs,
+    AuthenticatedEndpointInputs, InventoryExtractionInputs, InvoiceExtractionInputs, RauthyInputs,
+    ReleaseProvenanceInputs, WorkerRuntimeInputs,
 };
 use control_worker::email_delivery::{EmailDeliveryConfig, EmailDeliveryConfigError};
 #[cfg(test)]
@@ -33,8 +34,8 @@ pub use control_worker::deployment_driver::DeploymentDriverConfig;
 pub struct WorkerConfig {
     release_id: String,
     tenant_domain: Option<String>,
-    invoice_extraction: Option<InvoiceExtractionConfig>,
-    inventory_extraction: Option<InventoryExtractionConfig>,
+    invoice_extraction: Option<InvoiceExtractionInputs>,
+    inventory_extraction: Option<InventoryExtractionInputs>,
     extraction_broker: Option<ExtractionBrokerClient>,
     email_delivery: Option<EmailDeliveryConfig>,
     deployment_driver: Option<DeploymentDriverConfig>,
@@ -44,18 +45,6 @@ pub struct WorkerConfig {
     release_provenance: Option<ReleaseProvenanceInputs>,
     privacy_crypto: Option<crate::privacy_crypto::PrivacyCrypto>,
     email_domain_provider: Option<control_worker::email_domains::ScalewayEmailDomains>,
-}
-
-pub struct InvoiceExtractionConfig {
-    captured_tag_ids: Option<Vec<i64>>,
-    monthly_page_limit: i64,
-    azure_min_interval: Duration,
-}
-
-pub struct InventoryExtractionConfig {
-    azure_monthly_image_limit: i64,
-    ai_monthly_image_limit: i64,
-    azure_min_interval: Duration,
 }
 
 impl WorkerConfig {
@@ -80,16 +69,8 @@ impl WorkerConfig {
         Ok(Self {
             release_id,
             tenant_domain,
-            invoice_extraction: invoice_extraction.map(|input| InvoiceExtractionConfig {
-                captured_tag_ids: input.captured_tag_ids,
-                monthly_page_limit: input.monthly_page_limit,
-                azure_min_interval: input.azure_min_interval,
-            }),
-            inventory_extraction: inventory_extraction.map(|input| InventoryExtractionConfig {
-                azure_monthly_image_limit: input.azure_monthly_image_limit,
-                ai_monthly_image_limit: input.ai_monthly_image_limit,
-                azure_min_interval: input.azure_min_interval,
-            }),
+            invoice_extraction,
+            inventory_extraction,
             extraction_broker: extraction_broker.map(build_extraction_broker).transpose()?,
             email_delivery: email_delivery
                 .map(EmailDeliveryConfig::from_inputs)
@@ -153,10 +134,10 @@ impl WorkerConfig {
             })
             .transpose()?;
         let invoice_extraction = requires_invoice_extraction(queue)
-            .then(|| InvoiceExtractionConfig::load(configuration))
+            .then(|| load_invoice_extraction(configuration))
             .transpose()?;
         let inventory_extraction = requires_inventory_extraction(queue)
-            .then(|| InventoryExtractionConfig::load(configuration))
+            .then(|| load_inventory_extraction(configuration))
             .transpose()?;
         let extraction_broker = requires_extraction_broker(queue)
             .then(|| {
@@ -234,11 +215,11 @@ impl WorkerConfig {
         self.tenant_domain.as_deref()
     }
 
-    pub fn invoice_extraction(&self) -> Option<&InvoiceExtractionConfig> {
+    pub fn invoice_extraction(&self) -> Option<&InvoiceExtractionInputs> {
         self.invoice_extraction.as_ref()
     }
 
-    pub fn inventory_extraction(&self) -> Option<&InventoryExtractionConfig> {
+    pub fn inventory_extraction(&self) -> Option<&InventoryExtractionInputs> {
         self.inventory_extraction.as_ref()
     }
 
@@ -310,74 +291,46 @@ fn map_email_delivery_config(error: EmailDeliveryConfigError) -> ConfigError {
     }
 }
 
-impl InvoiceExtractionConfig {
-    #[cfg(test)]
-    fn load(
-        lookup: &dyn Fn(&'static str) -> Result<Option<String>, ConfigError>,
-    ) -> Result<Self, ConfigError> {
-        Ok(Self {
-            captured_tag_ids: optional(lookup, "CONTROL_PAPERLESS_CAPTURED_TAG_IDS")?
-                .map(parse_captured_tag_ids)
-                .transpose()?,
-            monthly_page_limit: bounded_i64(
-                lookup,
-                "CONTROL_AZURE_MONTHLY_PAGE_LIMIT",
-                1_000,
-                0,
-                1_000_000_000,
-            )?,
-            azure_min_interval: azure_min_interval(lookup)?,
-        })
-    }
-
-    pub fn captured_tag_ids(&self) -> Option<&[i64]> {
-        self.captured_tag_ids.as_deref()
-    }
-
-    pub fn monthly_page_limit(&self) -> i64 {
-        self.monthly_page_limit
-    }
-
-    pub fn azure_min_interval(&self) -> Duration {
-        self.azure_min_interval
-    }
+#[cfg(test)]
+fn load_invoice_extraction(
+    lookup: &dyn Fn(&'static str) -> Result<Option<String>, ConfigError>,
+) -> Result<InvoiceExtractionInputs, ConfigError> {
+    Ok(InvoiceExtractionInputs {
+        captured_tag_ids: optional(lookup, "CONTROL_PAPERLESS_CAPTURED_TAG_IDS")?
+            .map(parse_captured_tag_ids)
+            .transpose()?,
+        monthly_page_limit: bounded_i64(
+            lookup,
+            "CONTROL_AZURE_MONTHLY_PAGE_LIMIT",
+            1_000,
+            0,
+            1_000_000_000,
+        )?,
+        azure_min_interval: azure_min_interval(lookup)?,
+    })
 }
 
-impl InventoryExtractionConfig {
-    #[cfg(test)]
-    fn load(
-        lookup: &dyn Fn(&'static str) -> Result<Option<String>, ConfigError>,
-    ) -> Result<Self, ConfigError> {
-        Ok(Self {
-            azure_monthly_image_limit: bounded_i64(
-                lookup,
-                "CONTROL_AZURE_MONTHLY_IMAGE_LIMIT",
-                500,
-                0,
-                1_000_000_000,
-            )?,
-            ai_monthly_image_limit: bounded_i64(
-                lookup,
-                "CONTROL_INVENTORY_AI_MONTHLY_IMAGE_LIMIT",
-                500,
-                0,
-                1_000_000_000,
-            )?,
-            azure_min_interval: azure_min_interval(lookup)?,
-        })
-    }
-
-    pub fn azure_monthly_image_limit(&self) -> i64 {
-        self.azure_monthly_image_limit
-    }
-
-    pub fn ai_monthly_image_limit(&self) -> i64 {
-        self.ai_monthly_image_limit
-    }
-
-    pub fn azure_min_interval(&self) -> Duration {
-        self.azure_min_interval
-    }
+#[cfg(test)]
+fn load_inventory_extraction(
+    lookup: &dyn Fn(&'static str) -> Result<Option<String>, ConfigError>,
+) -> Result<InventoryExtractionInputs, ConfigError> {
+    Ok(InventoryExtractionInputs {
+        azure_monthly_image_limit: bounded_i64(
+            lookup,
+            "CONTROL_AZURE_MONTHLY_IMAGE_LIMIT",
+            500,
+            0,
+            1_000_000_000,
+        )?,
+        ai_monthly_image_limit: bounded_i64(
+            lookup,
+            "CONTROL_INVENTORY_AI_MONTHLY_IMAGE_LIMIT",
+            500,
+            0,
+            1_000_000_000,
+        )?,
+        azure_min_interval: azure_min_interval(lookup)?,
+    })
 }
 
 fn build_privacy_processor(
@@ -949,9 +902,12 @@ mod tests {
         )
         .unwrap();
         let extraction = config.invoice_extraction().unwrap();
-        assert_eq!(extraction.captured_tag_ids(), Some([3, 7].as_slice()));
-        assert_eq!(extraction.monthly_page_limit(), 2_500);
-        assert_eq!(extraction.azure_min_interval(), Duration::from_millis(900));
+        assert_eq!(
+            extraction.captured_tag_ids.as_deref(),
+            Some([3, 7].as_slice())
+        );
+        assert_eq!(extraction.monthly_page_limit, 2_500);
+        assert_eq!(extraction.azure_min_interval, Duration::from_millis(900));
         assert!(config.extraction_broker().is_some());
         assert!(config.inventory_extraction().is_none());
 
@@ -981,10 +937,10 @@ mod tests {
         let defaults = load("inventory-capture", &[("CONTROL_RELEASE_ID", "release-1")]).unwrap();
         assert!(defaults.extraction_broker().is_some());
         let defaults_extraction = defaults.inventory_extraction().unwrap();
-        assert_eq!(defaults_extraction.azure_monthly_image_limit(), 500);
-        assert_eq!(defaults_extraction.ai_monthly_image_limit(), 500);
+        assert_eq!(defaults_extraction.azure_monthly_image_limit, 500);
+        assert_eq!(defaults_extraction.ai_monthly_image_limit, 500);
         assert_eq!(
-            defaults_extraction.azure_min_interval(),
+            defaults_extraction.azure_min_interval,
             Duration::from_millis(1_100)
         );
 
@@ -1001,14 +957,14 @@ mod tests {
             configured
                 .inventory_extraction()
                 .unwrap()
-                .azure_monthly_image_limit(),
+                .azure_monthly_image_limit,
             750
         );
         assert_eq!(
             configured
                 .inventory_extraction()
                 .unwrap()
-                .ai_monthly_image_limit(),
+                .ai_monthly_image_limit,
             125
         );
     }
