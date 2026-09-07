@@ -1029,6 +1029,30 @@ pub struct LegalHoldReleaseCommand<'a> {
     pub correlation_id: Uuid,
 }
 
+/// Trusted inputs for one atomic legal-hold creation.
+pub struct LegalHoldCreationCommand<'a> {
+    /// Current privacy reviewer whose durable role must be revalidated.
+    pub actor: Uuid,
+    /// Validated dataset inventory scope.
+    pub datasets: &'a [String],
+    /// Validated workshop scope.
+    pub workshop_ids: &'a [Uuid],
+    /// Validated data-subject scope.
+    pub subject_user_ids: &'a [Uuid],
+    /// Validated bounded hold reason.
+    pub reason_code: &'a str,
+    /// Validated bounded approval evidence.
+    pub approval_ref: &'a str,
+    /// Validated future expiry.
+    pub expires_at: OffsetDateTime,
+    /// Validated command idempotency key.
+    pub idempotency_key: &'a str,
+    /// Identity allocated for the new hold.
+    pub hold_id: Uuid,
+    /// Request correlation identity.
+    pub correlation_id: Uuid,
+}
+
 /// Failure from an atomic platform mutation workflow.
 #[derive(Debug, Error)]
 pub enum PlatformMutationError {
@@ -1753,6 +1777,128 @@ impl PlatformMutationStore {
         Ok(VersionedPlatformMutationOutcome {
             status: 200,
             version,
+            body,
+        })
+    }
+
+    /// Atomically admits, creates, audits, and completes one legal hold.
+    pub async fn create_legal_hold(
+        &self,
+        command: LegalHoldCreationCommand<'_>,
+    ) -> Result<VersionedPlatformMutationOutcome, PlatformMutationError> {
+        let hold_scope = json!({
+            "datasets": command.datasets,
+            "workshop_ids": command.workshop_ids,
+            "subject_user_ids": command.subject_user_ids,
+        });
+        let semantic = json!({
+            "scope": hold_scope,
+            "reason_code": command.reason_code,
+            "approval_ref": command.approval_ref,
+            "expires_at": command.expires_at,
+        });
+        let mut tx = self.store.begin().await?;
+        let roles = sqlx::query_scalar::<_, String>(
+            "select role from control.platform_role_assignments where user_id=$1 and revoked_at is null order by role for share",
+        )
+        .bind(command.actor)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?;
+        if !roles.iter().any(|role| role == "privacy_reviewer") {
+            return Err(PlatformMutationError::Forbidden);
+        }
+        let command_id = match tx
+            .admit_command(NewCommand {
+                actor_user_id: command.actor,
+                scope: "platform:privacy:legal-holds",
+                command_kind: "privacy.legal_hold.create",
+                idempotency_key: command.idempotency_key,
+                semantic_request: &semantic,
+                expected_version: None,
+            })
+            .await?
+        {
+            CommandAdmission::New { command_id } => command_id,
+            CommandAdmission::Replay {
+                response_status,
+                response_body,
+                ..
+            } => {
+                let body = response_body.unwrap_or_else(|| json!({"replayed":true}));
+                let version = body["version"].as_i64().unwrap_or(1);
+                tx.commit()
+                    .await
+                    .map_err(|_| PersistenceError::AmbiguousCommit)?;
+                return Ok(VersionedPlatformMutationOutcome {
+                    status: response_status,
+                    version,
+                    body,
+                });
+            }
+            CommandAdmission::InProgress { command_id, .. } => {
+                tx.commit()
+                    .await
+                    .map_err(|_| PersistenceError::AmbiguousCommit)?;
+                return Ok(VersionedPlatformMutationOutcome {
+                    status: 202,
+                    version: 1,
+                    body: json!({"command_id":command_id,"in_progress":true}),
+                });
+            }
+        };
+        if !command.workshop_ids.is_empty() {
+            let count = sqlx::query_scalar::<_, i64>(
+                "select count(*) from control.workshops where id=any($1)",
+            )
+            .bind(command.workshop_ids)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(PersistenceError::from)?;
+            if usize::try_from(count).ok() != Some(command.workshop_ids.len()) {
+                return Err(PlatformMutationError::Validation(
+                    "a scoped workshop does not exist",
+                ));
+            }
+        }
+        if !command.subject_user_ids.is_empty() {
+            let count =
+                sqlx::query_scalar::<_, i64>("select count(*) from control.users where id=any($1)")
+                    .bind(command.subject_user_ids)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(PersistenceError::from)?;
+            if usize::try_from(count).ok() != Some(command.subject_user_ids.len()) {
+                return Err(PlatformMutationError::Validation(
+                    "a scoped subject does not exist",
+                ));
+            }
+        }
+        sqlx::query("insert into control.legal_holds(id,scope,reason_code,approval_ref,imposed_by,expires_at) values($1,$2,$3,$4,$5,$6)")
+            .bind(command.hold_id).bind(&hold_scope).bind(command.reason_code)
+            .bind(command.approval_ref).bind(command.actor).bind(command.expires_at)
+            .execute(&mut *tx).await.map_err(PersistenceError::from)?;
+        sqlx::query("insert into control.audit_events(id,actor_audit_subject_id,workshop_id,action,target_type,target_id,correlation_id,outcome,detail) select $1,(select audit_subject_id from control.users where id=$2),null,'privacy.legal_hold.create','legal_hold',$3,$4,'accepted',jsonb_build_object('command_id',$5,'request_digest',encode(c.request_digest,'hex'),'result_class','accepted') from control.commands c where c.id=$5")
+            .bind(Uuid::new_v4()).bind(command.actor).bind(command.hold_id.to_string())
+            .bind(command.correlation_id).bind(command_id).execute(&mut *tx).await
+            .map_err(PersistenceError::from)?;
+        let body = json!({"id":command.hold_id,"version":1,"expires_at":command.expires_at});
+        tx.complete_command(
+            command_id,
+            CommandResult {
+                operation_id: None,
+                response_status: 201,
+                response_body: Some(&body),
+                result_ref: None,
+            },
+        )
+        .await?;
+        tx.commit()
+            .await
+            .map_err(|_| PersistenceError::AmbiguousCommit)?;
+        Ok(VersionedPlatformMutationOutcome {
+            status: 201,
+            version: 1,
             body,
         })
     }

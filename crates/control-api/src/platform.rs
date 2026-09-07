@@ -276,6 +276,43 @@ pub struct LegalHoldReleaseCommand {
     pub correlation_id: Uuid,
 }
 
+/// Request body for creating one bounded legal hold.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateLegalHold {
+    /// Data-inventory keys protected by the hold.
+    pub datasets: Vec<String>,
+    /// Optional bounded workshop scope.
+    pub workshop_ids: Option<Vec<Uuid>>,
+    /// Optional bounded data-subject scope.
+    pub subject_user_ids: Option<Vec<Uuid>>,
+    /// Bounded governance reason for imposing the hold.
+    pub reason_code: String,
+    /// Bounded approval evidence reference.
+    pub approval_ref: String,
+    /// Future expiry of the hold.
+    pub expires_at: OffsetDateTime,
+}
+
+/// Opaque proof that legal-hold creation semantics were validated before headers.
+pub struct ValidatedLegalHoldCreation {
+    datasets: Vec<String>,
+    workshop_ids: Vec<Uuid>,
+    subject_user_ids: Vec<Uuid>,
+    reason_code: String,
+    approval_ref: String,
+    expires_at: OffsetDateTime,
+}
+
+/// Trusted metadata supplied by the legal-hold creation HTTP boundary.
+pub struct LegalHoldCreationCommand {
+    /// Validated command idempotency key.
+    pub idempotency_key: String,
+    /// Identity allocated for the new legal hold.
+    pub hold_id: Uuid,
+    /// Request correlation identity.
+    pub correlation_id: Uuid,
+}
+
 /// Optional filters for the platform operation listing.
 #[derive(Debug, Deserialize)]
 pub struct PlatformOperationQuery {
@@ -1361,6 +1398,106 @@ pub async fn release_legal_hold(
         .map_err(map_mutation_error)
 }
 
+fn bounded_privacy_key(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && value.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+        })
+}
+
+/// Validates legal-hold creation and step-up before HTTP headers are inspected.
+pub fn validate_legal_hold_creation(
+    principal: &Principal,
+    body: CreateLegalHold,
+) -> Result<ValidatedLegalHoldCreation, PlatformError> {
+    if !principal.recent_strong_authentication {
+        return Err(PlatformError::Precondition(
+            "recent multi-factor or phishing-resistant authentication is required",
+        ));
+    }
+    if body.datasets.is_empty()
+        || body.datasets.len() > 50
+        || body
+            .datasets
+            .iter()
+            .any(|value| value != "*" && !bounded_privacy_key(value))
+    {
+        return Err(PlatformError::Validation(
+            "datasets must contain 1 to 50 bounded inventory keys",
+        ));
+    }
+    if body.reason_code.trim().is_empty()
+        || body.reason_code.len() > 100
+        || body.approval_ref.trim().is_empty()
+        || body.approval_ref.len() > 500
+    {
+        return Err(PlatformError::Validation(
+            "bounded reason_code and approval_ref are required",
+        ));
+    }
+    if body.expires_at <= OffsetDateTime::now_utc() {
+        return Err(PlatformError::Validation(
+            "legal hold expiry must be in the future",
+        ));
+    }
+    let workshop_ids = body.workshop_ids.unwrap_or_default();
+    let subject_user_ids = body.subject_user_ids.unwrap_or_default();
+    if workshop_ids.len() > 100
+        || subject_user_ids.len() > 100
+        || workshop_ids
+            .iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            != workshop_ids.len()
+        || subject_user_ids
+            .iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            != subject_user_ids.len()
+    {
+        return Err(PlatformError::Validation(
+            "legal hold UUID scopes must be unique and bounded",
+        ));
+    }
+    Ok(ValidatedLegalHoldCreation {
+        datasets: body.datasets,
+        workshop_ids,
+        subject_user_ids,
+        reason_code: body.reason_code,
+        approval_ref: body.approval_ref,
+        expires_at: body.expires_at,
+    })
+}
+
+/// Creates a validated legal hold through the atomic persistence-owned workflow.
+pub async fn create_legal_hold(
+    store: &control_persistence::api_platform::PlatformMutationStore,
+    scope: &PlatformAuthority,
+    creation: ValidatedLegalHoldCreation,
+    command: LegalHoldCreationCommand,
+) -> Result<control_persistence::api_platform::VersionedPlatformMutationOutcome, PlatformError> {
+    require_permission(scope, PlatformPermission::ReviewPrivacy)?;
+    store
+        .create_legal_hold(
+            control_persistence::api_platform::LegalHoldCreationCommand {
+                actor: scope.principal().user_id,
+                datasets: &creation.datasets,
+                workshop_ids: &creation.workshop_ids,
+                subject_user_ids: &creation.subject_user_ids,
+                reason_code: &creation.reason_code,
+                approval_ref: &creation.approval_ref,
+                expires_at: creation.expires_at,
+                idempotency_key: &command.idempotency_key,
+                hold_id: command.hold_id,
+                correlation_id: command.correlation_id,
+            },
+        )
+        .await
+        .map_err(map_mutation_error)
+}
+
 /// Checks step-up evidence and exact release confirmation before header
 /// validation, preserving the established rejection precedence.
 pub fn confirm_release_adoption(
@@ -2074,5 +2211,46 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn legal_hold_creation_requires_step_up_and_bounded_unique_scope() {
+        let principal = Principal {
+            user_id: Uuid::new_v4(),
+            issuer: "https://identity.example.test".into(),
+            subject: "privacy-reviewer".into(),
+            email: "privacy-reviewer@example.test".into(),
+            recent_strong_authentication: false,
+        };
+        let valid = || super::CreateLegalHold {
+            datasets: vec!["audit".into()],
+            workshop_ids: None,
+            subject_user_ids: None,
+            reason_code: "legal_claim".into(),
+            approval_ref: "approval:test".into(),
+            expires_at: time::OffsetDateTime::now_utc() + time::Duration::days(1),
+        };
+        assert!(matches!(
+            super::validate_legal_hold_creation(&principal, valid()),
+            Err(super::PlatformError::Precondition(_))
+        ));
+        let strong = Principal {
+            recent_strong_authentication: true,
+            ..principal
+        };
+        let repeated = Uuid::new_v4();
+        assert!(matches!(
+            super::validate_legal_hold_creation(
+                &strong,
+                super::CreateLegalHold {
+                    workshop_ids: Some(vec![repeated, repeated]),
+                    ..valid()
+                },
+            ),
+            Err(super::PlatformError::Validation(
+                "legal hold UUID scopes must be unique and bounded"
+            ))
+        ));
+        assert!(super::validate_legal_hold_creation(&strong, valid()).is_ok());
     }
 }

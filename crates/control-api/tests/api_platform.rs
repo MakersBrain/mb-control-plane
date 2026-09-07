@@ -1,18 +1,20 @@
 use control_api::authentication::{PlatformPermission, Principal};
 use control_api::platform::{
-    AdoptReleaseBody, DeleteWorkshopBody, LegalHoldReleaseCommand, PlatformAuditQuery,
-    PlatformError, PlatformOperationQuery, PlatformRoleGrant, PlatformRoleGrantCommand,
-    PlatformRoleRevoke, PlatformRoleRevokeCommand, PlatformServiceOrigins, PrivacyDecision,
-    PrivacyDecisionCommand, ProcessorTaskAcknowledgement, ProcessorTaskAcknowledgementCommand,
-    ReleaseAdoptionCommand, ReleaseLegalHold, ReleasePreflightCommand, ReleasePublicationCommand,
-    WorkshopDeletionCommand, acknowledge_processor_task, adopt_release, audit_events, authorize,
-    confirm_release_adoption, confirm_workshop_deletion, decide_privacy_request, email_deliveries,
+    AdoptReleaseBody, CreateLegalHold, DeleteWorkshopBody, LegalHoldCreationCommand,
+    LegalHoldReleaseCommand, PlatformAuditQuery, PlatformError, PlatformOperationQuery,
+    PlatformRoleGrant, PlatformRoleGrantCommand, PlatformRoleRevoke, PlatformRoleRevokeCommand,
+    PlatformServiceOrigins, PrivacyDecision, PrivacyDecisionCommand, ProcessorTaskAcknowledgement,
+    ProcessorTaskAcknowledgementCommand, ReleaseAdoptionCommand, ReleaseLegalHold,
+    ReleasePreflightCommand, ReleasePublicationCommand, WorkshopDeletionCommand,
+    acknowledge_processor_task, adopt_release, audit_events, authorize, confirm_release_adoption,
+    confirm_workshop_deletion, create_legal_hold, decide_privacy_request, email_deliveries,
     grant_platform_role, operations, overview, platform_privacy_requests, platform_roles,
     preflight_release, privacy_overview, publish_release, reconcile_workshop, release,
     release_legal_hold, release_tenants, releases, retry_failed_release, revoke_platform_role,
     schedule_workshop_deletion, status, subject_privacy_request, subject_privacy_requests, users,
-    validate_legal_hold_release, validate_platform_role_grant, validate_platform_role_revoke,
-    validate_privacy_decision, validate_processor_task_acknowledgement, workshop_detail, workshops,
+    validate_legal_hold_creation, validate_legal_hold_release, validate_platform_role_grant,
+    validate_platform_role_revoke, validate_privacy_decision,
+    validate_processor_task_acknowledgement, workshop_detail, workshops,
 };
 use control_persistence::Store;
 use control_persistence::api_platform::PlatformOverviewStore;
@@ -744,7 +746,7 @@ async fn processor_task_acknowledgement_is_atomic_replayable_and_exactly_authori
 
 #[tokio::test]
 #[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
-async fn legal_hold_release_is_atomic_replayable_and_revalidates_authority() {
+async fn legal_hold_creation_and_release_are_atomic_replayable_and_exactly_authorized() {
     let fixture = fixture().await;
     let overview = PlatformOverviewStore::new(fixture.store.clone());
     let mutations = control_persistence::api_platform::PlatformMutationStore::new(
@@ -771,6 +773,116 @@ async fn legal_hold_release_is_atomic_replayable_and_revalidates_authority() {
     sqlx::query("insert into control.platform_role_assignments(id,user_id,role,granted_by,grant_reason_code) values($1,$2,'privacy_reviewer',$2,'test')")
         .bind(role_id).bind(reviewer.user_id).execute(fixture.store.pool()).await
         .expect("insert legal-hold authority");
+    let authority = authorize(&overview, &reviewer, PlatformPermission::ReviewPrivacy)
+        .await
+        .expect("mint legal-hold creation authority");
+    let workshop = Uuid::new_v4();
+    sqlx::query("insert into control.workshops(id,slug,display_name,time_zone) values($1,$2,'Legal hold scope','Europe/Paris')")
+        .bind(workshop).bind(format!("legal-hold-{}", workshop.simple()))
+        .execute(fixture.store.pool()).await.expect("insert legal-hold workshop scope");
+    let created_hold = Uuid::new_v4();
+    let expires_at = time::OffsetDateTime::now_utc() + time::Duration::days(7);
+    let creation = validate_legal_hold_creation(
+        &reviewer,
+        CreateLegalHold {
+            datasets: vec!["audit".into()],
+            workshop_ids: Some(vec![workshop]),
+            subject_user_ids: Some(vec![reviewer.user_id]),
+            reason_code: "legal_claim".into(),
+            approval_ref: "approval:test".into(),
+            expires_at,
+        },
+    )
+    .expect("validate legal-hold creation");
+    let creation_key = format!("legal-hold-create-{created_hold}");
+    let creation_correlation = Uuid::new_v4();
+    let created = create_legal_hold(
+        &mutations,
+        &authority,
+        creation,
+        LegalHoldCreationCommand {
+            idempotency_key: creation_key.clone(),
+            hold_id: created_hold,
+            correlation_id: creation_correlation,
+        },
+    )
+    .await
+    .expect("create legal hold");
+    assert_eq!((created.status, created.version), (201, 1));
+    assert_eq!(created.body["id"], created_hold.to_string());
+    assert_eq!(
+        sqlx::query_as::<_, (serde_json::Value, String, String, Uuid, i64)>(
+            "select scope,reason_code,approval_ref,imposed_by,version from control.legal_holds where id=$1",
+        )
+        .bind(created_hold)
+        .fetch_one(fixture.store.pool())
+        .await
+        .expect("read created legal hold"),
+        (
+            serde_json::json!({"datasets":["audit"],"workshop_ids":[workshop],"subject_user_ids":[reviewer.user_id]}),
+            "legal_claim".into(),
+            "approval:test".into(),
+            reviewer.user_id,
+            1,
+        )
+    );
+    assert_eq!(
+        sqlx::query_as::<
+            _,
+            (
+                String,
+                Option<i32>,
+                Option<serde_json::Value>,
+                Option<String>,
+                Option<Uuid>,
+                Uuid
+            ),
+        >(
+            "select c.state,c.response_status,c.response_body,c.result_ref,c.operation_id,
+                    (select correlation_id from control.audit_events
+                      where action='privacy.legal_hold.create' and target_id=$2)
+               from control.commands c where c.scope='platform:privacy:legal-holds'
+                and c.idempotency_key=$1",
+        )
+        .bind(&creation_key)
+        .bind(created_hold.to_string())
+        .fetch_one(fixture.store.pool())
+        .await
+        .expect("read completed legal-hold command"),
+        (
+            "completed".into(),
+            Some(201),
+            Some(created.body.clone()),
+            None,
+            None,
+            creation_correlation,
+        )
+    );
+    let replay = validate_legal_hold_creation(
+        &reviewer,
+        CreateLegalHold {
+            datasets: vec!["audit".into()],
+            workshop_ids: Some(vec![workshop]),
+            subject_user_ids: Some(vec![reviewer.user_id]),
+            reason_code: "legal_claim".into(),
+            approval_ref: "approval:test".into(),
+            expires_at,
+        },
+    )
+    .expect("validate legal-hold creation replay");
+    let replayed_creation = create_legal_hold(
+        &mutations,
+        &authority,
+        replay,
+        LegalHoldCreationCommand {
+            idempotency_key: creation_key,
+            hold_id: Uuid::new_v4(),
+            correlation_id: Uuid::new_v4(),
+        },
+    )
+    .await
+    .expect("replay legal-hold creation");
+    assert_eq!(replayed_creation.body, created.body);
     let hold = Uuid::new_v4();
     sqlx::query("insert into control.legal_holds(id,scope,reason_code,approval_ref,imposed_by,expires_at,version) values($1,'{\"datasets\":[\"audit\"]}','legal_claim','approval:test',$2,now()+interval '7 days',4)")
         .bind(hold).bind(reviewer.user_id).execute(fixture.store.pool()).await
@@ -803,12 +915,154 @@ async fn legal_hold_release_is_atomic_replayable_and_revalidates_authority() {
         .await,
         Err(PlatformError::Forbidden)
     ));
+    let revoked_creation_id = Uuid::new_v4();
+    let revoked_creation = validate_legal_hold_creation(
+        &reviewer,
+        CreateLegalHold {
+            datasets: vec!["audit".into()],
+            workshop_ids: None,
+            subject_user_ids: None,
+            reason_code: "legal_claim".into(),
+            approval_ref: "approval:revoked".into(),
+            expires_at,
+        },
+    )
+    .expect("validate creation before authority recheck");
+    assert!(matches!(
+        create_legal_hold(
+            &mutations,
+            &stale_authority,
+            revoked_creation,
+            LegalHoldCreationCommand {
+                idempotency_key: "legal-hold-create-revoked".into(),
+                hold_id: revoked_creation_id,
+                correlation_id: Uuid::new_v4(),
+            },
+        )
+        .await,
+        Err(PlatformError::Forbidden)
+    ));
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64)>(
+            "select (select count(*) from control.legal_holds where id=$1),
+                    (select count(*) from control.commands where idempotency_key='legal-hold-create-revoked')",
+        )
+        .bind(revoked_creation_id)
+        .fetch_one(fixture.store.pool())
+        .await
+        .expect("prove revoked creation has no effects"),
+        (0, 0)
+    );
     sqlx::query("insert into control.platform_role_assignments(id,user_id,role,granted_by,grant_reason_code) values($1,$2,'privacy_reviewer',$2,'test-restored')")
         .bind(Uuid::new_v4()).bind(reviewer.user_id).execute(fixture.store.pool()).await
         .expect("restore legal-hold authority");
     let authority = authorize(&overview, &reviewer, PlatformPermission::ReviewPrivacy)
         .await
         .expect("mint current legal-hold authority");
+    for (key, workshops, subjects, expected) in [
+        (
+            "legal-hold-unknown-workshop",
+            vec![Uuid::new_v4()],
+            Vec::new(),
+            "a scoped workshop does not exist",
+        ),
+        (
+            "legal-hold-unknown-subject",
+            Vec::new(),
+            vec![Uuid::new_v4()],
+            "a scoped subject does not exist",
+        ),
+    ] {
+        let rejected_id = Uuid::new_v4();
+        let rejected = validate_legal_hold_creation(
+            &reviewer,
+            CreateLegalHold {
+                datasets: vec!["audit".into()],
+                workshop_ids: Some(workshops),
+                subject_user_ids: Some(subjects),
+                reason_code: "legal_claim".into(),
+                approval_ref: "approval:missing-scope".into(),
+                expires_at,
+            },
+        )
+        .expect("validate missing-scope creation");
+        assert!(matches!(
+            create_legal_hold(
+                &mutations,
+                &authority,
+                rejected,
+                LegalHoldCreationCommand {
+                    idempotency_key: key.into(),
+                    hold_id: rejected_id,
+                    correlation_id: Uuid::new_v4(),
+                },
+            )
+            .await,
+            Err(PlatformError::Validation(message)) if message == expected
+        ));
+        assert_eq!(
+            sqlx::query_as::<_, (i64, i64)>(
+                "select (select count(*) from control.legal_holds where id=$1),
+                        (select count(*) from control.commands where idempotency_key=$2)",
+            )
+            .bind(rejected_id)
+            .bind(key)
+            .fetch_one(fixture.store.pool())
+            .await
+            .expect("prove missing scope rollback"),
+            (0, 0)
+        );
+    }
+    sqlx::query("create function public.reject_legal_hold_audit() returns trigger language plpgsql as 'begin raise exception ''forced legal hold audit failure''; end'")
+        .execute(fixture.store.pool()).await.expect("install legal-hold audit failure function");
+    sqlx::query("create trigger reject_legal_hold_audit before insert on control.audit_events for each row when (new.action='privacy.legal_hold.create') execute function public.reject_legal_hold_audit()")
+        .execute(fixture.store.pool()).await.expect("install legal-hold audit failure trigger");
+    let failed_id = Uuid::new_v4();
+    let failed = validate_legal_hold_creation(
+        &reviewer,
+        CreateLegalHold {
+            datasets: vec!["audit".into()],
+            workshop_ids: None,
+            subject_user_ids: None,
+            reason_code: "legal_claim".into(),
+            approval_ref: "approval:forced-failure".into(),
+            expires_at,
+        },
+    )
+    .expect("validate forced-failure creation");
+    assert!(
+        create_legal_hold(
+            &mutations,
+            &authority,
+            failed,
+            LegalHoldCreationCommand {
+                idempotency_key: "legal-hold-create-forced-failure".into(),
+                hold_id: failed_id,
+                correlation_id: Uuid::new_v4(),
+            },
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64)>(
+            "select (select count(*) from control.legal_holds where id=$1),
+                    (select count(*) from control.commands where idempotency_key='legal-hold-create-forced-failure')",
+        )
+        .bind(failed_id)
+        .fetch_one(fixture.store.pool())
+        .await
+        .expect("prove late legal-hold rollback"),
+        (0, 0)
+    );
+    sqlx::query("drop trigger reject_legal_hold_audit on control.audit_events")
+        .execute(fixture.store.pool())
+        .await
+        .expect("remove legal-hold audit failure trigger");
+    sqlx::query("drop function public.reject_legal_hold_audit()")
+        .execute(fixture.store.pool())
+        .await
+        .expect("remove legal-hold audit failure function");
     let stale = validate_legal_hold_release(
         &reviewer,
         hold,

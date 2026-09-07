@@ -1,7 +1,7 @@
 use serde_json::{Map, Value, json};
 use utoipa::OpenApi;
 
-use control_api::platform::ReleaseLegalHold;
+use control_api::platform::{CreateLegalHold, ReleaseLegalHold};
 
 use crate::api::carrier_secrets::{
     CarrierCredentials, CarrierSecretBody, CarrierSecretDeleteResponse, CarrierSecretResponse,
@@ -39,9 +39,8 @@ use crate::api::contracts::{
 use crate::api::domains::{CustomDomainCreateBody, WebshopDomainResponse};
 use crate::api::email_domains::{EmailDomainCreateBody, EmailDomainResponse};
 use crate::api::governance::{
-    CreateLegalHold, CreatePrivacyIncident, CreatePrivacyRequest, CreateRetentionRun,
-    PlatformRoleGrant, PlatformRoleRevoke, PrivacyDecision, PrivacyIncidentAssessment,
-    ProcessorTaskAcknowledgement,
+    CreatePrivacyIncident, CreatePrivacyRequest, CreateRetentionRun, PlatformRoleGrant,
+    PlatformRoleRevoke, PrivacyDecision, PrivacyIncidentAssessment, ProcessorTaskAcknowledgement,
 };
 use crate::api::smtp::{WebshopSmtpBody, WebshopSmtpResponse};
 use crate::api::webshop::{

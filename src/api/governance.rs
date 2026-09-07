@@ -1,5 +1,5 @@
 use super::*;
-use control_api::platform::ReleaseLegalHold;
+use control_api::platform::{CreateLegalHold, ReleaseLegalHold};
 
 pub(super) async fn platform_roles_list(
     State(state): State<state::PlatformState>,
@@ -1012,16 +1012,6 @@ pub(super) async fn platform_privacy_incident_assess(
     Ok((etag(&resource, expected + 1)?, Json(response)))
 }
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub(crate) struct CreateLegalHold {
-    datasets: Vec<String>,
-    workshop_ids: Option<Vec<Uuid>>,
-    subject_user_ids: Option<Vec<Uuid>>,
-    reason_code: String,
-    approval_ref: String,
-    expires_at: OffsetDateTime,
-}
-
 pub(super) async fn platform_privacy_legal_hold_create(
     State(state): State<state::PlatformState>,
     headers: HeaderMap,
@@ -1029,139 +1019,32 @@ pub(super) async fn platform_privacy_legal_hold_create(
     Json(body): Json<CreateLegalHold>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let who = scope.principal();
-    require_step_up(who)?;
-    if body.datasets.is_empty()
-        || body.datasets.len() > 50
-        || body
-            .datasets
-            .iter()
-            .any(|value| value != "*" && !bounded_privacy_key(value))
-    {
-        return Err(ApiError::Validation(
-            "datasets must contain 1 to 50 bounded inventory keys",
-        ));
-    }
-    if body.reason_code.trim().is_empty()
-        || body.reason_code.len() > 100
-        || body.approval_ref.trim().is_empty()
-        || body.approval_ref.len() > 500
-    {
-        return Err(ApiError::Validation(
-            "bounded reason_code and approval_ref are required",
-        ));
-    }
-    if body.expires_at <= OffsetDateTime::now_utc() {
-        return Err(ApiError::Validation(
-            "legal hold expiry must be in the future",
-        ));
-    }
-    let workshops = body.workshop_ids.unwrap_or_default();
-    let subjects = body.subject_user_ids.unwrap_or_default();
-    if workshops.len() > 100
-        || subjects.len() > 100
-        || workshops
-            .iter()
-            .copied()
-            .collect::<std::collections::HashSet<_>>()
-            .len()
-            != workshops.len()
-        || subjects
-            .iter()
-            .copied()
-            .collect::<std::collections::HashSet<_>>()
-            .len()
-            != subjects.len()
-    {
-        return Err(ApiError::Validation(
-            "legal hold UUID scopes must be unique and bounded",
-        ));
-    }
-    let hold_scope =
-        json!({"datasets":body.datasets,"workshop_ids":workshops,"subject_user_ids":subjects});
+    let creation = control_api::platform::validate_legal_hold_creation(who, body)
+        .map_err(super::platform::platform_error)?;
     let key = idempotency(&headers)?.to_owned();
-    let id = Uuid::new_v4();
-    let correlation = Uuid::new_v4();
-    let semantic = json!({"scope":hold_scope,"reason_code":body.reason_code,"approval_ref":body.approval_ref,"expires_at":body.expires_at});
-    let mut tx = state.store().begin().await?;
-    revalidate_platform_scope(&mut tx, &scope).await?;
-    let command_id = match tx
-        .admit_command(NewCommand {
-            actor_user_id: who.user_id,
-            scope: "platform:privacy:legal-holds",
-            command_kind: "privacy.legal_hold.create",
-            idempotency_key: &key,
-            semantic_request: &semantic,
-            expected_version: None,
-        })
-        .await
-        .map_err(command_error)?
-    {
-        CommandAdmission::New { command_id } => command_id,
-        CommandAdmission::Replay {
-            response_status,
-            response_body,
-            ..
-        } => {
-            tx.commit().await?;
-            return Ok((
-                StatusCode::from_u16(response_status).unwrap_or(StatusCode::CREATED),
-                Json(response_body.unwrap_or_else(|| json!({"replayed":true}))),
-            ));
-        }
-        CommandAdmission::InProgress { command_id, .. } => {
-            tx.commit().await?;
-            return Ok((
-                StatusCode::ACCEPTED,
-                Json(json!({"command_id":command_id,"in_progress":true})),
-            ));
-        }
-    };
-    if !workshops.is_empty() {
-        let count =
-            sqlx::query_scalar::<_, i64>("select count(*) from control.workshops where id=any($1)")
-                .bind(&workshops)
-                .fetch_one(&mut *tx)
-                .await?;
-        if usize::try_from(count).ok() != Some(workshops.len()) {
-            return Err(ApiError::Validation("a scoped workshop does not exist"));
-        }
-    }
-    if !subjects.is_empty() {
-        let count =
-            sqlx::query_scalar::<_, i64>("select count(*) from control.users where id=any($1)")
-                .bind(&subjects)
-                .fetch_one(&mut *tx)
-                .await?;
-        if usize::try_from(count).ok() != Some(subjects.len()) {
-            return Err(ApiError::Validation("a scoped subject does not exist"));
-        }
-    }
-    sqlx::query("insert into control.legal_holds(id,scope,reason_code,approval_ref,imposed_by,expires_at) values($1,$2,$3,$4,$5,$6)").bind(id).bind(&hold_scope).bind(&body.reason_code).bind(&body.approval_ref).bind(who.user_id).bind(body.expires_at).execute(&mut *tx).await?;
-    audit_command(
-        &mut tx,
-        (Some(who.user_id), None),
-        "privacy.legal_hold.create",
-        "legal_hold",
-        id.to_string(),
-        correlation,
-        command_id,
+    let authority = control_api::platform::authorize(
+        &platform_overview_store(state.store()),
+        who,
+        control_api::authentication::PlatformPermission::ReviewPrivacy,
     )
-    .await?;
-    let response = json!({"id":id,"version":1,"expires_at":body.expires_at});
-    let result_ref = id.to_string();
-    tx.complete_command(
-        command_id,
-        CommandResult {
-            operation_id: None,
-            response_status: StatusCode::CREATED.as_u16(),
-            response_body: Some(&response),
-            result_ref: Some(&result_ref),
+    .await
+    .map_err(super::platform::platform_error)?;
+    let outcome = control_api::platform::create_legal_hold(
+        &platform_mutation_store(state.store(), state.tenant_store()),
+        &authority,
+        creation,
+        control_api::platform::LegalHoldCreationCommand {
+            idempotency_key: key,
+            hold_id: Uuid::new_v4(),
+            correlation_id: Uuid::new_v4(),
         },
     )
     .await
-    .map_err(command_error)?;
-    tx.commit().await?;
-    Ok((StatusCode::CREATED, Json(response)))
+    .map_err(super::platform::platform_error)?;
+    Ok((
+        StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::CREATED),
+        Json(outcome.body),
+    ))
 }
 
 pub(super) async fn platform_privacy_legal_hold_release(
