@@ -1741,8 +1741,9 @@ dry-run. All statuses must refer to that exact SHA.
 - [x] Generated OpenAPI/TypeScript output is unchanged (regenerated and
   compared cleanly on the current revision).
 - [ ] PostgreSQL, Docker recovery, Odoo bridge, and release dry-run suites pass.
-- [ ] Workspace formatting, Clippy, unit tests, doctests, rustdoc, release build,
-  graph checks, ledgers, and diff hygiene pass at the same revision.
+- [x] Workspace formatting, Clippy, unit tests, doctests, rustdoc, release build,
+  graph checks, ledgers, and diff hygiene pass at the same revision (the
+  repository verifier completed successfully on the current revision).
 
 ## Recommended commit sequence
 
