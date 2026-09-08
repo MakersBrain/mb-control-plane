@@ -27,13 +27,13 @@ pub struct ApiStateConfig {
     /// Optional public port used when constructing tenant URLs.
     pub tenant_public_port: Option<u16>,
     /// Internal service bearer credential.
-    pub internal_token: SecretString,
+    pub internal_token: ApiSecret,
     /// Metrics endpoint bearer credential.
-    pub metrics_token: SecretString,
+    pub metrics_token: ApiSecret,
     /// Mail-event endpoint bearer credential.
-    pub mail_event_token: SecretString,
+    pub mail_event_token: ApiSecret,
     /// Release-publication endpoint bearer credential.
-    pub release_publish_token: SecretString,
+    pub release_publish_token: ApiSecret,
     /// PEM file containing invitation verification keys.
     pub invitation_verification_keys_file: PathBuf,
     /// Identifier of the invitation signing key.
@@ -43,11 +43,11 @@ pub struct ApiStateConfig {
     /// Optional deployment-driver Unix socket.
     pub deployment_driver_socket: Option<PathBuf>,
     /// Deployment-driver bearer credential.
-    pub deployment_driver_token: SecretString,
+    pub deployment_driver_token: ApiSecret,
     /// Extraction-broker service URL.
     pub extraction_broker_url: Url,
     /// Extraction-broker bearer credential.
-    pub extraction_broker_token: SecretString,
+    pub extraction_broker_token: ApiSecret,
     /// Whether self-signup is enabled.
     pub allow_self_signup: bool,
     /// Normalized operator email addresses.
@@ -68,4 +68,21 @@ pub struct ApiBootstrapParts {
     pub tenant_database_url: SecretString,
     /// API runtime state configuration.
     pub state: ApiStateConfig,
+}
+
+/// Opaque startup secret consumed only while constructing a runtime client.
+pub struct ApiSecret(Box<str>);
+
+impl ApiSecret {
+    /// Wraps a resolved runtime secret at process composition.
+    #[must_use]
+    pub fn from_secret(secret: SecretString) -> Self {
+        Self(secret.expose_for_construction().into_boxed_str())
+    }
+
+    /// Consumes the secret for construction of a narrow runtime capability.
+    #[must_use]
+    pub fn expose_for_construction(self) -> String {
+        self.0.into_string()
+    }
 }
