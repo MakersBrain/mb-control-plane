@@ -2,7 +2,6 @@
 # Classes: E effects, P PostgreSQL, T tracing, D dependency/module, B behavior,
 # F filesystem, C compiler capability, R retirement.
 source	classes	owner	replacement_tranche
-src/docker_driver/recovery.rs	C,P	control-driver	R3
 src/docker_driver/release.rs	B,E,P	control-driver	R3
 src/docker_driver/release_route_publication_db.rs	D,R	control-persistence	R3
 src/docker_driver/release_route_recovery_db.rs	D,P,R,T	control-persistence	R3

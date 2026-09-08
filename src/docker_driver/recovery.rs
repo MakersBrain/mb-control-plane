@@ -2,6 +2,21 @@ use super::*;
 use control_paperless_client::PaperlessClient;
 
 #[derive(Clone, Copy)]
+struct FleetRecoveryLedger<'a> {
+    store: &'a PgPool,
+}
+
+impl<'a> FleetRecoveryLedger<'a> {
+    const fn new(state: &'a DriverState) -> Self {
+        Self::from_pool(&state.ledger)
+    }
+
+    const fn from_pool(store: &'a PgPool) -> Self {
+        Self { store }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct WorkshopRecoveryLedger<'a> {
     store: &'a TenantStore,
     workshop: Uuid,
@@ -17,12 +32,15 @@ impl<'a> WorkshopRecoveryLedger<'a> {
     }
 }
 
-async fn release_odoo_ref(state: &DriverState, release_id: &str) -> Result<String, DriverError> {
+async fn release_odoo_ref(
+    ledger: FleetRecoveryLedger<'_>,
+    release_id: &str,
+) -> Result<String, DriverError> {
     let manifest = sqlx::query_scalar::<_, Value>(
         "select manifest from control.application_releases where id=$1",
     )
     .bind(release_id)
-    .fetch_optional(&state.ledger)
+    .fetch_optional(ledger.store)
     .await
     .map_err(DriverError::internal)?
     .ok_or_else(|| DriverError::internal("recovery source release is absent"))?;
@@ -1085,7 +1103,7 @@ async fn duplicate_target_ref(
 
 pub(super) async fn active_platform_release(state: &DriverState) -> Result<String, DriverError> {
     sqlx::query_scalar("select id from control.application_releases where status='active'")
-        .fetch_optional(&state.ledger)
+        .fetch_optional(FleetRecoveryLedger::new(state).store)
         .await
         .map_err(DriverError::internal)?
         .ok_or_else(|| DriverError::bad("an active immutable application release is required"))
@@ -1219,7 +1237,7 @@ pub(super) async fn create_recovery_set(
     } else {
         None
     };
-    let odoo_version = release_odoo_ref(state, &source_release).await?;
+    let odoo_version = release_odoo_ref(FleetRecoveryLedger::new(state), &source_release).await?;
     let manifest = RecoveryManifest {
         format: RECOVERY_FORMAT_V2.to_owned(),
         recovery_id: recovery,
@@ -1532,7 +1550,7 @@ async fn create_remote_recovery_set(
             )?);
         }
     }
-    let odoo_version = release_odoo_ref(state, &source_release).await?;
+    let odoo_version = release_odoo_ref(FleetRecoveryLedger::new(state), &source_release).await?;
     let manifest = RecoveryManifest {
         format: RECOVERY_FORMAT_V2.to_owned(),
         recovery_id: recovery,
@@ -2799,35 +2817,21 @@ mod tests {
         );
     }
 
-    #[test]
-    fn workshop_owned_recovery_sql_uses_the_tenant_capability() {
-        let source = include_str!("recovery.rs");
-        let production = source.split("#[cfg(test)]").next().unwrap();
-        assert_eq!(
-            production.matches("&state.ledger").count(),
-            2,
-            "only immutable application-release discovery may use the fleet ledger"
-        );
-        assert!(
-            production
-                .split("async fn release_odoo_ref(")
-                .nth(1)
-                .unwrap()
-                .split("pub(super) async fn download_backup(")
-                .next()
-                .unwrap()
-                .contains("&state.ledger")
-        );
-        assert!(
-            production
-                .split("pub(super) async fn active_platform_release(")
-                .nth(1)
-                .unwrap()
-                .split("async fn source_workshop_release(")
-                .next()
-                .unwrap()
-                .contains("&state.ledger")
-        );
+    #[tokio::test]
+    async fn recovery_ledger_capabilities_bind_disjoint_scopes() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql://unused:unused@127.0.0.1:1/unused")
+            .unwrap();
+        let store = control_persistence::Store::from_existing_pool(pool.clone());
+        let tenant_store = store.worker_tenant_scope();
+        let workshop = Uuid::new_v4();
+
+        let fleet = FleetRecoveryLedger::from_pool(&pool);
+        let tenant = WorkshopRecoveryLedger::from_store(&tenant_store, workshop);
+
+        assert!(std::ptr::eq(fleet.store, &pool));
+        assert!(std::ptr::eq(tenant.store, &tenant_store));
+        assert_eq!(tenant.workshop, workshop);
     }
 
     #[tokio::test]

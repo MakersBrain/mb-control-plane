@@ -2352,18 +2352,27 @@ pub(super) async fn verify_odoo_tenant(
     ))
 }
 
-async fn load_tenant_routes(state: &DriverState) -> Result<Vec<TenantRoute>, DriverError> {
-    const BATCH_SIZE: usize = 500;
+type StartupTenantRow = (Uuid, String, Option<String>, bool);
 
-    let mut transaction = state.ledger.begin().await.map_err(DriverError::internal)?;
-    sqlx::query("set transaction isolation level repeatable read read only")
-        .execute(&mut *transaction)
-        .await
-        .map_err(DriverError::internal)?;
-    let mut after = None;
-    let mut tenants = Vec::new();
-    loop {
-        let rows = sqlx::query_as::<_, (Uuid, String, Option<String>, bool)>(
+const STARTUP_TENANT_BATCH_SIZE: usize = 500;
+
+#[async_trait::async_trait]
+trait StartupTenantSnapshot {
+    async fn read_page(
+        &mut self,
+        after: Option<Uuid>,
+        limit: usize,
+    ) -> Result<Vec<StartupTenantRow>, DriverError>;
+}
+
+#[async_trait::async_trait]
+impl StartupTenantSnapshot for sqlx::Transaction<'_, sqlx::Postgres> {
+    async fn read_page(
+        &mut self,
+        after: Option<Uuid>,
+        limit: usize,
+    ) -> Result<Vec<StartupTenantRow>, DriverError> {
+        sqlx::query_as::<_, StartupTenantRow>(
             "select w.id,d.database_ref,
                 (select s.base_url from control.service_instances s
                   where s.workshop_id=w.id and s.service='paperless'
@@ -2384,15 +2393,25 @@ async fn load_tenant_routes(state: &DriverState) -> Result<Vec<TenantRoute>, Dri
           limit $2",
         )
         .bind(after)
-        .bind(i64::try_from(BATCH_SIZE).expect("startup batch size is bounded"))
-        .fetch_all(&mut *transaction)
+        .bind(i64::try_from(limit).map_err(DriverError::internal)?)
+        .fetch_all(&mut **self)
         .await
-        .map_err(DriverError::internal)?;
+        .map_err(DriverError::internal)
+    }
+}
+
+async fn collect_tenant_routes(
+    snapshot: &mut impl StartupTenantSnapshot,
+) -> Result<Vec<TenantRoute>, DriverError> {
+    let mut after = None;
+    let mut tenants = Vec::new();
+    loop {
+        let rows = snapshot.read_page(after, STARTUP_TENANT_BATCH_SIZE).await?;
         if rows.is_empty() {
             break;
         }
         after = rows.last().map(|row| row.0);
-        let complete = rows.len() < BATCH_SIZE;
+        let complete = rows.len() < STARTUP_TENANT_BATCH_SIZE;
         tenants.extend(rows.into_iter().map(
             |(workshop, database_ref, paperless_base_url, unresolved_operation)| TenantRoute {
                 workshop,
@@ -2405,6 +2424,16 @@ async fn load_tenant_routes(state: &DriverState) -> Result<Vec<TenantRoute>, Dri
             break;
         }
     }
+    Ok(tenants)
+}
+
+async fn load_tenant_routes(state: &DriverState) -> Result<Vec<TenantRoute>, DriverError> {
+    let mut transaction = state.ledger.begin().await.map_err(DriverError::internal)?;
+    sqlx::query("set transaction isolation level repeatable read read only")
+        .execute(&mut *transaction)
+        .await
+        .map_err(DriverError::internal)?;
+    let tenants = collect_tenant_routes(&mut transaction).await?;
     transaction.commit().await.map_err(DriverError::internal)?;
     Ok(tenants)
 }
@@ -2617,16 +2646,64 @@ mod tests {
         assert!(startup_route_page_is_full(after, maximum + 1, next).is_err());
     }
 
-    #[test]
-    fn startup_tenant_discovery_is_keyset_batched_from_one_coherent_snapshot() {
-        let startup = include_str!("startup.rs");
-        let production = startup.rsplit_once("#[cfg(test)]").unwrap().0;
-        assert!(production.contains("set transaction isolation level repeatable read read only"));
-        assert!(production.contains("and ($1::uuid is null or w.id>$1)"));
-        assert!(production.contains("limit $2"));
-        assert!(!production.contains(
-            "and d.state not in ('restoring','deleted') and d.public_hostname is not null\n          order by w.id"
-        ));
+    struct RecordingTenantSnapshot {
+        pages: std::collections::VecDeque<Vec<StartupTenantRow>>,
+        calls: Vec<(Option<Uuid>, usize)>,
+    }
+
+    #[async_trait::async_trait]
+    impl StartupTenantSnapshot for RecordingTenantSnapshot {
+        async fn read_page(
+            &mut self,
+            after: Option<Uuid>,
+            limit: usize,
+        ) -> Result<Vec<StartupTenantRow>, DriverError> {
+            self.calls.push((after, limit));
+            Ok(self.pages.pop_front().unwrap_or_default())
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_tenant_discovery_is_keyset_batched_through_one_snapshot() {
+        let first_page = (1..=STARTUP_TENANT_BATCH_SIZE)
+            .map(|index| {
+                let workshop = Uuid::from_u128(index as u128);
+                (workshop, format!("tenant_{index}"), None, false)
+            })
+            .collect::<Vec<_>>();
+        let first_cursor = first_page.last().map(|row| row.0);
+        let final_workshop = Uuid::from_u128((STARTUP_TENANT_BATCH_SIZE + 1) as u128);
+        let mut snapshot = RecordingTenantSnapshot {
+            pages: std::collections::VecDeque::from([
+                first_page,
+                vec![(final_workshop, "tenant_final".into(), None, true)],
+            ]),
+            calls: Vec::new(),
+        };
+
+        let tenants = collect_tenant_routes(&mut snapshot).await.unwrap();
+
+        assert_eq!(
+            (
+                snapshot.calls,
+                tenants.len(),
+                tenants.last().map(|tenant| {
+                    (
+                        tenant.workshop,
+                        tenant.database_ref.as_str(),
+                        tenant.unresolved_operation,
+                    )
+                }),
+            ),
+            (
+                vec![
+                    (None, STARTUP_TENANT_BATCH_SIZE),
+                    (first_cursor, STARTUP_TENANT_BATCH_SIZE),
+                ],
+                STARTUP_TENANT_BATCH_SIZE + 1,
+                Some((final_workshop, "tenant_final", true)),
+            )
+        );
     }
 
     #[test]
