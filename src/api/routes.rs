@@ -663,7 +663,6 @@ mod tests {
             workshop_id: Uuid,
         ) -> ApiResult<WorkshopRouteMembership> {
             self.authority
-                .clone()
                 .filter(|authority| {
                     principal_id == self.principal.user_id && authority.workshop_id() == workshop_id
                 })
