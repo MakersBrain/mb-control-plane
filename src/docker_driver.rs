@@ -268,8 +268,9 @@ impl DockerDriverConfig {
         if token == privacy_token {
             anyhow::bail!("DRIVER_TOKEN and DRIVER_PRIVACY_TOKEN must be distinct");
         }
-        let token_digest = bearer_digest(token.as_bytes());
-        let privacy_token_digest = bearer_digest(privacy_token.as_bytes());
+        let token_digest = control_driver::application::bearer_digest(token.as_bytes());
+        let privacy_token_digest =
+            control_driver::application::bearer_digest(privacy_token.as_bytes());
         drop(token);
         drop(privacy_token);
         let runtime_secret_source = required("DRIVER_RUNTIME_SECRET_SOURCE")?;
@@ -397,22 +398,6 @@ impl DockerDriverConfig {
 
 fn required(name: &'static str) -> anyhow::Result<String> {
     control_runtime_secrets::required_configuration(name).map_err(anyhow::Error::msg)
-}
-
-fn bearer_digest(value: &[u8]) -> [u8; 32] {
-    Sha256::digest(value).into()
-}
-
-fn bearer_matches(value: &str, expected: &[u8; 32]) -> bool {
-    let Some(token) = value.strip_prefix("Bearer ") else {
-        return false;
-    };
-    let actual = bearer_digest(token.as_bytes());
-    actual
-        .iter()
-        .zip(expected)
-        .fold(0u8, |difference, (left, right)| difference | (left ^ right))
-        == 0
 }
 
 fn digest_pinned_image(name: &'static str, value: &str) -> anyhow::Result<String> {
@@ -2595,7 +2580,9 @@ async fn tenant(
     if !headers
         .get("authorization")
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| bearer_matches(value, &state.config.token_digest))
+        .is_some_and(|value| {
+            control_driver::application::bearer_matches(value, &state.config.token_digest)
+        })
     {
         return Err(DriverError(StatusCode::UNAUTHORIZED, "unauthorized".into()));
     }
@@ -4847,17 +4834,32 @@ mod tests {
 
     #[test]
     fn bearer_digest_authentication_is_exact_and_scheme_sensitive() {
-        let digest = bearer_digest(b"driver-secret");
-        assert!(bearer_matches("Bearer driver-secret", &digest));
-        assert!(!bearer_matches("bearer driver-secret", &digest));
-        assert!(!bearer_matches("Bearer driver-secret ", &digest));
-        assert!(!bearer_matches("Bearer other-secret", &digest));
-        assert!(!bearer_matches("Bearer driver-secret\n", &digest));
+        let digest = control_driver::application::bearer_digest(b"driver-secret");
+        assert!(control_driver::application::bearer_matches(
+            "Bearer driver-secret",
+            &digest
+        ));
+        assert!(!control_driver::application::bearer_matches(
+            "bearer driver-secret",
+            &digest
+        ));
+        assert!(!control_driver::application::bearer_matches(
+            "Bearer driver-secret ",
+            &digest
+        ));
+        assert!(!control_driver::application::bearer_matches(
+            "Bearer other-secret",
+            &digest
+        ));
+        assert!(!control_driver::application::bearer_matches(
+            "Bearer driver-secret\n",
+            &digest
+        ));
     }
 
     #[test]
     fn bearer_digest_has_fixed_size_and_does_not_retain_plaintext() {
-        let digest = bearer_digest(b"driver-secret");
+        let digest = control_driver::application::bearer_digest(b"driver-secret");
         assert_eq!(digest.len(), 32);
         assert_ne!(digest, [0; 32]);
     }

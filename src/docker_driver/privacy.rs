@@ -202,7 +202,9 @@ pub(super) async fn export(
     if !headers
         .get("authorization")
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| super::bearer_matches(value, &state.config.privacy_token_digest))
+        .is_some_and(|value| {
+            control_driver::application::bearer_matches(value, &state.config.privacy_token_digest)
+        })
     {
         return Err(DriverError(StatusCode::UNAUTHORIZED, "unauthorized".into()));
     }

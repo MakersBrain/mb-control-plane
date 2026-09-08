@@ -7,11 +7,32 @@ use async_trait::async_trait;
 use axum::Router;
 use control_persistence::{PersistenceError, Store};
 use control_runtime_secrets::SecretString;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::net::{TcpListener, UnixListener};
 
 use crate::runtime::RuntimeBackendKind;
 use crate::task_supervision::{DriverTaskSupervisor, TaskAdmissionError};
+
+/// Hashes a bearer credential for secret-free long-lived driver state.
+#[must_use]
+pub fn bearer_digest(value: &[u8]) -> [u8; 32] {
+    Sha256::digest(value).into()
+}
+
+/// Compares an HTTP Bearer value with a retained credential digest.
+#[must_use]
+pub fn bearer_matches(value: &str, expected: &[u8; 32]) -> bool {
+    let Some(token) = value.strip_prefix("Bearer ") else {
+        return false;
+    };
+    let actual = bearer_digest(token.as_bytes());
+    actual
+        .iter()
+        .zip(expected)
+        .fold(0u8, |difference, (left, right)| difference | (left ^ right))
+        == 0
+}
 
 /// Process-selected listener transport preserving both driver-server modes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -334,5 +355,15 @@ mod tests {
         let rendered = format!("{error:?} {error}");
         assert!(!rendered.contains("database_url"));
         assert!(!rendered.contains("credential"));
+    }
+
+    #[test]
+    fn bearer_matching_is_exact_and_digest_only() {
+        let digest = bearer_digest(b"driver-secret");
+        assert!(bearer_matches("Bearer driver-secret", &digest));
+        assert!(!bearer_matches("bearer driver-secret", &digest));
+        assert!(!bearer_matches("Bearer driver-secret ", &digest));
+        assert!(!bearer_matches("Bearer other-secret", &digest));
+        assert_eq!(digest.len(), 32);
     }
 }
