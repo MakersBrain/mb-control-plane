@@ -38,12 +38,11 @@ use control_api::contracts::*;
 use governance::*;
 pub(crate) mod carrier_secrets;
 pub(crate) mod internal;
-pub(crate) mod recovery;
-pub(crate) mod smtp;
 #[cfg(test)]
-use internal::valid_gtin14;
 pub(crate) mod platform;
+pub(crate) mod recovery;
 pub(crate) mod routes;
+pub(crate) mod smtp;
 pub(crate) use control_api::platform::DeleteWorkshopBody;
 pub(crate) use platform::AdoptReleaseBody;
 pub(crate) mod workshops;
@@ -513,14 +512,14 @@ async fn platform_roles(state: &AppState, who: &Principal) -> ApiResult<Vec<Stri
 
 #[cfg(test)]
 mod tests {
-    use super::{ApiError, etag, expected_version, valid_gtin14};
+    use super::{ApiError, etag, expected_version};
     use axum::http::{HeaderMap, HeaderValue, header};
 
     #[test]
     fn product_lookup_accepts_only_checksum_valid_gtin14() {
-        assert!(valid_gtin14("00097539118054"));
-        assert!(!valid_gtin14("00097539118055"));
-        assert!(!valid_gtin14("097539118054"));
+        assert!(control_api::internal::valid_gtin14("00097539118054"));
+        assert!(!control_api::internal::valid_gtin14("00097539118055"));
+        assert!(!control_api::internal::valid_gtin14("097539118054"));
     }
 
     #[test]

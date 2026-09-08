@@ -100,11 +100,6 @@ pub(super) async fn verify_odoo_id_token(
         .map_err(application_error)
 }
 
-#[cfg(test)]
-pub(crate) fn valid_gtin14(value: &str) -> bool {
-    control_api::internal::valid_gtin14(value)
-}
-
 pub(super) async fn reconcile_tenant(
     State(state): State<Arc<AppState>>,
     Extension(authority): Extension<InternalRouteAuthority>,
