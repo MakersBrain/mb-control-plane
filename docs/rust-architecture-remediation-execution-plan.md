@@ -1186,7 +1186,9 @@ longer contains that credential; the field is now an `Option` that is consumed
 to `None` rather than replaced with an empty string. The remaining
 secret-boundary work covers the
 other database, bridge, and bearer values and must move them behind the shared
-runtime-secrets capability.
+runtime-secrets capability. Request and privacy bearer values are now retained
+only as fixed-size SHA-256 digests with constant-time-style byte comparison;
+the raw bearer strings are dropped after startup validation.
 
 Expose `DriverApplication::from_startup_inputs` with the same consumption rule:
 the constructor creates persistence/runtime clients and drops resolved secrets

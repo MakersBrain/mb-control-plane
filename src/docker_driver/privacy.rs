@@ -199,10 +199,10 @@ pub(super) async fn export(
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, DriverError> {
-    if headers
+    if !headers
         .get("authorization")
         .and_then(|value| value.to_str().ok())
-        != Some(&format!("Bearer {}", state.config.privacy_token))
+        .is_some_and(|value| super::bearer_matches(value, &state.config.privacy_token_digest))
     {
         return Err(DriverError(StatusCode::UNAUTHORIZED, "unauthorized".into()));
     }

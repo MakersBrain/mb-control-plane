@@ -65,8 +65,8 @@ impl ContainerRuntime {
 #[derive(Clone)]
 pub struct DockerDriverConfig {
     pub listen: DriverListen,
-    token: String,
-    privacy_token: String,
+    token_digest: [u8; 32],
+    privacy_token_digest: [u8; 32],
     backend: DriverBackendKind,
     runtime_socket: Option<PathBuf>,
     quadlet_root: Option<PathBuf>,
@@ -268,6 +268,10 @@ impl DockerDriverConfig {
         if token == privacy_token {
             anyhow::bail!("DRIVER_TOKEN and DRIVER_PRIVACY_TOKEN must be distinct");
         }
+        let token_digest = bearer_digest(token.as_bytes());
+        let privacy_token_digest = bearer_digest(privacy_token.as_bytes());
+        drop(token);
+        drop(privacy_token);
         let runtime_secret_source = required("DRIVER_RUNTIME_SECRET_SOURCE")?;
         let recovery_secret_source = required("DRIVER_RECOVERY_SECRET_SOURCE")?;
         if backend == DriverBackendKind::Quadlet && !Path::new(&runtime_secret_source).is_absolute()
@@ -311,8 +315,8 @@ impl DockerDriverConfig {
         let listen = DriverListen::from_environment(backend, systemd_runtime_dir.as_deref())?;
         Ok(Self {
             listen,
-            token,
-            privacy_token,
+            token_digest,
+            privacy_token_digest,
             backend,
             runtime_socket,
             quadlet_root,
@@ -393,6 +397,22 @@ impl DockerDriverConfig {
 
 fn required(name: &'static str) -> anyhow::Result<String> {
     control_runtime_secrets::required_configuration(name).map_err(anyhow::Error::msg)
+}
+
+fn bearer_digest(value: &[u8]) -> [u8; 32] {
+    Sha256::digest(value).into()
+}
+
+fn bearer_matches(value: &str, expected: &[u8; 32]) -> bool {
+    let Some(token) = value.strip_prefix("Bearer ") else {
+        return false;
+    };
+    let actual = bearer_digest(token.as_bytes());
+    actual
+        .iter()
+        .zip(expected)
+        .fold(0u8, |difference, (left, right)| difference | (left ^ right))
+        == 0
 }
 
 fn digest_pinned_image(name: &'static str, value: &str) -> anyhow::Result<String> {
@@ -2572,10 +2592,10 @@ async fn tenant(
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, DriverError> {
-    if headers
+    if !headers
         .get("authorization")
         .and_then(|value| value.to_str().ok())
-        != Some(&format!("Bearer {}", state.config.token))
+        .is_some_and(|value| bearer_matches(value, &state.config.token_digest))
     {
         return Err(DriverError(StatusCode::UNAUTHORIZED, "unauthorized".into()));
     }
