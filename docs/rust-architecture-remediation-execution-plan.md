@@ -1061,6 +1061,9 @@ and extraction-broker capabilities. The deployment-driver constructor is now
 package-neutral: Unix-socket validation and bounded client construction live
 in `control-http-client`. The remaining startup work is moving DNS and
 extraction-broker construction, plus the trace provider, behind that boundary.
+DNS client construction is now package-owned by `control-http-client`; only
+the extraction-broker singleton and request-time trace provider remain in the
+root startup path.
 
 ## Phase 3: extract `control-driver`
 

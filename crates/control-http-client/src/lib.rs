@@ -52,3 +52,10 @@ pub fn deployment_driver_client(
     }
     builder.build().map_err(DeploymentDriverClientError::Client)
 }
+
+/// Constructs the bounded DNS-provider client used by API domain verification.
+pub fn dns_client() -> Result<reqwest::Client, reqwest::Error> {
+    external_api_builder("mb-control-api-dns")
+        .timeout(Duration::from_secs(10))
+        .build()
+}

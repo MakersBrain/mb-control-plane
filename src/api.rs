@@ -152,9 +152,7 @@ impl AppState {
         auth: Arc<Authenticator>,
         invitation_verifier: Arc<InvitationVerifier>,
     ) -> anyhow::Result<Self> {
-        let dns_client = control_http_client::external_api_builder("mb-control-api-dns")
-            .timeout(Duration::from_secs(10))
-            .build()?;
+        let dns_client = control_http_client::dns_client()?;
         let deployment_driver_client = control_http_client::deployment_driver_client(
             config.request_timeout,
             config.deployment_driver_socket.as_deref(),
