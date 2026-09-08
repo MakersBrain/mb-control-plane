@@ -6,7 +6,6 @@ control-api	api	control-api	R2	production	process-composition
 control-api	api_error	control-api	R2	production	process-composition
 control-api	config	control-api	R2	production	startup-validation
 control-api	error_reporting	control-api	R2	production	application-integration-adapter
-control-api	integrations	control-api	R2	production	application-integration-adapter
 control-api	modules	control-domain	R2	production	foundational-policy
 control-api	openapi	control-api	R2	production	application-integration-adapter
 control-api	outbound_http	control-api	R2	production	application-integration-adapter
