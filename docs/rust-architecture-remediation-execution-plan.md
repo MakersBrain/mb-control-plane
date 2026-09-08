@@ -1043,6 +1043,15 @@ python3 tools/check_rust_compatibility_artifacts.py
 npm --prefix web run check
 ```
 
+The startup-facade tranche is intentionally staged behind a transport
+preparatory change. `AppState::new` still constructs the DNS, deployment-driver,
+and extraction-broker clients through root-only transport and telemetry
+helpers. The next implementation must first place shared HTTP-builder policy
+in a package-neutral capability, introduce a validated `ApiTransportConfig`,
+and expose a trace-context provider at the API boundary. Only then can client
+construction move into `control-api` without duplicating policy or creating an
+application-to-root dependency cycle.
+
 ## Phase 3: extract `control-driver`
 
 ### Target boundary
