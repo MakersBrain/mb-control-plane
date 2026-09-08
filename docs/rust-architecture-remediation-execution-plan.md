@@ -227,6 +227,10 @@ Current measured state:
   credential capability to api`). Internal bearer credentials are now an opaque
   package-owned capability; the root no longer owns credential storage or
   comparison policy. API unit tests and workspace compilation pass.
+- The current API configuration checkpoint is `01fe72a` (`refactor: move api
+  runtime config to package`). `control-api` now owns `ApiStateConfig`; the root
+  retains only environment parsing and process bootstrap assembly. The import
+  ledger and architecture checks pass.
 - The latest dormant-driver cleanup is `77398bb` (`refactor: remove dormant
   route publication coordinator`). The unreachable 4,379-line speculative
   coordinator and its three source scans are deleted; active startup continues
