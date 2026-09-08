@@ -39,7 +39,6 @@ use control_api::contracts::*;
 use governance::*;
 pub(crate) mod carrier_secrets;
 pub(crate) mod internal;
-pub(crate) mod metrics;
 pub(crate) mod recovery;
 pub(crate) mod smtp;
 #[cfg(test)]
@@ -63,6 +62,41 @@ struct HttpMetric {
 
 static HTTP_METRICS: OnceLock<Mutex<std::collections::HashMap<(String, u16), HttpMetric>>> =
     OnceLock::new();
+
+struct MetricsRuntimeAdapter {
+    auth: Arc<Authenticator>,
+}
+
+#[async_trait::async_trait]
+impl control_api::metrics::MetricsRuntimeCapability for MetricsRuntimeAdapter {
+    async fn identity_available(&self) -> bool {
+        self.auth.ready().await
+    }
+
+    fn http_metrics(&self) -> Vec<control_api::metrics::HttpMetricRow> {
+        let mut rows = HTTP_METRICS
+            .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+            .lock()
+            .map(|metrics| {
+                metrics
+                    .iter()
+                    .map(
+                        |((route, status_class), metric)| control_api::metrics::HttpMetricRow {
+                            route: route.clone(),
+                            status_class: *status_class,
+                            requests: metric.requests,
+                            latency_micros: metric.latency_micros,
+                        },
+                    )
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        rows.sort_by(|left, right| {
+            (&left.route, left.status_class).cmp(&(&right.route, right.status_class))
+        });
+        rows
+    }
+}
 
 async fn record_http_metric(request: Request<Body>, next: Next) -> Response {
     let route = request
@@ -264,7 +298,13 @@ fn app_with_route_lookup(
         domains_state(&state),
         webshop_state(&state),
     )
-        .merge(routes::build_internal(state.clone()))
+        .merge(routes::build_internal(
+            state.clone(),
+            Arc::new(control_api::metrics::MetricsState::new(
+                control_persistence::api_metrics::MetricsSnapshotStore::new(state.store.clone()),
+                Arc::new(MetricsRuntimeAdapter { auth: state.auth.clone() }),
+            )),
+        ))
         .merge(control_api::router::live_router::<Arc<AppState>>())
         .merge(control_api::router::readiness_router::<Arc<AppState>>(
             Arc::new(state::ReadinessAdapterState::from_ref(&state)),

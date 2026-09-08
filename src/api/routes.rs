@@ -620,6 +620,43 @@ where
     }
 }
 
+async fn bridge_metrics_scope(mut request: AxumRequest, next: axum::middleware::Next) -> Response {
+    let authorized = request
+        .extensions()
+        .get::<InternalRouteAuthority>()
+        .is_some_and(|authority| {
+            authority
+                .require(InternalRouteAccess::MetricsReader, None)
+                .is_ok()
+        });
+    if !authorized {
+        return ApiError::Internal(anyhow::anyhow!("metrics route authority is missing"))
+            .into_response();
+    }
+    request
+        .extensions_mut()
+        .insert(control_api::metrics::MetricsScope);
+    next.run(request).await
+}
+
+fn metrics_router<S>(
+    lookup: Arc<dyn InternalRouteAuthorizationLookup>,
+    state: Arc<control_api::metrics::MetricsState>,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    control_api::metrics::router::<S>(state)
+        .route_layer(axum::middleware::from_fn(bridge_metrics_scope))
+        .route_layer(axum::middleware::from_fn_with_state(
+            InternalRouteAuthorization {
+                lookup,
+                access: InternalRouteAccess::MetricsReader,
+            },
+            enforce_internal_route_access,
+        ))
+}
+
 macro_rules! route_access {
     (Public) => {
         RouteAccess::Public
@@ -778,6 +815,7 @@ macro_rules! internal_routes {
     ($($path:literal => [$method:ident($handler:path) => $access:ident];)+) => {
         pub(super) fn build_internal(
             lookup: Arc<dyn InternalRouteAuthorizationLookup>,
+            metrics: Arc<control_api::metrics::MetricsState>,
         ) -> Router<Arc<AppState>> {
             let mut router = Router::<Arc<AppState>>::new();
             $(
@@ -790,19 +828,26 @@ macro_rules! internal_routes {
                     ),
                 );
             )+
-            router
+            router.merge(metrics_router(lookup, metrics))
         }
 
         #[cfg(test)]
         pub(crate) fn internal_specs() -> Vec<InternalRouteSpec> {
-            vec![
+            let mut specs = vec![
                 $(InternalRouteSpec {
                     path: $path,
                     method: stringify!($method),
                     handler: stringify!($handler),
                     access: InternalRouteAccess::$access,
                 },)+
-            ]
+            ];
+            specs.extend(control_api::metrics::route_specs().map(|route| InternalRouteSpec {
+                path: route.path,
+                method: "get",
+                handler: route.handler,
+                access: InternalRouteAccess::MetricsReader,
+            }));
+            specs
         }
     };
 }
@@ -818,8 +863,6 @@ internal_routes! {
     "/internal/v1/entitlements/{workshop_id}/ack" => [post(internal::ack_entitlement) => InternalService];
     "/internal/v1/carrier-secrets/resolve" => [post(carrier_secrets::resolve) => TenantBridgeBody];
     "/internal/v1/application-releases" => [post(platform::publish_release) => ReleasePublisher];
-    "/internal/metrics" => [get(metrics::metrics) => MetricsReader];
-    "/internal/metrics/live" => [get(metrics::live_metrics) => MetricsReader];
 }
 
 #[cfg(test)]
@@ -1538,7 +1581,7 @@ mod tests {
     }
 
     #[test]
-    fn internal_route_registry_is_complete_explicit_and_builds_without_overlap() {
+    fn internal_route_registry_is_complete_and_explicit() {
         let expected = HashSet::from([
             ("post", "/internal/v1/paperless/{workshop_id}/events"),
             (
@@ -1566,14 +1609,6 @@ mod tests {
             .collect::<HashSet<_>>();
         assert_eq!(actual, expected);
         assert_eq!(specs.len(), actual.len(), "duplicate internal route policy");
-
-        let calls = Arc::new(AtomicUsize::new(0));
-        let lookup: Arc<dyn InternalRouteAuthorizationLookup> = Arc::new(FakeInternalLookup {
-            expected_access: InternalRouteAccess::InternalService,
-            expected_workshop: None,
-            calls,
-        });
-        let _router = build_internal(lookup);
     }
 
     #[test]

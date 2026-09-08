@@ -2,9 +2,8 @@ use super::*;
 use std::path::{Component, PathBuf};
 
 pub(super) use control_driver::route_generation_fs::{
-    GatewayGenerationIdentity, GenerationIdentityError, RELEASE_OVERLAY_GENERATION_FILE,
-    ROUTE_SET_GENERATION_FILE, ReleaseOverlayGenerationIdentity, ReleaseOverlayKind,
-    ReleaseTargetSlot, RouteSetGenerationIdentity, RouteSetPublicationKind,
+    GatewayGenerationIdentity, GenerationIdentityError, ReleaseOverlayGenerationIdentity,
+    ReleaseOverlayKind, ReleaseTargetSlot, RouteSetGenerationIdentity, RouteSetPublicationKind,
     RunningRouteWorkerIdentity,
 };
 
@@ -104,9 +103,8 @@ fn parse_gateway_generation(bytes: &[u8]) -> Result<GatewayGenerationIdentity, D
 }
 
 /// Parse the exact canonical Nginx snippet stored by a startup generation.
-pub(super) fn parse_gateway_generation_config(
-    bytes: &[u8],
-) -> Result<GatewayGenerationIdentity, DriverError> {
+#[cfg(test)]
+fn parse_gateway_generation_config(bytes: &[u8]) -> Result<GatewayGenerationIdentity, DriverError> {
     control_driver::route_generation_fs::parse_gateway_generation_config(bytes)
         .map_err(DriverError::from)
 }
@@ -191,7 +189,8 @@ pub(super) fn release_overlay_generation_config(
         .map_err(DriverError::from)
 }
 
-pub(super) fn parse_release_overlay_generation_config(
+#[cfg(test)]
+fn parse_release_overlay_generation_config(
     bytes: &[u8],
 ) -> Result<ReleaseOverlayGenerationIdentity, DriverError> {
     control_driver::route_generation_fs::parse_release_overlay_generation_config(bytes)
@@ -726,6 +725,8 @@ pub(super) async fn restrict_capability(
 
 #[cfg(test)]
 mod tests {
+    use control_driver::route_generation_fs::ROUTE_SET_GENERATION_FILE;
+
     use super::*;
 
     fn generation(marker: char) -> GatewayGenerationIdentity {

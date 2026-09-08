@@ -1446,6 +1446,26 @@ enum StagedStartupExecutionError {
     RecoveryRequired(Box<PostSealStartupFailure>),
 }
 
+fn startup_route_page_is_full(
+    requested_after: Option<Uuid>,
+    route_count: usize,
+    next_cursor: Option<Uuid>,
+) -> Result<bool, DriverError> {
+    let maximum = startup_publication::STARTUP_PUBLICATION_MAX_BATCH;
+    if route_count > maximum {
+        return Err(DriverError::internal(
+            "startup publication route batch exceeded the protocol bound",
+        ));
+    }
+    let full = route_count == maximum;
+    if full && next_cursor == requested_after {
+        return Err(DriverError::internal(
+            "startup publication route cursor did not advance",
+        ));
+    }
+    Ok(full)
+}
+
 impl StagedStartupExecutionError {
     fn safe_class(&self) -> &'static str {
         match self {
@@ -1536,12 +1556,8 @@ async fn execute_staged_startup_publication(
                     startup_publication::STARTUP_PUBLICATION_MAX_BATCH,
                 )
                 .await?;
-                let full = batch.routes.len() == startup_publication::STARTUP_PUBLICATION_MAX_BATCH;
-                if full && batch.next_cursor == after {
-                    return Err(DriverError::internal(
-                        "startup publication route cursor did not advance",
-                    ));
-                }
+                let full =
+                    startup_route_page_is_full(after, batch.routes.len(), batch.next_cursor)?;
                 for route in &batch.routes {
                     if route.unresolved_operation {
                         return Err(DriverError::internal(
@@ -2590,20 +2606,15 @@ mod tests {
     }
 
     #[test]
-    fn staged_route_loop_uses_the_protocol_batch_bound() {
-        let source = include_str!("startup.rs");
-        let staged = source
-            .split_once("async fn execute_staged_startup_publication")
-            .unwrap()
-            .1
-            .split_once("fn staged_unavailable_error_class")
-            .unwrap()
-            .0;
-        assert!(staged.contains("startup_publication::STARTUP_PUBLICATION_MAX_BATCH"));
-        assert!(staged.contains(".stage_present("));
-        assert!(staged.contains(".stage_absent("));
-        assert!(!staged.contains("Vec<StartupRenderedRoute>"));
-        assert!(!staged.contains("BTreeMap<Uuid, String>"));
+    fn startup_route_page_enforces_bound_completion_and_cursor_progress() {
+        let after = Some(Uuid::new_v4());
+        let next = Some(Uuid::new_v4());
+        let maximum = startup_publication::STARTUP_PUBLICATION_MAX_BATCH;
+
+        assert!(!startup_route_page_is_full(after, maximum - 1, next).unwrap());
+        assert!(startup_route_page_is_full(after, maximum, next).unwrap());
+        assert!(startup_route_page_is_full(after, maximum, after).is_err());
+        assert!(startup_route_page_is_full(after, maximum + 1, next).is_err());
     }
 
     #[test]

@@ -1,8 +1,17 @@
 //! Internal Prometheus metrics application projection.
 
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use axum::http::{HeaderMap, HeaderValue, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Extension, Router};
 use control_persistence::PersistenceError;
 use control_persistence::api_metrics::{MetricsSnapshot, MetricsSnapshotStore};
 use std::future::Future;
+
+use crate::error::{ApiErrorKind, BoundedInternalError};
 
 /// Prometheus text exposition content type.
 pub const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -10,6 +19,24 @@ pub const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 pub const CACHE_CONTROL: &str = "no-store";
 /// Exact live-probe metrics response body.
 pub const LIVE_BODY: &str = "# TYPE mb_application_live gauge\nmb_application_live 1\n";
+
+/// One package-owned internal metrics route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MetricsRouteSpec {
+    /// Exact route path.
+    pub path: &'static str,
+    /// Stable handler identity.
+    pub handler: &'static str,
+}
+
+const METRICS_ROUTE: MetricsRouteSpec = MetricsRouteSpec {
+    path: "/internal/metrics",
+    handler: "metrics::metrics",
+};
+const LIVE_ROUTE: MetricsRouteSpec = MetricsRouteSpec {
+    path: "/internal/metrics/live",
+    handler: "metrics::live_metrics",
+};
 
 /// One process-local HTTP metric supplied by the application host.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +49,86 @@ pub struct HttpMetricRow {
     pub requests: u64,
     /// Accumulated request latency in microseconds.
     pub latency_micros: u128,
+}
+
+/// Process-local capabilities composed by the executable root.
+#[async_trait]
+pub trait MetricsRuntimeCapability: Send + Sync {
+    /// Reports whether the identity provider is currently ready.
+    async fn identity_available(&self) -> bool;
+    /// Returns a coherent process-local HTTP metrics snapshot.
+    fn http_metrics(&self) -> Vec<HttpMetricRow>;
+}
+
+/// Least-capability state for internal metrics handlers.
+pub struct MetricsState {
+    store: MetricsSnapshotStore,
+    runtime: Arc<dyn MetricsRuntimeCapability>,
+}
+
+impl MetricsState {
+    /// Constructs package metrics state from durable and process-local capabilities.
+    #[must_use]
+    pub fn new(store: MetricsSnapshotStore, runtime: Arc<dyn MetricsRuntimeCapability>) -> Self {
+        Self { store, runtime }
+    }
+}
+
+/// Opaque proof inserted only after the root metrics credential guard succeeds.
+#[derive(Clone, Copy)]
+pub struct MetricsScope;
+
+/// Builds both package-owned internal metrics routes.
+pub fn router<S>(state: Arc<MetricsState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(METRICS_ROUTE.path, get(metrics_handler))
+        .route(LIVE_ROUTE.path, get(live_handler))
+        .layer(Extension(state))
+}
+
+/// Returns exact package-owned internal route metadata.
+#[must_use]
+pub const fn route_specs() -> [MetricsRouteSpec; 2] {
+    [METRICS_ROUTE, LIVE_ROUTE]
+}
+
+fn response_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(CONTENT_TYPE));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(CACHE_CONTROL),
+    );
+    headers
+}
+
+async fn metrics_handler(
+    Extension(state): Extension<Arc<MetricsState>>,
+    Extension(_scope): Extension<MetricsScope>,
+) -> Result<(HeaderMap, String), MetricsHttpError> {
+    let rows = state.runtime.http_metrics();
+    let body = metrics(&state.store, state.runtime.identity_available(), &rows)
+        .await
+        .map_err(|_| MetricsHttpError)?;
+    Ok((response_headers(), body))
+}
+
+async fn live_handler(Extension(_scope): Extension<MetricsScope>) -> (HeaderMap, &'static str) {
+    (response_headers(), LIVE_BODY)
+}
+
+struct MetricsHttpError;
+
+impl IntoResponse for MetricsHttpError {
+    fn into_response(self) -> Response {
+        crate::error::into_response(ApiErrorKind::Internal(BoundedInternalError::new(
+            ["database"],
+            false,
+        )))
+    }
 }
 
 /// Reads one durable snapshot and renders the complete metrics body.
@@ -103,4 +210,30 @@ pub fn render(
         body.push_str(&format!("mb_http_requests_total{{route=\"{}\",status_class=\"{}xx\"}} {}\nmb_http_latency_seconds_sum{{route=\"{}\",status_class=\"{}xx\"}} {}\n", metric.route, metric.status_class, metric.requests, metric.route, metric.status_class, metric.latency_micros as f64 / 1_000_000.0));
     }
     body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routes_and_headers_preserve_the_exact_internal_contract() {
+        assert_eq!(
+            route_specs(),
+            [
+                MetricsRouteSpec {
+                    path: "/internal/metrics",
+                    handler: "metrics::metrics",
+                },
+                MetricsRouteSpec {
+                    path: "/internal/metrics/live",
+                    handler: "metrics::live_metrics",
+                },
+            ]
+        );
+        let headers = response_headers();
+        assert_eq!(headers.get(header::CONTENT_TYPE).unwrap(), CONTENT_TYPE);
+        assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), CACHE_CONTROL);
+        assert!(!headers.contains_key(header::ETAG));
+    }
 }
