@@ -39,8 +39,10 @@ must not be read as current counts.
 
 Current measured state:
 
-- The latest production checkpoint is `bc16551` (`refactor: extract operation
-  detail`), following executor-quiescence at `e0b4461`, extraction-policy input
+- The latest production checkpoint is `55a9b40` (`refactor: extract operation
+  retry`), following fleet reconciliation at `28156a0`, worker runner-shadow
+  removal at `4abb295`, operation detail at `bc16551`, executor-quiescence at
+  `e0b4461`, extraction-policy input
   consolidation at `72dfb2b`, workshop integrations at `2997ef2`, the worker
   lifecycle-facade removal at `4103e4e`, worker privacy-facade removal at
   `5506bcf`, privacy-export consumption at
@@ -80,7 +82,7 @@ Current measured state:
   and all 12 stable executable names. Earlier prose counted 32 before the first
   ten internal rows were retired; the checked TSV is authoritative.
 - Compatibility-source SQL inventory currently contains 17 lexical query
-  constructors in `src/worker.rs` (all inline test fixtures), 43 across
+  constructors in `src/worker.rs` (all inline test fixtures), 41 across
   `src/api.rs` and `src/api/**`, and
   191 across `src/docker_driver.rs` and `src/docker_driver/**`. These are mixed
   production and inline-test counts, not a claim that every occurrence is a
@@ -125,6 +127,12 @@ Execute the remaining work in this order:
    platform visibility under the final locked read; the two root SQL sites and
    duplicate timestamp projection are removed, with exact disposable
    PostgreSQL evidence passing.
+   Operation retry is complete at `55a9b40`: exact role policy and current
+   authority are revalidated under the mutation lock; dead-letter reset,
+   command, audit, and completion are atomic and replayable; and `result_ref`
+   is NULL instead of violating the command constraint. The two root SQL sites,
+   policy helper, and duplicate tests are removed, with exact disposable
+   PostgreSQL evidence passing.
    Finish route-state,
    router, authentication/error, OpenAPI, application-startup, and binary-facade
    ownership only after their named persistence capabilities exist. Each commit
@@ -147,6 +155,10 @@ Execute the remaining work in this order:
    `72dfb2b`, deleting the duplicate root config types, normalization mapping,
    estimator, and test-only forwarding surface. The shared Paperless and invoice
    capabilities still gate deletion of the remaining extraction adapter.
+   The cfg(test)-only root runner shadow is removed at `4abb295`; production-path
+   package tests now cover renewal shutdown, scope validation, terminal
+   dispositions, and privacy-safe logging, retiring its stale import-ledger row.
+   This removed 321 net lines without changing the live loop.
 4. **Finish driver production cutover.** After the 11 release sites, move the
    release-route workflows, recovery, startup, route-set publication/recovery,
    retention, runtime observation, task supervision, application startup, and
@@ -155,7 +167,11 @@ Execute the remaining work in this order:
    is not completion. Executor quiescence is complete at `e0b4461`: the package
    owns exact driver-first and per-tenant runtime-before-PostgreSQL ordering and
    fail-closed cutoffs, while the root facade is deleted and only unavoidable
-   Docker/Quadlet transport remains. Fleet/runtime observation remains.
+   Docker/Quadlet transport remains. Fleet reconciliation is complete at
+   `28156a0`: the package owns ordered reads, the 540-second observation cutoff,
+   and exactly-once fenced finalization, including durable inconclusive
+   finalization on invalid observation identity. Its root facade is deleted;
+   runtime transport observation remains.
 5. **Retire the 32 source-inspection tests with semantic evidence.** Delete each
    allowlist row in the same commit as its executable PostgreSQL, filesystem,
    recording-port, compile-fail, graph, activation, or deletion proof. Never
