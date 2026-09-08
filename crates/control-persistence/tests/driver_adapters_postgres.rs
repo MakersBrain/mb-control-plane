@@ -23,7 +23,7 @@ use control_persistence::driver_route_set_publication::{
 use control_persistence::driver_route_set_recovery::{
     ClaimRequest, Observation as RecoveryObservation, ReadState, RecoveryClaim,
     RouteSetRecoveryError, TerminalDecision, claim, discover, finish as finish_recovery,
-    read_state as read_recovery_state, resolve_observation,
+    read_state as read_recovery_state, renew as renew_recovery, resolve_observation,
 };
 use control_persistence::driver_route_set_retention::{
     RetentionClaimLease as RouteSetRetentionClaimLease,
@@ -2314,6 +2314,61 @@ async fn route_publication_mutation_replay_and_fences_are_enforced_end_to_end() 
         claim_mode: claimed.claim_mode.as_deref().expect("claim mode"),
         ttl_seconds: 300,
     };
+    let discovery_cursor = Uuid::from_u128(
+        interrupted_lease
+            .publication_id
+            .as_u128()
+            .checked_sub(1)
+            .expect("random publication UUID has a predecessor"),
+    );
+    let discovered = discover(&store, Some(discovery_cursor), 1)
+        .await
+        .expect("discover claimed route-set publication");
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(
+        discovered[0].publication_id,
+        interrupted_lease.publication_id
+    );
+    assert_eq!(
+        renew_recovery(&store, &recovery_claim)
+            .await
+            .expect("renew exact recovery claim"),
+        "renewed"
+    );
+    let forged_token_claim = RecoveryClaim {
+        publication_id: recovery_claim.publication_id,
+        reconciliation_operation_id: recovery_claim.reconciliation_operation_id,
+        reconciliation_operation_attempt: recovery_claim.reconciliation_operation_attempt,
+        reconciliation_operation_owner: recovery_claim.reconciliation_operation_owner,
+        reconciliation_owner: recovery_claim.reconciliation_owner,
+        reconciliation_token: Uuid::new_v4(),
+        claim_fence: recovery_claim.claim_fence,
+        claim_mode: recovery_claim.claim_mode,
+        ttl_seconds: recovery_claim.ttl_seconds,
+    };
+    assert_eq!(
+        renew_recovery(&store, &forged_token_claim)
+            .await
+            .expect("reject forged recovery token"),
+        "claim_lost"
+    );
+    let forged_fence_claim = RecoveryClaim {
+        publication_id: recovery_claim.publication_id,
+        reconciliation_operation_id: recovery_claim.reconciliation_operation_id,
+        reconciliation_operation_attempt: recovery_claim.reconciliation_operation_attempt,
+        reconciliation_operation_owner: recovery_claim.reconciliation_operation_owner,
+        reconciliation_owner: recovery_claim.reconciliation_owner,
+        reconciliation_token: recovery_claim.reconciliation_token,
+        claim_fence: recovery_claim.claim_fence + 1,
+        claim_mode: recovery_claim.claim_mode,
+        ttl_seconds: recovery_claim.ttl_seconds,
+    };
+    assert_eq!(
+        renew_recovery(&store, &forged_fence_claim)
+            .await
+            .expect("reject forged recovery fence"),
+        "claim_lost"
+    );
     let claimed_state = match read_recovery_state(&store, &recovery_claim)
         .await
         .expect("read claimed recovery state")

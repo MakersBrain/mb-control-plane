@@ -131,7 +131,7 @@ Current measured state:
   authorization precedence, locked in-transaction membership revalidation,
   scoped and global restriction holds, typed replay, access requests without
   holds, and late-write atomic rollback.
-- The source-inspection registry contains 32 tests and 58 literal source reads;
+- The source-inspection registry contains 31 tests and 57 literal source reads;
   the baseline was 48 tests and 91 literal reads plus one dynamic scan.
 - The compatibility-artifact checker recognizes 15 tracked artifacts and zero
   unsupported artifacts. The four required independent golden-artifact
@@ -143,7 +143,7 @@ Current measured state:
   constructors in `src/worker.rs`; its former 17 inline test queries now live in
   the package-owned `control-persistence` worker-runtime PostgreSQL target. The
   remaining inventory contains 16 across `src/api.rs` and `src/api/**`, and
-  166 across `src/docker_driver.rs` and `src/docker_driver/**`. These are mixed
+  160 across `src/docker_driver.rs` and `src/docker_driver/**`. These are mixed
   production and inline-test counts, not a claim that every occurrence is a
   production query. Root `src/api.rs` retains two production SQL constructors;
   root `src/docker_driver/release.rs` now retains zero.
