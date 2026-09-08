@@ -125,6 +125,10 @@ Current measured state:
   extraction-broker call supplied through the explicit `InternalEffects`
   capability; root retains only the owned transport adapter and authorization
   composition.
+- Process-local HTTP metric collection moved into `control-api::metrics` at
+  `957c4b9`; root now supplies only the authentication capability and package
+  metrics state. The full `ApiApplication::from_startup_inputs` boundary still
+  requires a coordinated startup-adapter tranche.
 - The complete five-route webshop HTTP family is owned by `control-api` at
   `de196ff` (`refactor: move webshop routes to API package`):
   platform and workshop dashboards, refresh, completion, and deactivation use
