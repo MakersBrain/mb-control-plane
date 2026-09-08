@@ -1064,6 +1064,10 @@ extraction-broker construction, plus the trace provider, behind that boundary.
 DNS client construction is now package-owned by `control-http-client`; only
 the extraction-broker singleton and request-time trace provider remain in the
 root startup path.
+Those two pieces must move together: the singleton's once-per-process
+instrumentation and trace supplier are currently coupled to root telemetry, so
+an isolated client move would duplicate lifecycle policy or lose the existing
+invariant.
 
 ## Phase 3: extract `control-driver`
 
