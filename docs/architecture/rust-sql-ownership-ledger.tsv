@@ -9,6 +9,5 @@ src/docker_driver/recovery.rs	control-persistence	driver-recovery	R3	mixed
 src/docker_driver/release_route_publication_db.rs	control-persistence	release-route-publication	R3	mixed
 src/docker_driver/release_route_recovery_db.rs	control-persistence	release-route-recovery	R3	mixed
 src/docker_driver/route_set_publication_db.rs	control-persistence	route-set-publication	R3	mixed
-src/docker_driver/route_set_recovery_publication_db.rs	control-persistence	route-set-recovery-publication	R3	mixed
 src/docker_driver/startup.rs	control-persistence	driver-startup	R3	mixed
 src/docker_driver/startup_publication.rs	control-persistence	startup-publication	R3	mixed

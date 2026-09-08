@@ -12,6 +12,5 @@ src/docker_driver/release_route_recovery_observation.rs	C,R	control-driver	R3
 src/docker_driver/release_runtime_observation.rs	B,C	control-driver	R3
 src/docker_driver/route_set_prior.rs	C,D,F,R	control-driver	R3
 src/docker_driver/route_set_publication_db.rs	D,R,T	control-persistence	R3
-src/docker_driver/route_set_recovery_publication_db.rs	P,R,T	control-persistence	R3
 src/docker_driver/route_set_staging.rs	D,R	control-driver	R3
 src/docker_driver/startup.rs	B,E,F,P	control-driver	R3

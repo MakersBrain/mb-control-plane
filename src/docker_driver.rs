@@ -42,7 +42,6 @@ mod release_route_recovery_observation;
 mod release_runtime_observation;
 mod route_set_prior;
 mod route_set_publication_db;
-mod route_set_recovery_publication_db;
 mod route_set_staging;
 mod runtime_backend;
 mod services;
