@@ -293,6 +293,10 @@ Current measured state:
   driver startup secrets`). `DriverStartupInputs` now stores private boxed
   database and runtime credentials, and `DriverApplication::from_startup_inputs`
   consumes them before constructing the store and runtime capability.
+- The worker database-secret checkpoint is `37dc17b` (`refactor: consume
+  worker database URL at startup`). `WorkerStartupInputs` now stores a private
+  boxed URL and the worker binary consumes it only while opening the store;
+  runtime configuration and handlers retain no database URL.
 - The latest dormant-driver cleanup is `77398bb` (`refactor: remove dormant
   route publication coordinator`). The unreachable 4,379-line speculative
   coordinator and its three source scans are deleted; active startup continues
