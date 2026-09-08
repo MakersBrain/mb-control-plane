@@ -1922,6 +1922,7 @@ dependencies = [
  "control-contracts",
  "control-domain",
  "control-driver",
+ "control-driver-os",
  "control-extraction-client",
  "control-odoo-client",
  "control-paperless-client",
