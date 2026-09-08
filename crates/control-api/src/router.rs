@@ -5,9 +5,11 @@ use axum::Json;
 use axum::Router;
 use axum::routing::get;
 use control_domain::WorkshopPermission;
+use control_persistence::Store;
 use serde_json::json;
+use std::sync::Arc;
 
-use crate::authentication::PlatformPermission;
+use crate::authentication::{Authenticator, PlatformPermission};
 
 /// Authentication and authorization required before a public handler runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +108,34 @@ pub trait ReadinessCapability: Send + Sync {
 
     /// Returns whether the identity provider can currently serve requests.
     async fn identity_ready(&self) -> bool;
+}
+
+struct StoreAuthenticatorReadiness {
+    store: Store,
+    auth: Arc<Authenticator>,
+}
+
+#[async_trait]
+impl ReadinessCapability for StoreAuthenticatorReadiness {
+    async fn persistence_ready(&self) -> bool {
+        self.store.ready().await
+    }
+
+    async fn identity_ready(&self) -> bool {
+        self.auth.ready().await
+    }
+}
+
+/// Builds the process-readiness capability for the API's durable dependencies.
+///
+/// The returned capability owns only clones of the shared store and
+/// authenticator handles. Readiness remains a package-owned policy while the
+/// executable retains ownership of the complete application state.
+pub fn readiness_capability(
+    store: Store,
+    auth: Arc<Authenticator>,
+) -> Arc<dyn ReadinessCapability> {
+    Arc::new(StoreAuthenticatorReadiness { store, auth })
 }
 
 const VERSION_ROUTE: PublicRouteSpec = PublicRouteSpec {

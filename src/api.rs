@@ -44,7 +44,6 @@ pub(crate) mod smtp;
 use internal::valid_gtin14;
 pub(crate) mod platform;
 pub(crate) mod routes;
-pub mod state;
 pub(crate) use control_api::platform::DeleteWorkshopBody;
 pub(crate) use platform::AdoptReleaseBody;
 pub(crate) mod workshops;
@@ -239,7 +238,7 @@ fn app_with_route_lookup(
         ))
         .merge(control_api::router::live_router::<Arc<AppState>>())
         .merge(control_api::router::readiness_router::<Arc<AppState>>(
-            Arc::new(state::ReadinessAdapterState::from_ref(&state)),
+            control_api::router::readiness_capability(state.store.clone(), state.auth.clone()),
         ))
         .merge(control_api::router::openapi_router::<Arc<AppState>, _>(
             crate::openapi::document,
