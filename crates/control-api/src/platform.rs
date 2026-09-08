@@ -762,6 +762,39 @@ pub struct PrivacyMutationState {
     trace: TraceContextSupplier,
 }
 
+/// Least-capability state for platform release command routes.
+#[derive(Clone)]
+pub struct ReleaseMutationState {
+    overview: PlatformOverviewStore,
+    mutations: PlatformMutationStore,
+    trace: TraceContextSupplier,
+}
+
+impl ReleaseMutationState {
+    /// Constructs the platform release command application state.
+    #[must_use]
+    pub fn new(
+        overview: PlatformOverviewStore,
+        mutations: PlatformMutationStore,
+        trace: TraceContextSupplier,
+    ) -> Self {
+        Self {
+            overview,
+            mutations,
+            trace,
+        }
+    }
+
+    /// Revalidates current durable platform roles for a release command.
+    pub async fn authorize(
+        &self,
+        principal: &Principal,
+        permission: PlatformPermission,
+    ) -> Result<PlatformAuthority, PlatformError> {
+        authorize(&self.overview, principal, permission).await
+    }
+}
+
 impl PrivacyMutationState {
     /// Constructs the platform privacy mutation application state.
     #[must_use]
@@ -924,6 +957,50 @@ pub const fn privacy_mutation_route_specs() -> [crate::router::PublicRouteSpec; 
         PRIVACY_LEGAL_HOLD_CREATE_ROUTE,
         PRIVACY_LEGAL_HOLD_RELEASE_ROUTE,
     ]
+}
+
+const RELEASE_PREFLIGHT_ROUTE: crate::router::PublicRouteSpec = crate::router::PublicRouteSpec {
+    path: "/v1/platform/releases/{id}/preflight",
+    method: "post",
+    handler: "platform::release_preflight",
+    access: crate::router::RouteAccess::Platform(PlatformPermission::OperateFleet),
+};
+const RELEASE_ADOPT_ROUTE: crate::router::PublicRouteSpec = crate::router::PublicRouteSpec {
+    path: "/v1/platform/releases/{id}/adopt",
+    method: "post",
+    handler: "platform::release_adopt",
+    access: crate::router::RouteAccess::Platform(PlatformPermission::OperateFleet),
+};
+const RELEASE_RETRY_ROUTE: crate::router::PublicRouteSpec = crate::router::PublicRouteSpec {
+    path: "/v1/platform/releases/{id}/retry-failed-tenants",
+    method: "post",
+    handler: "platform::release_retry_failed",
+    access: crate::router::RouteAccess::Platform(PlatformPermission::OperateFleet),
+};
+
+/// Returns authoritative metadata for platform release command routes.
+#[must_use]
+pub const fn release_mutation_route_specs() -> [crate::router::PublicRouteSpec; 3] {
+    [
+        RELEASE_PREFLIGHT_ROUTE,
+        RELEASE_ADOPT_ROUTE,
+        RELEASE_RETRY_ROUTE,
+    ]
+}
+
+/// Builds package-owned platform release command routes.
+pub fn release_mutation_router<S>(state: Arc<ReleaseMutationState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(
+            RELEASE_PREFLIGHT_ROUTE.path,
+            post(release_preflight_handler),
+        )
+        .route(RELEASE_ADOPT_ROUTE.path, post(release_adopt_handler))
+        .route(RELEASE_RETRY_ROUTE.path, post(release_retry_handler))
+        .layer(Extension(state))
 }
 
 fn required_idempotency(headers: &HeaderMap) -> Result<String, PlatformError> {
@@ -1305,6 +1382,75 @@ async fn privacy_legal_hold_release_handler(
         version_header(&resource, outcome.version)?,
         Json(outcome.body),
     ))
+}
+
+async fn release_preflight_handler(
+    Extension(state): Extension<Arc<ReleaseMutationState>>,
+    Extension(scope): Extension<PlatformAuthority>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<(StatusCode, HeaderMap, Json<Value>), PlatformHttpError> {
+    let resource = format!("release-{id}");
+    let outcome = preflight_release(
+        &state.mutations,
+        &scope,
+        &id,
+        ReleasePreflightCommand {
+            idempotency_key: required_idempotency(&headers)?,
+            expected_version: required_version(&headers, &resource)?,
+            correlation_id: Uuid::new_v4(),
+            trace_context: (state.trace)(),
+        },
+    )
+    .await?;
+    Ok((
+        StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::ACCEPTED),
+        version_header(&resource, outcome.version)?,
+        Json(outcome.body),
+    ))
+}
+
+async fn release_adopt_handler(
+    Extension(state): Extension<Arc<ReleaseMutationState>>,
+    Extension(scope): Extension<PlatformAuthority>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<AdoptReleaseBody>,
+) -> Result<(StatusCode, HeaderMap, Json<Value>), PlatformHttpError> {
+    let confirmed = confirm_release_adoption(scope.principal(), id.clone(), body)?;
+    let resource = format!("release-{id}");
+    let outcome = adopt_release(
+        &state.mutations,
+        &scope,
+        confirmed,
+        ReleaseAdoptionCommand {
+            idempotency_key: required_idempotency(&headers)?,
+            expected_version: required_version(&headers, &resource)?,
+            operation_id: Uuid::new_v4(),
+            fleet_run_id: Uuid::new_v4(),
+            correlation_id: Uuid::new_v4(),
+            trace_context: (state.trace)(),
+        },
+    )
+    .await?;
+    Ok((
+        StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::ACCEPTED),
+        version_header(&resource, outcome.version)?,
+        Json(outcome.body),
+    ))
+}
+
+async fn release_retry_handler(
+    Extension(state): Extension<Arc<ReleaseMutationState>>,
+    Extension(scope): Extension<PlatformAuthority>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, PlatformHttpError> {
+    let _ = required_idempotency(&headers)?;
+    let resource = format!("release-{id}");
+    let _ = required_version(&headers, &resource)?;
+    retry_failed_release(&state.mutations, &scope, &id).await?;
+    Err(PlatformError::StoredContract.into())
 }
 
 impl PlatformReadState {

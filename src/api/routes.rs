@@ -407,6 +407,20 @@ async fn bridge_privacy_mutation_authority(
     next.run(request).await
 }
 
+async fn bridge_release_mutation_authority(
+    Extension(state): Extension<Arc<control_api::platform::ReleaseMutationState>>,
+    Extension(scope): Extension<PlatformScope>,
+    mut request: AxumRequest,
+    next: axum::middleware::Next,
+) -> Response {
+    let authority = match state.authorize(scope.principal(), scope.permission()).await {
+        Ok(authority) => authority,
+        Err(error) => return super::platform::platform_error(error).into_response(),
+    };
+    request.extensions_mut().insert(authority);
+    next.run(request).await
+}
+
 fn platform_mutation_router<S>(
     lookup: Arc<dyn RouteAuthorizationLookup>,
     state: Arc<control_api::platform::PlatformMutationState>,
@@ -539,6 +553,25 @@ where
         .merge(review_router)
         .merge(security_router)
         .merge(assessment_router)
+}
+
+fn release_mutation_router<S>(
+    lookup: Arc<dyn RouteAuthorizationLookup>,
+    state: Arc<control_api::platform::ReleaseMutationState>,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let spec = control_api::platform::release_mutation_route_specs()[0];
+    control_api::platform::release_mutation_router::<S>(state)
+        .route_layer(axum::middleware::from_fn(bridge_release_mutation_authority))
+        .route_layer(axum::middleware::from_fn_with_state(
+            RouteAuthorization {
+                lookup,
+                access: spec.access,
+            },
+            enforce_route_access,
+        ))
 }
 
 async fn bridge_email_domain_scope(
@@ -864,6 +897,7 @@ macro_rules! public_routes {
             platform_read: Arc<control_api::platform::PlatformReadState>,
             platform_mutation: Arc<control_api::platform::PlatformMutationState>,
             platform_privacy_mutation: Arc<control_api::platform::PrivacyMutationState>,
+            platform_release_mutation: Arc<control_api::platform::ReleaseMutationState>,
         ) -> Router<Arc<AppState>> {
             let router = control_api::router::version_router::<Arc<AppState>>()
                 .merge(current_identity_router(lookup.clone()))
@@ -888,6 +922,7 @@ macro_rules! public_routes {
             router = router.merge(platform_read_router(lookup.clone(), platform_read));
             router = router.merge(platform_mutation_router(lookup.clone(), platform_mutation));
             router = router.merge(privacy_mutation_router(lookup.clone(), platform_privacy_mutation));
+            router = router.merge(release_mutation_router(lookup.clone(), platform_release_mutation));
             $(
                 let mut methods = MethodRouter::<Arc<AppState>>::new();
                 $(
@@ -912,6 +947,7 @@ macro_rules! public_routes {
             specs.extend(control_api::platform::privacy_read_route_specs());
             specs.extend(control_api::platform::mutation_route_specs());
             specs.extend(control_api::platform::privacy_mutation_route_specs());
+            specs.extend(control_api::platform::release_mutation_route_specs());
             specs.extend([
                 $($(
                     PublicRouteSpec {
@@ -927,7 +963,7 @@ macro_rules! public_routes {
             specs.splice(email_index..email_index, control_api::domains::route_specs());
             let platform_webshop_index = specs.iter().position(|spec| spec.path == "/v1/platform/workshops/{id}/deletion").expect("platform deletion route remains registered");
             specs.insert(platform_webshop_index, control_api::webshop::route_specs()[0]);
-            let platform_dashboard_index = specs.iter().position(|spec| spec.path == "/v1/platform/releases/{id}/preflight").expect("platform preflight route remains registered");
+            let platform_dashboard_index = specs.iter().position(|spec| spec.path == "/v1/platform/workshops/{id}/deletion").expect("platform deletion route remains registered");
             specs.splice(platform_dashboard_index..platform_dashboard_index, control_api::platform::dashboard_route_specs());
             let workshop_webshop_index = specs.iter().position(|spec| spec.path == "/v1/workshops/{id}/carrier-secrets").expect("carrier route remains registered");
             specs.splice(workshop_webshop_index..workshop_webshop_index, control_api::webshop::route_specs()[1..].iter().copied());
@@ -940,9 +976,6 @@ macro_rules! public_routes {
 public_routes! {
     "/v1/platform/workshops/{id}/deletion" => [post(platform::platform_delete_workshop) => Platform(AdministerPlatform)];
     "/v1/platform/workshops/{id}/reconcile" => [post(platform::platform_reconcile_workshop) => Platform(OperateFleet)];
-    "/v1/platform/releases/{id}/preflight" => [post(platform::platform_release_preflight) => Platform(OperateFleet)];
-    "/v1/platform/releases/{id}/adopt" => [post(platform::platform_release_adopt) => Platform(OperateFleet)];
-    "/v1/platform/releases/{id}/retry-failed-tenants" => [post(platform::platform_release_retry_failed) => Platform(OperateFleet)];
     "/v1/privacy/requests" => [post(create_privacy_request) => Authenticated];
     "/v1/privacy/requests/{id}/export" => [post(consume_privacy_export) => Authenticated];
     "/v1/workshops" => [get(workshops::workshops) => Authenticated, post(workshops::create_workshop) => Authenticated];
@@ -2049,6 +2082,7 @@ mod tests {
             platform_read,
             platform_mutation,
             platform_privacy_mutation,
+            crate::api::platform_release_mutation_state(&state),
         )
         .with_state(state);
         let method = Method::from_bytes(route.method.to_ascii_uppercase().as_bytes())
@@ -2210,6 +2244,7 @@ mod tests {
             crate::api::platform_read_state(&state),
             crate::api::platform_mutation_state(&state),
             crate::api::platform_privacy_mutation_state(&state),
+            crate::api::platform_release_mutation_state(&state),
         )
         .with_state(state.clone())
         .oneshot(
@@ -2233,6 +2268,7 @@ mod tests {
             crate::api::platform_read_state(&state),
             crate::api::platform_mutation_state(&state),
             crate::api::platform_privacy_mutation_state(&state),
+            crate::api::platform_release_mutation_state(&state),
         )
         .with_state(state.clone())
         .oneshot(

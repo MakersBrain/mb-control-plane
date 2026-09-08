@@ -19,9 +19,10 @@ public	POST	/v1/platform/privacy/incidents	Platform(RespondSecurity)	platform::p
 public	POST	/v1/platform/privacy/incidents/{id}/assessment	Platform(AssessIncident)	platform::privacy_incident_assess
 public	POST	/v1/platform/privacy/legal-holds	Platform(ReviewPrivacy)	platform::privacy_legal_hold_create
 public	POST	/v1/platform/privacy/legal-holds/{id}/release	Platform(ReviewPrivacy)	platform::privacy_legal_hold_release
+public	POST	/v1/platform/releases/{id}/preflight	Platform(OperateFleet)	platform::release_preflight
+public	POST	/v1/platform/releases/{id}/adopt	Platform(OperateFleet)	platform::release_adopt
+public	POST	/v1/platform/releases/{id}/retry-failed-tenants	Platform(OperateFleet)	platform::release_retry_failed
 public	GET	/v1/platform/workshops/{id}/webshop	Platform(ViewPlatform)	webshop::platform_get
-public	POST	/v1/platform/workshops/{id}/deletion	Platform(AdministerPlatform)	platform::platform_delete_workshop
-public	POST	/v1/platform/workshops/{id}/reconcile	Platform(OperateFleet)	platform::platform_reconcile_workshop
 public	GET	/v1/platform/operations	Platform(ViewPlatform)	platform::operations
 public	GET	/v1/platform/users	Platform(ViewPlatform)	platform::users
 public	GET	/v1/platform/status	Platform(ViewPlatform)	platform::status
@@ -30,9 +31,8 @@ public	GET	/v1/platform/releases/{id}	Platform(ViewPlatform)	platform::release
 public	GET	/v1/platform/releases/{id}/tenants	Platform(ViewPlatform)	platform::release_tenants
 public	GET	/v1/platform/email-deliveries	Platform(ViewPlatform)	platform::email_deliveries
 public	GET	/v1/platform/audit-events	Platform(ViewPlatform)	platform::audit_events
-public	POST	/v1/platform/releases/{id}/preflight	Platform(OperateFleet)	platform::platform_release_preflight
-public	POST	/v1/platform/releases/{id}/adopt	Platform(OperateFleet)	platform::platform_release_adopt
-public	POST	/v1/platform/releases/{id}/retry-failed-tenants	Platform(OperateFleet)	platform::platform_release_retry_failed
+public	POST	/v1/platform/workshops/{id}/deletion	Platform(AdministerPlatform)	platform::platform_delete_workshop
+public	POST	/v1/platform/workshops/{id}/reconcile	Platform(OperateFleet)	platform::platform_reconcile_workshop
 public	POST	/v1/privacy/requests	Authenticated	create_privacy_request
 public	POST	/v1/privacy/requests/{id}/export	Authenticated	consume_privacy_export
 public	GET	/v1/workshops	Authenticated	workshops::workshops
