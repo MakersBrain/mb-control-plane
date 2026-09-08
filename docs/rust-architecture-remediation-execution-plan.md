@@ -115,6 +115,10 @@ Current measured state:
 - The internal mail-event route is now package-owned: `control-api::internal`
   owns request decoding and durable event recording, while root composition
   supplies only the persistence state and credential authorization middleware.
+- The internal transactional-mail route is now package-owned by
+  `control-api::internal`: idempotency validation, trace capture, request
+  decoding, and enqueue projection live in the package. Root composition keeps
+  only the tenant-bridge authorization layer and shared application state.
 - The complete five-route webshop HTTP family is owned by `control-api` at
   `de196ff` (`refactor: move webshop routes to API package`):
   platform and workshop dashboards, refresh, completion, and deactivation use
