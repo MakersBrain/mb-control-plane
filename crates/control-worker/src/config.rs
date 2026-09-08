@@ -43,13 +43,14 @@ pub enum WorkerConfigError {
 pub struct WorkerStartupInputs {
     queue: Box<str>,
     release_id: Box<str>,
-    database_url: SecretString,
+    database_url: Box<str>,
     runtime: WorkerRuntimeInputs,
 }
 
 /// Queue-specific validated settings consumed by the root composition adapter.
 ///
-/// Secret fields remain wrapped and this type intentionally has no `Debug`.
+/// Sensitive fields are private or available only by-value, and this type
+/// intentionally has no `Debug` implementation.
 pub struct WorkerRuntimeInputs {
     /// Validated tenant routing suffix, when owned by this queue.
     tenant_domain: Option<String>,
@@ -229,10 +230,10 @@ impl WorkerStartupInputs {
         secret: &dyn Fn(&'static str) -> Result<Option<SecretString>, WorkerConfigError>,
     ) -> Result<Self, WorkerConfigError> {
         queue_policy::validate_queue(queue)?;
-        let database_url =
-            required_secret(secret, "CONTROL_DATABASE_URL")?.expose_for_construction();
+        let database_url = required_secret(secret, "CONTROL_DATABASE_URL")?
+            .expose_for_construction()
+            .into_boxed_str();
         validate_database_url(&database_url)?;
-        let database_url = SecretString::new(database_url);
         let release_id = required_configuration(configuration, "CONTROL_RELEASE_ID")?;
         if !(1..=200).contains(&release_id.len())
             || !release_id.bytes().all(|byte| byte.is_ascii_graphic())
@@ -250,7 +251,7 @@ impl WorkerStartupInputs {
 
     /// Consumes the validated startup capabilities for process composition.
     #[must_use]
-    pub fn into_parts(self) -> (SecretString, Box<str>, WorkerRuntimeInputs, Box<str>) {
+    pub fn into_parts(self) -> (Box<str>, Box<str>, WorkerRuntimeInputs, Box<str>) {
         let WorkerStartupInputs {
             database_url,
             queue,
@@ -821,7 +822,7 @@ mod tests {
 
     fn consume_then_reject(inputs: WorkerStartupInputs) -> WorkerConfigError {
         let (database_url, _, runtime, _) = inputs.into_parts();
-        drop(database_url.expose_for_construction());
+        drop(database_url);
         let (
             _,
             _,
