@@ -15,7 +15,9 @@ control-persistence = { path = "../control-persistence" }
 control-runtime-secrets = { path = "../control-runtime-secrets" }
 futures-util = "0.3"
 jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_rs", "use_pem"] }
+lopdf = "0.44"
 reqwest.workspace = true
+rust_decimal = "1"
 serde.workspace = true
 serde_json.workspace = true
 serde_jcs.workspace = true

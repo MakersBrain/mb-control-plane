@@ -59,6 +59,104 @@ pub fn estimated_pages(source: &[u8], mimetype: &str) -> i64 {
     }
 }
 
+/// Extracts the legacy normalized invoice projection from raw UBL/CII XML or
+/// an embedded XML stream in a PDF.
+#[must_use]
+pub fn structured_invoice(source: &[u8]) -> Option<Value> {
+    if source.starts_with(b"%PDF-") {
+        let options = lopdf::LoadOptions::with_max_decompressed_size(4 * 1024 * 1024);
+        let document = lopdf::Document::load_mem_with_options(source, options).ok()?;
+        for object in document.objects.values() {
+            let lopdf::Object::Stream(stream) = object else {
+                continue;
+            };
+            let Ok(candidate) = stream.decompressed_content_with_limit(4 * 1024 * 1024) else {
+                continue;
+            };
+            if let Some(invoice) = structured_xml(&candidate) {
+                return Some(invoice);
+            }
+        }
+        return None;
+    }
+    structured_xml(source)
+}
+
+fn structured_xml(source: &[u8]) -> Option<Value> {
+    let text = std::str::from_utf8(source).ok()?;
+    let is_ubl = text.contains("Invoice")
+        && (text.contains("urn:oasis:names:specification:ubl") || text.contains("<Invoice"));
+    let is_cii = text.contains("CrossIndustryInvoice") || text.contains("CrossIndustryDocument");
+    if !is_ubl && !is_cii {
+        return None;
+    }
+    let supplier_name = first(text, &["RegistrationName", "Name", "SellerTradeParty"]);
+    let supplier_vat = first(text, &["CompanyID", "SpecifiedTaxRegistration"]);
+    let invoice_number = first(text, &["ID"]);
+    let invoice_date = first(text, &["IssueDate", "IssueDateTime"]);
+    let currency = first(text, &["DocumentCurrencyCode", "InvoiceCurrencyCode"])
+        .unwrap_or_else(|| "EUR".into());
+    let untaxed = decimal(first(text, &["TaxExclusiveAmount", "LineTotalAmount"]));
+    let tax = decimal(first(text, &["TaxAmount"]));
+    let total = decimal(first(
+        text,
+        &["TaxInclusiveAmount", "GrandTotalAmount", "PayableAmount"],
+    ));
+    Some(
+        json!({"supplier_name":supplier_name,"supplier_vat":supplier_vat,"invoice_number":invoice_number,
+        "invoice_date":normalize_date(invoice_date),"currency":currency,"untaxed_amount":untaxed,"tax_amount":tax,"total_amount":total,
+        "lines":[{"description":"Structured supplier invoice","quantity":"1","unit_price":untaxed,"account_code":""}]}),
+    )
+}
+
+fn decimal(value: Option<String>) -> String {
+    value
+        .and_then(|value| {
+            value
+                .replace(',', ".")
+                .parse::<rust_decimal::Decimal>()
+                .ok()
+        })
+        .unwrap_or(rust_decimal::Decimal::ZERO)
+        .to_string()
+}
+
+fn normalize_date(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| {
+            value
+                .chars()
+                .filter(char::is_ascii_digit)
+                .collect::<String>()
+        })
+        .and_then(|value| {
+            (value.len() >= 8)
+                .then(|| format!("{}-{}-{}", &value[0..4], &value[4..6], &value[6..8]))
+        })
+}
+
+fn first(text: &str, names: &[&str]) -> Option<String> {
+    for name in names {
+        let needle = format!("{name}>");
+        let mut from = 0;
+        while let Some(relative) = text[from..].find(&needle) {
+            let marker = from + relative;
+            let open = text[..marker].rfind('<')?;
+            if text.as_bytes().get(open + 1) != Some(&b'/') {
+                let start = marker + needle.len();
+                if let Some(close) = text[start..].find('<') {
+                    let value = text[start..start + close].trim();
+                    if !value.is_empty() {
+                        return Some(value.into());
+                    }
+                }
+            }
+            from = marker + needle.len();
+        }
+    }
+    None
+}
+
 /// Startup-validated invoice extraction policy.
 pub struct InvoiceExtractionPolicy<'a> {
     /// Public tenant-domain suffix.
@@ -741,6 +839,104 @@ mod tests {
             estimated_pages(b"/Type /Page anything /Type /Page", "image/png"),
             1
         );
+    }
+
+    fn pdf_with_streams(streams: impl IntoIterator<Item = lopdf::Stream>) -> Vec<u8> {
+        use lopdf::{Document, Object, Stream, dictionary};
+
+        let mut document = Document::with_version("1.7");
+        let pages = document.new_object_id();
+        let content = document.add_object(Stream::new(dictionary! {}, Vec::new()));
+        let page = document.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages,
+            "MediaBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            "Contents" => content,
+        });
+        document.objects.insert(
+            pages,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![Object::Reference(page)], "Count" => 1,
+            }),
+        );
+        for stream in streams {
+            document.add_object(stream);
+        }
+        let catalog = document.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        document.trailer.set("Root", catalog);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).expect("serialize PDF fixture");
+        bytes
+    }
+
+    #[test]
+    fn structured_ubl_projection_preserves_exact_legacy_defaults_and_precedence() {
+        let invoice = structured_invoice(
+            br#"<Invoice xmlns="urn:oasis:names:specification:ubl"><RegistrationName>Supplier</RegistrationName><Name>Ignored</Name><CompanyID>FR123</CompanyID><ID>INV-1</ID><IssueDate>2026-08-01</IssueDate><DocumentCurrencyCode>USD</DocumentCurrencyCode><TaxExclusiveAmount>10,50</TaxExclusiveAmount><TaxAmount>2.10</TaxAmount><TaxInclusiveAmount>12.60</TaxInclusiveAmount></Invoice>"#,
+        )
+        .expect("structured UBL invoice");
+        assert_eq!(
+            invoice,
+            json!({
+                "supplier_name":"Supplier",
+                "supplier_vat":"FR123",
+                "invoice_number":"FR123",
+                "invoice_date":"2026-08-01",
+                "currency":"USD",
+                "untaxed_amount":"10.50",
+                "tax_amount":"2.10",
+                "total_amount":"12.60",
+                "lines":[{
+                    "description":"Structured supplier invoice",
+                    "quantity":"1",
+                    "unit_price":"10.50",
+                    "account_code":""
+                }]
+            })
+        );
+    }
+
+    #[test]
+    fn structured_cii_and_fail_closed_inputs_preserve_legacy_behavior() {
+        let invoice = structured_invoice(br#"<rsm:CrossIndustryInvoice><rsm:ID>FX-1</rsm:ID><rsm:IssueDateTime>20260902</rsm:IssueDateTime><rsm:GrandTotalAmount>12.00</rsm:GrandTotalAmount></rsm:CrossIndustryInvoice>"#)
+            .expect("structured CII invoice");
+        assert_eq!(invoice["invoice_number"], "FX-1");
+        assert_eq!(invoice["invoice_date"], "2026-09-02");
+        assert_eq!(invoice["currency"], "EUR");
+        assert_eq!(invoice["untaxed_amount"], "0");
+        assert_eq!(invoice["total_amount"], "12.00");
+        assert!(structured_invoice(b"<document>not an invoice</document>").is_none());
+        assert!(structured_invoice(&[0xff, 0xfe]).is_none());
+        assert!(structured_invoice(b"%PDF-not-a-document").is_none());
+    }
+
+    #[test]
+    fn structured_pdf_skips_bad_stream_and_accepts_later_embedded_invoice() {
+        use lopdf::{Stream, dictionary};
+
+        let bad = Stream::new(
+            dictionary! { "Filter" => "FlateDecode" },
+            b"not-deflate-data".to_vec(),
+        );
+        let xml = br#"<Invoice xmlns="urn:oasis:names:specification:ubl"><ID>PDF-1</ID><PayableAmount>9.00</PayableAmount></Invoice>"#;
+        let good = Stream::new(dictionary! { "Type" => "EmbeddedFile" }, xml.to_vec());
+        let invoice =
+            structured_invoice(&pdf_with_streams([bad, good])).expect("later embedded invoice");
+        assert_eq!(invoice["invoice_number"], "PDF-1");
+    }
+
+    #[test]
+    fn structured_pdf_rejects_stream_beyond_decompression_limit() {
+        use lopdf::{Stream, dictionary};
+
+        let mut oversized = vec![b' '; 4 * 1024 * 1024 + 1];
+        oversized.extend_from_slice(
+            br#"<Invoice xmlns="urn:oasis:names:specification:ubl"><ID>TOO-LARGE</ID></Invoice>"#,
+        );
+        let pdf = pdf_with_streams([Stream::new(
+            dictionary! { "Type" => "EmbeddedFile" },
+            oversized,
+        )]);
+        assert!(structured_invoice(&pdf).is_none());
     }
 
     struct RecordingPersistence {

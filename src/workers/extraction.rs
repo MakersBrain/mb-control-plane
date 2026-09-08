@@ -93,7 +93,7 @@ impl ExtractionEffects for RootExtractionEffects<'_> {
             content_digest: format!("{:x}", Sha256::digest(&source)),
             source_base64: base64::engine::general_purpose::STANDARD.encode(&source),
             estimated_pages: estimated_pages(&source, &mimetype),
-            structured_invoice: crate::invoice::structured(&source),
+            structured_invoice: control_worker::extraction::structured_invoice(&source),
             tags: metadata.tags,
         })
     }

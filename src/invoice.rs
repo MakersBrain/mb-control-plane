@@ -8,7 +8,7 @@ pub use provider::*;
 use control_domain::IntegrationError;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -211,53 +211,6 @@ pub struct PageAwareInvoice {
     pub field_confidence: FieldConfidence,
     pub pages: Vec<PageRange>,
     pub requires_review: bool,
-}
-
-pub fn structured(source: &[u8]) -> Option<Value> {
-    if source.starts_with(b"%PDF-") {
-        let options = lopdf::LoadOptions::with_max_decompressed_size(4 * 1024 * 1024);
-        let document = lopdf::Document::load_mem_with_options(source, options).ok()?;
-        for object in document.objects.values() {
-            let lopdf::Object::Stream(stream) = object else {
-                continue;
-            };
-            let Ok(candidate) = stream.decompressed_content_with_limit(4 * 1024 * 1024) else {
-                continue;
-            };
-            if let Some(invoice) = structured_xml(&candidate) {
-                return Some(invoice);
-            }
-        }
-        return None;
-    }
-    structured_xml(source)
-}
-
-fn structured_xml(source: &[u8]) -> Option<Value> {
-    let text = std::str::from_utf8(source).ok()?;
-    let is_ubl = text.contains("Invoice")
-        && (text.contains("urn:oasis:names:specification:ubl") || text.contains("<Invoice"));
-    let is_cii = text.contains("CrossIndustryInvoice") || text.contains("CrossIndustryDocument");
-    if !is_ubl && !is_cii {
-        return None;
-    }
-    let supplier_name = first(text, &["RegistrationName", "Name", "SellerTradeParty"]);
-    let supplier_vat = first(text, &["CompanyID", "SpecifiedTaxRegistration"]);
-    let invoice_number = first(text, &["ID"]);
-    let invoice_date = first(text, &["IssueDate", "IssueDateTime"]);
-    let currency = first(text, &["DocumentCurrencyCode", "InvoiceCurrencyCode"])
-        .unwrap_or_else(|| "EUR".into());
-    let untaxed = decimal(first(text, &["TaxExclusiveAmount", "LineTotalAmount"]));
-    let tax = decimal(first(text, &["TaxAmount"]));
-    let total = decimal(first(
-        text,
-        &["TaxInclusiveAmount", "GrandTotalAmount", "PayableAmount"],
-    ));
-    Some(
-        json!({"supplier_name":supplier_name,"supplier_vat":supplier_vat,"invoice_number":invoice_number,
-        "invoice_date":normalize_date(invoice_date),"currency":currency,"untaxed_amount":untaxed,"tax_amount":tax,"total_amount":total,
-        "lines":[{"description":"Structured supplier invoice","quantity":"1","unit_price":untaxed,"account_code":""}]}),
-    )
 }
 
 /// Validates and normalizes every returned document, including page attribution.
@@ -660,49 +613,12 @@ fn content_decimal(value: &Value) -> Option<Decimal> {
     }
     numeric.parse().ok()
 }
-fn decimal(value: Option<String>) -> String {
-    value
-        .and_then(|v| v.replace(',', ".").parse::<Decimal>().ok())
-        .unwrap_or(Decimal::ZERO)
-        .to_string()
-}
-fn normalize_date(value: Option<String>) -> Option<String> {
-    value
-        .map(|v| v.chars().filter(char::is_ascii_digit).collect::<String>())
-        .and_then(|v| (v.len() >= 8).then(|| format!("{}-{}-{}", &v[0..4], &v[4..6], &v[6..8])))
-}
-fn first(text: &str, names: &[&str]) -> Option<String> {
-    for name in names {
-        let needle = format!("{name}>");
-        let mut from = 0;
-        while let Some(relative) = text[from..].find(&needle) {
-            let marker = from + relative;
-            let open = text[..marker].rfind('<')?;
-            if text.as_bytes().get(open + 1) != Some(&b'/') {
-                let start = marker + needle.len();
-                if let Some(close) = text[start..].find('<') {
-                    let value = text[start..start + close].trim();
-                    if !value.is_empty() {
-                        return Some(value.into());
-                    }
-                }
-            }
-            from = marker + needle.len();
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     fn azure_document(id: &str, page: u32) -> Value {
         json!({"fields":{"VendorName":{"content":"Fournisseur","confidence":0.99},"InvoiceId":{"content":id,"confidence":0.99},"InvoiceDate":{"valueDate":"2026-08-08","confidence":0.99},"InvoiceTotal":{"content":"64,55 EUR","valueCurrency":{"amount":64.55,"currencyCode":"EUR"}},"SubTotal":{"content":"53,79 EUR"},"TotalTax":{"content":"10,76 EUR"},"Items":{"valueArray":[{"valueObject":{"Description":{"content":"Grès"},"Quantity":{"content":"12,500","valueNumber":12500},"UnitPrice":{"content":"1,170 EUR"},"Amount":{"content":"14,63 EUR"}}}]}},"boundingRegions":[{"pageNumber":page}]})
-    }
-    #[test]
-    fn ubl_is_detected() {
-        let value=structured(br#"<Invoice xmlns="urn:oasis:names:specification:ubl"><ID>INV-1</ID><IssueDate>2026-08-01</IssueDate><PayableAmount>12.00</PayableAmount></Invoice>"#).unwrap();
-        assert_eq!(value["invoice_number"], "INV-1");
     }
     #[test]
     fn french_decimal_content_wins() {

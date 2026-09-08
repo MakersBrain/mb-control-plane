@@ -600,7 +600,7 @@ fn structured_record(group: &LogicalGroup, inputs: &[InspectedInput]) -> Option<
     if input.media != MediaType::Pdf || source.pages.len() != input.page_count {
         return None;
     }
-    let invoice = crate::invoice::structured(&input.bytes)?;
+    let invoice = control_worker::extraction::structured_invoice(&input.bytes)?;
     let field_confidence = json!({});
     let requires_review = control_domain::invoice::requires_review(&invoice, &field_confidence);
     Some(InvoiceRecord {
