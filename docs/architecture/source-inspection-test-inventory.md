@@ -53,7 +53,6 @@ wave 5 unless its class lists an earlier prerequisite above.
 | `src/docker_driver/recovery.rs` | `workshop_owned_recovery_sql_uses_the_tenant_capability` → P/C |
 | `src/docker_driver/release.rs` | `release_persistence_is_package_owned` → P/E; `fleet_snapshot_is_canonical_and_verified_before_external_effects` → E/P; `initial_empty_fleet_precondition_precedes_materialization` → E; `release_effects_checkpoint_the_database_lease_and_publish_fenced_evidence` → E/P |
 | `src/docker_driver/release_route_publication_db.rs` | `registered_without_activation` → D/R |
-| `src/docker_driver/release_route_recovery.rs` | `module_is_registered_without_callsite` → D/R |
 | `src/docker_driver/release_route_recovery_db.rs` | `tracing_records_only_parsed_outcomes_and_safe_identity` → T; `module_is_private_and_has_no_active_callsite` → D/R; `adapter_binds_every_0037_through_0041_runtime_function` → P |
 | `src/docker_driver/release_route_recovery_observation.rs` | `module_is_dormant_opaque_and_observation_only` → C/R |
 | `src/docker_driver/release_runtime_observation.rs` | `verified_recovery_payload_is_exact_and_names_are_closed` → B/C |

@@ -36,7 +36,6 @@ mod privacy;
 mod recovery;
 mod release;
 mod release_route_publication_db;
-mod release_route_recovery;
 mod release_route_recovery_db;
 mod release_route_recovery_observation;
 mod release_runtime_observation;

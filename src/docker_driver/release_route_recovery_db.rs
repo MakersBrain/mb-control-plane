@@ -405,45 +405,6 @@ impl ReleaseRecoveryCandidatePublicationAuthorization {
         }
         Ok(())
     }
-
-    pub(super) fn validate_publication_request(
-        &self,
-        request: &super::release_route_recovery::ReleasePublicationRecoveryRequest<'_>,
-    ) -> Result<(), DriverError> {
-        let phase_matches = matches!(
-            (self.facts.interrupted_phase, request.phase),
-            (
-                ReleaseRecoveryPhase::CandidateStaging,
-                super::release_route_recovery::ReleaseRecoveryPhase::CandidateSealed
-            ) | (
-                ReleaseRecoveryPhase::CandidateSealed,
-                super::release_route_recovery::ReleaseRecoveryPhase::CandidateSealed
-            ) | (
-                ReleaseRecoveryPhase::CandidatePublicationStarted,
-                super::release_route_recovery::ReleaseRecoveryPhase::CandidatePublicationStarted
-            ) | (
-                ReleaseRecoveryPhase::AwaitingWorkerFinalize,
-                super::release_route_recovery::ReleaseRecoveryPhase::AwaitingWorkerFinalize
-            )
-        );
-        if !digest(&self.observation_digest)
-            || !phase_matches
-            || request.intent.driver_operation_id != self.facts.driver_operation_id
-            || request.intent.fleet_run_id != self.facts.fleet_run_id
-            || request.intent.original_global_fence_token != self.facts.original_global_fence_token
-            || request.intent.target_slot != self.facts.target_slot
-            || request.intent.overlay_kind != ReleaseOverlayKind::Candidate
-            || request.overlay_identity != &self.facts.candidate_identity
-            || request.route_count != self.facts.route_count
-            || request.overlay_selector != &self.facts.candidate_selector
-            || request.prior_selector != &self.facts.prior_selector
-        {
-            return Err(invalid(
-                "release recovery candidate publication request is unauthorized",
-            ));
-        }
-        Ok(())
-    }
 }
 
 fn candidate_publication_facts(
@@ -2194,7 +2155,7 @@ mod tests {
     }
 
     #[test]
-    fn candidate_publication_authority_binds_the_whole_request() {
+    fn candidate_publication_authority_binds_the_durable_recovery_facts() {
         let state = publication_state();
         let claim = recovery_claim(&state);
         let authorization = ReleaseRecoveryCandidatePublicationAuthorization::for_test(
@@ -2204,112 +2165,13 @@ mod tests {
         );
         authorization.validate_for(&claim, &state).unwrap();
 
-        let candidate = state.candidate_artifact.as_ref().unwrap();
-        let selector = PriorSelector::from_recorded(
-            state.candidate_selector.clone(),
-            candidate.directory_device,
-            candidate.directory_inode,
-        )
-        .unwrap();
         let prior = state.prior.as_ref().unwrap();
-        let intent = super::super::release_generation_fs::ReleaseGenerationIntent::new(
-            state.fleet_run_id,
-            state.driver_operation_id,
-            state.original_global_fence_token,
-            ReleaseOverlayKind::Candidate,
-            state.target_slot.as_str(),
-        )
-        .unwrap();
-        let exact = super::super::release_route_recovery::ReleasePublicationRecoveryRequest {
-            phase: super::super::release_route_recovery::ReleaseRecoveryPhase::CandidateSealed,
-            intent: intent.clone(),
-            overlay_identity: &candidate.identity,
-            route_count: state.snapshot_count,
-            overlay_selector: &selector,
-            prior_selector: prior,
-        };
-        authorization.validate_publication_request(&exact).unwrap();
-
-        let route_count_drift =
-            super::super::release_route_recovery::ReleasePublicationRecoveryRequest {
-                route_count: exact.route_count + 1,
-                ..exact
-            };
-        assert!(
-            authorization
-                .validate_publication_request(&route_count_drift)
-                .is_err()
-        );
-        let selector_drift = PriorSelector::from_recorded(
-            selector.target().to_owned(),
-            selector.directory_device(),
-            selector.directory_inode() + 1,
-        )
-        .unwrap();
-        let wrong_selector =
-            super::super::release_route_recovery::ReleasePublicationRecoveryRequest {
-                phase: super::super::release_route_recovery::ReleaseRecoveryPhase::CandidateSealed,
-                intent: intent.clone(),
-                overlay_identity: &candidate.identity,
-                route_count: state.snapshot_count,
-                overlay_selector: &selector_drift,
-                prior_selector: prior,
-            };
-        assert!(
-            authorization
-                .validate_publication_request(&wrong_selector)
-                .is_err()
-        );
         let prior_drift = PriorSelector::from_recorded(
             prior.target().to_owned(),
             prior.directory_device(),
             prior.directory_inode() + 1,
         )
         .unwrap();
-        let wrong_prior = super::super::release_route_recovery::ReleasePublicationRecoveryRequest {
-            phase: super::super::release_route_recovery::ReleaseRecoveryPhase::CandidateSealed,
-            intent: intent.clone(),
-            overlay_identity: &candidate.identity,
-            route_count: state.snapshot_count,
-            overlay_selector: &selector,
-            prior_selector: &prior_drift,
-        };
-        assert!(
-            authorization
-                .validate_publication_request(&wrong_prior)
-                .is_err()
-        );
-        let wrong_phase = super::super::release_route_recovery::ReleasePublicationRecoveryRequest {
-            phase:
-                super::super::release_route_recovery::ReleaseRecoveryPhase::CandidatePublicationStarted,
-            intent: intent.clone(),
-            overlay_identity: &candidate.identity,
-            route_count: state.snapshot_count,
-            overlay_selector: &selector,
-            prior_selector: prior,
-        };
-        assert!(
-            authorization
-                .validate_publication_request(&wrong_phase)
-                .is_err()
-        );
-        let mut identity_drift = candidate.identity.clone();
-        identity_drift.route_set_digest = format!("sha256:{}", "c".repeat(64));
-        let wrong_identity =
-            super::super::release_route_recovery::ReleasePublicationRecoveryRequest {
-                phase: super::super::release_route_recovery::ReleaseRecoveryPhase::CandidateSealed,
-                intent,
-                overlay_identity: &identity_drift,
-                route_count: state.snapshot_count,
-                overlay_selector: &selector,
-                prior_selector: prior,
-            };
-        assert!(
-            authorization
-                .validate_publication_request(&wrong_identity)
-                .is_err()
-        );
-
         let mut changed = state.clone();
         changed.candidate_artifact.as_mut().unwrap().directory_inode += 1;
         assert!(authorization.validate_for(&claim, &changed).is_err());
