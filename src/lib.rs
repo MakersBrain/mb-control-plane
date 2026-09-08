@@ -19,7 +19,6 @@ pub mod openapi;
 pub(crate) mod outbound_http;
 pub mod startup_config;
 pub mod telemetry;
-pub mod worker;
 
 pub use api::app;
 pub use config::Config;

@@ -61,6 +61,20 @@ Current measured state:
   application projection, so it is not evidence of replacement completeness.
   The passing route-publication PostgreSQL scenario supports the active sibling
   path only. The active startup publication path itself is unchanged.
+- The zero-consumer 1,285-line recovery route-set publication DB helper is
+  deleted with its six root SQL constructors and unreachable parsing and
+  projection semantics. This is retirement, not migration:
+  `control_persistence::driver_route_set_recovery_publication` remains parked
+  and unactivated, without adapter-level PostgreSQL proof or a closed
+  application projection, and is not evidence of replacement completeness.
+  Migration 0033 and all active recovery orchestration remain unchanged.
+- The worker runtime ownership cut is complete in the current working tree.
+  `control-worker` owns the concrete generic `WorkerRuntime<P>`, all operation
+  handlers, shutdown observation, and its concrete run error. The stable root
+  binary supplies only validated privacy and trace capabilities, preserving
+  privacy validation before telemetry initialization and database connection.
+  Root `src/worker.rs`, its export, compatibility-shim row, and worker import
+  ledger rows are deleted without an alias or facade.
 - The latest worker boundary checkpoint is `54d72cd` (`refactor: move worker
   runtime configuration to package`). `control-worker` now owns concrete,
   queue-minimal runtime configuration and transport construction; the root
@@ -207,7 +221,7 @@ Current measured state:
   authorization precedence, locked in-transaction membership revalidation,
   scoped and global restriction holds, typed replay, access requests without
   holds, and late-write atomic rollback.
-- The source-inspection registry contains 23 tests and 39 literal source reads;
+- The source-inspection registry contains 22 tests and 37 literal source reads;
   the baseline was 48 tests and 91 literal reads plus one dynamic scan.
 - The compatibility-artifact checker recognizes 15 tracked artifacts and zero
   unsupported artifacts. The four required independent golden-artifact
@@ -220,7 +234,7 @@ Current measured state:
   the package-owned `control-persistence` worker-runtime PostgreSQL target. The
   remaining inventory contains 12 inline-test constructors across `src/api.rs`
   and `src/api/**`, and
-  142 across `src/docker_driver.rs` and `src/docker_driver/**`. These are mixed
+  136 across `src/docker_driver.rs` and `src/docker_driver/**`. These are mixed
   production and inline-test counts, not a claim that every occurrence is a
   production query. Root `src/api.rs` retains zero production SQL constructors;
   root `src/docker_driver/release.rs` now retains zero.
@@ -346,7 +360,12 @@ Execute the remaining work in this order:
    modules are deleted and the stable binary is composition only.
 4. **Finish driver production cutover.** The zero-consumer speculative route-set
    coordinator is deleted without activating or wrapping its parked helpers;
-   the active startup post-seal path remains package-owned. Release-database
+   the active startup post-seal path remains package-owned. The separate
+   zero-consumer recovery-publication DB helper is also deleted as unreachable
+   speculative semantics, not as a migration; its package sibling remains
+   parked without adapter-level PostgreSQL proof or a closed application
+   projection. Migration 0033 and active recovery orchestration remain intact.
+   Release-database
    identity moved to a coherent persistence-owned reader at `6a084fe`, reducing
    root release SQL
    from 11 to eight. Typed tenant-preparation ownership moved at `fb4b4ec`,

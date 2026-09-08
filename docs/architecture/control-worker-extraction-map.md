@@ -13,7 +13,7 @@ must be separated from production APIs during the move.
 
 | Application owner | SQL occurrences | Destination persistence module | Required named workflows and rows | Current SQL objects/functions |
 |---|---:|---|---|---|
-| `src/worker.rs` | 0 (**complete**) | `Store` operation capabilities and `periodic_admission` | worker registration/heartbeat/shutdown; lease/checkpoint/renew/finish; bounded periodic admission | Production calls use named persistence capabilities directly; the five lease/checkpoint/admission PostgreSQL proofs live in `crates/control-persistence/tests/worker_runtime_postgres.rs` |
+| `crates/control-worker/src/runtime.rs` | 0 (**complete**) | `Store` operation capabilities and `periodic_admission` | worker registration/heartbeat/shutdown; lease/checkpoint/renew/finish; bounded periodic admission | The package owns concrete runtime composition and calls named persistence capabilities directly; the five lease/checkpoint/admission PostgreSQL proofs live in `crates/control-persistence/tests/worker_runtime_postgres.rs` |
 | `src/workers/domains.rs` | 13 | `domain_reconciliation` | `DomainSnapshot`, `ProviderDeletionAdvance`, operation-lock, coherent route snapshot, observation/action-required/finalize transaction | `advance_webshop_domain_provider_deletion`, `webshop_domains`, `workshops`, `users`, `operations` |
 | `src/workers/onboarding.rs` | 3 | `onboarding` | owned onboarding state, ready transition, bounded failure transition | `webshop_onboarding` |
 | `src/workers/email.rs` | 11 | `email_delivery` | `OwnedOutbox`, `ClaimedDelivery`, invitation ownership check, claim/defer/dead-letter/sent transitions | `outbox`, `invitations`, `webshop_email_domains`, `workshops` |

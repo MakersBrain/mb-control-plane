@@ -15,6 +15,7 @@ control-odoo-client = { path = "../control-odoo-client" }
 control-paperless-client = { path = "../control-paperless-client" }
 control-persistence = { path = "../control-persistence" }
 control-privacy-crypto = { path = "../control-privacy-crypto" }
+control-process-runtime = { path = "../control-process-runtime" }
 control-runtime-secrets = { path = "../control-runtime-secrets" }
 futures-util = "0.3"
 jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_rs", "use_pem"] }

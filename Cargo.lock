@@ -735,6 +735,7 @@ dependencies = [
  "control-paperless-client",
  "control-persistence",
  "control-privacy-crypto",
+ "control-process-runtime",
  "control-runtime-secrets",
  "futures-util",
  "jsonwebtoken",

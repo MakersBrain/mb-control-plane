@@ -88,7 +88,6 @@ class WorkerQueueLedgerTests(unittest.TestCase):
             "crates/control-worker/src/config.rs",
             "crates/control-worker/src/lib.rs",
             "crates/control-worker/src/queue_policy.rs",
-            "src/worker.rs",
             "src/bin/control-worker.rs",
             "deploy/compose.yml",
             "deploy/configuration-spec.json",
@@ -172,11 +171,11 @@ class WorkerQueueLedgerTests(unittest.TestCase):
 
     def test_root_must_not_consume_canonical_policy_in_production(self) -> None:
         consumer = self.root / "src/worker.rs"
+        consumer.parent.mkdir(parents=True, exist_ok=True)
         consumer.write_text(
             "fn forbidden(queue: &str) -> bool {\n"
             "    control_worker::queue_policy::requires_tenant_domain(queue)\n"
-            "}\n"
-            + consumer.read_text(encoding="utf-8"),
+            "}\n",
             encoding="utf-8",
         )
         with self.assertRaisesRegex(
@@ -188,8 +187,7 @@ class WorkerQueueLedgerTests(unittest.TestCase):
     def test_root_must_not_duplicate_canonical_policy(self) -> None:
         consumer = self.root / "src/worker.rs"
         consumer.write_text(
-            'const QUEUES: [&str; 1] = ["invoice-capture"];\n'
-            + consumer.read_text(encoding="utf-8"),
+            'const QUEUES: [&str; 1] = ["invoice-capture"];\n',
             encoding="utf-8",
         )
         with self.assertRaisesRegex(

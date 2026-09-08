@@ -83,6 +83,19 @@ pub(crate) fn attach_durable_trace_parent(
     Ok(true)
 }
 
+/// Attaches a valid durable parent and reports whether the supplied carrier is acceptable.
+///
+/// An absent parent is acceptable and leaves the span's current parent unchanged. Malformed
+/// persisted context is rejected without exposing the carrier.
+#[must_use]
+pub fn attach_validated_durable_trace_parent(
+    span: &tracing::Span,
+    trace_parent: Option<&str>,
+    trace_state: Option<&str>,
+) -> bool {
+    attach_durable_trace_parent(span, trace_parent, trace_state).is_ok()
+}
+
 impl Drop for TelemetryGuard {
     fn drop(&mut self) {
         if let Some(provider) = self.0.take()

@@ -59,11 +59,10 @@ wave 5 unless its class lists an earlier prerequisite above.
 | `src/docker_driver/release_runtime_observation.rs` | `verified_recovery_payload_is_exact_and_names_are_closed` → B/C |
 | `src/docker_driver/route_set_prior.rs` | `boot_live_is_classifiable_but_cannot_satisfy_worker_binding` → F/C; `module_is_registered_but_has_no_active_callsite` → D/R |
 | `src/docker_driver/route_set_publication_db.rs` | `sql_signatures_and_binding_order_match_migration_0027` → P — **complete:** the extracted persistence adapter executes admission, renewal, and a bounded immutable snapshot read against PostgreSQL, including exact authority, replay, stale-fence, and cross-tenant rollback cases; `finalization_and_result_reader_signatures_are_exact_and_dormant` → P/R — **complete:** the same PostgreSQL flow finalizes exact evidence, reads it back through the shared result contract, and rejects a terminal quarantine; `transition_sql_signatures_and_bind_counts_match_migration_0028` → P — **complete:** the PostgreSQL flow executes prior and entry recording, sealing, publication start, exact selector observation, quarantine refusal, and completion through the extracted adapter; `adapter_is_registered_but_has_no_active_writer_callsite` → D/R; `tracing_contract_excludes_private_tokens_and_projection_payloads` → T |
-| `src/docker_driver/route_set_recovery_publication_db.rs` | `sql_bindings_are_exact_dormant_and_privacy_safe` → P/T/R |
 | `src/docker_driver/route_set_staging.rs` | `adapter_is_registered_but_has_no_active_writer_callsite` → D/R |
 | `src/docker_driver/startup.rs` | `interrupted_publication_reconciliation_precedes_new_admission_and_is_bounded` → E/P; `interrupted_publication_crash_matrix_preserves_selector_evidence_order` → F; `staged_route_loop_uses_the_protocol_batch_bound` → B/P; `startup_tenant_discovery_is_keyset_batched_from_one_coherent_snapshot` → B/P |
 | `src/telemetry.rs` | `exporter_is_opt_in_and_never_defaults_to_localhost` → B — **complete:** a typed activation decision has no default-endpoint state, deterministic tests prove missing or blank endpoint configuration disables export, and either explicit OTLP endpoint enables it |
-| `src/worker.rs` | `worker_driver_call_sites_cannot_bypass_the_leased_operation_transport` → C/B — **complete:** worker composition calls the package-owned leased transport directly, with typed dispatcher policy tests and a captured-request test proving the exact worker lease tuple; `periodic_fleet_admission_stays_behind_bounded_database_capabilities` → C/P — **complete:** the worker receives only a typed periodic-admission capability, recording tests prove each workflow selects its bounded page operation, and `crates/control-persistence/tests/worker_runtime_postgres.rs` proves durable lease/checkpoint fencing plus terminal domain re-admission without root worker SQL |
+| `crates/control-worker/src/runtime.rs` | `worker_driver_call_sites_cannot_bypass_the_leased_operation_transport` → C/B — **complete:** package-owned worker composition calls the leased transport directly, with typed dispatcher policy tests and a captured-request test proving the exact worker lease tuple; `periodic_fleet_admission_stays_behind_bounded_database_capabilities` → C/P — **complete:** the runtime owns the `Store`, and each periodic workflow calls its typed `periodic_admission` capability; recording tests prove each workflow selects its bounded page operation, and `crates/control-persistence/tests/worker_runtime_postgres.rs` proves durable lease/checkpoint fencing plus terminal domain re-admission without root worker SQL |
 | `src/workers/domains.rs` | `domain_execution_uses_only_the_transaction_scoped_capability` → C/P — **complete:** compiler-checked route and service loaders require `WorkshopTransaction`, while the PostgreSQL domain test rejects cross-workshop snapshots and fences stale operation attempts |
 | `crates/control-worker/src/release.rs`, `crates/control-persistence/src/worker_release.rs` | `activation_and_failure_paths_share_lock_order_and_terminal_cas` → E/P — **complete:** the production persistence capability acquires operation, release, then fleet-run locks and requires both terminal compare-and-swaps; typed tests cover error disposition and exact manifest/evidence binding, while PostgreSQL coverage exercises the durable transitions. `initial_and_fleet_release_evidence_require_the_exact_driver_receipt` → B/P — **complete:** the opaque persistence request binds driver identity, positive fence token, exact worker lease tuple, target key, and evidence before terminal mutation. |
 | `tests/tenant_isolation.rs` | `first_wave_manifest_tracks_touch_paths_grants_and_staged_rls_readiness` → P/C — **complete:** the manifest is validated as normalized structured data, while executable PostgreSQL role/policy tests prove cross-tenant rejection and capability grants without reading Rust source text |
@@ -76,24 +75,13 @@ unit-test modules in `src/`; test-only occurrences are migration context, not
 production authority. Line numbers are omitted because these refactors will
 move them. Regenerate counts with `rg` before each owning wave.
 
-### `crate::worker` consumers
+### Worker runtime ownership
 
-There are 15 exact consumers. The binary entry point
-`src/bin/control-worker.rs` calls `mb_control_plane::worker::run`. Production
-cross-module consumers are:
-
-- `src/api.rs`: `secret` (1).
-- `src/api/carrier_secrets.rs`: `service` and `secret` (3 calls).
-- `src/api/platform.rs`: `routable_custom_hostnames` (1).
-- `src/workers/domains.rs`: `secret` and `driver_request_with_key` (3).
-- `src/workers/onboarding.rs`: `service` and `secret` (2).
-- `control-worker::release` owns the typed `release_driver_request_with_key` call; the root release module is only process provenance/configuration composition.
-- `src/workers/routes.rs`: `driver_request_with_key` (1).
-- `src/workers/lifecycle.rs`: `driver_request_with_key` and `payload_uuid`
-  (one grouped import).
-
-Wave 3 moves each helper to its capability owner; Wave 8 makes the direction a
-crate-graph property.
+There are no `crate::worker` or `mb_control_plane::worker` consumers. The
+binary composes `control_worker::runtime::WorkerRuntime` after startup inputs,
+privacy cryptography, telemetry, and the database have succeeded in their
+contracted order. The package owns the loop, shutdown observation, concrete
+runtime error, and all operation handlers without a root compatibility facade.
 
 ### `Store::pool()` consumers
 
@@ -145,12 +133,12 @@ priority.
 
 ### Public root exports
 
-`src/lib.rs` publicly exports 21 modules: `api`, `api_error`, `auth`,
+`src/lib.rs` publicly exports 20 modules: `api`, `api_error`, `auth`,
 `command`, `config`,
 `docker_driver`, `document`, `error_reporting`, `extraction_broker`, `integrations`,
 `inventory_label`, `invoice`, `invoice_cli`, `invoice_input`,
 `invoice_pdf`, `mail_gateway`, `modules`, `openapi`, `startup_config`,
-`telemetry`, and `worker`.
+and `telemetry`.
 It also re-exports `api::app` and `config::Config`. Shutdown reason, signal observation,
 and service-drain supervision now belong to `control-process-runtime`; the
 remaining public root items form the compatibility-facade migration list for
@@ -167,8 +155,8 @@ api/domains.rs 16, api/governance.rs 26,
 api/platform.rs 30, api/recovery.rs 14,
 api/routes.rs 13, api/webshop.rs 11, api/workshops.rs 35.
 
-Workers/schedulers: worker.rs 0 (its five PostgreSQL fixtures moved to the
-package-owned worker-runtime target),
+Workers/schedulers: the root worker runtime is deleted (its five PostgreSQL
+fixtures live in the package-owned worker-runtime target),
 workers/domains.rs 10, workers/email.rs 10, workers/email_domains.rs 10,
 workers/lifecycle.rs 51, workers/onboarding.rs 3,
 workers/release.rs 39,
@@ -179,7 +167,7 @@ workflows are executable capabilities in `control-persistence::worker_privacy`.
 
 Driver: docker_driver.rs 26, docker_driver/startup.rs 12,
 docker_driver/release.rs 40, docker_driver/recovery.rs 32,
-docker_driver/startup_publication.rs 15, and 56 across the dedicated
+docker_driver/startup_publication.rs 15, and 50 across the dedicated
 `*_db.rs` route/release modules; remaining driver helpers contribute 23.
 
 Other composition/integration files: command.rs 2,

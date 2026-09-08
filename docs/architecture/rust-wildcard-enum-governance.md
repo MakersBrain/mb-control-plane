@@ -21,9 +21,9 @@ are:
 
 The two test-only occurrences are `src/api/routes.rs:970,1104`. These locations
 must be expanded or receive narrow, reasoned local expectations before the
-workspace lint can become an inherited deny. The audit also remained blocked
-under the existing `-D warnings` policy by the unrelated unused
-`OperationOutcome` import at `src/worker.rs:19`.
+workspace wildcard lint can become an inherited deny. The ordinary workspace
+Clippy gate passes with `-D warnings`; the worker runtime uses the operation
+outcome type through its qualified package path.
 
 The permanent narrow gate is
 `tools/check_rust_durable_error_classifiers.py`. Its manifest records the three
