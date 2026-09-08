@@ -64,6 +64,10 @@ Current measured state:
   cloned capabilities. The root-only `src/api/state.rs` compatibility module
   and its `ReadinessAdapterState` are deleted; remaining root `FromRef`
   implementations belong to other route-family substates.
+- The root internal GTIN validation test facade is removed at `4bd798f`
+  (`refactor(api): remove internal gtin test facade`); the source test now
+  exercises `control_api::internal::valid_gtin14` directly, leaving no root
+  wrapper around that package-owned validation primitive.
 - Platform read-route ownership is now complete for the overview, workshop list,
   and workshop-detail endpoints: `control-api` owns their least-capability
   state, durable authorization revalidation, handlers, route metadata, and
