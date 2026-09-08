@@ -40,6 +40,12 @@ must not be read as current counts.
 
 Current measured state:
 
+- The latest dormant-driver cleanup is `c909cfa` (`refactor: remove dormant
+  retention scheduler`). It deletes the unstarted 1,225-line root scheduler
+  while preserving the stable task kind and active retention coordinators.
+  Canonical retention evidence now covers bounded pagination and every effect
+  cutoff; claim failure preserves the exact unclaimed candidate, while later
+  failures preserve the owned claim.
 - The latest worker ownership checkpoint is `9736469` (`refactor: move Rauthy
   identity client to worker`). `control-worker` now owns the process-pooled,
   bounded Rauthy transport and observe-before-revoke identity workflow; the
