@@ -1748,7 +1748,10 @@ dry-run. All statuses must refer to that exact SHA.
   checked-in non-Rust reference oracle.
 - [x] Generated OpenAPI/TypeScript output is unchanged (regenerated and
   compared cleanly on the current revision).
-- [ ] PostgreSQL, Docker recovery, Odoo bridge, and release dry-run suites pass.
+- [x] PostgreSQL architecture and aggregate verification suites pass.
+- [ ] Docker recovery suite passes in a live disposable profile.
+- [ ] Odoo bridge compatibility suite passes against the real bridge.
+- [ ] Release dry-run suite passes in a publishing-free release environment.
 - [x] Workspace formatting, Clippy, unit tests, doctests, rustdoc, release build,
   graph checks, ledgers, and diff hygiene pass at the same revision (the
   repository verifier completed successfully on the current revision).
