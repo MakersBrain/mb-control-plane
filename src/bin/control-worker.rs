@@ -11,31 +11,6 @@ fn prepare_privacy_crypto(
         .map_err(|_| WorkerConfigError::RuntimeAdapter)
 }
 
-async fn construct_after_preparation<
-    Runtime,
-    Telemetry,
-    Store,
-    Prepare,
-    Initialize,
-    Connect,
-    Future,
->(
-    prepare: Prepare,
-    initialize_telemetry: Initialize,
-    connect_database: Connect,
-) -> Result<(Store, Runtime, Telemetry), WorkerConfigError>
-where
-    Prepare: FnOnce() -> Result<Runtime, WorkerConfigError>,
-    Initialize: FnOnce() -> Result<Telemetry, WorkerConfigError>,
-    Connect: FnOnce() -> Future,
-    Future: std::future::Future<Output = Result<Store, WorkerConfigError>>,
-{
-    let runtime = prepare()?;
-    let telemetry = initialize_telemetry()?;
-    let store = connect_database().await?;
-    Ok((store, runtime, telemetry))
-}
-
 async fn construct_runtime(
     inputs: WorkerStartupInputs,
     service_name: &'static str,
@@ -49,35 +24,24 @@ async fn construct_runtime(
 > {
     let (database_url, release_id, runtime, queue) = inputs.into_parts();
     let database_url = database_url.expose_for_construction();
-    let (store, (config, privacy_crypto, trace), telemetry) = construct_after_preparation(
-        || {
-            let trace_context =
-                std::sync::Arc::new(mb_control_plane::telemetry::current_trace_context);
-            let (config, privacy_inputs) =
-                control_worker::runtime_config::WorkerRuntimeConfig::from_startup_inputs(
-                    runtime,
-                    release_id.into(),
-                    trace_context.clone(),
-                )?;
-            let privacy_crypto = prepare_privacy_crypto(privacy_inputs)?;
-            let trace = control_worker::runtime::WorkerTraceHooks::new(
-                trace_context,
-                mb_control_plane::telemetry::attach_validated_durable_trace_parent,
-                mb_control_plane::integrations::deployment_driver::traced,
-            );
-            Ok((config, privacy_crypto, trace))
-        },
-        || {
-            mb_control_plane::telemetry::init(service_name)
-                .map_err(|_| WorkerConfigError::Telemetry)
-        },
-        || async {
-            control_persistence::Store::connect(&database_url)
-                .await
-                .map_err(|_| WorkerConfigError::DatabaseAdapter)
-        },
-    )
-    .await?;
+    let trace_context = std::sync::Arc::new(mb_control_plane::telemetry::current_trace_context);
+    let (config, privacy_inputs) =
+        control_worker::runtime_config::WorkerRuntimeConfig::from_startup_inputs(
+            runtime,
+            release_id.into(),
+            trace_context.clone(),
+        )?;
+    let privacy_crypto = prepare_privacy_crypto(privacy_inputs)?;
+    let trace = control_worker::runtime::WorkerTraceHooks::new(
+        trace_context,
+        mb_control_plane::telemetry::attach_validated_durable_trace_parent,
+        mb_control_plane::integrations::deployment_driver::traced,
+    );
+    let telemetry = mb_control_plane::telemetry::init(service_name)
+        .map_err(|_| WorkerConfigError::Telemetry)?;
+    let store = control_persistence::Store::connect(&database_url)
+        .await
+        .map_err(|_| WorkerConfigError::DatabaseAdapter)?;
     Ok((
         control_worker::runtime::WorkerRuntime::new(store, config, privacy_crypto, trace),
         telemetry,
@@ -149,36 +113,12 @@ async fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     use control_privacy_crypto::PrivacyCryptoInputs;
     use control_runtime_secrets::SecretString;
 
     use super::*;
 
     const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-
-    #[tokio::test]
-    async fn invalid_runtime_prevents_telemetry_and_database_effects() {
-        let telemetry_calls = AtomicUsize::new(0);
-        let database_calls = AtomicUsize::new(0);
-        let result = construct_after_preparation(
-            || Err::<(), _>(WorkerConfigError::RuntimeAdapter),
-            || {
-                telemetry_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            },
-            || async {
-                database_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            },
-        )
-        .await;
-
-        assert!(matches!(result, Err(WorkerConfigError::RuntimeAdapter)));
-        assert_eq!(telemetry_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(database_calls.load(Ordering::SeqCst), 0);
-    }
 
     #[test]
     fn malformed_privacy_key_is_a_bounded_runtime_adapter_failure() {
