@@ -684,7 +684,12 @@ def validate() -> list[str]:
             errors.append("capability registry version does not match release contract")
         entries = registry.get("capabilities", [])
         keys = {entry.get("key") for entry in entries if isinstance(entry, dict)}
-        rust_keys = set(re.findall(r'\bkey:\s*"([a-z0-9-]+)"', (CONTROL / "src/modules.rs").read_text()))
+        rust_keys = set(
+            re.findall(
+                r'\bkey:\s*"([a-z0-9-]+)"',
+                (CONTROL / "crates/control-domain/src/modules.rs").read_text(),
+            )
+        )
         if keys != rust_keys:
             errors.append(
                 f"capability registry/Rust key drift: registry={sorted(keys)} rust={sorted(rust_keys)}"
