@@ -148,7 +148,7 @@ pub struct EmailDeliveryInputs {
     /// Exact mail gateway route.
     pub webhook_url: url::Url,
     /// Mail gateway bearer token.
-    pub token: SecretString,
+    pub token: Box<str>,
     /// Invitation acceptance URL derived from the trusted public origin.
     pub invitation_accept_url: url::Url,
     /// Current invitation signing key identifier.
@@ -576,7 +576,7 @@ fn load_email(
     }
     Ok(EmailDeliveryInputs {
         webhook_url,
-        token,
+        token: token.expose_for_construction().into_boxed_str(),
         invitation_accept_url,
         invitation_signing_key_id,
         invitation_signing_keys_file,
@@ -840,7 +840,7 @@ mod tests {
             drop(endpoint.token);
         }
         if let Some(email) = email {
-            drop(email.token.expose_for_construction());
+            drop(email.token);
         }
         if let Some(provider) = provider {
             drop(provider.token.expose_for_construction());

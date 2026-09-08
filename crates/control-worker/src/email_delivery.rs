@@ -56,14 +56,13 @@ impl EmailDeliveryConfig {
     /// Returns a closed [`EmailDeliveryConfigError`] identifying only the
     /// failed configuration class, never a token, path, or key value.
     pub fn from_inputs(inputs: EmailDeliveryInputs) -> Result<Self, EmailDeliveryConfigError> {
-        let token = inputs.token.expose_for_construction();
+        let token = inputs.token.into_string();
         if token.trim().is_empty() {
             return Err(EmailDeliveryConfigError::Authorization);
         }
         let mut authorization = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
             .map_err(|_| EmailDeliveryConfigError::Authorization)?;
         authorization.set_sensitive(true);
-        drop(token);
         InvitationSigner::from_json_file(
             inputs.invitation_signing_key_id.clone(),
             &inputs.invitation_signing_keys_file,
