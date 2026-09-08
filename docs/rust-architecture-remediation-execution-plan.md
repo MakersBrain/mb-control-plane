@@ -40,12 +40,16 @@ must not be read as current counts.
 
 Current measured state:
 
-- The current worker-configuration ownership cut moves the concrete
-  `WorkerRuntimeConfig`, queue-minimal authenticated clients, and all 13
-  semantic configuration tests into `control-worker`. Root composition keeps
-  only the explicitly shared privacy-cryptography input split; the former
-  `worker_config` module, export, compatibility-shim row, and import-ledger row
-  are deleted without a forwarding alias.
+- The latest worker boundary checkpoint is `54d72cd` (`refactor: move worker
+  runtime configuration to package`). `control-worker` now owns concrete,
+  queue-minimal runtime configuration and transport construction; the root
+  worker-config module, export, shim row, and import-ledger rows are gone.
+  Opaque preparation validates the still-root-owned privacy capability before
+  telemetry or PostgreSQL, preserving fail-fast `RuntimeAdapter` semantics.
+- The latest API route checkpoint is `a74ca7f` (`refactor: move operation routes
+  to API package`). `control-api` owns both operation handlers, least-capability
+  state, route metadata, validation, and bounded wire errors; the root handler
+  module is deleted with authentication and header precedence preserved.
 - The latest dormant-driver cleanup is `77398bb` (`refactor: remove dormant
   route publication coordinator`). The unreachable 4,379-line speculative
   coordinator and its three source scans are deleted; active startup continues
