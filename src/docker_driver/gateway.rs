@@ -3,9 +3,10 @@ use std::path::{Component, PathBuf};
 
 pub(super) use control_driver::route_generation_fs::{
     GatewayGenerationIdentity, GenerationIdentityError, ReleaseOverlayGenerationIdentity,
-    ReleaseOverlayKind, ReleaseTargetSlot, RouteSetGenerationIdentity, RouteSetPublicationKind,
-    RunningRouteWorkerIdentity,
+    ReleaseTargetSlot, RouteSetGenerationIdentity, RouteSetPublicationKind,
 };
+#[cfg(test)]
+use control_driver::route_generation_fs::{ReleaseOverlayKind, RunningRouteWorkerIdentity};
 
 impl From<GenerationIdentityError> for DriverError {
     fn from(error: GenerationIdentityError) -> Self {
@@ -20,7 +21,6 @@ const RELEASE_OVERLAY_GENERATION_ENDPOINT: &str =
     "http://127.0.0.1:8083/_mb/release-overlay-generation";
 #[allow(dead_code)] // consumed when immutable normal route publication is wired
 const ROUTE_SET_GENERATION_ENDPOINT: &str = "http://127.0.0.1:8084/_mb/route-generation";
-const ROUTE_WORKER_IDENTITY_ENDPOINT: &str = "http://127.0.0.1:8085/_mb/route-worker-identity";
 pub(super) const RELEASE_GATEWAY_GENERATION_FILE: &str = "mb-release-generation.conf";
 const RELEASE_GATEWAY_IDENTITY_PROTOCOL_VERSION: u8 = 1;
 const SELECTED_ROUTE_LINK: &str = "current";
@@ -349,43 +349,12 @@ fn running_route_worker_identity_config(
         .map_err(DriverError::from)
 }
 
+#[cfg(test)]
 fn parse_running_route_worker_identity(
     bytes: &[u8],
 ) -> Result<RunningRouteWorkerIdentity, DriverError> {
     control_driver::route_generation_fs::parse_running_route_worker_identity(bytes)
         .map_err(DriverError::from)
-}
-
-/// Observe the single strict tagged identity endpoint from the running route
-/// worker. A transport or parse failure is never treated as a missing protocol;
-/// a valid identity of another kind remains typed evidence of worker drift.
-pub(super) async fn observe_running_route_worker_identity(
-    state: &DriverState,
-) -> Result<RunningRouteWorkerIdentity, DriverError> {
-    let bytes = observe_generation_endpoint(state, ROUTE_WORKER_IDENTITY_ENDPOINT).await?;
-    parse_running_route_worker_identity(&bytes)
-}
-
-async fn observe_generation_endpoint(
-    state: &DriverState,
-    endpoint: &str,
-) -> Result<Vec<u8>, DriverError> {
-    match &state.backend {
-        RuntimeBackend::Docker => {
-            docker_exec_capture(
-                state,
-                &state.config.gateway_container,
-                &["wget", "-qO-", endpoint],
-                2048,
-            )
-            .await
-        }
-        RuntimeBackend::Quadlet(backend) => {
-            backend
-                .observe_gateway_generation(&state.config.gateway_container, endpoint)
-                .await
-        }
-    }
 }
 
 impl ReleaseGatewayGenerationIdentity {

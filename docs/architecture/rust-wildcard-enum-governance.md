@@ -7,8 +7,7 @@ expanded exhaustively, but a complete all-target, all-feature audit on
 are:
 
 - `src/api/routes.rs:292`; `src/api_error.rs:90`;
-- `crates/control-driver/src/release_generation_fs.rs:1854`,
-  `release_route_recovery_db.rs:2042`, and
+- `crates/control-driver/src/release_generation_fs.rs:1854`, and
   `release_runtime_observation.rs:713,729`;
 - `crates/control-driver/src/route_generation_fs.rs:188`,
   `crates/control-driver/src/route_set_generation_fs.rs:2363`;

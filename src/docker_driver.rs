@@ -24,7 +24,6 @@ use uuid::Uuid;
 
 use control_domain::IntegrationError;
 use control_driver::host_guard;
-use control_driver::release_generation_fs;
 use control_driver::runtime::RuntimeBackendKind as DriverBackendKind;
 use control_odoo_client::{ErasureReplayCommand, OdooClient, TenantBootstrapCommand};
 use control_persistence::{Store, TenantStore};
@@ -35,9 +34,6 @@ mod postgres;
 mod privacy;
 mod recovery;
 mod release;
-mod release_route_publication_db;
-mod release_route_recovery_db;
-mod release_route_recovery_observation;
 mod release_runtime_observation;
 mod route_set_publication_db;
 mod route_set_staging;

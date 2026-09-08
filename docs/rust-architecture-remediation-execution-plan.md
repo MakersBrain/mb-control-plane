@@ -21,14 +21,14 @@ overview/duplication/download/creation/restore workflows, processor-task
 acknowledgement, worker email/domain/route/onboarding provider cutovers, and
 typed driver orchestration tranche are implemented and independently reviewed.
 The root invitation facade and the simple driver host/filesystem projection
-facades are removed. The source-inspection registry is down to 14 tests (24
+facades are removed. The source-inspection registry is down to 9 tests (17
 literal reads, zero dynamic scans), and all four required
 golden-artifact families have independent checked-in evidence. The full local
 workspace test and strict Clippy gates pass. The canonical PostgreSQL 17 wrapper,
 real digest-pinned Odoo bridge suite, and local exact-SHA five-image release
 dry-run also pass. Remaining work includes the
 rest of the platform API, router/binary facade extraction, production cutover of
-the remaining driver implementation, the final 14 semantic scan replacements,
+the remaining driver implementation, the final 9 semantic scan replacements,
 compatibility-root removal, Docker recovery, and the remote exact-SHA release
 workflow status.
 
@@ -39,6 +39,12 @@ below retain the full acceptance criteria, but their original baseline counts
 must not be read as current counts.
 
 Current measured state:
+
+- The parked release-route publication/recovery cluster is retired from the
+  root driver: its zero-consumer publication, recovery database, and recovery
+  observation drafts are deleted, along with their dormant recovery seam. The
+  active release-runtime observer remains unchanged; canonical persistence
+  migrations and package siblings remain documented as non-activated evidence.
 
 - Internal metrics HTTP ownership is complete in `control-api`: the package
   owns both credential-gated handlers, exact headers, route metadata, bounded
@@ -262,7 +268,7 @@ Current measured state:
   authorization precedence, locked in-transaction membership revalidation,
   scoped and global restriction holds, typed replay, access requests without
   holds, and late-write atomic rollback.
-- The source-inspection registry contains 14 tests and 24 literal source reads;
+- The source-inspection registry contains 9 tests and 17 literal source reads;
   the baseline was 48 tests and 91 literal reads plus one dynamic scan.
 - The compatibility-artifact checker recognizes 15 tracked artifacts and zero
   unsupported artifacts. The four required independent golden-artifact
@@ -1064,11 +1070,6 @@ Outstanding rows at this checkpoint:
 - src/docker_driver/release.rs::initial_empty_fleet_precondition_precedes_materialization
 - src/docker_driver/release.rs::release_effects_checkpoint_the_database_lease_and_publish_fenced_evidence
 - src/docker_driver/release.rs::release_persistence_is_package_owned
-- src/docker_driver/release_route_publication_db.rs::registered_without_activation
-- src/docker_driver/release_route_recovery_db.rs::adapter_binds_every_0037_through_0041_runtime_function
-- src/docker_driver/release_route_recovery_db.rs::module_is_private_and_has_no_active_callsite
-- src/docker_driver/release_route_recovery_db.rs::tracing_records_only_parsed_outcomes_and_safe_identity
-- src/docker_driver/release_route_recovery_observation.rs::module_is_dormant_opaque_and_observation_only
 - src/docker_driver/route_set_publication_db.rs::adapter_is_registered_but_has_no_active_writer_callsite
 - src/docker_driver/route_set_publication_db.rs::tracing_contract_excludes_private_tokens_and_projection_payloads
 - src/docker_driver/route_set_staging.rs::adapter_is_registered_but_has_no_active_writer_callsite
@@ -1078,14 +1079,9 @@ Outstanding rows at this checkpoint:
 Owner matrix for the current row set (recommended burn-down order):
 
 - **D4 (runtime filesystem and startup orchestration):**
-  - `src/docker_driver/release_route_publication_db.rs::registered_without_activation`
   - `src/docker_driver/startup.rs::interrupted_publication_crash_matrix_preserves_selector_evidence_order`
   - `src/docker_driver/startup.rs::interrupted_publication_reconciliation_precedes_new_admission_and_is_bounded`
 - **D5 (recovery orchestration):**
-  - `src/docker_driver/release_route_recovery_db.rs::module_is_private_and_has_no_active_callsite`
-  - `src/docker_driver/release_route_recovery_db.rs::tracing_records_only_parsed_outcomes_and_safe_identity`
-  - `src/docker_driver/release_route_recovery_db.rs::adapter_binds_every_0037_through_0041_runtime_function`
-  - `src/docker_driver/release_route_recovery_observation.rs::module_is_dormant_opaque_and_observation_only`
 - **D6 (release orchestration):**
   - `src/docker_driver/release.rs::fleet_snapshot_is_canonical_and_verified_before_external_effects`
   - `src/docker_driver/release.rs::initial_empty_fleet_precondition_precedes_materialization`

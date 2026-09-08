@@ -338,7 +338,8 @@ pub(super) struct VerifiedReleaseRuntimeObservation {
 }
 
 impl VerifiedReleaseRuntimeObservation {
-    pub(super) fn as_database_value(&self) -> Result<Value, DriverError> {
+    #[cfg(test)]
+    fn as_database_value(&self) -> Result<Value, DriverError> {
         serde_json::to_value(self).map_err(DriverError::internal)
     }
 
@@ -384,57 +385,6 @@ impl VerifiedReleaseRuntimeObservation {
             "retained_restart_policy":self.retained_restart_policy,
         })
     }
-
-    pub(super) fn validate_for_recovery_expectation(
-        &self,
-        expectation: &super::release_route_recovery_db::ReleaseRecoveryRuntimeExpectation,
-    ) -> Result<(), DriverError> {
-        let (runtime, extension, pair) =
-            super::release::selected_release_platform(&expectation.release_manifest)?;
-        if self.protocol_version != 1
-            || !self.external_executor_quiescent
-            || !self.candidate_runtime_verified
-            || !self.gateway_identity_verified
-            || !self.target_database_access_verified
-            || !self.old_runtime_retired
-            || !self.tenant_recovery_verified
-            || !self.candidate_smoke_verified
-            || self.candidate_restart_policy != "unless-stopped"
-            || self.retained_restart_policy != "no"
-            || self.observed_target_slot != expectation.target_slot
-            || self.observed_gateway_configuration_digest
-                != expectation.gateway_configuration_digest
-            || self.odoo_manifest_digest != runtime.manifest_digest
-            || self.odoo_config_digest != runtime.config_digest
-            || self.extension_manifest_digest != extension.manifest_digest
-            || self.extension_config_digest != extension.config_digest
-            || self.payload_digest != extension.payload_digest
-            || self.pair_qualification_digest != pair.qualification_digest
-            || self.pair_qualification_digest != expectation.pair_qualification_digest
-            || !valid_runtime_container(&self.runtime_container, expectation.target_slot.as_str())
-            || !super::release_route_publication_db::valid_extension_volume(
-                &self.extension_volume,
-                &extension.manifest_digest,
-                &extension.payload_digest,
-            )
-        {
-            return Err(DriverError::internal(
-                "release recovery runtime observation differs",
-            ));
-        }
-        for value in [
-            &self.odoo_manifest_digest,
-            &self.odoo_config_digest,
-            &self.extension_manifest_digest,
-            &self.extension_config_digest,
-            &self.payload_digest,
-            &self.runtime_config_digest,
-            &self.observed_gateway_configuration_digest,
-        ] {
-            validate_digest(value)?;
-        }
-        Ok(())
-    }
 }
 
 #[tracing::instrument(
@@ -460,46 +410,6 @@ pub(super) async fn observe_release_runtime(
         },
     );
     result
-}
-
-/// Build the same verified observation from the database-owned recovery
-/// expectation. This is intentionally dormant: the future coordinator owns
-/// claim renewal, timeout, receipt persistence, and the later protocol-v2
-/// loaded-overlay proof. Failure to observe the rolling gateway identity is
-/// inconclusive and must retain quarantine. Until that coordinator supplies a
-/// dedicated tenant-read authority, validation rejects this path before any
-/// database or runtime observation.
-#[allow(dead_code)]
-pub(super) async fn observe_recovery_release_runtime(
-    state: &DriverState,
-    expectation: &super::release_route_recovery_db::ReleaseRecoveryRuntimeExpectation,
-) -> Result<VerifiedReleaseRuntimeObservation, DriverError> {
-    let gateway_identity = ReleaseGatewayGenerationIdentity::new(
-        expectation.fleet_run_id,
-        expectation.driver_action_id,
-        expectation.original_global_fence_token,
-        expectation.gateway_configuration_digest.clone(),
-        expectation.target_slot.as_str(),
-    )?;
-    let tenant_snapshot =
-        serde_json::to_value(&expectation.tenant_snapshot).map_err(DriverError::internal)?;
-    observe_release_runtime(
-        state,
-        ReleaseRuntimeObservationRequest {
-            reconciliation_authority: None,
-            fleet_run_id: expectation.fleet_run_id,
-            release_id: &expectation.release_id,
-            control_operation_id: expectation.control_operation_id,
-            driver_operation_id: expectation.driver_operation_id,
-            original_instance_owner: expectation.original_instance_owner,
-            original_global_fence_token: expectation.original_global_fence_token,
-            target_slot: expectation.target_slot,
-            manifest: &expectation.release_manifest,
-            expected_tenant_snapshot: &tenant_snapshot,
-            gateway_identity: &gateway_identity,
-        },
-    )
-    .await
 }
 
 async fn observe_release_runtime_inner(
@@ -861,6 +771,7 @@ async fn database_access_matches(
     Ok(identity.current_user == target_role && identity.current_database == database)
 }
 
+#[cfg(test)]
 fn valid_runtime_container(value: &str, target_slot: &str) -> bool {
     let suffix = format!("-odoo-{target_slot}");
     let Some(prefix) = value.strip_suffix(&suffix) else {
