@@ -1541,9 +1541,14 @@ The admin user must be able to create databases and roles. Never point these
 tests at shared or production PostgreSQL.
 
 Verification note (2026-09-08): `tools/verify-postgres-suites.sh --self-test`
-and `tools/test_external_verification_wrappers.py` pass, but the live suite
-fails closed with `CONTROL_TEST_DATABASE_URL is required` because no disposable
-PostgreSQL service URL is configured in this environment.
+and `tools/test_external_verification_wrappers.py` pass. A digest-pinned
+PostgreSQL 17 container was also exercised: schema, core PostgreSQL, startup,
+API, authentication, and all 11 driver-adapter tests passed. The subsequent
+driver-release-operation suite still has one fixture failure
+(`fleet_runtime_role_is_derived_from_the_fleet_release_subject` returns
+`Persistence(Unavailable)` during database isolation), so E1 remains open.
+Without the disposable service URL, the harness correctly fails closed with
+`CONTROL_TEST_DATABASE_URL is required`.
 
 ### E2. Docker and workspace recovery
 
