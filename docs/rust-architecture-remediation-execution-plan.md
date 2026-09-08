@@ -1055,8 +1055,10 @@ application-to-root dependency cycle.
 The first preparatory step is complete at the current checkpoint: the new
 `control-http-client` foundational package owns the bounded external and
 internal Reqwest builder policy, and existing root adapters consume it directly.
-The remaining startup work is the typed `ApiTransportConfig` and construction
-of the three concrete clients behind that boundary.
+The typed `ApiTransportConfig` is now implemented at `bb73cc1`: API state
+consumes one package-owned bundle for the validated DNS, deployment-driver,
+and extraction-broker capabilities. The remaining startup work is moving the
+three concrete client constructors and trace provider behind that boundary.
 
 ## Phase 3: extract `control-driver`
 
