@@ -119,7 +119,7 @@ impl ScalewayEmailDomains {
     /// [`IntegrationError::Unavailable`] when the process transport cannot be
     /// constructed.
     pub fn from_inputs(inputs: EmailDomainProviderInputs) -> Result<Self, IntegrationError> {
-        let token = inputs.token.expose_for_construction();
+        let token = inputs.token.into_string();
         if !(16..=512).contains(&token.len()) || token.chars().any(char::is_whitespace) {
             return Err(IntegrationError::ContractDrift);
         }
@@ -605,12 +605,11 @@ fn map_persistence_error(error: PersistenceError) -> IntegrationError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use control_runtime_secrets::SecretString;
     use serde_json::json;
 
     fn provider() -> ScalewayEmailDomains {
         ScalewayEmailDomains::from_inputs(EmailDomainProviderInputs {
-            token: SecretString::new("a-valid-transactional-email-token".into()),
+            token: "a-valid-transactional-email-token".into(),
             project_id: Uuid::nil(),
             topic_arn: "arn:scw:sns:fr-par:project:topic".into(),
         })

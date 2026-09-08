@@ -196,7 +196,7 @@ pub struct ReleaseProvenanceInputs {
 /// Validated hosted email-domain provider inputs.
 pub struct EmailDomainProviderInputs {
     /// Provider API secret.
-    pub token: SecretString,
+    pub token: Box<str>,
     /// Provider project identity.
     pub project_id: uuid::Uuid,
     /// Notification topic for inbound mail events.
@@ -390,7 +390,7 @@ fn load_runtime(
                 .map_err(|_| WorkerConfigError::Invalid("CONTROL_MAIL_SCW_PROJECT_ID"))?;
             let topic_arn = required_configuration(configuration, "CONTROL_MAIL_SNS_TOPIC_ARN")?;
             Ok::<_, WorkerConfigError>(EmailDomainProviderInputs {
-                token,
+                token: token.expose_for_construction().into_boxed_str(),
                 project_id,
                 topic_arn,
             })
@@ -855,7 +855,7 @@ mod tests {
             }
         }
         if let Some(provider) = email_domain {
-            drop(provider.token.expose_for_construction());
+            drop(provider.token);
         }
         WorkerConfigError::DatabaseAdapter
     }
