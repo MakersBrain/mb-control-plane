@@ -662,6 +662,31 @@ const WORKSHOP_ROUTE: crate::router::PublicRouteSpec = crate::router::PublicRout
     handler: "platform::workshop",
     access: crate::router::RouteAccess::Platform(PlatformPermission::ViewPlatform),
 };
+const PRIVACY_OVERVIEW_ROUTE: crate::router::PublicRouteSpec = crate::router::PublicRouteSpec {
+    path: "/v1/platform/privacy",
+    method: "get",
+    handler: "platform::privacy_overview",
+    access: crate::router::RouteAccess::Platform(PlatformPermission::ViewPlatform),
+};
+const PLATFORM_PRIVACY_REQUESTS_ROUTE: crate::router::PublicRouteSpec =
+    crate::router::PublicRouteSpec {
+        path: "/v1/platform/privacy/requests",
+        method: "get",
+        handler: "platform::privacy_requests",
+        access: crate::router::RouteAccess::Platform(PlatformPermission::ViewPlatform),
+    };
+const PRIVACY_REQUESTS_ROUTE: crate::router::PublicRouteSpec = crate::router::PublicRouteSpec {
+    path: "/v1/privacy/requests",
+    method: "get",
+    handler: "privacy::requests",
+    access: crate::router::RouteAccess::Authenticated,
+};
+const PRIVACY_REQUEST_ROUTE: crate::router::PublicRouteSpec = crate::router::PublicRouteSpec {
+    path: "/v1/privacy/requests/{id}",
+    method: "get",
+    handler: "privacy::request",
+    access: crate::router::RouteAccess::Authenticated,
+};
 
 /// Least-capability state for the platform read routes.
 #[derive(Clone)]
@@ -889,6 +914,42 @@ pub const fn read_route_specs() -> [crate::router::PublicRouteSpec; 3] {
     [OVERVIEW_ROUTE, WORKSHOPS_ROUTE, WORKSHOP_ROUTE]
 }
 
+/// Returns authoritative metadata for privacy read routes.
+#[must_use]
+pub const fn privacy_read_route_specs() -> [crate::router::PublicRouteSpec; 4] {
+    [
+        PRIVACY_OVERVIEW_ROUTE,
+        PLATFORM_PRIVACY_REQUESTS_ROUTE,
+        PRIVACY_REQUESTS_ROUTE,
+        PRIVACY_REQUEST_ROUTE,
+    ]
+}
+
+/// Builds platform-scoped privacy overview and request listing routes.
+pub fn platform_privacy_read_router<S>(state: Arc<PlatformReadState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(PRIVACY_OVERVIEW_ROUTE.path, get(privacy_overview_handler))
+        .route(
+            PLATFORM_PRIVACY_REQUESTS_ROUTE.path,
+            get(platform_privacy_requests_handler),
+        )
+        .layer(Extension(state))
+}
+
+/// Builds authenticated subject privacy-request read routes.
+pub fn privacy_request_read_router<S>(state: Arc<PlatformReadState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(PRIVACY_REQUESTS_ROUTE.path, get(privacy_requests_handler))
+        .route(PRIVACY_REQUEST_ROUTE.path, get(privacy_request_handler))
+        .layer(Extension(state))
+}
+
 fn http_error(error: PlatformError) -> Response {
     let kind = match error {
         PlatformError::Forbidden => crate::error::ApiErrorKind::Forbidden,
@@ -956,6 +1017,46 @@ async fn workshop_handler(
         .await
         .map(Json)
         .map_err(|error| PlatformHttpError(Box::new(http_error(error))))
+}
+
+async fn privacy_overview_handler(
+    Extension(state): Extension<Arc<PlatformReadState>>,
+    Extension(scope): Extension<PlatformAuthority>,
+) -> Result<Json<PrivacyOverviewResponse>, PlatformHttpError> {
+    privacy_overview(&state.store, &scope)
+        .await
+        .map(Json)
+        .map_err(PlatformHttpError::from)
+}
+
+async fn platform_privacy_requests_handler(
+    Extension(state): Extension<Arc<PlatformReadState>>,
+    Extension(scope): Extension<PlatformAuthority>,
+) -> Result<Json<Vec<PrivacyRequestResponse>>, PlatformHttpError> {
+    platform_privacy_requests(&state.store, &scope)
+        .await
+        .map(Json)
+        .map_err(PlatformHttpError::from)
+}
+
+async fn privacy_requests_handler(
+    Extension(state): Extension<Arc<PlatformReadState>>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Vec<PrivacyRequestResponse>>, PlatformHttpError> {
+    subject_privacy_requests(&state.store, &principal)
+        .await
+        .map(Json)
+        .map_err(PlatformHttpError::from)
+}
+
+async fn privacy_request_handler(
+    Extension(state): Extension<Arc<PlatformReadState>>,
+    Extension(principal): Extension<Principal>,
+    axum::extract::Path(id): axum::extract::Path<Uuid>,
+) -> Result<(HeaderMap, Json<PrivacyRequestResponse>), PlatformHttpError> {
+    let body = subject_privacy_request(&state.store, &principal, id).await?;
+    let headers = version_header(&format!("privacy-request-{id}"), body.version)?;
+    Ok((headers, Json(body)))
 }
 
 fn require_permission(

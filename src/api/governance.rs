@@ -50,53 +50,6 @@ pub(super) async fn create_privacy_request(
     }
 }
 
-pub(super) async fn privacy_requests(
-    State(state): State<state::PlatformState>,
-    Extension(who): Extension<Principal>,
-) -> ApiResult<Json<Vec<PrivacyRequestResponse>>> {
-    control_api::platform::subject_privacy_requests(&platform_overview_store(state.store()), &who)
-        .await
-        .map(Json)
-        .map_err(super::platform::platform_error)
-}
-
-pub(super) async fn platform_privacy_requests(
-    State(state): State<state::PlatformState>,
-    Extension(scope): Extension<PlatformScope>,
-) -> ApiResult<Json<Vec<PrivacyRequestResponse>>> {
-    let authority = control_api::platform::authorize(
-        &platform_overview_store(state.store()),
-        scope.principal(),
-        control_api::authentication::PlatformPermission::ViewPlatform,
-    )
-    .await
-    .map_err(super::platform::platform_error)?;
-    control_api::platform::platform_privacy_requests(
-        &platform_overview_store(state.store()),
-        &authority,
-    )
-    .await
-    .map(Json)
-    .map_err(super::platform::platform_error)
-}
-
-pub(super) async fn platform_privacy_overview(
-    State(state): State<state::PlatformState>,
-    Extension(scope): Extension<PlatformScope>,
-) -> ApiResult<Json<PrivacyOverviewResponse>> {
-    let authority = control_api::platform::authorize(
-        &platform_overview_store(state.store()),
-        scope.principal(),
-        control_api::authentication::PlatformPermission::ViewPlatform,
-    )
-    .await
-    .map_err(super::platform::platform_error)?;
-    control_api::platform::privacy_overview(&platform_overview_store(state.store()), &authority)
-        .await
-        .map(Json)
-        .map_err(super::platform::platform_error)
-}
-
 pub(super) async fn platform_privacy_retention_run(
     State(state): State<state::PlatformState>,
     headers: HeaderMap,
@@ -220,22 +173,6 @@ impl control_api::platform::PrivacyExportArtifacts for RootPrivacyExportArtifact
             }
         })
     }
-}
-
-pub(super) async fn privacy_request(
-    State(state): State<state::PlatformState>,
-    Extension(who): Extension<Principal>,
-    Path(id): Path<Uuid>,
-) -> ApiResult<(HeaderMap, Json<PrivacyRequestResponse>)> {
-    let row = control_api::platform::subject_privacy_request(
-        &platform_overview_store(state.store()),
-        &who,
-        id,
-    )
-    .await
-    .map_err(super::platform::platform_error)?;
-    let version = row.version;
-    Ok((etag(&format!("privacy-request-{id}"), version)?, Json(row)))
 }
 
 pub(crate) use control_api::platform::PrivacyDecision;

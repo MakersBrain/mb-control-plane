@@ -22,6 +22,31 @@ use control_persistence::api_authentication::AuthenticationStore;
 const JWKS_MAX_BYTES: usize = 256 * 1024;
 const CLOCK_LEEWAY_SECONDS: u64 = 30;
 
+/// Compares one internal `Authorization: Bearer` credential exactly.
+///
+/// The comparison is length-independent and scheme-sensitive. Callers keep
+/// the expected credential in their least-capability state and pass only its
+/// bytes here; this module owns the authentication parsing rule.
+#[must_use]
+pub fn exact_bearer(headers: &HeaderMap, expected: &[u8]) -> bool {
+    let Some(supplied) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+    else {
+        return false;
+    };
+    let supplied = supplied.as_bytes();
+    let mut difference = supplied.len() ^ expected.len();
+    for index in 0..supplied.len().max(expected.len()) {
+        difference |= usize::from(
+            supplied.get(index).copied().unwrap_or_default()
+                ^ expected.get(index).copied().unwrap_or_default(),
+        );
+    }
+    difference == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 /// Enabled control-plane identity established from a verified bearer token.
 pub struct Principal {
@@ -663,6 +688,7 @@ mod tests {
     use aws_lc_rs::rand::SystemRandom;
     use aws_lc_rs::rsa::KeySize;
     use aws_lc_rs::signature::{KeyPair as _, RSA_PKCS1_SHA256, RsaKeyPair};
+    use axum::http::{HeaderMap, HeaderValue, header};
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use jsonwebtoken::{Algorithm, DecodingKey};
     use serde_json::{Value, json};
@@ -674,6 +700,22 @@ mod tests {
     };
     use control_domain::WorkshopRole;
     use uuid::Uuid;
+
+    #[test]
+    fn exact_bearer_is_scheme_sensitive_and_length_exact() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer metrics-only-secret"),
+        );
+        assert!(super::exact_bearer(&headers, b"metrics-only-secret"));
+        assert!(!super::exact_bearer(&headers, b"metrics-only-secret-extra"));
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("bearer metrics-only-secret"),
+        );
+        assert!(!super::exact_bearer(&headers, b"metrics-only-secret"));
+    }
 
     #[test]
     fn workshop_route_membership_projects_exact_role_epoch_and_rejects_contract_drift() {

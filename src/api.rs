@@ -265,7 +265,7 @@ impl BearerCredential {
     }
 
     fn authorizes(&self, headers: &HeaderMap) -> bool {
-        exact_bearer_bytes(headers, &self.0)
+        control_api::authentication::exact_bearer(headers, &self.0)
     }
 }
 
@@ -512,30 +512,6 @@ fn etag(resource_prefix: &str, version: i64) -> ApiResult<HeaderMap> {
     Ok(headers)
 }
 
-#[cfg(test)]
-fn exact_bearer(headers: &HeaderMap, expected: &str) -> bool {
-    exact_bearer_bytes(headers, expected.as_bytes())
-}
-
-fn exact_bearer_bytes(headers: &HeaderMap, expected: &[u8]) -> bool {
-    let Some(supplied) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-    else {
-        return false;
-    };
-    let supplied = supplied.as_bytes();
-    let mut difference = supplied.len() ^ expected.len();
-    for index in 0..supplied.len().max(expected.len()) {
-        difference |= usize::from(
-            supplied.get(index).copied().unwrap_or_default()
-                ^ expected.get(index).copied().unwrap_or_default(),
-        );
-    }
-    difference == 0
-}
-
 fn internal(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
     if !state.internal_credential.authorizes(headers) {
         return Err(ApiError::Unauthenticated);
@@ -576,7 +552,7 @@ async fn platform_roles(state: &AppState, who: &Principal) -> ApiResult<Vec<Stri
 
 #[cfg(test)]
 mod tests {
-    use super::{ApiError, etag, exact_bearer, expected_version, valid_gtin14};
+    use super::{ApiError, etag, expected_version, valid_gtin14};
     use axum::http::{HeaderMap, HeaderValue, header};
 
     #[test]
@@ -619,12 +595,21 @@ mod tests {
             header::AUTHORIZATION,
             HeaderValue::from_static("Bearer metrics-only-secret"),
         );
-        assert!(exact_bearer(&headers, "metrics-only-secret"));
-        assert!(!exact_bearer(&headers, "metrics-only-secret-extra"));
+        assert!(control_api::authentication::exact_bearer(
+            &headers,
+            b"metrics-only-secret"
+        ));
+        assert!(!control_api::authentication::exact_bearer(
+            &headers,
+            b"metrics-only-secret-extra"
+        ));
         headers.insert(
             header::AUTHORIZATION,
             HeaderValue::from_static("bearer metrics-only-secret"),
         );
-        assert!(!exact_bearer(&headers, "metrics-only-secret"));
+        assert!(!control_api::authentication::exact_bearer(
+            &headers,
+            b"metrics-only-secret"
+        ));
     }
 }
