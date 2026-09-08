@@ -57,6 +57,13 @@ Current measured state:
   error projection, and least-capability durable/runtime state. The root
   handler module is deleted; composition retains only the existing metrics
   credential guard plus concrete identity-readiness and process-counter inputs.
+- The process-readiness capability is now package-owned at `5c093f4`
+  (`refactor: move readiness adapter into api package`):
+  `control-api::router::readiness_capability` owns the `Store` plus
+  `Authenticator` probe adapter, while root composition passes only those
+  cloned capabilities. The root-only `src/api/state.rs` compatibility module
+  and its `ReadinessAdapterState` are deleted; remaining root `FromRef`
+  implementations belong to other route-family substates.
 - Platform read-route ownership is now complete for the overview, workshop list,
   and workshop-detail endpoints: `control-api` owns their least-capability
   state, durable authorization revalidation, handlers, route metadata, and
