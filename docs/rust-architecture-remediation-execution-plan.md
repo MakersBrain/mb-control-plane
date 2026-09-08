@@ -235,6 +235,10 @@ Current measured state:
   bootstrap parts to package`). `ApiBootstrapParts` now resides beside the API
   runtime configuration, leaving the root with only the environment-backed
   `Config` parser and its conversion logic.
+- The current API composition cleanup is `e9cf603` (`refactor: remove
+  redundant platform api substate`). The two remaining privacy handlers now
+  consume the composed `AppState` directly; the obsolete root `PlatformState`
+  adapter and its `FromRef` shim are deleted.
 - The latest dormant-driver cleanup is `77398bb` (`refactor: remove dormant
   route publication coordinator`). The unreachable 4,379-line speculative
   coordinator and its three source scans are deleted; active startup continues
