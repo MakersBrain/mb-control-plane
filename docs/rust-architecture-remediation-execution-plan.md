@@ -1737,7 +1737,9 @@ passes. A live recovery run still requires the configured Docker profile and
 its external image and secret inputs.
 
 Live-gate note (2026-09-08): the disposable profile currently stops before
-mutation because `TRUSTED_COSIGN_PUBLIC_KEY` is not configured.
+mutation because `TRUSTED_COSIGN_PUBLIC_KEY` is not configured. The managed
+`dev1` profile is also unavailable because its exporter-owned current-workspace
+symlink is absent; no existing checkout is substituted.
 
 ### E3. Odoo bridge
 
@@ -1790,7 +1792,8 @@ and the external-wrapper test pass; a publishing-free release environment is
 still required for the live dry-run.
 
 Live-gate note (2026-09-08): the live wrapper currently stops before build
-selection because `REGISTRY` is not configured.
+selection because `REGISTRY` is not configured; the read-only private-package
+`GITHUB_TOKEN` and `REPOSITORY_PREFIX` inputs are absent as well.
 
 ## Final verification sequence
 
