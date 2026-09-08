@@ -40,7 +40,12 @@ must not be read as current counts.
 
 Current measured state:
 
-- The latest production checkpoint is `f746d74` (`refactor: activate release
+- The latest checkpoint is `6919c12` (`test: move worker PostgreSQL evidence
+  to persistence`). All five lease/checkpoint/re-admission tests and their 17
+  SQL fixtures now live in a package-owned integration target; the 412-line
+  root test shadow and the final `src/worker.rs` SQL/import ledger rows are
+  deleted, with all five cases passing on disposable digest-pinned PostgreSQL
+  17. The latest production checkpoint is `f746d74` (`refactor: activate release
   runtime observations`). The existing persistence capabilities now own the
   retained-slot, fenced tenant-set, database ACL, and connected-identity reads;
   all four SQL sites and the duplicate row type are deleted from the root
@@ -209,8 +214,9 @@ Execute the remaining work in this order:
    partial destination-only skeletons are not accepted.
 3. **Finish the worker boundary.** Extraction, lifecycle, privacy, and release
    adapters are now package-owned; move the remaining worker loop/configuration
-   composition into `control-worker` plus named capabilities. The 17 remaining `src/worker.rs`
-   SQL occurrences are inline test fixtures, not production persistence. Preserve the stable
+   composition into `control-worker` plus named capabilities. The former 17
+   `src/worker.rs` test SQL occurrences moved to the package-owned persistence
+   target at `6919c12`; root worker SQL is now zero. Preserve the stable
    worker and scheduler binaries and keep `sqlx`/`anyhow` out of the application
    crate. The root privacy adapter is removed at `5506bcf`: live dispatch now
    calls canonical `control_worker::privacy` workflows, `PrivacyCrypto`
@@ -221,9 +227,9 @@ Execute the remaining work in this order:
    also deleted. The release adapter is removed at `20fbef7`; live dispatch
    calls the package directly and shared release policy is owned by
    `control-domain` at `91f456a`. Worker-only deployment-driver forwarding
-   exports are removed at `d5121e3`. All 17 remaining `src/worker.rs` SQL
-   constructors are unique cfg(test) PostgreSQL fixtures, not production
-   persistence. Invoice-review policy moved to `control-domain` at `7110c00`,
+   exports are removed at `d5121e3`. The cfg(test) root worker shadow is removed
+   at `6919c12`, with its five semantic PostgreSQL cases preserved in
+   `control-persistence`. Invoice-review policy moved to `control-domain` at `7110c00`,
    removing one extraction prerequisite. Structured-invoice parsing moved to
    `control-worker` at `99467f5`, preserving bounded PDF/XML behavior and
    deleting the root parser. The extraction broker client moved to the neutral
