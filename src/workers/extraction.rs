@@ -17,8 +17,8 @@ use crate::integrations::paperless::PaperlessClient;
 use control_domain::IntegrationError;
 use control_persistence::{LeasedOperation, Store, service_instances};
 use control_worker::config::{InventoryExtractionInputs, InvoiceExtractionInputs};
-
-use super::{OperationExecutionError, resolve_service_secret};
+use control_worker::operation_policy::OperationExecutionError;
+use control_worker::service_secret::resolve_service_secret;
 
 struct RootExtractionEffects<'a> {
     store: &'a Store,

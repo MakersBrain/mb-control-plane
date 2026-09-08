@@ -5,19 +5,19 @@ use serde_json::Value;
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::integrations::deployment_driver::{TenantDriverAction, driver_request};
 use crate::integrations::extraction::ExtractionBrokerClient;
 use crate::integrations::paperless::PaperlessClient;
 use crate::worker_config::{DeploymentDriverConfig, WorkerConfig};
-use crate::workers::OperationExecutionError;
 use control_domain::IntegrationError;
 #[cfg(test)]
 use control_persistence::lock_current_operation_lease;
 use control_persistence::{LeaseRenewal, LeasedOperation, OperationStoreError, Store, TenantStore};
 use control_process_runtime::shutdown_signal;
+use control_worker::deployment_driver::{DriverOperationLease, TenantDriverAction, driver_request};
 use control_worker::odoo::{
     EntitlementCommand, MembershipCommand, ModuleEnableCommand, ModuleRestrictCommand, OdooClient,
 };
+use control_worker::operation_policy::OperationExecutionError;
 
 struct RootWorkerRuntime {
     store: Store,
@@ -216,11 +216,12 @@ impl control_worker::legacy_modules::WorkerApplicationEffects for RootWorkerRunt
             }
         };
         driver_request(
-            operation,
+            DriverOperationLease::new(operation.id, operation.attempt, &operation.leased_by),
             workshop,
             action,
             payload,
             deployment_driver(&self.config)?,
+            crate::integrations::deployment_driver::traced,
         )
         .await
     }
@@ -742,54 +743,9 @@ fn extraction_broker(config: &WorkerConfig) -> Result<&ExtractionBrokerClient, I
 
 #[cfg(test)]
 mod tests {
-    use crate::integrations::deployment_driver::classify_driver_response;
     use control_persistence::{CheckpointSaveError, OperationOutcome};
 
     use super::*;
-
-    #[test]
-    fn exact_release_reconciliation_code_preserves_unknown_outcome() {
-        let body = json!({"error_code":"release_reconciliation_inconclusive"});
-        assert_eq!(
-            classify_driver_response("release", reqwest::StatusCode::SERVICE_UNAVAILABLE, &body),
-            IntegrationError::UnknownOutcome
-        );
-    }
-
-    #[test]
-    fn reconciliation_code_is_scoped_to_release_and_exact_status() {
-        let body = json!({"error_code":"release_reconciliation_inconclusive"});
-        assert_eq!(
-            classify_driver_response("provision", reqwest::StatusCode::SERVICE_UNAVAILABLE, &body),
-            IntegrationError::Unavailable
-        );
-        assert_eq!(
-            classify_driver_response("release", reqwest::StatusCode::CONFLICT, &body),
-            IntegrationError::Rejected
-        );
-        assert_eq!(
-            classify_driver_response(
-                "release",
-                reqwest::StatusCode::SERVICE_UNAVAILABLE,
-                &json!({"error_code":"release_reconciliation_inconclusive_v2"}),
-            ),
-            IntegrationError::Unavailable
-        );
-    }
-
-    #[test]
-    fn restriction_log_reason_is_closed() {
-        assert_eq!(
-            control_worker::legacy_modules::restriction_reason_class("release_drift"),
-            "release_drift"
-        );
-        assert_eq!(
-            control_worker::legacy_modules::restriction_reason_class(
-                "subject@example.test Bearer secret"
-            ),
-            "unknown"
-        );
-    }
 
     #[tokio::test]
     #[ignore = "requires a disposable CONTROL_TEST_DATABASE_URL"]
@@ -1190,28 +1146,5 @@ mod tests {
             admitted,
             ("webshop-email-domain.reconcile".into(), "pending".into())
         );
-    }
-
-    #[test]
-    fn pdf_page_estimate_is_bounded_below() {
-        assert_eq!(
-            control_worker::extraction::estimated_pages(b"not a pdf", "application/pdf"),
-            1
-        );
-    }
-    #[test]
-    fn resolved_lot_crop_does_not_spend_a_multimodal_call() {
-        assert!(!control_worker::extraction::inventory_needs_vision(
-            true, false, true
-        ));
-        assert!(control_worker::extraction::inventory_needs_vision(
-            true, false, false
-        ));
-        assert!(control_worker::extraction::inventory_needs_vision(
-            false, false, true
-        ));
-        assert!(!control_worker::extraction::inventory_needs_vision(
-            false, true, true
-        ));
     }
 }

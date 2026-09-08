@@ -7,25 +7,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use serde_json::Value;
-use uuid::Uuid;
-
 use crate::outbound_http::TraceRequestBuilderExt as _;
-use crate::worker_config::DeploymentDriverConfig;
-use control_domain::IntegrationError;
-use control_persistence::LeasedOperation;
-
-pub(crate) use control_worker::deployment_driver::TenantDriverAction;
-
-#[cfg(test)]
-#[cfg_attr(
-    not(test),
-    allow(
-        unused_imports,
-        reason = "compatibility re-export is consumed by root test and migration callsites"
-    )
-)]
-pub(crate) use control_worker::driver_response::classify_driver_response;
 
 /// Concrete deployment-driver transport construction failure.
 #[derive(Debug, thiserror::Error)]
@@ -77,32 +59,4 @@ pub fn configured_socket() -> Result<Option<std::path::PathBuf>, DeploymentDrive
 /// requests use a different client and deliberately do not receive this header.
 pub fn traced(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     request.with_current_trace_context()
-}
-
-pub(crate) async fn driver_request(
-    operation: &LeasedOperation,
-    workshop: Uuid,
-    action: TenantDriverAction,
-    payload: &Value,
-    deployment_driver: &DeploymentDriverConfig,
-) -> Result<Value, IntegrationError> {
-    control_worker::deployment_driver::driver_request(
-        lease(operation),
-        workshop,
-        action,
-        payload,
-        deployment_driver,
-        traced,
-    )
-    .await
-}
-
-fn lease(
-    operation: &LeasedOperation,
-) -> control_worker::deployment_driver::DriverOperationLease<'_> {
-    control_worker::deployment_driver::DriverOperationLease::new(
-        operation.id,
-        operation.attempt,
-        &operation.leased_by,
-    )
 }
