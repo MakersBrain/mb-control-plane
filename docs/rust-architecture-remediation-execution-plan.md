@@ -21,14 +21,14 @@ overview/duplication/download/creation/restore workflows, processor-task
 acknowledgement, worker email/domain/route/onboarding provider cutovers, and
 typed driver orchestration tranche are implemented and independently reviewed.
 The root invitation facade and the simple driver host/filesystem projection
-facades are removed. The source-inspection registry is down to 9 tests (17
+facades are removed. The source-inspection registry is down to 6 tests (6
 literal reads, zero dynamic scans), and all four required
 golden-artifact families have independent checked-in evidence. The full local
 workspace test and strict Clippy gates pass. The canonical PostgreSQL 17 wrapper,
 real digest-pinned Odoo bridge suite, and local exact-SHA five-image release
 dry-run also pass. Remaining work includes the
 rest of the platform API, router/binary facade extraction, production cutover of
-the remaining driver implementation, the final 9 semantic scan replacements,
+the remaining driver implementation, the final 6 semantic scan replacements,
 compatibility-root removal, Docker recovery, and the remote exact-SHA release
 workflow status.
 
@@ -45,6 +45,11 @@ Current measured state:
   observation drafts are deleted, along with their dormant recovery seam. The
   active release-runtime observer remains unchanged; canonical persistence
   migrations and package siblings remain documented as non-activated evidence.
+- The parked root route-set publication and staging drafts are also retired:
+  neither had a production consumer after the active startup path was cut over.
+  Their private staging dependency, source scans, and root SQL ownership row are
+  removed without changing the canonical persistence migrations or active route
+  publication orchestration.
 
 - Internal metrics HTTP ownership is complete in `control-api`: the package
   owns both credential-gated handlers, exact headers, route metadata, bounded
@@ -268,7 +273,7 @@ Current measured state:
   authorization precedence, locked in-transaction membership revalidation,
   scoped and global restriction holds, typed replay, access requests without
   holds, and late-write atomic rollback.
-- The source-inspection registry contains 9 tests and 17 literal source reads;
+- The source-inspection registry contains 6 tests and 6 literal source reads;
   the baseline was 48 tests and 91 literal reads plus one dynamic scan.
 - The compatibility-artifact checker recognizes 15 tracked artifacts and zero
   unsupported artifacts. The four required independent golden-artifact
@@ -1070,9 +1075,6 @@ Outstanding rows at this checkpoint:
 - src/docker_driver/release.rs::initial_empty_fleet_precondition_precedes_materialization
 - src/docker_driver/release.rs::release_effects_checkpoint_the_database_lease_and_publish_fenced_evidence
 - src/docker_driver/release.rs::release_persistence_is_package_owned
-- src/docker_driver/route_set_publication_db.rs::adapter_is_registered_but_has_no_active_writer_callsite
-- src/docker_driver/route_set_publication_db.rs::tracing_contract_excludes_private_tokens_and_projection_payloads
-- src/docker_driver/route_set_staging.rs::adapter_is_registered_but_has_no_active_writer_callsite
 - src/docker_driver/startup.rs::interrupted_publication_crash_matrix_preserves_selector_evidence_order
 - src/docker_driver/startup.rs::interrupted_publication_reconciliation_precedes_new_admission_and_is_bounded
 
@@ -1088,9 +1090,6 @@ Owner matrix for the current row set (recommended burn-down order):
   - `src/docker_driver/release.rs::release_effects_checkpoint_the_database_lease_and_publish_fenced_evidence`
   - `src/docker_driver/release.rs::release_persistence_is_package_owned`
 - **D7 (route-set/runtimes + binary handoff):**
-  - `src/docker_driver/route_set_publication_db.rs::adapter_is_registered_but_has_no_active_writer_callsite`
-  - `src/docker_driver/route_set_publication_db.rs::tracing_contract_excludes_private_tokens_and_projection_payloads`
-  - `src/docker_driver/route_set_staging.rs::adapter_is_registered_but_has_no_active_writer_callsite`
 
 This lane starts in Phase 0 and gates every production move in Phases 1–3; it
 is not deferred until after driver extraction. The registry stores current file

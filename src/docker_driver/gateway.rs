@@ -3,10 +3,12 @@ use std::path::{Component, PathBuf};
 
 pub(super) use control_driver::route_generation_fs::{
     GatewayGenerationIdentity, GenerationIdentityError, ReleaseOverlayGenerationIdentity,
-    ReleaseTargetSlot, RouteSetGenerationIdentity, RouteSetPublicationKind,
+    ReleaseTargetSlot, RouteSetGenerationIdentity,
 };
 #[cfg(test)]
-use control_driver::route_generation_fs::{ReleaseOverlayKind, RunningRouteWorkerIdentity};
+use control_driver::route_generation_fs::{
+    ReleaseOverlayKind, RouteSetPublicationKind, RunningRouteWorkerIdentity,
+};
 
 impl From<GenerationIdentityError> for DriverError {
     fn from(error: GenerationIdentityError) -> Self {

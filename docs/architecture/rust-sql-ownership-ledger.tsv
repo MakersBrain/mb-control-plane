@@ -6,6 +6,5 @@ src/docker_driver.rs	control-persistence	driver-core	R3	mixed
 src/docker_driver/postgres.rs	control-persistence	tenant-postgres	R3	mixed
 src/docker_driver/privacy.rs	control-persistence	driver-privacy	R3	mixed
 src/docker_driver/recovery.rs	control-persistence	driver-recovery	R3	mixed
-src/docker_driver/route_set_publication_db.rs	control-persistence	route-set-publication	R3	mixed
 src/docker_driver/startup.rs	control-persistence	driver-startup	R3	mixed
 src/docker_driver/startup_publication.rs	control-persistence	startup-publication	R3	mixed

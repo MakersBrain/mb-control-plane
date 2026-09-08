@@ -35,17 +35,13 @@ mod privacy;
 mod recovery;
 mod release;
 mod release_runtime_observation;
-mod route_set_publication_db;
-mod route_set_staging;
 mod runtime_backend;
 mod services;
 mod startup;
 mod startup_publication;
 mod task_supervisor;
 
-use control_driver::route_generation_fs;
 use control_driver::route_projection;
-use control_driver::route_set_generation_fs;
 use control_driver::startup_generation_fs;
 use docker_client::*;
 use gateway::*;
