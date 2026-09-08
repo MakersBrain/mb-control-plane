@@ -1,9 +1,13 @@
 //! Internal Prometheus metrics application projection.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use axum::http::{HeaderMap, HeaderValue, header};
+use axum::body::Body;
+use axum::extract::{MatchedPath, State};
+use axum::http::{HeaderMap, HeaderValue, Request, header};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Router};
@@ -49,6 +53,78 @@ pub struct HttpMetricRow {
     pub requests: u64,
     /// Accumulated request latency in microseconds.
     pub latency_micros: u128,
+}
+
+/// Process-local HTTP request counters and latency totals.
+///
+/// The collector deliberately stores only route templates, status classes,
+/// counts, and durations; request payloads and headers never enter metrics.
+pub struct HttpMetrics {
+    rows: Mutex<HashMap<(String, u16), (u64, u128)>>,
+}
+
+impl HttpMetrics {
+    /// Creates an empty process-local collector.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            rows: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Returns a stable, sorted snapshot for the Prometheus renderer.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<HttpMetricRow> {
+        let mut rows = self
+            .rows
+            .lock()
+            .map(|metrics| {
+                metrics
+                    .iter()
+                    .map(
+                        |((route, status_class), (requests, latency_micros))| HttpMetricRow {
+                            route: route.clone(),
+                            status_class: *status_class,
+                            requests: *requests,
+                            latency_micros: *latency_micros,
+                        },
+                    )
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        rows.sort_by(|left, right| {
+            (&left.route, left.status_class).cmp(&(&right.route, right.status_class))
+        });
+        rows
+    }
+}
+
+impl Default for HttpMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Records one completed request in the supplied process-local collector.
+pub async fn record_http_metric(
+    State(metrics): State<Arc<HttpMetrics>>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or("unmatched", MatchedPath::as_str)
+        .to_owned();
+    let started = std::time::Instant::now();
+    let response = next.run(request).await;
+    let status_class = response.status().as_u16() / 100;
+    if let Ok(mut rows) = metrics.rows.lock() {
+        let row = rows.entry((route, status_class)).or_default();
+        row.0 = row.0.saturating_add(1);
+        row.1 = row.1.saturating_add(started.elapsed().as_micros());
+    }
+    response
 }
 
 /// Process-local capabilities composed by the executable root.

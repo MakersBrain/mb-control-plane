@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -54,17 +53,9 @@ pub(crate) use workshops::{
 
 type ApiResult<T> = Result<T, ApiError>;
 
-#[derive(Default, Clone, Copy)]
-struct HttpMetric {
-    requests: u64,
-    latency_micros: u128,
-}
-
-static HTTP_METRICS: OnceLock<Mutex<std::collections::HashMap<(String, u16), HttpMetric>>> =
-    OnceLock::new();
-
 struct MetricsRuntimeAdapter {
     auth: Arc<Authenticator>,
+    http_metrics: Arc<control_api::metrics::HttpMetrics>,
 }
 
 #[async_trait::async_trait]
@@ -74,50 +65,8 @@ impl control_api::metrics::MetricsRuntimeCapability for MetricsRuntimeAdapter {
     }
 
     fn http_metrics(&self) -> Vec<control_api::metrics::HttpMetricRow> {
-        let mut rows = HTTP_METRICS
-            .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
-            .lock()
-            .map(|metrics| {
-                metrics
-                    .iter()
-                    .map(
-                        |((route, status_class), metric)| control_api::metrics::HttpMetricRow {
-                            route: route.clone(),
-                            status_class: *status_class,
-                            requests: metric.requests,
-                            latency_micros: metric.latency_micros,
-                        },
-                    )
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        rows.sort_by(|left, right| {
-            (&left.route, left.status_class).cmp(&(&right.route, right.status_class))
-        });
-        rows
+        self.http_metrics.snapshot()
     }
-}
-
-async fn record_http_metric(request: Request<Body>, next: Next) -> Response {
-    let route = request
-        .extensions()
-        .get::<MatchedPath>()
-        .map_or("unmatched", MatchedPath::as_str)
-        .to_owned();
-    let started = std::time::Instant::now();
-    let response = next.run(request).await;
-    let status_class = response.status().as_u16() / 100;
-    if let Ok(mut metrics) = HTTP_METRICS
-        .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
-        .lock()
-    {
-        let metric = metrics.entry((route, status_class)).or_default();
-        metric.requests = metric.requests.saturating_add(1);
-        metric.latency_micros = metric
-            .latency_micros
-            .saturating_add(started.elapsed().as_micros());
-    }
-    response
 }
 
 #[derive(Clone)]
@@ -290,6 +239,7 @@ fn app_with_route_lookup(
         .trim_end_matches('/')
         .parse()
         .expect("validated CORS origin is a header value");
+    let http_metrics = Arc::new(control_api::metrics::HttpMetrics::new());
     routes::build(
         route_lookup,
         identity_link_state(&state),
@@ -306,7 +256,10 @@ fn app_with_route_lookup(
             state.clone(),
             Arc::new(control_api::metrics::MetricsState::new(
                 control_persistence::api_metrics::MetricsSnapshotStore::new(state.store.clone()),
-                Arc::new(MetricsRuntimeAdapter { auth: state.auth.clone() }),
+                Arc::new(MetricsRuntimeAdapter {
+                    auth: state.auth.clone(),
+                    http_metrics: http_metrics.clone(),
+                }),
             )),
             Arc::new(internal::application_state(&state)),
             internal::effects(state.clone()),
@@ -343,7 +296,10 @@ fn app_with_route_lookup(
             state.clone(),
             enforce_privacy_production_gate,
         ))
-        .layer(axum::middleware::from_fn(record_http_metric))
+        .layer(axum::middleware::from_fn_with_state(
+            http_metrics,
+            control_api::metrics::record_http_metric,
+        ))
         .layer(
             TraceLayer::new_for_http()
                 .make_span_with(|request: &Request<Body>| {
