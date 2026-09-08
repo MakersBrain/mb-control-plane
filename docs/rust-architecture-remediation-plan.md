@@ -778,7 +778,7 @@ Completion requires all of the following at the same revision:
 ```console
 bash tools/verify-rust-architecture.sh
 bash tools/verify-postgres-suites.sh
-cargo test --locked -p mb-control-plane --test bridge_compatibility -- --ignored --test-threads=1
+cargo test --locked -p control-worker --test bridge_compatibility -- --ignored --test-threads=1
 bash tools/verify-docker-recovery.sh
 bash tools/verify-release-dry-run.sh
 ```

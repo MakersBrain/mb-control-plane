@@ -583,10 +583,9 @@ Each tranche follows this template:
 ### P0.1 Reconcile named CI statuses and local wrappers
 
 The architecture plan names `rust-architecture`, `postgres-architecture`,
-`odoo-bridge`, `docker-recovery`, and `release-dry-run`. The repository currently
-has a `control-plane` job and a `bridge` job, while
-`tools/verify-docker-recovery.sh` and `tools/verify-release-dry-run.sh` do not
-exist.
+`odoo-bridge`, `docker-recovery`, and `release-dry-run`. The repository keeps
+the historical `control-plane` and `bridge` jobs alongside those named jobs;
+all required local wrappers now exist and expose `--self-test`/`--list` modes.
 
 Use the explicitly named jobs, but migrate required status checks without a
 coverage gap:

@@ -16,7 +16,7 @@
 //!
 //!     MB_ODOO_BASE_URL=http://localhost:8069 \
 //!     MB_ODOO_BOOTSTRAP_TOKEN=... \
-//!     cargo test -p control-odoo-client --test bridge_compatibility -- --ignored --test-threads=1
+//!     cargo test -p control-worker --test bridge_compatibility -- --ignored --test-threads=1
 //!
 //! `--test-threads=1` is not incidental. A database holds one company, and the
 //! first bootstrap sets that company's credential verifier -- from then on the
