@@ -109,7 +109,7 @@ pub struct DockerDriverConfig {
     odoo_base_url: String,
     control_internal_url: String,
     rauthy_admin_url: String,
-    rauthy_admin_key: String,
+    rauthy_admin_key: Option<String>,
     oidc_issuer: String,
     public_scheme: String,
     public_port: Option<u16>,
@@ -372,7 +372,7 @@ impl DockerDriverConfig {
             odoo_base_url: absolute_http("DRIVER_ODOO_BASE_URL")?,
             control_internal_url: absolute_http("DRIVER_CONTROL_INTERNAL_URL")?,
             rauthy_admin_url: absolute_http("DRIVER_RAUTHY_ADMIN_URL")?,
-            rauthy_admin_key: required_secret("DRIVER_RAUTHY_ADMIN_KEY")?,
+            rauthy_admin_key: Some(required_secret("DRIVER_RAUTHY_ADMIN_KEY")?),
             oidc_issuer: absolute_http("DRIVER_OIDC_ISSUER")?,
             public_scheme,
             public_port,
@@ -642,7 +642,8 @@ pub async fn build_application(
         runtime_builder = runtime_builder.unix_socket(socket.as_path());
     }
     let runtime_client = runtime_builder.build()?;
-    let rauthy_admin_key = std::mem::take(&mut config.rauthy_admin_key);
+    let rauthy_admin_key = std::mem::take(&mut config.rauthy_admin_key)
+        .ok_or_else(|| anyhow::anyhow!("Rauthy admin key was already consumed"))?;
     let mut authorization =
         reqwest::header::HeaderValue::from_str(&format!("API-Key {rauthy_admin_key}"))?;
     drop(rauthy_admin_key);
