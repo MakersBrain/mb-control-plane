@@ -10,17 +10,16 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use control_persistence::Store;
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::gateway::ReleaseOverlayKind;
 use super::release_route_retention::{
-    DormantReleaseGenerationRetentionCoordinator, DormantReleaseGenerationRetentionError,
-    DormantReleaseGenerationRetentionResult,
-};
-use super::release_route_retention_db::{
-    ClaimReleaseGenerationRetentionOutcome, ReleaseGenerationRetentionClaimRequest,
-    ReleaseGenerationRetentionCursor, discover_release_retention_candidates,
+    ClaimReleaseGenerationRetentionOutcome, DormantReleaseGenerationRetentionCoordinator,
+    DormantReleaseGenerationRetentionError, DormantReleaseGenerationRetentionResult,
+    ReleaseGenerationRetentionClaimRequest, ReleaseGenerationRetentionCursor,
+    discover_release_retention_candidates,
 };
 use super::route_set_retention::{
     DormantRouteSetRetentionCoordinator, DormantRouteSetRetentionError,
@@ -212,6 +211,7 @@ pub(super) trait JitterSource: Send {
 #[derive(Clone)]
 pub(super) struct PgGenerationRetentionPorts {
     ledger: PgPool,
+    store: Store,
     route_set: DormantRouteSetRetentionCoordinator,
     release: DormantReleaseGenerationRetentionCoordinator,
     instance_owner: Uuid,
@@ -229,6 +229,7 @@ impl PgGenerationRetentionPorts {
         if instance_owner.is_nil() || !(30..=3_600).contains(&claim_ttl_seconds) {
             return Err(InvalidRetentionSchedulerPorts);
         }
+        let store = Store::from_existing_pool(ledger.clone());
         Ok(Self {
             route_set: DormantRouteSetRetentionCoordinator::new(
                 ledger.clone(),
@@ -236,11 +237,12 @@ impl PgGenerationRetentionPorts {
                 supervisor.clone(),
             ),
             release: DormantReleaseGenerationRetentionCoordinator::new(
-                ledger.clone(),
+                store.clone(),
                 route_root,
                 supervisor,
             ),
             ledger,
+            store,
             instance_owner,
             claim_ttl_seconds,
         })
@@ -293,7 +295,7 @@ impl RetentionDiscoveryPort for PgGenerationRetentionPorts {
                         return Err(RetentionPortError::Protocol);
                     }
                 };
-                discover_release_retention_candidates(&self.ledger, after, limit)
+                discover_release_retention_candidates(&self.store, after, limit)
                     .await
                     .map_err(|_| RetentionPortError::Transient)
                     .map(|rows| {
@@ -1197,6 +1199,8 @@ mod tests {
         assert!(!production.contains("build_application"));
         assert!(!production.contains("DriverState"));
         assert!(!production.contains("std::env"));
+        assert!(production.contains("discover_release_retention_candidates(&self.store"));
+        assert!(!production.contains("release_route_retention_db"));
         let root = include_str!("../docker_driver.rs");
         assert_eq!(
             root.matches("mod generation_retention_scheduler;").count(),

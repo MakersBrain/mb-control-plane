@@ -57,7 +57,7 @@ wave 5 unless its class lists an earlier prerequisite above.
 | `src/docker_driver/release_route_recovery.rs` | `module_is_registered_without_callsite` → D/R |
 | `src/docker_driver/release_route_recovery_db.rs` | `tracing_records_only_parsed_outcomes_and_safe_identity` → T; `module_is_private_and_has_no_active_callsite` → D/R; `adapter_binds_every_0037_through_0041_runtime_function` → P |
 | `src/docker_driver/release_route_recovery_observation.rs` | `module_is_dormant_opaque_and_observation_only` → C/R |
-| `src/docker_driver/release_route_retention.rs` | `dormant_coordinator_orders_authority_and_has_privacy_safe_tracing` → E/T/R |
+| `src/docker_driver/release_route_retention.rs` | `dormant_coordinator_orders_authority_and_has_privacy_safe_tracing` → E/T/R — release-overlay retention calls persistence-owned discovery/claim/renew/finalize capabilities directly; the root SQL adapter is deleted while host-guard, renewal, filesystem-effect, completion, dormancy, and privacy ordering remain exact |
 | `src/docker_driver/release_runtime_observation.rs` | `verified_recovery_payload_is_exact_and_names_are_closed` → B/C |
 | `src/docker_driver/route_set_prior.rs` | `boot_live_is_classifiable_but_cannot_satisfy_worker_binding` → F/C; `module_is_registered_but_has_no_active_callsite` → D/R |
 | `src/docker_driver/route_set_publication.rs` | `recovery_kind_entrypoint_is_supervised_dormant_and_privacy_safe` → E/T/R; `startup_entrypoint_is_supervised_full_fleet_and_dormant` → E/R; `coordinator_is_registered_once_dormant_and_privacy_safe` → D/T/R |
@@ -95,8 +95,7 @@ cross-module consumers are:
 - `src/workers/onboarding.rs`: `service` and `secret` (2).
 - `control-worker::release` owns the typed `release_driver_request_with_key` call; the root release module is only process provenance/configuration composition.
 - `src/workers/routes.rs`: `driver_request_with_key` (1).
-- `src/workers/extraction.rs`: `extraction_broker`, `secret`, and `service`
-  (one grouped import).
+- `src/workers/extraction.rs`: shared Odoo and Paperless adapters (2).
 - `src/workers/lifecycle.rs`: `driver_request_with_key` and `payload_uuid`
   (one grouped import).
 

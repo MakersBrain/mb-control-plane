@@ -5,6 +5,11 @@ use control_persistence::driver_executor_quiescence::{
 use control_persistence::driver_fleet_reconciliation_state::{
     Authority, FleetStateError, finish as finish_fleet, fleet_run, release,
 };
+use control_persistence::driver_release_retention::{
+    ReleaseRetentionError, RetentionClaimLease, RetentionClaimRequest,
+    claim as claim_release_retention, discover as discover_release_retention,
+    finish as finish_release_retention, renew as renew_release_retention,
+};
 use control_persistence::driver_release_runtime_observation::{
     RuntimeObservationError, TenantRequest, connected_identity, database_acl_matches, tenants,
 };
@@ -41,6 +46,336 @@ const DIGEST: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 
 fn tagged_digest(character: char) -> String {
     format!("sha256:{}", character.to_string().repeat(64))
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable CONTROL_TEST_DATABASE_URL"]
+async fn release_retention_adapter_is_bounded_closed_and_fenced() {
+    let store = store().await;
+    let operation = Uuid::new_v4();
+    let owner = Uuid::new_v4();
+    let token = Uuid::new_v4();
+    assert!(
+        discover_release_retention(&store, None, 1)
+            .await
+            .expect("discover bounded release-retention page")
+            .len()
+            <= 1
+    );
+    assert!(matches!(
+        claim_release_retention(
+            &store,
+            &RetentionClaimRequest {
+                driver_operation_id: Uuid::nil(),
+                overlay_kind: "candidate",
+                instance_owner: owner,
+                claim_token: token,
+                ttl_seconds: 90,
+            },
+        )
+        .await,
+        Err(ReleaseRetentionError::InvalidRequest)
+    ));
+    let missing = claim_release_retention(
+        &store,
+        &RetentionClaimRequest {
+            driver_operation_id: operation,
+            overlay_kind: "candidate",
+            instance_owner: owner,
+            claim_token: token,
+            ttl_seconds: 90,
+        },
+    )
+    .await
+    .expect("classify missing release-retention subject");
+    assert_eq!(missing.outcome, "not_found");
+    assert!(missing.claim_fence.is_none());
+    let missing_lease = RetentionClaimLease {
+        driver_operation_id: operation,
+        overlay_kind: "candidate",
+        instance_owner: owner,
+        claim_token: token,
+        claim_fence: 1,
+        ttl_seconds: 90,
+    };
+    assert!(
+        !renew_release_retention(&store, &missing_lease)
+            .await
+            .expect("reject renewal without an exact durable claim")
+    );
+    assert_eq!(
+        finish_release_retention(
+            &store,
+            &missing_lease,
+            "already_absent",
+            &serde_json::json!({}),
+        )
+        .await
+        .expect("classify completion without an exact durable subject"),
+        "not_found"
+    );
+    sqlx::query(
+        "update control.route_set_publication_protocol_state
+            set mode='generation_v1',activation_epoch=greatest(activation_epoch,1),
+                activated_at=coalesce(activated_at,now()),normal_ready=true,
+                recovery_ready=true,startup_ready=true,release_ready=true,updated_at=now()
+          where singleton",
+    )
+    .execute(store.pool())
+    .await
+    .expect("activate generation protocol for eligible release retention");
+
+    let control_operation = Uuid::new_v4();
+    let driver_operation = Uuid::new_v4();
+    let fleet_run = Uuid::new_v4();
+    let release_id = format!("odoo-2026.09.08-{}", &fleet_run.simple().to_string()[..12]);
+    let owner_name = format!("retention-owner-{owner}");
+    sqlx::query(
+        "insert into control.operations(
+           id,kind,queue,payload,correlation_id,idempotency_key,state,attempt,
+           leased_by,lease_expires_at)
+         values($1,'odoo.release.adopt','release-adoption','{}',$2,$3,'succeeded',1,null,null)",
+    )
+    .bind(control_operation)
+    .bind(Uuid::new_v4())
+    .bind(format!("retention-control-{control_operation}"))
+    .execute(store.pool())
+    .await
+    .expect("insert retention control operation");
+    sqlx::query(
+        "insert into control.application_releases(
+           id,source_commit,odoo_version,odoo_subject_digest,extension_subject_digest,
+           odoo_runtime,extension_bundle,pair_qualifications,manifest_digest,addon_versions,
+           compatibility,bridge_contract,schema_epoch,change_class,required_postconditions,
+           manifest,signature_bundle_ref,extension_signature_ref,sbom_ref,published_at,status,
+           publication_idempotency_key,publication_request_digest)
+         values($1,$2,'19.0',$3,$4,'{}','{}','[{}]',$5,'{}','{}','mb_control/v1',1,'A',
+                '[]','{}','oci://signature','oci://extension-signature','oci://sbom',now(),
+                'retained',$6,$7)",
+    )
+    .bind(&release_id)
+    .bind("9".repeat(40))
+    .bind(tagged_digest('8'))
+    .bind(tagged_digest('7'))
+    .bind(tagged_digest('6'))
+    .bind(format!("retention-publication-{release_id}"))
+    .bind(vec![9_u8; 32])
+    .execute(store.pool())
+    .await
+    .expect("insert retained application release");
+    sqlx::query(
+        "insert into control.release_fleet_runs(
+           id,release_id,operation_id,fleet_generation,state,tenant_snapshot,target_slot)
+         values($1,$2,$3,1,'active','[{}]','green')",
+    )
+    .bind(fleet_run)
+    .bind(&release_id)
+    .bind(control_operation)
+    .execute(store.pool())
+    .await
+    .expect("insert terminal retention fleet run");
+    sqlx::query(
+        "insert into control.deployment_driver_operations(
+           id,idempotency_key,workshop_id,action,request_digest,state,response)
+         values($1,$2,null,'release',$3,'succeeded','{}')",
+    )
+    .bind(driver_operation)
+    .bind(format!("retention-driver-{driver_operation}"))
+    .bind("5".repeat(64))
+    .execute(store.pool())
+    .await
+    .expect("insert terminal release driver operation");
+    sqlx::query(
+        "insert into control.fleet_release_route_snapshots(
+           driver_operation_id,fleet_run_id,protocol_version,original_global_fence_token,
+           snapshot_count)
+         values($1,$2,2,1,1)",
+    )
+    .bind(driver_operation)
+    .bind(fleet_run)
+    .execute(store.pool())
+    .await
+    .expect("insert release route snapshot header");
+    let maintenance_selector = format!("generations/release-{}-maintenance", fleet_run.simple());
+    let candidate_selector = format!("generations/release-{}-candidate", fleet_run.simple());
+    let maintenance_digest = tagged_digest('4');
+    let candidate_digest = tagged_digest('3');
+    sqlx::query(
+        "insert into control.fleet_release_route_publications(
+           driver_operation_id,fleet_run_id,protocol_version,original_instance_owner,
+           original_execution_token,original_global_lease_token,original_route_lease_token,
+           original_global_fence_token,control_operation_id,control_operation_attempt,
+           control_operation_lease_owner,target_slot,snapshot_count,phase,
+           prior_selector,prior_directory_device,prior_directory_inode,prior_recorded_at,
+           maintenance_selector,maintenance_count,maintenance_sealed_count,
+           maintenance_route_set_digest,maintenance_directory_device,maintenance_directory_inode,
+           maintenance_publication_started_at,maintenance_observed_at,external_effects_started_at,
+           candidate_selector,candidate_count,candidate_sealed_count,candidate_route_set_digest,
+           candidate_directory_device,candidate_directory_inode,candidate_publication_started_at,
+           candidate_observed_at)
+         values($1,$2,1,$3,$4,$5,$6,1,$7,1,$8,'green',1,'awaiting_worker_finalize',
+                'generations/boot-live',2,3,now()-interval '31 days',$9,1,1,$10,5,7,
+                now()-interval '31 days',now()-interval '31 days',now()-interval '31 days',
+                $11,1,1,$12,11,13,now()-interval '31 days',now()-interval '31 days')",
+    )
+    .bind(driver_operation)
+    .bind(fleet_run)
+    .bind(owner)
+    .bind(Uuid::new_v4())
+    .bind(Uuid::new_v4())
+    .bind(Uuid::new_v4())
+    .bind(control_operation)
+    .bind(&owner_name)
+    .bind(&maintenance_selector)
+    .bind(&maintenance_digest)
+    .bind(&candidate_selector)
+    .bind(&candidate_digest)
+    .execute(store.pool())
+    .await
+    .expect("insert fully sealed release route publication");
+    sqlx::query(
+        "insert into control.fleet_release_route_publication_completions(
+           driver_operation_id,fleet_run_id,candidate_selector,candidate_directory_device,
+           candidate_directory_inode,candidate_route_set_digest,target_slot,
+           original_global_fence_token,stored_response,completed_at)
+         values($1,$2,$3,11,13,$4,'green',1,'{\"evidence\":{}}',now()-interval '31 days')",
+    )
+    .bind(driver_operation)
+    .bind(fleet_run)
+    .bind(&candidate_selector)
+    .bind(&candidate_digest)
+    .execute(store.pool())
+    .await
+    .expect("materialize eligible release-retention subjects");
+
+    let request = RetentionClaimRequest {
+        driver_operation_id: driver_operation,
+        overlay_kind: "maintenance",
+        instance_owner: owner,
+        claim_token: token,
+        ttl_seconds: 90,
+    };
+    let acquired = claim_release_retention(&store, &request)
+        .await
+        .expect("acquire eligible release-retention subject");
+    assert_eq!(acquired.outcome, "acquired");
+    let fence = acquired.claim_fence.expect("acquired claim fence");
+    assert_eq!(acquired.fleet_run_id, Some(fleet_run));
+    assert_eq!(
+        acquired.selector.as_deref(),
+        Some(maintenance_selector.as_str())
+    );
+    let replayed = claim_release_retention(&store, &request)
+        .await
+        .expect("replay exact release-retention claim");
+    assert_eq!(replayed.outcome, "replay");
+    assert_eq!(replayed.claim_fence, Some(fence));
+    let evidence = serde_json::json!({
+        "protocol_version": 1,
+        "driver_operation_id": driver_operation,
+        "overlay_kind": "maintenance",
+        "claim_fence": fence,
+        "resolution": "already_absent",
+        "selector": maintenance_selector,
+        "expected_intent": acquired.expected_intent.expect("claim intent"),
+        "expected_identity": acquired.expected_identity.expect("claim identity"),
+        "observed_current_selector": candidate_selector,
+        "observed_current_identity": {
+            "protocol_version": 1,
+            "fleet_run_id": fleet_run,
+            "driver_operation_id": driver_operation,
+            "original_global_fence_token": 1,
+            "overlay_kind": "candidate",
+            "route_set_digest": candidate_digest,
+            "target_slot": "green",
+        },
+        "target_present": false,
+        "observed_target_device": null,
+        "observed_target_inode": null,
+        "mismatch_kind": null,
+        "observed_target_identity": null,
+    });
+    let lease = RetentionClaimLease {
+        driver_operation_id: driver_operation,
+        overlay_kind: "maintenance",
+        instance_owner: owner,
+        claim_token: token,
+        claim_fence: fence,
+        ttl_seconds: 90,
+    };
+    assert!(
+        renew_release_retention(&store, &lease)
+            .await
+            .expect("renew exact release-retention claim")
+    );
+    for substituted in [
+        RetentionClaimLease {
+            driver_operation_id: driver_operation,
+            overlay_kind: "maintenance",
+            instance_owner: Uuid::new_v4(),
+            claim_token: token,
+            claim_fence: fence,
+            ttl_seconds: 90,
+        },
+        RetentionClaimLease {
+            driver_operation_id: driver_operation,
+            overlay_kind: "maintenance",
+            instance_owner: owner,
+            claim_token: Uuid::new_v4(),
+            claim_fence: fence,
+            ttl_seconds: 90,
+        },
+        RetentionClaimLease {
+            driver_operation_id: driver_operation,
+            overlay_kind: "maintenance",
+            instance_owner: owner,
+            claim_token: token,
+            claim_fence: fence + 1,
+            ttl_seconds: 90,
+        },
+    ] {
+        assert!(
+            !renew_release_retention(&store, &substituted)
+                .await
+                .expect("reject substituted release-retention authority")
+        );
+        assert_eq!(
+            finish_release_retention(&store, &substituted, "already_absent", &evidence)
+                .await
+                .expect("reject substituted release-retention completion authority"),
+            "claim_lost"
+        );
+    }
+    assert_eq!(
+        finish_release_retention(&store, &lease, "already_absent", &evidence)
+            .await
+            .expect("finish exact release-retention claim"),
+        "already_absent"
+    );
+    assert_eq!(
+        finish_release_retention(&store, &lease, "already_absent", &evidence)
+            .await
+            .expect("replay exact release-retention completion"),
+        "replay"
+    );
+    let mut changed_evidence = evidence.clone();
+    changed_evidence["observed_current_selector"] = serde_json::json!("generations/boot-other");
+    assert_eq!(
+        finish_release_retention(&store, &lease, "already_absent", &changed_evidence)
+            .await
+            .expect("reject changed release-retention completion evidence"),
+        "conflict"
+    );
+    let stored = sqlx::query_as::<_, (i64, serde_json::Value)>(
+        "select count(*) over(),evidence
+           from control.fleet_release_generation_retention_attempts
+          where driver_operation_id=$1 and overlay_kind='maintenance'",
+    )
+    .bind(driver_operation)
+    .fetch_one(store.pool())
+    .await
+    .expect("read immutable release-retention completion evidence");
+    assert_eq!(stored, (1, evidence));
 }
 
 #[tokio::test]

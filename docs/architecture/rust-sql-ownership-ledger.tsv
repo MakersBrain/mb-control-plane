@@ -10,7 +10,6 @@ src/docker_driver/privacy.rs	control-persistence	driver-privacy	R3	mixed
 src/docker_driver/recovery.rs	control-persistence	driver-recovery	R3	mixed
 src/docker_driver/release_route_publication_db.rs	control-persistence	release-route-publication	R3	mixed
 src/docker_driver/release_route_recovery_db.rs	control-persistence	release-route-recovery	R3	mixed
-src/docker_driver/release_route_retention_db.rs	control-persistence	release-route-retention	R3	mixed
 src/docker_driver/release_runtime_observation.rs	control-persistence	release-runtime-observation	R3	mixed
 src/docker_driver/route_set_publication_db.rs	control-persistence	route-set-publication	R3	mixed
 src/docker_driver/route_set_recovery_db.rs	control-persistence	route-set-recovery	R3	mixed
