@@ -56,6 +56,12 @@ Current measured state:
   error projection, and least-capability durable/runtime state. The root
   handler module is deleted; composition retains only the existing metrics
   credential guard plus concrete identity-readiness and process-counter inputs.
+- Platform read-route ownership is now complete for the overview, workshop list,
+  and workshop-detail endpoints: `control-api` owns their least-capability
+  state, durable authorization revalidation, handlers, route metadata, and
+  bounded error projection. Root composition retains only the authorization
+  bridge and the remaining platform mutation handlers; the checked-in route
+  security inventory names the package-owned handlers.
 - The complete five-route webshop HTTP family is owned by `control-api` at
   `de196ff` (`refactor: move webshop routes to API package`):
   platform and workshop dashboards, refresh, completion, and deactivation use
@@ -115,6 +121,10 @@ Current measured state:
   worker startup composition`): the single-consumer generic application/factory
   layer and unused database error are gone, while the stable binary directly
   preserves preparation, telemetry, then database ordering.
+- The remaining worker startup cleanup is now applied at `c857a4f`: the root
+  binary no longer carries a generic preparation factory or test-only seam; it
+  performs the concrete package-owned runtime configuration, telemetry, and
+  database sequence directly with the same ordering and bounded errors.
 - Release-runtime observation no longer relies on source inspection. Typed
   filesystem ports and adversarial scripted implementations prove exact tenant
   coverage and fail closed on partial, duplicate, cross-tenant, secret-empty,
