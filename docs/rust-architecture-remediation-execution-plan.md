@@ -66,7 +66,7 @@ Current measured state:
   `control-api` owns their least-capability mutation state, validation,
   method-specific authorization bridge, replay headers, handlers, and route
   metadata. The duplicate root governance handlers are deleted; remaining
-  platform dashboard and release lifecycle handlers are still root-owned.
+  remaining platform release lifecycle handlers are still root-owned.
 - Platform dashboard read routes are now package-owned for operations, users,
   status, release listings/details/tenant adoption, email deliveries, and audit
   events. The shared platform read state, handlers, projections, metadata, and
