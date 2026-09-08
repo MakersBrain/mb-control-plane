@@ -40,6 +40,11 @@ must not be read as current counts.
 
 Current measured state:
 
+- The latest dormant-driver cleanup is `77398bb` (`refactor: remove dormant
+  route publication coordinator`). The unreachable 4,379-line speculative
+  coordinator and its three source scans are deleted; active startup continues
+  through canonical route-set orchestration, and all named persistence/recovery/
+  staging helpers plus stable task kinds remain for separate cutovers.
 - The latest worker composition checkpoint is `2b67e23` (`refactor: move backup
   scheduler composition to worker`). `control-worker` owns validated
   secret-bearing startup, the bounded authenticated Unix-socket-capable driver
