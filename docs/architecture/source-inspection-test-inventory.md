@@ -64,7 +64,7 @@ wave 5 unless its class lists an earlier prerequisite above.
 | `src/docker_driver/route_set_publication_db.rs` | `sql_signatures_and_binding_order_match_migration_0027` → P — **complete:** the extracted persistence adapter executes admission, renewal, and a bounded immutable snapshot read against PostgreSQL, including exact authority, replay, stale-fence, and cross-tenant rollback cases; `finalization_and_result_reader_signatures_are_exact_and_dormant` → P/R — **complete:** the same PostgreSQL flow finalizes exact evidence, reads it back through the shared result contract, and rejects a terminal quarantine; `transition_sql_signatures_and_bind_counts_match_migration_0028` → P — **complete:** the PostgreSQL flow executes prior and entry recording, sealing, publication start, exact selector observation, quarantine refusal, and completion through the extracted adapter; `adapter_is_registered_but_has_no_active_writer_callsite` → D/R; `tracing_contract_excludes_private_tokens_and_projection_payloads` → T |
 | `src/docker_driver/route_set_recovery_db.rs` | `tracing_records_only_parsed_database_outcomes` → T |
 | `src/docker_driver/route_set_recovery_publication_db.rs` | `sql_bindings_are_exact_dormant_and_privacy_safe` → P/T/R |
-| `src/docker_driver/route_set_retention.rs` | `dormant_coordinator_orders_authority_and_keeps_tracing_privacy_safe` → E/T/R |
+| `src/docker_driver/route_set_retention.rs` | `dormant_coordinator_orders_authority_and_keeps_tracing_privacy_safe` → E/T/R — universal route-set retention calls persistence-owned discovery/claim/renew/finalize capabilities directly; the root SQL adapter is deleted while host-guard, renewal, filesystem-effect, completion, dormancy, and privacy ordering remain exact |
 | `src/docker_driver/route_set_staging.rs` | `adapter_is_registered_but_has_no_active_writer_callsite` → D/R |
 | `src/docker_driver/route_set_startup_publication_db.rs` | `request_and_fleet_lease_are_exact_without_a_fake_target` → P/C; `sql_surfaces_are_exact_and_dormant` → P/R |
 | `src/docker_driver/startup.rs` | `interrupted_publication_reconciliation_precedes_new_admission_and_is_bounded` → E/P; `interrupted_publication_crash_matrix_preserves_selector_evidence_order` → F; `staged_route_loop_uses_the_protocol_batch_bound` → B/P; `startup_tenant_discovery_is_keyset_batched_from_one_coherent_snapshot` → B/P |
@@ -95,7 +95,7 @@ cross-module consumers are:
 - `src/workers/onboarding.rs`: `service` and `secret` (2).
 - `control-worker::release` owns the typed `release_driver_request_with_key` call; the root release module is only process provenance/configuration composition.
 - `src/workers/routes.rs`: `driver_request_with_key` (1).
-- `src/workers/extraction.rs`: shared Odoo and Paperless adapters (2).
+- `src/workers/extraction.rs`: shared Paperless adapter (1).
 - `src/workers/lifecycle.rs`: `driver_request_with_key` and `payload_uuid`
   (one grouped import).
 

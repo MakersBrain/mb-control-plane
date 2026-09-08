@@ -8,27 +8,400 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use control_persistence::Store;
+use control_persistence::driver_route_set_retention::{
+    RetentionClaimLease, RetentionClaimRequest, RetentionClaimRow,
+};
+use serde::Serialize;
 use serde_json::Value;
-use sqlx::PgPool;
+use time::OffsetDateTime;
 use tokio::task::JoinHandle;
+use uuid::Uuid;
 
 use super::DriverError;
+use super::gateway::{RouteSetGenerationIdentity, RouteSetPublicationKind};
 use super::host_guard::SharedOdooHostGuard;
-use super::route_generation_fs::observe_current_selector;
+use super::route_generation_fs::{observe_current_selector, validate_selector_target};
 use super::route_set_generation_fs::{
-    RouteSetRetentionDeletion, RouteSetRetentionMismatch, RouteSetRetentionStep,
-    step_retained_route_set_generation_deletion,
+    MAX_ROUTES, RouteSetGenerationIntent, RouteSetGenerationName, RouteSetRetentionDeletion,
+    RouteSetRetentionMismatch, RouteSetRetentionStep, step_retained_route_set_generation_deletion,
+    validate_retention_generation_authority,
 };
 use super::route_set_prior::observe_prior_loaded_identity;
-use super::route_set_retention_db::{
-    ClaimRouteSetRetentionOutcome, RouteSetRetentionClaim, RouteSetRetentionClaimRequest,
-    RouteSetRetentionEvidence, RouteSetRetentionResolution, claim_retention, finish_retention,
-    renew_retention_claim,
-};
 use super::task_supervisor::{
     DriverTaskFailure, DriverTaskKind, DriverTaskMetadata, DriverTaskSupervisorHandle,
     DriverTaskWaitError, TryAdmitError,
 };
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RouteSetRetentionCandidate {
+    pub publication_id: Uuid,
+    pub publication_kind: RouteSetPublicationKind,
+    pub selector: String,
+    pub retention_not_before: OffsetDateTime,
+}
+
+#[derive(Clone)]
+pub(super) struct RouteSetRetentionClaimRequest {
+    pub publication_id: Uuid,
+    pub instance_owner: Uuid,
+    pub claim_token: Uuid,
+    pub ttl_seconds: i32,
+}
+
+#[derive(Clone)]
+pub(super) struct RouteSetRetentionClaim {
+    pub publication_id: Uuid,
+    pub instance_owner: Uuid,
+    pub claim_token: Uuid,
+    pub ttl_seconds: i32,
+    pub claim_fence: i64,
+    pub publication_kind: RouteSetPublicationKind,
+    pub selector: String,
+    pub directory_device: u64,
+    pub directory_inode: u64,
+    pub expected_intent: Value,
+    pub expected_identity: Value,
+    pub intent: RouteSetGenerationIntent,
+    pub identity: RouteSetGenerationIdentity,
+    pub route_count: usize,
+    pub present_count: usize,
+}
+
+impl RouteSetRetentionClaim {
+    pub(super) fn filesystem_intent(&self) -> RouteSetGenerationIntent {
+        self.intent.clone()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ClaimRouteSetRetentionOutcome {
+    Acquired,
+    Replay,
+    Busy,
+    Ineligible,
+    NotFound,
+    Invalid,
+}
+
+pub(super) struct ClaimRouteSetRetention {
+    pub outcome: ClaimRouteSetRetentionOutcome,
+    pub claim: Option<RouteSetRetentionClaim>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RouteSetRetentionResolution {
+    Deleted,
+    AlreadyAbsent,
+    ProtectedCurrent,
+    IdentityMismatch,
+}
+
+impl RouteSetRetentionResolution {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Deleted => "deleted",
+            Self::AlreadyAbsent => "already_absent",
+            Self::ProtectedCurrent => "protected_current",
+            Self::IdentityMismatch => "identity_mismatch",
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct RouteSetRetentionEvidence<'a> {
+    pub protocol_version: u8,
+    pub publication_id: Uuid,
+    pub claim_fence: i64,
+    pub resolution: &'a str,
+    pub selector: &'a str,
+    pub expected_intent: &'a Value,
+    pub expected_identity: &'a Value,
+    pub observed_current_selector: &'a str,
+    pub observed_current_identity: &'a Value,
+    pub target_present: bool,
+    pub observed_target_device: Option<u64>,
+    pub observed_target_inode: Option<u64>,
+    pub mismatch_kind: Option<&'a str>,
+    pub observed_target_identity: &'a Value,
+}
+
+pub(super) async fn discover_retention_candidates(
+    store: &Store,
+    after: Option<Uuid>,
+    limit: i32,
+) -> Result<Vec<RouteSetRetentionCandidate>, DriverError> {
+    let rows = control_persistence::driver_route_set_retention::discover(store, after, limit)
+        .await
+        .map_err(DriverError::internal)?;
+    let mut previous = after;
+    rows.into_iter()
+        .map(|row| {
+            let publication_kind = parse_kind(&row.publication_kind)?;
+            if row.publication_id.is_nil()
+                || previous.is_some_and(|prior| prior >= row.publication_id)
+                || validate_selector_target(&row.selector).is_err()
+                || row.selector
+                    != RouteSetGenerationName::new(row.publication_id, publication_kind)
+                        .selector_target()
+            {
+                return Err(invalid("retention discovery row is malformed"));
+            }
+            previous = Some(row.publication_id);
+            Ok(RouteSetRetentionCandidate {
+                publication_id: row.publication_id,
+                publication_kind,
+                selector: row.selector,
+                retention_not_before: row.retention_not_before,
+            })
+        })
+        .collect()
+}
+
+async fn claim_retention(
+    store: &Store,
+    request: &RouteSetRetentionClaimRequest,
+) -> Result<ClaimRouteSetRetention, DriverError> {
+    let row = control_persistence::driver_route_set_retention::claim(
+        store,
+        &RetentionClaimRequest {
+            publication_id: request.publication_id,
+            instance_owner: request.instance_owner,
+            claim_token: request.claim_token,
+            ttl_seconds: request.ttl_seconds,
+        },
+    )
+    .await
+    .map_err(DriverError::internal)?;
+    tracing::Span::current().record("retention.outcome", row.outcome.as_str());
+    parse_claim(request, row)
+}
+
+async fn renew_retention_claim(
+    store: &Store,
+    claim: &RouteSetRetentionClaim,
+) -> Result<bool, DriverError> {
+    control_persistence::driver_route_set_retention::renew(store, &claim_lease(claim))
+        .await
+        .map_err(DriverError::internal)
+}
+
+async fn finish_retention(
+    store: &Store,
+    claim: &RouteSetRetentionClaim,
+    resolution: RouteSetRetentionResolution,
+    evidence: &RouteSetRetentionEvidence<'_>,
+) -> Result<String, DriverError> {
+    let evidence = serde_json::to_value(evidence).map_err(DriverError::internal)?;
+    let outcome = control_persistence::driver_route_set_retention::finish(
+        store,
+        &claim_lease(claim),
+        resolution.as_str(),
+        &evidence,
+    )
+    .await
+    .map_err(DriverError::internal)?;
+    tracing::Span::current().record("retention.outcome", outcome.as_str());
+    Ok(outcome)
+}
+
+fn claim_lease(claim: &RouteSetRetentionClaim) -> RetentionClaimLease {
+    RetentionClaimLease {
+        publication_id: claim.publication_id,
+        instance_owner: claim.instance_owner,
+        claim_token: claim.claim_token,
+        claim_fence: claim.claim_fence,
+        ttl_seconds: claim.ttl_seconds,
+    }
+}
+
+fn parse_claim(
+    request: &RouteSetRetentionClaimRequest,
+    row: RetentionClaimRow,
+) -> Result<ClaimRouteSetRetention, DriverError> {
+    let outcome = match row.outcome.as_str() {
+        "acquired" => ClaimRouteSetRetentionOutcome::Acquired,
+        "replay" => ClaimRouteSetRetentionOutcome::Replay,
+        "busy" => ClaimRouteSetRetentionOutcome::Busy,
+        "ineligible" => ClaimRouteSetRetentionOutcome::Ineligible,
+        "not_found" => ClaimRouteSetRetentionOutcome::NotFound,
+        "invalid" => ClaimRouteSetRetentionOutcome::Invalid,
+        _ => return Err(invalid("retention claim outcome is invalid")),
+    };
+    if matches!(
+        outcome,
+        ClaimRouteSetRetentionOutcome::Acquired | ClaimRouteSetRetentionOutcome::Replay
+    ) {
+        return Ok(ClaimRouteSetRetention {
+            outcome,
+            claim: Some(parse_acquired_claim(request, &row)?),
+        });
+    }
+    let empty = row.claim_fence.is_none()
+        && row.publication_kind.is_none()
+        && row.selector.is_none()
+        && row.directory_device.is_none()
+        && row.directory_inode.is_none()
+        && row.expected_intent.is_none()
+        && row.expected_identity.is_none()
+        && row.route_count.is_none()
+        && row.present_count.is_none();
+    match outcome {
+        ClaimRouteSetRetentionOutcome::Invalid | ClaimRouteSetRetentionOutcome::NotFound
+            if !empty =>
+        {
+            return Err(invalid("retention refusal row shape is invalid"));
+        }
+        ClaimRouteSetRetentionOutcome::Busy => validate_refusal_summary(request, &row, false)?,
+        ClaimRouteSetRetentionOutcome::Ineligible => {
+            validate_refusal_summary(request, &row, true)?;
+        }
+        ClaimRouteSetRetentionOutcome::Acquired | ClaimRouteSetRetentionOutcome::Replay => {
+            unreachable!()
+        }
+        ClaimRouteSetRetentionOutcome::Invalid | ClaimRouteSetRetentionOutcome::NotFound => {}
+    }
+    Ok(ClaimRouteSetRetention {
+        outcome,
+        claim: None,
+    })
+}
+
+fn validate_refusal_summary(
+    request: &RouteSetRetentionClaimRequest,
+    row: &RetentionClaimRow,
+    include_evidence: bool,
+) -> Result<(), DriverError> {
+    let publication_kind = row
+        .publication_kind
+        .as_deref()
+        .map(parse_kind)
+        .transpose()?
+        .ok_or_else(|| invalid("retention refusal kind is absent"))?;
+    let selector = row
+        .selector
+        .as_deref()
+        .ok_or_else(|| invalid("retention refusal selector is absent"))?;
+    positive_u64(row.directory_device, "refusal directory device")?;
+    positive_u64(row.directory_inode, "refusal directory inode")?;
+    let route_count = bounded_count(row.route_count, "refusal route count")?;
+    let present_count = bounded_count(row.present_count, "refusal present count")?;
+    if row.claim_fence.is_some()
+        || present_count > route_count
+        || selector
+            != RouteSetGenerationName::new(request.publication_id, publication_kind)
+                .selector_target()
+        || include_evidence != (row.expected_intent.is_some() && row.expected_identity.is_some())
+        || (!include_evidence && (row.expected_intent.is_some() || row.expected_identity.is_some()))
+    {
+        return Err(invalid("retention refusal summary differs"));
+    }
+    if include_evidence {
+        let authenticated = RetentionClaimRow {
+            outcome: "acquired".into(),
+            claim_fence: Some(1),
+            publication_kind: row.publication_kind.clone(),
+            selector: row.selector.clone(),
+            directory_device: row.directory_device,
+            directory_inode: row.directory_inode,
+            expected_intent: row.expected_intent.clone(),
+            expected_identity: row.expected_identity.clone(),
+            route_count: row.route_count,
+            present_count: row.present_count,
+        };
+        parse_acquired_claim(request, &authenticated)?;
+    }
+    Ok(())
+}
+
+fn parse_acquired_claim(
+    request: &RouteSetRetentionClaimRequest,
+    row: &RetentionClaimRow,
+) -> Result<RouteSetRetentionClaim, DriverError> {
+    let claim_fence = row
+        .claim_fence
+        .filter(|value| *value > 0)
+        .ok_or_else(|| invalid("retention claim fence is invalid"))?;
+    let publication_kind = row
+        .publication_kind
+        .as_deref()
+        .map(parse_kind)
+        .transpose()?
+        .ok_or_else(|| invalid("retention kind is absent"))?;
+    let selector = row
+        .selector
+        .clone()
+        .ok_or_else(|| invalid("retention selector is absent"))?;
+    let directory_device = positive_u64(row.directory_device, "directory device")?;
+    let directory_inode = positive_u64(row.directory_inode, "directory inode")?;
+    let expected_intent = row
+        .expected_intent
+        .clone()
+        .ok_or_else(|| invalid("retention expected intent is absent"))?;
+    let intent: RouteSetGenerationIntent = serde_json::from_value(expected_intent.clone())
+        .map_err(|_| invalid("retention expected intent is malformed"))?;
+    let expected_identity = row
+        .expected_identity
+        .clone()
+        .ok_or_else(|| invalid("retention expected identity is absent"))?;
+    let identity: RouteSetGenerationIdentity = serde_json::from_value(expected_identity.clone())
+        .map_err(|_| invalid("retention expected identity is malformed"))?;
+    let route_count = bounded_count(row.route_count, "route count")?;
+    let present_count = bounded_count(row.present_count, "present count")?;
+    validate_retention_generation_authority(&intent, &identity).map_err(DriverError::internal)?;
+    if present_count > route_count
+        || intent.publication_id != request.publication_id
+        || intent.publication_kind != publication_kind
+        || identity.publication_id != request.publication_id
+        || identity.publication_kind != publication_kind
+        || selector
+            != RouteSetGenerationName::new(request.publication_id, publication_kind)
+                .selector_target()
+    {
+        return Err(invalid("retention claim identity differs"));
+    }
+    Ok(RouteSetRetentionClaim {
+        publication_id: request.publication_id,
+        instance_owner: request.instance_owner,
+        claim_token: request.claim_token,
+        ttl_seconds: request.ttl_seconds,
+        claim_fence,
+        publication_kind,
+        selector,
+        directory_device,
+        directory_inode,
+        expected_intent,
+        expected_identity,
+        intent,
+        identity,
+        route_count,
+        present_count,
+    })
+}
+
+fn parse_kind(value: &str) -> Result<RouteSetPublicationKind, DriverError> {
+    serde_json::from_value(Value::String(value.to_owned()))
+        .map_err(|_| invalid("retention publication kind is invalid"))
+}
+
+fn positive_u64(value: Option<i64>, description: &str) -> Result<u64, DriverError> {
+    value
+        .and_then(|value| u64::try_from(value).ok())
+        .filter(|value| *value > 0)
+        .ok_or_else(|| invalid(format!("retention {description} is invalid")))
+}
+
+fn bounded_count(value: Option<i32>, description: &str) -> Result<usize, DriverError> {
+    value
+        .and_then(|value| usize::try_from(value).ok())
+        .filter(|value| *value <= MAX_ROUTES)
+        .ok_or_else(|| invalid(format!("retention {description} is invalid")))
+}
+
+fn invalid(message: impl Into<String>) -> DriverError {
+    DriverError::internal(message.into())
+}
 
 struct LifecycleTraceOutcome {
     span: tracing::Span,
@@ -45,7 +418,7 @@ impl Drop for LifecycleTraceOutcome {
 
 #[derive(Clone)]
 pub(super) struct DormantRouteSetRetentionCoordinator {
-    ledger: PgPool,
+    store: Store,
     route_root: PathBuf,
     supervisor: DriverTaskSupervisorHandle,
 }
@@ -67,12 +440,12 @@ pub(super) enum DormantRouteSetRetentionError {
 
 impl DormantRouteSetRetentionCoordinator {
     pub(super) fn new(
-        ledger: PgPool,
+        store: Store,
         route_root: PathBuf,
         supervisor: DriverTaskSupervisorHandle,
     ) -> Self {
         Self {
-            ledger,
+            store,
             route_root,
             supervisor,
         }
@@ -137,7 +510,7 @@ impl DormantRouteSetRetentionCoordinator {
             .await
             .map_err(DriverError::internal)?;
         tracing::Span::current().record("retention.phase", "claim");
-        let admitted = claim_retention(&self.ledger, &request).await?;
+        let admitted = claim_retention(&self.store, &request).await?;
         let Some(claim) = admitted.claim else {
             tracing::Span::current()
                 .record("retention.outcome", admitted_outcome(admitted.outcome));
@@ -233,8 +606,7 @@ impl DormantRouteSetRetentionCoordinator {
             observed_target_identity: target_identity,
         };
         tracing::Span::current().record("retention.phase", "finish");
-        let database_outcome =
-            finish_retention(&self.ledger, &claim, resolution, &evidence).await?;
+        let database_outcome = finish_retention(&self.store, &claim, resolution, &evidence).await?;
         if database_outcome != resolution.as_str() && database_outcome != "replay" {
             drop(host_guard);
             return Err(DriverError::internal(format!(
@@ -256,7 +628,7 @@ impl DormantRouteSetRetentionCoordinator {
     ) -> Result<RouteSetRetentionDeletion, DriverError> {
         let period = Duration::from_secs((claim.ttl_seconds as u64 / 3).max(1));
         loop {
-            match renew_retention_claim(&self.ledger, claim).await {
+            match renew_retention_claim(&self.store, claim).await {
                 Ok(true) => {}
                 Ok(false) => {
                     return Err(DriverError::internal(
@@ -267,7 +639,7 @@ impl DormantRouteSetRetentionCoordinator {
             }
             let route_root = self.route_root.clone();
             let owned = claim.clone();
-            let intent = claim.filesystem_intent()?;
+            let intent = claim.filesystem_intent();
             let retained_guard = host_guard.try_clone().map_err(DriverError::internal)?;
             let mut step: JoinHandle<_> = tokio::task::spawn_blocking(move || {
                 let _retained_guard = retained_guard;
@@ -291,7 +663,7 @@ impl DormantRouteSetRetentionCoordinator {
                             .map_err(DriverError::internal)?;
                     }
                     _ = heartbeat.tick() => {
-                        match renew_retention_claim(&self.ledger, claim).await {
+                        match renew_retention_claim(&self.store, claim).await {
                             Ok(true) => {}
                             Ok(false) => {
                                 // Never start another unlink after lease loss. The
@@ -335,12 +707,145 @@ const fn admitted_outcome(outcome: ClaimRouteSetRetentionOutcome) -> &'static st
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn request(publication_id: Uuid) -> RouteSetRetentionClaimRequest {
+        RouteSetRetentionClaimRequest {
+            publication_id,
+            instance_owner: Uuid::new_v4(),
+            claim_token: Uuid::new_v4(),
+            ttl_seconds: 90,
+        }
+    }
+
+    fn acquired_row(request: &RouteSetRetentionClaimRequest) -> RetentionClaimRow {
+        let workshop_id = Uuid::new_v4();
+        let intent = RouteSetGenerationIntent::new(
+            request.publication_id,
+            RouteSetPublicationKind::Projection,
+            17,
+            workshop_id,
+            19,
+        )
+        .unwrap();
+        let identity = RouteSetGenerationIdentity::new(
+            request.publication_id,
+            RouteSetPublicationKind::Projection,
+            17,
+            workshop_id,
+            19,
+            format!("sha256:{}", "a".repeat(64)),
+        )
+        .unwrap();
+        RetentionClaimRow {
+            outcome: "acquired".into(),
+            claim_fence: Some(23),
+            publication_kind: Some("projection".into()),
+            selector: Some(
+                RouteSetGenerationName::new(
+                    request.publication_id,
+                    RouteSetPublicationKind::Projection,
+                )
+                .selector_target(),
+            ),
+            directory_device: Some(29),
+            directory_inode: Some(31),
+            expected_intent: Some(serde_json::to_value(intent).unwrap()),
+            expected_identity: Some(serde_json::to_value(identity).unwrap()),
+            route_count: Some(2),
+            present_count: Some(1),
+        }
+    }
+
+    #[test]
+    fn claim_parser_accepts_only_exact_filesystem_intent_and_identity() {
+        let request = request(Uuid::new_v4());
+        let parsed = parse_claim(&request, acquired_row(&request)).unwrap();
+        let claim = parsed.claim.unwrap();
+        assert_eq!(claim.filesystem_intent(), claim.intent);
+
+        let mut hostile = acquired_row(&request);
+        hostile
+            .expected_intent
+            .as_mut()
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert(
+                "publication_id".into(),
+                Value::String(Uuid::new_v4().to_string()),
+            );
+        assert!(parse_claim(&request, hostile).is_err());
+    }
+
+    #[test]
+    fn refusal_rows_have_closed_outcome_specific_shapes() {
+        let request = request(Uuid::new_v4());
+        let empty = |outcome: &str| RetentionClaimRow {
+            outcome: outcome.into(),
+            claim_fence: None,
+            publication_kind: None,
+            selector: None,
+            directory_device: None,
+            directory_inode: None,
+            expected_intent: None,
+            expected_identity: None,
+            route_count: None,
+            present_count: None,
+        };
+        assert!(parse_claim(&request, empty("invalid")).is_ok());
+        assert!(parse_claim(&request, empty("not_found")).is_ok());
+        let mut busy = acquired_row(&request);
+        busy.outcome = "busy".into();
+        busy.claim_fence = None;
+        busy.expected_intent = None;
+        busy.expected_identity = None;
+        assert!(parse_claim(&request, busy).is_ok());
+        let mut ineligible = acquired_row(&request);
+        ineligible.outcome = "ineligible".into();
+        ineligible.claim_fence = None;
+        assert!(parse_claim(&request, ineligible).is_ok());
+    }
+
+    #[test]
+    fn retention_evidence_has_the_canonical_wire_shape() {
+        let evidence = serde_json::to_value(RouteSetRetentionEvidence {
+            protocol_version: 1,
+            publication_id: Uuid::new_v4(),
+            claim_fence: 7,
+            resolution: "already_absent",
+            selector: "generations/route-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-projection",
+            expected_intent: &serde_json::json!({}),
+            expected_identity: &serde_json::json!({}),
+            observed_current_selector: "generations/boot-live",
+            observed_current_identity: &Value::Null,
+            target_present: false,
+            observed_target_device: None,
+            observed_target_inode: None,
+            mismatch_kind: None,
+            observed_target_identity: &Value::Null,
+        })
+        .unwrap();
+        assert_eq!(evidence.as_object().unwrap().len(), 14);
+    }
+
     #[test]
     fn dormant_coordinator_orders_authority_and_keeps_tracing_privacy_safe() {
         let source = include_str!("route_set_retention.rs");
-        let guard = source.find("SharedOdooHostGuard::acquire").unwrap();
-        let claim = source.find("claim_retention(&self.ledger").unwrap();
+        let guarded = source
+            .split("async fn execute_guarded(")
+            .nth(1)
+            .unwrap()
+            .split("async fn delete_with_fenced_steps(")
+            .next()
+            .unwrap();
+        let guard = guarded.find("SharedOdooHostGuard::acquire").unwrap();
+        let claim = guarded.find("claim_retention(&self.store").unwrap();
+        let deletion = guarded.find("self.delete_with_fenced_steps").unwrap();
+        let finish = guarded.find("finish_retention(&self.store").unwrap();
         assert!(guard < claim);
+        assert!(claim < deletion);
+        assert!(deletion < finish);
         assert!(source.contains("tokio::task::spawn_blocking"));
         assert!(source.contains("renew_retention_claim"));
         assert!(source.contains("finish_retention"));
@@ -372,5 +877,13 @@ mod tests {
         let driver = include_str!("../docker_driver.rs");
         assert_eq!(driver.matches("mod route_set_retention;").count(), 1);
         assert!(!driver.contains("route_set_retention::"));
+        assert!(!driver.contains("mod route_set_retention_db;"));
+        for capability in [
+            "driver_route_set_retention::claim(",
+            "driver_route_set_retention::renew(",
+            "driver_route_set_retention::finish(",
+        ] {
+            assert!(source.contains(capability), "missing {capability}");
+        }
     }
 }

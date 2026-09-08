@@ -24,6 +24,12 @@ use control_persistence::driver_route_set_recovery::{
     RouteSetRecoveryError, TerminalDecision, claim, discover, finish as finish_recovery,
     read_state as read_recovery_state, resolve_observation,
 };
+use control_persistence::driver_route_set_retention::{
+    RetentionClaimLease as RouteSetRetentionClaimLease,
+    RetentionClaimRequest as RouteSetRetentionClaimRequest, claim as claim_route_set_retention,
+    discover as discover_route_set_retention, finish as finish_route_set_retention,
+    renew as renew_route_set_retention,
+};
 use control_persistence::driver_startup_publication::{
     ActiveRuntimeIdentity, Admission as StartupAdmission, Candidate as StartupCandidate,
     Lease as StartupLease, Observation as StartupObservation, Resolution as StartupResolution,
@@ -46,6 +52,322 @@ const DIGEST: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 
 fn tagged_digest(character: char) -> String {
     format!("sha256:{}", character.to_string().repeat(64))
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable CONTROL_TEST_DATABASE_URL"]
+async fn route_set_retention_adapter_is_bounded_closed_and_fenced() {
+    let store = store().await;
+    let missing_publication = Uuid::new_v4();
+    let owner = Uuid::new_v4();
+    let token = Uuid::new_v4();
+    assert!(
+        discover_route_set_retention(&store, None, 1)
+            .await
+            .expect("discover bounded route-set retention page")
+            .len()
+            <= 1
+    );
+    assert!(
+        claim_route_set_retention(
+            &store,
+            &RouteSetRetentionClaimRequest {
+                publication_id: Uuid::nil(),
+                instance_owner: owner,
+                claim_token: token,
+                ttl_seconds: 90,
+            },
+        )
+        .await
+        .is_err()
+    );
+    let missing = claim_route_set_retention(
+        &store,
+        &RouteSetRetentionClaimRequest {
+            publication_id: missing_publication,
+            instance_owner: owner,
+            claim_token: token,
+            ttl_seconds: 90,
+        },
+    )
+    .await
+    .expect("classify missing route-set retention subject");
+    assert_eq!(missing.outcome, "not_found");
+    let missing_lease = RouteSetRetentionClaimLease {
+        publication_id: missing_publication,
+        instance_owner: owner,
+        claim_token: token,
+        claim_fence: 1,
+        ttl_seconds: 90,
+    };
+    assert!(
+        !renew_route_set_retention(&store, &missing_lease)
+            .await
+            .expect("reject renewal without a durable route-set claim")
+    );
+    assert_eq!(
+        finish_route_set_retention(
+            &store,
+            &missing_lease,
+            "already_absent",
+            &serde_json::json!({}),
+        )
+        .await
+        .expect("classify missing route-set retention finish"),
+        "not_found"
+    );
+    sqlx::query(
+        "update control.route_set_publication_protocol_state
+            set mode='generation_v1',activation_epoch=greatest(activation_epoch,1),
+                activated_at=coalesce(activated_at,now()),normal_ready=true,
+                recovery_ready=true,startup_ready=true,release_ready=true,updated_at=now()
+          where singleton",
+    )
+    .execute(store.pool())
+    .await
+    .expect("activate generation protocol for eligible route-set retention");
+
+    let workshop = Uuid::new_v4();
+    sqlx::query(
+        "insert into control.workshops(id,slug,display_name,time_zone)
+         values($1,$2,'Route-set retention fixture','UTC')",
+    )
+    .bind(workshop)
+    .bind(format!("route-set-retention-{}", workshop.simple()))
+    .execute(store.pool())
+    .await
+    .expect("insert route-set retention workshop");
+    let mut publications = Vec::new();
+    for (index, digest_character) in [(0_i64, 'a'), (1, 'b'), (2, 'c')] {
+        let operation = Uuid::new_v4();
+        let driver_operation = Uuid::new_v4();
+        let publication = Uuid::new_v4();
+        let generation = index + 1;
+        let global_fence = index + 10;
+        let route_fence = index + 20;
+        let digest = tagged_digest(digest_character);
+        let selector = format!("generations/route-{}-projection", publication.simple());
+        let identity = serde_json::json!({
+            "protocol_version": 1,
+            "publication_id": publication,
+            "publication_kind": "projection",
+            "global_fence_token": global_fence,
+            "target_workshop_id": workshop,
+            "target_route_fence_token": route_fence,
+            "route_set_digest": digest,
+        });
+        sqlx::query(
+            "insert into control.operations(
+               id,kind,queue,workshop_id,payload,correlation_id,idempotency_key,state,attempt)
+             values($1,'tenant.reconcile','tenant-reconciliation',$2,'{}',$3,$4,'succeeded',1)",
+        )
+        .bind(operation)
+        .bind(workshop)
+        .bind(Uuid::new_v4())
+        .bind(format!("route-set-retention-control-{operation}"))
+        .execute(store.pool())
+        .await
+        .expect("insert route-set retention control operation");
+        sqlx::query(
+            "insert into control.workshop_route_projections(
+               workshop_id,generation,projection_digest,projection,source_operation_id,
+               source_operation_attempt,disposition)
+             values($1,$2,$3,'{}',$4,1,'present')",
+        )
+        .bind(workshop)
+        .bind(generation)
+        .bind(&digest)
+        .bind(operation)
+        .execute(store.pool())
+        .await
+        .expect("insert route-set retention projection");
+        sqlx::query(
+            "insert into control.deployment_driver_operations(
+               id,idempotency_key,workshop_id,action,request_digest,state,response)
+             values($1,$2,$3,'route-project',$4,'succeeded','{}')",
+        )
+        .bind(driver_operation)
+        .bind(format!("route-set-retention-driver-{driver_operation}"))
+        .bind(workshop)
+        .bind(digest.trim_start_matches("sha256:"))
+        .execute(store.pool())
+        .await
+        .expect("insert route-set retention driver operation");
+        sqlx::query(
+            "insert into control.workshop_route_set_publications(
+               publication_id,protocol_version,publication_kind,driver_operation_id,
+               control_operation_id,control_operation_attempt,control_operation_lease_owner,
+               original_instance_owner,original_execution_token,original_global_lease_token,
+               original_route_lease_token,original_global_fence_token,target_workshop_id,
+               selector,snapshot_count,phase,prior_selector,prior_directory_device,
+               prior_directory_inode,prior_recorded_at,sealed_count,sealed_present_count,
+               route_set_digest,candidate_directory_device,candidate_directory_inode,
+               publication_started_at,observed_selector,observed_loaded_identity,observed_at,
+               finished_at,final_response,correlation_id,retention_not_before)
+             values($1,1,'projection',$2,$3,1,$4,$5,$6,$7,$8,$9,$10,$11,1,'completed',
+               'generations/boot-live',2,3,now()-make_interval(days=>$12::int),1,1,$13,5,7,
+               now()-make_interval(days=>$12::int),$11,$14,
+               now()-make_interval(days=>$12::int),now()-make_interval(days=>$12::int),'{}',$15,
+               now()-interval '1 day')",
+        )
+        .bind(publication)
+        .bind(driver_operation)
+        .bind(operation)
+        .bind(format!("route-set-retention-owner-{operation}"))
+        .bind(owner)
+        .bind(Uuid::new_v4())
+        .bind(Uuid::new_v4())
+        .bind(Uuid::new_v4())
+        .bind(global_fence)
+        .bind(workshop)
+        .bind(&selector)
+        .bind(33 - index)
+        .bind(&digest)
+        .bind(&identity)
+        .bind(Uuid::new_v4())
+        .execute(store.pool())
+        .await
+        .expect("insert terminal route-set retention publication");
+        sqlx::query(
+            "insert into control.workshop_route_set_publication_targets(
+               publication_id,workshop_id,prior_applied_generation,prior_applied_digest,
+               prior_applied_disposition,prior_applied_rendered_digest,
+               prior_applied_driver_operation_id,prior_applied_fence_token,target_generation,
+               target_projection_digest,target_disposition,target_route_fence_token)
+             values($1,$2,1,$3,'present',$4,$5,1,$6,$7,'present',$8)",
+        )
+        .bind(publication)
+        .bind(workshop)
+        .bind(tagged_digest('9'))
+        .bind(tagged_digest('8'))
+        .bind(driver_operation)
+        .bind(generation)
+        .bind(&digest)
+        .bind(route_fence)
+        .execute(store.pool())
+        .await
+        .expect("insert route-set retention target identity");
+        publications.push((publication, selector, identity));
+    }
+    let (publication, selector, _) = &publications[0];
+    let (_, observed_selector, observed_identity) = &publications[2];
+    let discovered = discover_route_set_retention(&store, None, 100)
+        .await
+        .expect("discover eligible route-set retention subject");
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(discovered[0].publication_id, *publication);
+    let request = RouteSetRetentionClaimRequest {
+        publication_id: *publication,
+        instance_owner: owner,
+        claim_token: token,
+        ttl_seconds: 90,
+    };
+    let acquired = claim_route_set_retention(&store, &request)
+        .await
+        .expect("acquire route-set retention subject");
+    assert_eq!(acquired.outcome, "acquired");
+    let fence = acquired
+        .claim_fence
+        .expect("acquired route-set claim fence");
+    let replay = claim_route_set_retention(&store, &request)
+        .await
+        .expect("replay exact route-set retention claim");
+    assert_eq!(
+        (replay.outcome.as_str(), replay.claim_fence),
+        ("replay", Some(fence))
+    );
+    let evidence = serde_json::json!({
+        "protocol_version": 1,
+        "publication_id": publication,
+        "claim_fence": fence,
+        "resolution": "already_absent",
+        "selector": selector,
+        "expected_intent": acquired.expected_intent.expect("route-set claim intent"),
+        "expected_identity": acquired.expected_identity.expect("route-set claim identity"),
+        "observed_current_selector": observed_selector,
+        "observed_current_identity": observed_identity,
+        "target_present": false,
+        "observed_target_device": null,
+        "observed_target_inode": null,
+        "mismatch_kind": null,
+        "observed_target_identity": null,
+    });
+    let lease = RouteSetRetentionClaimLease {
+        publication_id: *publication,
+        instance_owner: owner,
+        claim_token: token,
+        claim_fence: fence,
+        ttl_seconds: 90,
+    };
+    assert!(
+        renew_route_set_retention(&store, &lease)
+            .await
+            .expect("renew exact route-set claim")
+    );
+    for substituted in [
+        RouteSetRetentionClaimLease {
+            publication_id: *publication,
+            instance_owner: Uuid::new_v4(),
+            claim_token: token,
+            claim_fence: fence,
+            ttl_seconds: 90,
+        },
+        RouteSetRetentionClaimLease {
+            publication_id: *publication,
+            instance_owner: owner,
+            claim_token: Uuid::new_v4(),
+            claim_fence: fence,
+            ttl_seconds: 90,
+        },
+        RouteSetRetentionClaimLease {
+            publication_id: *publication,
+            instance_owner: owner,
+            claim_token: token,
+            claim_fence: fence + 1,
+            ttl_seconds: 90,
+        },
+    ] {
+        assert!(
+            !renew_route_set_retention(&store, &substituted)
+                .await
+                .expect("reject substituted route-set authority")
+        );
+        assert_eq!(
+            finish_route_set_retention(&store, &substituted, "already_absent", &evidence)
+                .await
+                .expect("reject substituted route-set finish"),
+            "claim_lost"
+        );
+    }
+    assert_eq!(
+        finish_route_set_retention(&store, &lease, "already_absent", &evidence)
+            .await
+            .expect("finish exact route-set retention"),
+        "already_absent"
+    );
+    assert_eq!(
+        finish_route_set_retention(&store, &lease, "already_absent", &evidence)
+            .await
+            .expect("replay exact route-set retention finish"),
+        "replay"
+    );
+    let mut changed = evidence.clone();
+    changed["observed_current_selector"] = serde_json::json!("generations/boot-other");
+    assert_eq!(
+        finish_route_set_retention(&store, &lease, "already_absent", &changed)
+            .await
+            .expect("reject changed route-set evidence"),
+        "conflict"
+    );
+    let stored = sqlx::query_as::<_, (i64, serde_json::Value)>(
+        "select count(*) over(),evidence from control.route_set_generation_retention_attempts
+          where publication_id=$1",
+    )
+    .bind(publication)
+    .fetch_one(store.pool())
+    .await
+    .expect("read immutable route-set retention evidence");
+    assert_eq!(stored, (1, evidence));
 }
 
 #[tokio::test]

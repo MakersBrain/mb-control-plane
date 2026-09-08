@@ -14,7 +14,6 @@ src/docker_driver/release_runtime_observation.rs	control-persistence	release-run
 src/docker_driver/route_set_publication_db.rs	control-persistence	route-set-publication	R3	mixed
 src/docker_driver/route_set_recovery_db.rs	control-persistence	route-set-recovery	R3	mixed
 src/docker_driver/route_set_recovery_publication_db.rs	control-persistence	route-set-recovery-publication	R3	mixed
-src/docker_driver/route_set_retention_db.rs	control-persistence	route-set-retention	R3	mixed
 src/docker_driver/route_set_startup_publication_db.rs	control-persistence	route-set-startup	R3	mixed
 src/docker_driver/services.rs	control-persistence	driver-services	R3	mixed
 src/docker_driver/startup.rs	control-persistence	driver-startup	R3	mixed
