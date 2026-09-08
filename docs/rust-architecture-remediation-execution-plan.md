@@ -40,7 +40,11 @@ must not be read as current counts.
 
 Current measured state:
 
-- The latest production checkpoint is `f841529` (`refactor: extract Paperless
+- The latest production checkpoint is `26502fa` (`refactor: move extraction
+  composition to worker`). `control-worker` now owns the concrete production
+  effects and both live dispatch paths call it directly; the complete root
+  `src/workers` module is deleted without a facade. The preceding checkpoint is
+  `f841529` (`refactor: extract Paperless
   client ownership`). The complete Paperless transport is now owned by the
   foundational `control-paperless-client` crate, all worker and driver/privacy
   consumers import it directly, and the root provider module and process pool
@@ -187,9 +191,9 @@ Execute the remaining work in this order:
    ownership only after their named persistence capabilities exist. Each commit
    must remove the old implementation and duplicate request/response types;
    partial destination-only skeletons are not accepted.
-3. **Finish the worker boundary.** Move the remaining extraction, lifecycle,
-   privacy, and release adapters plus worker loop/configuration composition into
-   `control-worker` plus named capabilities. The 17 remaining `src/worker.rs`
+3. **Finish the worker boundary.** Extraction, lifecycle, privacy, and release
+   adapters are now package-owned; move the remaining worker loop/configuration
+   composition into `control-worker` plus named capabilities. The 17 remaining `src/worker.rs`
    SQL occurrences are inline test fixtures, not production persistence. Preserve the stable
    worker and scheduler binaries and keep `sqlx`/`anyhow` out of the application
    crate. The root privacy adapter is removed at `5506bcf`: live dispatch now
@@ -213,15 +217,18 @@ Execute the remaining work in this order:
    transport moved intact to the neutral foundational `control-odoo-client`
    package at `641da54`; worker and root facades are deleted, provider tests
    moved with the implementation, and secret-bearing bootstrap commands have
-   no Debug path. Paperless is now the sole root service-transport blocker.
+   no Debug path.
    Extraction-policy inputs and PDF page estimation are consolidated at
    `72dfb2b`, deleting the duplicate root config types, normalization mapping,
    estimator, and test-only forwarding surface. Shared Paperless transport is
    complete at `f841529`; `control-paperless-client` now owns the full bounded
    provider contract shared by worker and driver/privacy consumers, with no
    root facade. Structured invoice parsing and broker ownership are already
-   canonical, so the remaining extraction adapter can now move as one final
-   process-composition cut.
+   canonical. The final extraction composition cut is complete at `26502fa`:
+   concrete Paperless/Odoo/broker effects and service-secret resolution are
+   package-owned, direct root dispatch preserves per-operation caches and
+   effect ordering, and `src/workers/extraction.rs`, `src/workers/mod.rs`, and
+   the root module declaration are deleted.
    The cfg(test)-only root runner shadow is removed at `4abb295`; production-path
    package tests now cover renewal shutdown, scope validation, terminal
    dispositions, and privacy-safe logging, retiring its stale import-ledger row.
