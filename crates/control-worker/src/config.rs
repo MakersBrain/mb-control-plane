@@ -170,12 +170,12 @@ pub struct RauthyInputs {
     /// Absolute Rauthy administration base URL.
     pub url: url::Url,
     /// Secret API key, deliberately available only by value.
-    pub key: SecretString,
+    pub key: Box<str>,
 }
 
 impl RauthyInputs {
-    pub(crate) fn into_parts(self) -> (url::Url, SecretString) {
-        (self.url, self.key)
+    pub(crate) fn into_parts(self) -> (url::Url, String) {
+        (self.url, self.key.into_string())
     }
 }
 
@@ -368,8 +368,12 @@ fn load_runtime(
                 &required_configuration(configuration, "CONTROL_RAUTHY_ADMIN_URL")?,
             )?;
             let key = required_secret(secret, "CONTROL_RAUTHY_ADMIN_KEY")?;
-            validate_header_with_prefix("CONTROL_RAUTHY_ADMIN_KEY", "API-Key ", key)
-                .map(|key| RauthyInputs { url, key })
+            validate_header_with_prefix("CONTROL_RAUTHY_ADMIN_KEY", "API-Key ", key).map(|key| {
+                RauthyInputs {
+                    url,
+                    key: key.expose_for_construction().into_boxed_str(),
+                }
+            })
         })
         .transpose()?;
     let release_provenance = queue_policy::requires_release_provenance(queue)
@@ -838,7 +842,7 @@ mod tests {
             drop(provider.token.expose_for_construction());
         }
         if let Some(rauthy) = rauthy {
-            drop(rauthy.key.expose_for_construction());
+            drop(rauthy.key);
         }
         if let Some(crypto) = crypto {
             drop(crypto.lookup_key.expose_for_construction());

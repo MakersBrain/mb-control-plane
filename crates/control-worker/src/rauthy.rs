@@ -38,7 +38,7 @@ impl RauthyClient {
     /// process-scoped transport cannot be constructed.
     pub fn from_inputs(inputs: RauthyInputs, timeout: Duration) -> Result<Self, IntegrationError> {
         let (base_url, key) = inputs.into_parts();
-        Self::from_parts(base_url, key.expose_for_construction(), timeout)
+        Self::from_parts(base_url, key, timeout)
     }
 
     fn from_parts(base_url: Url, key: String, timeout: Duration) -> Result<Self, IntegrationError> {

@@ -209,10 +209,7 @@ impl WorkerRuntimeConfig {
                             "CONTROL_RAUTHY_ADMIN_URL",
                             &required(configuration, "CONTROL_RAUTHY_ADMIN_URL")?,
                         )?,
-                        key: control_runtime_secrets::SecretString::new(required(
-                            secret,
-                            "CONTROL_RAUTHY_ADMIN_KEY",
-                        )?),
+                        key: required(secret, "CONTROL_RAUTHY_ADMIN_KEY")?.into_boxed_str(),
                     },
                     Duration::from_secs(10),
                 )
