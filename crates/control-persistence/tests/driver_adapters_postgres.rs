@@ -30,6 +30,7 @@ use control_persistence::driver_route_set_retention::{
     discover as discover_route_set_retention, finish as finish_route_set_retention,
     renew as renew_route_set_retention,
 };
+use control_persistence::driver_services::{active_odoo_artifacts, persist_paperless_runtime_spec};
 use control_persistence::driver_startup_publication::{
     ActiveRuntimeIdentity, Admission as StartupAdmission, Candidate as StartupCandidate,
     Lease as StartupLease, Observation as StartupObservation, Resolution as StartupResolution,
@@ -944,6 +945,162 @@ async fn startup_projection_set_digest(store: &Store, effect_run_id: Uuid) -> St
 async fn store() -> Store {
     let url = std::env::var(DATABASE_URL).expect("disposable CONTROL_TEST_DATABASE_URL");
     Store::connect(&url).await.expect("connect to PostgreSQL")
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable CONTROL_TEST_DATABASE_URL"]
+async fn active_odoo_artifacts_selects_the_exact_active_paired_slot() {
+    let store = store().await;
+    assert!(
+        active_odoo_artifacts(&store)
+            .await
+            .expect("read absent active Odoo pair")
+            .is_none()
+    );
+
+    let release_id = "odoo-2026.09.08-abcdef0";
+    let runtime_subject = format!("sha256:{}", "1".repeat(64));
+    let extension_subject = format!("sha256:{}", "2".repeat(64));
+    let manifest = serde_json::json!({"fixture":"active-odoo-pair"});
+    sqlx::query(
+        "insert into control.application_releases(
+           id,source_commit,odoo_version,odoo_subject_digest,extension_subject_digest,
+           odoo_runtime,extension_bundle,pair_qualifications,manifest_digest,addon_versions,
+           compatibility,bridge_contract,schema_epoch,change_class,required_postconditions,
+           manifest,signature_bundle_ref,extension_signature_ref,sbom_ref,published_at,status,
+           publication_idempotency_key,publication_request_digest)
+         values($1,$2,'19.0',$3,$4,'{}','{}','[{}]',$5,'{}','{}','mb_control/v1',1,'A','[]',
+           $6,'oci://signature','oci://extension-signature','oci://sbom',now(),'active',$7,$8)",
+    )
+    .bind(release_id)
+    .bind("c".repeat(40))
+    .bind(&runtime_subject)
+    .bind(&extension_subject)
+    .bind(format!("sha256:{}", "3".repeat(64)))
+    .bind(&manifest)
+    .bind(format!("driver-services/{release_id}"))
+    .bind(vec![1_u8; 32])
+    .execute(store.pool())
+    .await
+    .expect("insert active application release");
+    let extension_volume = "mb-ext-1111111111111111-2222222222222222";
+    sqlx::query(
+        "insert into control.runtime_release_slots(
+           runtime_key,slot,release_id,state,odoo_subject_digest,odoo_manifest_digest,
+           odoo_config_digest,extension_subject_digest,extension_manifest_digest,
+           extension_config_digest,payload_digest,extension_volume,pair_qualification_digest,
+           bridge_contract_digest,installed_addon_versions,started_at,verified_at,activated_at,evidence)
+         values('shared-odoo','blue',$1,'active',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'{}',
+           now(),now(),now(),'{}')",
+    )
+    .bind(release_id)
+    .bind(&runtime_subject)
+    .bind(format!("sha256:{}", "4".repeat(64)))
+    .bind(format!("sha256:{}", "5".repeat(64)))
+    .bind(&extension_subject)
+    .bind(format!("sha256:{}", "6".repeat(64)))
+    .bind(format!("sha256:{}", "7".repeat(64)))
+    .bind(format!("sha256:{}", "8".repeat(64)))
+    .bind(extension_volume)
+    .bind(format!("sha256:{}", "9".repeat(64)))
+    .bind(format!("sha256:{}", "a".repeat(64)))
+    .execute(store.pool())
+    .await
+    .expect("insert active paired Odoo slot");
+    let artifacts = active_odoo_artifacts(&store)
+        .await
+        .expect("read active Odoo pair")
+        .expect("active Odoo pair exists");
+    assert_eq!(
+        (
+            artifacts.manifest,
+            artifacts.runtime_subject_digest,
+            artifacts.extension_subject_digest,
+            artifacts.extension_volume,
+        ),
+        (
+            manifest,
+            runtime_subject,
+            extension_subject,
+            extension_volume.to_owned(),
+        )
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable CONTROL_TEST_DATABASE_URL"]
+async fn paperless_runtime_spec_persistence_is_exact_and_tenant_service_bound() {
+    let store = store().await;
+    let workshop = Uuid::new_v4();
+    let other_workshop = Uuid::new_v4();
+    for (id, slug) in [
+        (workshop, "paperless-owner"),
+        (other_workshop, "paperless-other"),
+    ] {
+        sqlx::query(
+            "insert into control.workshops(id,slug,display_name,time_zone)
+             values($1,$2,'Driver services fixture','UTC')",
+        )
+        .bind(id)
+        .bind(format!("{slug}-{}", id.simple()))
+        .execute(store.pool())
+        .await
+        .expect("insert driver services workshop");
+    }
+    for (id, owner, service) in [
+        (Uuid::new_v4(), workshop, "paperless"),
+        (Uuid::new_v4(), workshop, "odoo"),
+        (Uuid::new_v4(), other_workshop, "paperless"),
+    ] {
+        sqlx::query(
+            "insert into control.service_instances(id,workshop_id,service,base_url,secret_ref)
+             values($1,$2,$3,$4,'infisical://fixture')",
+        )
+        .bind(id)
+        .bind(owner)
+        .bind(service)
+        .bind(format!("https://{service}-{owner}.example.test"))
+        .execute(store.pool())
+        .await
+        .expect("insert driver services instance");
+    }
+    let runtime_spec = serde_json::json!({
+        "version": 1,
+        "image": "ghcr.io/paperless@sha256:fixture",
+        "config_digest": "b".repeat(64),
+        "container_name": "paperless-fixture",
+        "database_ref": "paperless_fixture",
+        "database_role": "paperless_fixture",
+        "redis_identity": "paperless-fixture",
+        "public_hostname": "paperless.example.test",
+        "volumes": ["data", "media", "consume"],
+    });
+    assert!(
+        persist_paperless_runtime_spec(&store, workshop, &runtime_spec)
+            .await
+            .expect("persist exact Paperless runtime specification")
+    );
+    let rows: Vec<(Uuid, String, Option<serde_json::Value>)> = sqlx::query_as(
+        "select workshop_id,service,runtime_spec from control.service_instances
+         where workshop_id in ($1,$2) order by workshop_id,service",
+    )
+    .bind(workshop)
+    .bind(other_workshop)
+    .fetch_all(store.pool())
+    .await
+    .expect("read isolated service runtime specifications");
+    assert_eq!(
+        rows.iter()
+            .filter(|(_, _, spec)| spec.is_some())
+            .map(|(owner, service, spec)| (*owner, service.as_str(), spec.as_ref()))
+            .collect::<Vec<_>>(),
+        vec![(workshop, "paperless", Some(&runtime_spec))]
+    );
+    assert!(
+        !persist_paperless_runtime_spec(&store, Uuid::new_v4(), &runtime_spec)
+            .await
+            .expect("classify missing Paperless service")
+    );
 }
 
 #[tokio::test]

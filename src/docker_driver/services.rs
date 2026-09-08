@@ -236,31 +236,27 @@ pub(super) async fn ensure_odoo_database(
 }
 
 async fn active_odoo_artifacts(state: &DriverState) -> Result<(String, String), DriverError> {
-    let (manifest_value, slot_runtime_subject, slot_extension_subject, extension_volume) =
-        sqlx::query_as::<_, (Value, String, String, String)>(
-            "select r.manifest,s.odoo_subject_digest,s.extension_subject_digest,s.extension_volume
-             from control.application_releases r
-             join control.runtime_release_slots s on s.release_id=r.id
-             where r.status='active' and s.runtime_key='shared-odoo' and s.state='active'",
-        )
-        .fetch_optional(&state.ledger)
+    let artifacts = control_persistence::driver_services::active_odoo_artifacts(&state.store)
         .await
         .map_err(DriverError::internal)?
         .ok_or_else(|| DriverError::bad("Odoo provisioning requires an active paired release"))?;
     let manifest: control_domain::release::ApplicationReleaseManifest =
-        serde_json::from_value(manifest_value)
+        serde_json::from_value(artifacts.manifest)
             .map_err(|_| DriverError::internal("active application release manifest is invalid"))?;
     manifest
         .validate()
         .map_err(|_| DriverError::internal("active application release manifest is invalid"))?;
-    if manifest.odoo_runtime.subject_digest != slot_runtime_subject
-        || manifest.extension_bundle.subject_digest != slot_extension_subject
+    if manifest.odoo_runtime.subject_digest != artifacts.runtime_subject_digest
+        || manifest.extension_bundle.subject_digest != artifacts.extension_subject_digest
     {
         return Err(DriverError::internal(
             "active runtime slot does not match its paired release",
         ));
     }
-    Ok((manifest.odoo_runtime.deployment_ref, extension_volume))
+    Ok((
+        manifest.odoo_runtime.deployment_ref,
+        artifacts.extension_volume,
+    ))
 }
 
 pub(super) async fn ensure_odoo_break_glass(
@@ -428,6 +424,24 @@ pub(super) async fn ensure_paperless(
             .map_err(DriverError::internal)?
         )
     );
+    let volumes = ["data", "media", "consume"]
+        .map(|suffix| {
+            state
+                .config
+                .docker_resource(format!("paperless-{workshop}-{suffix}"))
+        })
+        .to_vec();
+    let runtime_spec = json!({
+        "version": 1,
+        "image": paperless_image,
+        "config_digest": config_digest,
+        "container_name": container,
+        "database_ref": database,
+        "database_role": role,
+        "redis_identity": redis_user,
+        "public_hostname": public_hostname,
+        "volumes": volumes,
+    });
     if let RuntimeBackend::Quadlet(backend) = &state.backend {
         let environment = environment
             .iter()
@@ -446,31 +460,17 @@ pub(super) async fn ensure_paperless(
                 config_digest: config_digest.clone(),
                 environment,
                 secret_directory: tenant_secret_dir,
-                volumes: ["data", "media", "consume"]
-                    .map(|suffix| {
-                        (
-                            state
-                                .config
-                                .docker_resource(format!("paperless-{workshop}-{suffix}")),
-                            format!("/usr/src/paperless/{suffix}"),
-                        )
+                volumes: volumes
+                    .iter()
+                    .zip(["data", "media", "consume"])
+                    .map(|(volume, suffix)| {
+                        (volume.clone(), format!("/usr/src/paperless/{suffix}"))
                     })
-                    .to_vec(),
+                    .collect(),
                 network: state.config.docker_network.clone(),
             })
             .await?;
-        persist_paperless_runtime_spec(
-            state,
-            workshop,
-            container,
-            paperless_image,
-            &config_digest,
-            database,
-            role,
-            redis_user,
-            public_hostname,
-        )
-        .await?;
+        persist_paperless_runtime_spec(state, workshop, &runtime_spec).await?;
         return Ok(());
     }
     if docker_container_exists(state, container).await? {
@@ -485,18 +485,7 @@ pub(super) async fn ensure_paperless(
                 docker_start_container(state, container).await?;
             }
             wait_for_healthy_container(state, container, "Paperless").await?;
-            persist_paperless_runtime_spec(
-                state,
-                workshop,
-                container,
-                paperless_image,
-                &config_digest,
-                database,
-                role,
-                redis_user,
-                public_hostname,
-            )
-            .await?;
+            persist_paperless_runtime_spec(state, workshop, &runtime_spec).await?;
             return Ok(());
         }
     }
@@ -519,59 +508,22 @@ pub(super) async fn ensure_paperless(
     .await?;
     docker_start_container(state, container).await?;
     wait_for_healthy_container(state, container, "Paperless").await?;
-    persist_paperless_runtime_spec(
-        state,
-        workshop,
-        container,
-        paperless_image,
-        &config_digest,
-        database,
-        role,
-        redis_user,
-        public_hostname,
-    )
-    .await
+    persist_paperless_runtime_spec(state, workshop, &runtime_spec).await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn persist_paperless_runtime_spec(
     state: &DriverState,
     workshop: Uuid,
-    container: &str,
-    image: &str,
-    config_digest: &str,
-    database_ref: &str,
-    database_role: &str,
-    redis_identity: &str,
-    public_hostname: &str,
+    runtime_spec: &Value,
 ) -> Result<(), DriverError> {
-    let volumes = ["data", "media", "consume"]
-        .map(|suffix| {
-            state
-                .config
-                .docker_resource(format!("paperless-{workshop}-{suffix}"))
-        })
-        .to_vec();
-    let result = sqlx::query(
-        "update control.service_instances set runtime_spec=$2
-          where workshop_id=$1 and service='paperless'",
+    let persisted = control_persistence::driver_services::persist_paperless_runtime_spec(
+        &state.store,
+        workshop,
+        runtime_spec,
     )
-    .bind(workshop)
-    .bind(json!({
-        "version": 1,
-        "image": image,
-        "config_digest": config_digest,
-        "container_name": container,
-        "database_ref": database_ref,
-        "database_role": database_role,
-        "redis_identity": redis_identity,
-        "public_hostname": public_hostname,
-        "volumes": volumes,
-    }))
-    .execute(&state.ledger)
     .await
     .map_err(DriverError::internal)?;
-    if result.rows_affected() != 1 {
+    if !persisted {
         return Err(DriverError::internal(
             "Paperless service instance is missing while persisting runtime specification",
         ));
