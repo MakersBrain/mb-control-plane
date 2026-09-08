@@ -28,7 +28,7 @@ workspace test and strict Clippy gates pass. The canonical PostgreSQL 17 wrapper
 real digest-pinned Odoo bridge suite, and local exact-SHA five-image release
 dry-run also pass. Remaining work includes the
 rest of the platform API, router/binary facade extraction, production cutover of
-the remaining driver implementation, the final 20 semantic scan replacements,
+the remaining driver implementation, the final 21 semantic scan replacements,
 compatibility-root removal, Docker recovery, and the remote exact-SHA release
 workflow status.
 
@@ -1038,7 +1038,7 @@ python3 tools/check_rust_cli_compatibility.py
 ## Phase 4 / continuous lane S: eliminate Rust-source inspection tests
 
 The original baseline contained 48 tests. The current remaining inventory is
-the exact allowlist count reported in the consolidated status above (20 at this
+the exact allowlist count reported in the consolidated status above (21 at this
 checkpoint).
 
 Outstanding rows at this checkpoint:
@@ -1534,7 +1534,7 @@ dry-run. All statuses must refer to that exact SHA.
 - [ ] The compatibility root contains no domain, contract, persistence, worker,
   API, or driver implementation.
 - [ ] All twelve binary names and their CLI/deployment behavior are unchanged.
-- [ ] All 20 currently remaining Rust-source inspection tests (48 at baseline)
+- [ ] All 21 currently remaining Rust-source inspection tests (48 at baseline)
   have semantic replacements.
 - [ ] The source checker passes permanently with `--require-zero`.
 - [x] Extraction v1 and all three generation digest families have independent,
