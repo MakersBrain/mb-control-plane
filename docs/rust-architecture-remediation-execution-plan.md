@@ -294,6 +294,10 @@ Current measured state:
   driver startup secrets`). `DriverStartupInputs` now stores private boxed
   database and runtime credentials, and `DriverApplication::from_startup_inputs`
   consumes them before constructing the store and runtime capability.
+- The OpenAPI generation checkpoint is `f7fa463` (`refactor: move TypeScript
+  generation into API package`). `control-api::openapi` now owns the generated
+  TypeScript projection; the root retains schema/document assembly and delegates
+  generation, removing the duplicate generator implementation.
 - The worker database-secret checkpoint is `37dc17b` (`refactor: consume
   worker database URL at startup`). `WorkerStartupInputs` now stores a private
   boxed URL and the worker binary consumes it only while opening the store;
