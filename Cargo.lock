@@ -1932,7 +1932,6 @@ dependencies = [
  "control-contracts",
  "control-domain",
  "control-driver",
- "control-driver-os",
  "control-extraction-client",
  "control-http-client",
  "control-odoo-client",

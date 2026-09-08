@@ -1212,8 +1212,9 @@ Expose `DriverApplication::from_startup_inputs` with the same consumption rule:
 the constructor creates persistence/runtime clients and drops resolved secrets
 before supervised tasks or server state are constructed.
 
-Replace the temporary root-to-`control-driver-os` edge with the final
-`control-driver`-to-`control-driver-os` edge in the same tranche.
+The root-to-`control-driver-os` compatibility edge has now been removed; the
+final graph keeps `control-driver` as the sole workspace owner of
+`control-driver-os`.
 
 Driver completion gate:
 

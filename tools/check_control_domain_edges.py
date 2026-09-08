@@ -194,12 +194,12 @@ for foundational in (
         )
 
 root_workspace_dependencies = dependency_names(root, include_dev=False) & workspace_names
-allowed_root_dependencies = foundational_names | application_names | {"control-driver-os"}
+allowed_root_dependencies = foundational_names | application_names
 unexpected = root_workspace_dependencies - allowed_root_dependencies
 if unexpected:
     sys.exit(
         "mb-control-plane has an unexpected workspace edge: "
         + ", ".join(sorted(unexpected))
     )
-if "control-driver-os" not in root_workspace_dependencies:
-    sys.exit("temporary root-to-control-driver-os edge must remain until R3 removes it")
+if "control-driver-os" in root_workspace_dependencies:
+    sys.exit("mb-control-plane must not depend directly on control-driver-os")
