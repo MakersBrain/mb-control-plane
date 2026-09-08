@@ -23,6 +23,27 @@ pub struct AuthenticatedIdentity {
     pub email: String,
 }
 
+/// Current active workshop membership facts used by route authorization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveWorkshopMembership {
+    role: String,
+    authority_epoch: i32,
+}
+
+impl ActiveWorkshopMembership {
+    /// Returns the exact durable role value.
+    #[must_use]
+    pub fn role(&self) -> &str {
+        &self.role
+    }
+
+    /// Returns the current durable authority epoch.
+    #[must_use]
+    pub fn authority_epoch(&self) -> i32 {
+        self.authority_epoch
+    }
+}
+
 /// Named persistence capability for bearer authentication.
 #[derive(Clone)]
 pub struct AuthenticationStore {
@@ -155,6 +176,32 @@ impl AuthenticationStore {
                     .then_some(AuthenticatedIdentity { user_id, email })
             }),
         )
+    }
+
+    /// Projects the caller's exact active membership for one workshop.
+    ///
+    /// Absence deliberately covers unknown, inactive, and cross-workshop
+    /// memberships so the HTTP boundary cannot disclose workshop existence.
+    pub async fn active_workshop_membership(
+        &self,
+        principal_id: Uuid,
+        workshop_id: Uuid,
+    ) -> Result<Option<ActiveWorkshopMembership>, PersistenceError> {
+        sqlx::query_as::<_, (String, i32)>(
+            "select role,authority_epoch from control.memberships
+             where workshop_id=$1 and user_id=$2 and status='active'",
+        )
+        .bind(workshop_id)
+        .bind(principal_id)
+        .fetch_optional(self.store.pool())
+        .await
+        .map(|row| {
+            row.map(|(role, authority_epoch)| ActiveWorkshopMembership {
+                role,
+                authority_epoch,
+            })
+        })
+        .map_err(PersistenceError::from)
     }
 }
 

@@ -1,6 +1,7 @@
 //! Rauthy bearer verification and control-plane identity resolution.
 
 use std::collections::HashMap;
+use std::str::FromStr as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,7 @@ use uuid::Uuid;
 
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
-use control_domain::normalize_email;
+use control_domain::{WorkshopRole, normalize_email};
 use control_persistence::api_authentication::AuthenticationStore;
 
 const JWKS_MAX_BYTES: usize = 256 * 1024;
@@ -34,6 +35,88 @@ pub struct Principal {
     pub email: String,
     /// Whether recent token evidence satisfies the step-up policy.
     pub recent_strong_authentication: bool,
+}
+
+/// Current workshop membership projected for request-route authorization.
+///
+/// This observation is not durable mutation authority. Package workflows must
+/// independently lock and revalidate membership before admitting effects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkshopRouteMembership {
+    workshop_id: Uuid,
+    role: WorkshopRole,
+    authority_epoch: i32,
+}
+
+impl WorkshopRouteMembership {
+    /// Builds an exact current-membership observation.
+    #[must_use]
+    pub fn new(workshop_id: Uuid, role: WorkshopRole, authority_epoch: i32) -> Self {
+        Self {
+            workshop_id,
+            role,
+            authority_epoch,
+        }
+    }
+
+    /// Returns the workshop bound to this observation.
+    #[must_use]
+    pub fn workshop_id(&self) -> Uuid {
+        self.workshop_id
+    }
+
+    /// Returns the exact current workshop role.
+    #[must_use]
+    pub fn role(&self) -> WorkshopRole {
+        self.role
+    }
+
+    /// Returns the current durable authority epoch.
+    #[must_use]
+    pub fn authority_epoch(&self) -> i32 {
+        self.authority_epoch
+    }
+}
+
+/// Bounded failures from current workshop-membership projection.
+#[derive(Debug, thiserror::Error)]
+pub enum WorkshopMembershipError {
+    /// No active membership exists for this exact principal and workshop.
+    #[error("workshop membership was not found")]
+    NotFound,
+    /// Durable role data violated the application contract.
+    #[error("workshop membership contract drift")]
+    ContractDrift,
+    /// The durable lookup failed.
+    #[error(transparent)]
+    Persistence(#[from] control_persistence::PersistenceError),
+}
+
+/// Resolves one exact active workshop membership for route authorization.
+pub async fn workshop_route_membership(
+    store: &AuthenticationStore,
+    principal_id: Uuid,
+    workshop_id: Uuid,
+) -> Result<WorkshopRouteMembership, WorkshopMembershipError> {
+    let membership = store
+        .active_workshop_membership(principal_id, workshop_id)
+        .await?
+        .ok_or(WorkshopMembershipError::NotFound)?;
+    project_workshop_route_membership(workshop_id, membership.role(), membership.authority_epoch())
+}
+
+fn project_workshop_route_membership(
+    workshop_id: Uuid,
+    stored_role: &str,
+    authority_epoch: i32,
+) -> Result<WorkshopRouteMembership, WorkshopMembershipError> {
+    let role =
+        WorkshopRole::from_str(stored_role).map_err(|_| WorkshopMembershipError::ContractDrift)?;
+    Ok(WorkshopRouteMembership::new(
+        workshop_id,
+        role,
+        authority_epoch,
+    ))
 }
 
 /// Method-specific platform capability required by route authorization.
@@ -586,9 +669,31 @@ mod tests {
     use url::Url;
 
     use super::{
-        Authenticator, VerificationKey, constant_time_equal, oidc_at_hash,
-        recent_strong_authentication,
+        Authenticator, VerificationKey, WorkshopMembershipError, constant_time_equal, oidc_at_hash,
+        project_workshop_route_membership, recent_strong_authentication,
     };
+    use control_domain::WorkshopRole;
+    use uuid::Uuid;
+
+    #[test]
+    fn workshop_route_membership_projects_exact_role_epoch_and_rejects_contract_drift() {
+        let workshop_id = Uuid::new_v4();
+        for (stored, expected) in [
+            ("owner", WorkshopRole::Owner),
+            ("studio_manager", WorkshopRole::StudioManager),
+            ("viewer", WorkshopRole::Viewer),
+        ] {
+            let membership = project_workshop_route_membership(workshop_id, stored, 17)
+                .expect("valid durable workshop role");
+            assert_eq!(membership.workshop_id(), workshop_id);
+            assert_eq!(membership.role(), expected);
+            assert_eq!(membership.authority_epoch(), 17);
+        }
+        assert!(matches!(
+            project_workshop_route_membership(workshop_id, "technical_admin", 17),
+            Err(WorkshopMembershipError::ContractDrift)
+        ));
+    }
 
     fn signed_rs256_token(key: &RsaKeyPair, kid: &str, claims: Value) -> String {
         let header = URL_SAFE_NO_PAD

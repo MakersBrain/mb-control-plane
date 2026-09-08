@@ -72,13 +72,6 @@ fn authentication_error(error: control_api::authentication::AuthenticationError)
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct WorkshopAuthority {
-    pub workshop_id: Uuid,
-    pub role: WorkshopRole,
-    pub epoch: i32,
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WorkshopScope {
     pub workshop_id: Uuid,
     pub principal_id: Uuid,

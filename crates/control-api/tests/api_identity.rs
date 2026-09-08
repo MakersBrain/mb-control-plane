@@ -1,9 +1,12 @@
-use control_api::authentication::VerifiedToken;
+use control_api::authentication::{
+    VerifiedToken, WorkshopMembershipError, workshop_route_membership,
+};
 use control_api::identity::{
     IdentityLinkError, IdentityLinkState, link_router, link_verified_identity,
 };
+use control_domain::WorkshopRole;
 use control_persistence::Store;
-use control_persistence::api_authentication::IdentityLinkStore;
+use control_persistence::api_authentication::{AuthenticationStore, IdentityLinkStore};
 use control_persistence::api_commands::request_digest;
 use serde_json::{Value, json};
 use sqlx::postgres::PgPoolOptions;
@@ -105,6 +108,95 @@ async fn insert_identity(store: &Store, user_id: Uuid, token: &VerifiedToken) ->
     .await
     .expect("insert external identity");
     identity_id
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL for a disposable PostgreSQL database"]
+async fn workshop_route_membership_is_tenant_bound_active_and_exact() {
+    let fixture = fixture().await;
+    let principal_id = insert_user(
+        &fixture.store,
+        &format!("route-member-{}@example.test", Uuid::new_v4().simple()),
+    )
+    .await;
+    let owner_id = insert_user(
+        &fixture.store,
+        &format!("route-owner-{}@example.test", Uuid::new_v4().simple()),
+    )
+    .await;
+    let workshop_id = Uuid::new_v4();
+    let other_workshop_id = Uuid::new_v4();
+    for (id, slug) in [
+        (workshop_id, format!("route-membership-{workshop_id}")),
+        (
+            other_workshop_id,
+            format!("other-route-membership-{other_workshop_id}"),
+        ),
+    ] {
+        sqlx::query(
+            "insert into control.workshops(id,slug,display_name,time_zone)
+             values($1,$2,'Route membership','Europe/Paris')",
+        )
+        .bind(id)
+        .bind(slug)
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert route-membership workshop");
+        sqlx::query(
+            "insert into control.memberships(
+               workshop_id,user_id,role,status,authority_epoch)
+             values($1,$2,'owner','active',1)",
+        )
+        .bind(id)
+        .bind(owner_id)
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert schema-valid workshop owner");
+    }
+    sqlx::query(
+        "insert into control.memberships(
+           workshop_id,user_id,role,status,authority_epoch)
+         values($1,$2,'studio_manager','active',11)",
+    )
+    .bind(workshop_id)
+    .bind(principal_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert exact active membership");
+
+    let authentication = AuthenticationStore::new(fixture.store.clone());
+    let projected = workshop_route_membership(&authentication, principal_id, workshop_id)
+        .await
+        .expect("project exact active membership");
+    assert_eq!(projected.workshop_id(), workshop_id);
+    assert_eq!(projected.role(), WorkshopRole::StudioManager);
+    assert_eq!(projected.authority_epoch(), 11);
+    assert!(matches!(
+        workshop_route_membership(&authentication, principal_id, other_workshop_id).await,
+        Err(WorkshopMembershipError::NotFound)
+    ));
+    assert!(matches!(
+        workshop_route_membership(&authentication, Uuid::new_v4(), workshop_id).await,
+        Err(WorkshopMembershipError::NotFound)
+    ));
+
+    sqlx::query(
+        "update control.memberships
+         set status='revoked',revoked_at=now(),authority_epoch=12
+         where workshop_id=$1 and user_id=$2",
+    )
+    .bind(workshop_id)
+    .bind(principal_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("revoke route membership");
+    assert!(matches!(
+        workshop_route_membership(&authentication, principal_id, workshop_id).await,
+        Err(WorkshopMembershipError::NotFound)
+    ));
+
+    drop(authentication);
+    fixture.cleanup().await;
 }
 
 async fn post_identity_link(

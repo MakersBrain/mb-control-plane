@@ -74,6 +74,18 @@ impl From<control_api::internal::TenantBridgeAuthorizationError> for ApiError {
     }
 }
 
+impl From<control_api::authentication::WorkshopMembershipError> for ApiError {
+    fn from(error: control_api::authentication::WorkshopMembershipError) -> Self {
+        match error {
+            control_api::authentication::WorkshopMembershipError::NotFound => Self::NotFound,
+            error @ (control_api::authentication::WorkshopMembershipError::ContractDrift
+            | control_api::authentication::WorkshopMembershipError::Persistence(_)) => {
+                Self::Internal(anyhow::Error::new(error))
+            }
+        }
+    }
+}
+
 impl From<control_api::platform::PrivacyProductionGateError> for ApiError {
     fn from(error: control_api::platform::PrivacyProductionGateError) -> Self {
         match error {
@@ -155,6 +167,27 @@ mod tests {
         let persistence = ApiError::from(
             control_api::internal::TenantBridgeAuthorizationError::Persistence(
                 control_persistence::PersistenceError::Unavailable,
+            ),
+        )
+        .into_response();
+        assert_eq!(persistence.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn workshop_membership_errors_preserve_concealment_and_internal_taxonomy() {
+        let missing =
+            ApiError::from(control_api::authentication::WorkshopMembershipError::NotFound)
+                .into_response();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let drift =
+            ApiError::from(control_api::authentication::WorkshopMembershipError::ContractDrift)
+                .into_response();
+        assert_eq!(drift.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let persistence = ApiError::from(
+            control_api::authentication::WorkshopMembershipError::Persistence(
+                control_persistence::PersistenceError::NotFound,
             ),
         )
         .into_response();

@@ -4,11 +4,10 @@ use async_trait::async_trait;
 use axum::extract::rejection::RawPathParamsRejection;
 use axum::extract::{RawPathParams, Request as AxumRequest};
 use axum::routing::MethodRouter;
+use control_api::authentication::WorkshopRouteMembership;
 use control_api::router::{PublicRouteSpec, RouteAccess};
 
-use crate::auth::{
-    PlatformPermission, PlatformScope, Principal, VerifiedToken, WorkshopAuthority, WorkshopScope,
-};
+use crate::auth::{PlatformPermission, PlatformScope, Principal, VerifiedToken, WorkshopScope};
 use control_domain::WorkshopPermission;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -117,7 +116,7 @@ pub(crate) trait RouteAuthorizationLookup: Send + Sync {
         &self,
         principal_id: Uuid,
         workshop_id: Uuid,
-    ) -> ApiResult<WorkshopAuthority>;
+    ) -> ApiResult<WorkshopRouteMembership>;
     async fn platform_roles(&self, principal: &Principal) -> ApiResult<Vec<String>>;
 }
 
@@ -135,13 +134,14 @@ impl RouteAuthorizationLookup for AppState {
         &self,
         principal_id: Uuid,
         workshop_id: Uuid,
-    ) -> ApiResult<WorkshopAuthority> {
-        let (role, epoch) = super::authority(self, principal_id, workshop_id).await?;
-        Ok(WorkshopAuthority {
+    ) -> ApiResult<WorkshopRouteMembership> {
+        control_api::authentication::workshop_route_membership(
+            &control_persistence::api_authentication::AuthenticationStore::new(self.store.clone()),
+            principal_id,
             workshop_id,
-            role,
-            epoch,
-        })
+        )
+        .await
+        .map_err(Into::into)
     }
 
     async fn platform_roles(&self, principal: &Principal) -> ApiResult<Vec<String>> {
@@ -222,15 +222,15 @@ async fn authorize_request(
                 .lookup
                 .membership(principal.user_id, workshop_id)
                 .await?;
-            if !authority.role.allows(permission) {
+            if !authority.role().allows(permission) {
                 return Err(ApiError::Forbidden);
             }
             Ok(RouteIdentity::Workshop {
                 scope: WorkshopScope {
                     workshop_id,
                     principal_id: principal.user_id,
-                    role: authority.role,
-                    authority_epoch: authority.epoch,
+                    role: authority.role(),
+                    authority_epoch: authority.authority_epoch(),
                     permission,
                 },
                 principal,
@@ -628,7 +628,7 @@ mod tests {
     #[derive(Clone)]
     struct FakeLookup {
         principal: Principal,
-        authority: Option<WorkshopAuthority>,
+        authority: Option<WorkshopRouteMembership>,
         platform_roles: Vec<String>,
         platform_failure: bool,
         platform_role_lookups: Arc<AtomicUsize>,
@@ -661,11 +661,11 @@ mod tests {
             &self,
             principal_id: Uuid,
             workshop_id: Uuid,
-        ) -> ApiResult<WorkshopAuthority> {
+        ) -> ApiResult<WorkshopRouteMembership> {
             self.authority
                 .clone()
                 .filter(|authority| {
-                    principal_id == self.principal.user_id && authority.workshop_id == workshop_id
+                    principal_id == self.principal.user_id && authority.workshop_id() == workshop_id
                 })
                 .ok_or(ApiError::NotFound)
         }
@@ -800,11 +800,7 @@ mod tests {
             email: "member@example.test".into(),
             recent_strong_authentication: false,
         };
-        let authority = role.map(|role| WorkshopAuthority {
-            workshop_id,
-            role,
-            epoch: 7,
-        });
+        let authority = role.map(|role| WorkshopRouteMembership::new(workshop_id, role, 7));
         (
             Arc::new(FakeLookup {
                 principal: principal.clone(),

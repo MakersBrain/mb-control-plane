@@ -369,23 +369,6 @@ async fn principal(state: &AppState, headers: &HeaderMap) -> ApiResult<Principal
     state.auth.authenticate(headers, &state.store).await
 }
 
-async fn authority(state: &AppState, user: Uuid, workshop: Uuid) -> ApiResult<(WorkshopRole, i32)> {
-    let (role, epoch) = sqlx::query_as::<_, (String, i32)>(
-        "select role,authority_epoch from control.memberships
-         where workshop_id=$1 and user_id=$2 and status='active'",
-    )
-    .bind(workshop)
-    .bind(user)
-    .fetch_optional(state.store.pool())
-    .await?
-    .ok_or(ApiError::NotFound)?;
-    Ok((
-        WorkshopRole::from_str(&role)
-            .map_err(|_| ApiError::Internal(anyhow::anyhow!("invalid stored role")))?,
-        epoch,
-    ))
-}
-
 async fn revalidate_workshop_scope(
     tx: &mut sqlx::postgres::PgConnection,
     scope: &WorkshopScope,
