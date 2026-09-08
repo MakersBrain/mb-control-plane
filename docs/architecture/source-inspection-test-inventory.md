@@ -83,7 +83,7 @@ scan finds 242 calls across 21 `src` files (including inline tests):
 api.rs 18; api/domains.rs 1;
 api/governance.rs 14; api/internal.rs 1;
 api/platform.rs 29; api/recovery.rs 1; api/routes.rs 14;
-api/workshops.rs 6; auth.rs 1;
+api/workshops.rs 6;
 docker_driver.rs 17; docker_driver/recovery.rs 5; worker.rs 24;
 workers/domains.rs 7; workers/email.rs 3; workers/email_domains.rs 1;
 workers/lifecycle.rs 17; workers/onboarding.rs 2;
@@ -123,7 +123,7 @@ priority.
 
 ### Public root exports
 
-`src/lib.rs` publicly exports 20 modules: `api`, `api_error`, `auth`,
+`src/lib.rs` publicly exports 19 modules: `api`, `api_error`,
 `command`, `config`,
 `docker_driver`, `document`, `error_reporting`, `extraction_broker`, `integrations`,
 `inventory_label`, `invoice`, `invoice_cli`, `invoice_input`,
@@ -140,7 +140,7 @@ Excluding `src/persistence.rs` and any future `src/persistence/**`, the lexical
 query-construction scan finds 641 occurrences in 43 files. Concentrations are:
 
 ```text
-API/auth: api.rs 31, auth.rs 2,
+API/auth: api.rs 31,
 api/domains.rs 16, api/governance.rs 26,
 api/platform.rs 30, api/recovery.rs 14,
 api/routes.rs 13, api/workshops.rs 35.
