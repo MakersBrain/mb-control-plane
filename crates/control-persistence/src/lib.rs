@@ -7,6 +7,7 @@
 use std::ops::{Deref, DerefMut};
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use sqlx::postgres::{PgConnection, PgPoolOptions};
 use sqlx::{PgPool, Postgres, Transaction};
 use thiserror::Error;
@@ -129,6 +130,17 @@ pub struct CapabilityRegistryEntry {
     pub odoo_modules: Vec<String>,
     /// External service implementing this capability, when applicable.
     pub service: Option<String>,
+}
+
+const EMBEDDED_CAPABILITY_REGISTRY: &[u8] =
+    include_bytes!("../../../deploy/capability-registry.json");
+
+/// Applies the checked-in capability registry and schema migrations.
+pub async fn migrate_embedded_registry(store: &Store) -> Result<(), MigrationError> {
+    let registry: CapabilityRegistry = serde_json::from_slice(EMBEDDED_CAPABILITY_REGISTRY)
+        .map_err(|_| MigrationError::EmbeddedMigration)?;
+    let digest = format!("sha256:{:x}", Sha256::digest(EMBEDDED_CAPABILITY_REGISTRY));
+    store.migrate(&registry, &digest).await
 }
 
 /// W3C trace carrier persisted with durable work.

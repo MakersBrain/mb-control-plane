@@ -254,7 +254,7 @@ mod tests {
                 &server.uri(),
                 SECRET,
                 Duration::from_secs(2),
-                Arc::new(crate::telemetry::current_extraction_trace_context),
+                Arc::new(control_api::trace_context::current_extraction_trace_context),
             )
             .unwrap();
             extraction.ready().await.unwrap();

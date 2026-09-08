@@ -13,5 +13,4 @@ control-api	test_tracing	control-api	R2	development-only	test-infrastructure
 control-driver	error_reporting	control-driver	R3	production	application-integration-adapter
 control-driver	modules	control-domain	R3	development-only	test-infrastructure
 control-driver	outbound_http	control-driver	R3	production	application-integration-adapter
-control-driver	telemetry	control-driver	R3	production	application-integration-adapter
 control-driver	test_tracing	control-driver	R3	development-only	test-infrastructure
