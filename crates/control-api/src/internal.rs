@@ -78,6 +78,48 @@ where
         .layer(Extension(state))
 }
 
+/// Builds the Paperless and inventory tenant-bridge routes.
+pub fn paperless_inventory_router<S>(state: Arc<InternalState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(
+            "/internal/v1/paperless/{workshop_id}/events",
+            post(paperless_event_handler),
+        )
+        .route(
+            "/internal/v1/workshops/{workshop_id}/inventory-captures",
+            post(inventory_capture_handler),
+        )
+        .layer(Extension(state))
+}
+
+async fn paperless_event_handler(
+    Extension(state): Extension<Arc<InternalState>>,
+    Path(workshop_id): Path<Uuid>,
+    Json(payload): Json<Value>,
+) -> Result<(StatusCode, Json<Value>), InternalError> {
+    enqueue_paperless(&state, workshop_id, &payload, (state.trace)())
+        .await
+        .map(|(status, body)| (status, Json(body)))
+}
+
+async fn inventory_capture_handler(
+    Extension(state): Extension<Arc<InternalState>>,
+    headers: HeaderMap,
+    Path(workshop_id): Path<Uuid>,
+    Json(payload): Json<Value>,
+) -> Result<(StatusCode, Json<Value>), InternalError> {
+    let raw_key = headers
+        .get("idempotency-key")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    enqueue_inventory_capture(&state, workshop_id, payload, raw_key, (state.trace)())
+        .await
+        .map(|(status, body)| (status, Json(body)))
+}
+
 async fn webshop_transactional_mail_handler(
     Extension(state): Extension<Arc<InternalState>>,
     headers: HeaderMap,

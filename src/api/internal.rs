@@ -95,48 +95,6 @@ pub(super) async fn verify_odoo_id_token(
         .map_err(application_error)
 }
 
-pub(super) async fn paperless_event(
-    State(state): State<Arc<AppState>>,
-    Extension(authority): Extension<InternalRouteAuthority>,
-    Path(workshop_id): Path<Uuid>,
-    Json(payload): Json<Value>,
-) -> ApiResult<(StatusCode, Json<Value>)> {
-    authority.require(InternalRouteAccess::TenantBridgePath, Some(workshop_id))?;
-    let (status, body) = control_api::internal::enqueue_paperless(
-        &application_state(&state),
-        workshop_id,
-        &payload,
-        crate::telemetry::current_trace_context(),
-    )
-    .await
-    .map_err(application_error)?;
-    Ok((status, Json(body)))
-}
-
-pub(super) async fn inventory_capture(
-    State(state): State<Arc<AppState>>,
-    Extension(authority): Extension<InternalRouteAuthority>,
-    headers: HeaderMap,
-    Path(workshop_id): Path<Uuid>,
-    Json(payload): Json<Value>,
-) -> ApiResult<(StatusCode, Json<Value>)> {
-    authority.require(InternalRouteAccess::TenantBridgePath, Some(workshop_id))?;
-    let raw_key = headers
-        .get("idempotency-key")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
-    let (status, body) = control_api::internal::enqueue_inventory_capture(
-        &application_state(&state),
-        workshop_id,
-        payload,
-        raw_key,
-        crate::telemetry::current_trace_context(),
-    )
-    .await
-    .map_err(application_error)?;
-    Ok((status, Json(body)))
-}
-
 pub(super) async fn inventory_product_lookup(
     State(state): State<Arc<AppState>>,
     Extension(authority): Extension<InternalRouteAuthority>,

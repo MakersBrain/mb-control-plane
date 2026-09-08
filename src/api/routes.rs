@@ -1074,7 +1074,7 @@ macro_rules! internal_routes {
                     )),
                 )
                 .merge(
-                    control_api::internal::mail_event_router::<Arc<AppState>>(internal_state)
+                    control_api::internal::mail_event_router::<Arc<AppState>>(internal_state.clone())
                         .route_layer(axum::middleware::from_fn_with_state(
                             InternalRouteAuthorization {
                                 lookup: lookup.clone(),
@@ -1082,6 +1082,18 @@ macro_rules! internal_routes {
                             },
                             enforce_internal_route_access,
                         )),
+                )
+                .merge(
+                    control_api::internal::paperless_inventory_router::<Arc<AppState>>(
+                        internal_state.clone(),
+                    )
+                    .route_layer(axum::middleware::from_fn_with_state(
+                        InternalRouteAuthorization {
+                            lookup: lookup.clone(),
+                            access: InternalRouteAccess::TenantBridgePath,
+                        },
+                        enforce_internal_route_access,
+                    )),
                 )
                 .merge(metrics_router(lookup, metrics))
         }
@@ -1108,6 +1120,18 @@ macro_rules! internal_routes {
                 handler: "control_api::internal::mail_event_handler",
                 access: InternalRouteAccess::MailEventGateway,
             });
+            specs.insert(0, InternalRouteSpec {
+                path: "/internal/v1/paperless/{workshop_id}/events",
+                method: "post",
+                handler: "control_api::internal::paperless_event_handler",
+                access: InternalRouteAccess::TenantBridgePath,
+            });
+            specs.insert(1, InternalRouteSpec {
+                path: "/internal/v1/workshops/{workshop_id}/inventory-captures",
+                method: "post",
+                handler: "control_api::internal::inventory_capture_handler",
+                access: InternalRouteAccess::TenantBridgePath,
+            });
             specs.extend(control_api::metrics::route_specs().map(|route| InternalRouteSpec {
                 path: route.path,
                 method: "get",
@@ -1120,8 +1144,6 @@ macro_rules! internal_routes {
 }
 
 internal_routes! {
-    "/internal/v1/paperless/{workshop_id}/events" => [post(internal::paperless_event) => TenantBridgePath];
-    "/internal/v1/workshops/{workshop_id}/inventory-captures" => [post(internal::inventory_capture) => TenantBridgePath];
     "/internal/v1/workshops/{workshop_id}/inventory-product-lookups" => [post(internal::inventory_product_lookup) => TenantBridgePath];
     "/internal/v1/workshops/{workshop_id}/oidc/verify" => [post(internal::verify_odoo_id_token) => TenantBridgePath];
     "/internal/v1/tenants/{workshop_id}/reconcile" => [post(internal::reconcile_tenant) => InternalService];
