@@ -1061,13 +1061,11 @@ and extraction-broker capabilities. The deployment-driver constructor is now
 package-neutral: Unix-socket validation and bounded client construction live
 in `control-http-client`. The remaining startup work is moving DNS and
 extraction-broker construction, plus the trace provider, behind that boundary.
-DNS client construction is now package-owned by `control-http-client`; only
-the extraction-broker singleton and request-time trace provider remain in the
-root startup path.
-Those two pieces must move together: the singleton's once-per-process
-instrumentation and trace supplier are currently coupled to root telemetry, so
-an isolated client move would duplicate lifecycle policy or lose the existing
-invariant.
+DNS client construction is now package-owned by `control-http-client`, and the
+extraction-broker singleton is package-owned there as well. The remaining
+startup work is moving the request-time trace provider behind a named boundary;
+the client pool's once-per-process invariant is now preserved by the
+foundational package.
 
 ## Phase 3: extract `control-driver`
 

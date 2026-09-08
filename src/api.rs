@@ -159,7 +159,7 @@ impl AppState {
         )?;
         let extraction_broker_token = config.extraction_broker_token.expose_for_construction();
         let extraction_broker = ExtractionBrokerClient::try_from_parts(
-            crate::outbound_http::extraction_broker_service_client()?,
+            control_http_client::extraction_broker_service_client().map_err(anyhow::Error::msg)?,
             config.extraction_broker_url.as_str(),
             &extraction_broker_token,
             Duration::from_secs(12),

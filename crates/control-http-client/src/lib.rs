@@ -3,11 +3,13 @@
 #![forbid(unsafe_code)]
 
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use thiserror::Error;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+static EXTRACTION_BROKER_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
 
 fn bounded_builder(user_agent: &'static str) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
@@ -58,4 +60,17 @@ pub fn dns_client() -> Result<reqwest::Client, reqwest::Error> {
     external_api_builder("mb-control-api-dns")
         .timeout(Duration::from_secs(10))
         .build()
+}
+
+/// Returns the process-scoped extraction-broker transport pool.
+pub fn extraction_broker_service_client() -> Result<reqwest::Client, String> {
+    EXTRACTION_BROKER_CLIENT
+        .get_or_init(|| {
+            internal_service_builder("mb-extraction-client")
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .cloned()
+        .map_err(Clone::clone)
 }

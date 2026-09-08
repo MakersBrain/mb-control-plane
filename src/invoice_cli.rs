@@ -316,7 +316,8 @@ async fn run(cli: Cli) -> anyhow::Result<std::process::ExitCode> {
             let token = control_runtime_secrets::required("CONTROL_INVOICE_CLI_BROKER_TOKEN")
                 .map_err(anyhow::Error::msg)?;
             let client = ExtractionBrokerClient::try_from_parts(
-                crate::outbound_http::extraction_broker_service_client()?,
+                control_http_client::extraction_broker_service_client()
+                    .map_err(anyhow::Error::msg)?,
                 &endpoint,
                 &token,
                 Duration::from_secs(args.timeout_seconds),
@@ -397,7 +398,7 @@ async fn run(cli: Cli) -> anyhow::Result<std::process::ExitCode> {
             .map_err(anyhow::Error::msg)?;
         let timeout = Duration::from_secs(args.timeout_seconds);
         let client = ExtractionBrokerClient::try_from_parts(
-            crate::outbound_http::extraction_broker_service_client()?,
+            control_http_client::extraction_broker_service_client().map_err(anyhow::Error::msg)?,
             &endpoint,
             &token,
             timeout,

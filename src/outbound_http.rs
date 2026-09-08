@@ -6,14 +6,9 @@ use reqwest::header::HeaderValue;
 
 #[allow(dead_code)]
 static TENANT_SERVICE_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-static EXTRACTION_BROKER_SERVICE_CLIENT: OnceLock<Result<reqwest::Client, String>> =
-    OnceLock::new();
 
 #[cfg(test)]
 static TENANT_SERVICE_CLIENT_BUILDS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-#[cfg(test)]
-static EXTRACTION_BROKER_SERVICE_CLIENT_BUILDS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 /// Starts a client builder for adapters that call an external HTTP API.
@@ -53,23 +48,6 @@ pub(crate) fn tenant_service_client() -> anyhow::Result<reqwest::Client> {
         TENANT_SERVICE_CLIENT_BUILDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
         internal_service_builder("mb-control-worker")
-            .build()
-            .map_err(|error| error.to_string())
-    });
-    client
-        .as_ref()
-        .cloned()
-        .map_err(|error| anyhow::anyhow!(error.clone()))
-}
-
-/// Returns the process-scoped transport pool used for authenticated calls to
-/// the platform-owned extraction broker.
-pub(crate) fn extraction_broker_service_client() -> anyhow::Result<reqwest::Client> {
-    let client = EXTRACTION_BROKER_SERVICE_CLIENT.get_or_init(|| {
-        #[cfg(test)]
-        EXTRACTION_BROKER_SERVICE_CLIENT_BUILDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-
-        internal_service_builder("mb-extraction-client")
             .build()
             .map_err(|error| error.to_string())
     });
@@ -155,14 +133,8 @@ mod tests {
     fn tenant_service_transports_are_built_once_per_process() {
         tenant_service_client().expect("first shared tenant-service client");
         tenant_service_client().expect("second shared tenant-service client");
-        extraction_broker_service_client().expect("first shared extraction-broker client");
-        extraction_broker_service_client().expect("second shared extraction-broker client");
         assert_eq!(
             TENANT_SERVICE_CLIENT_BUILDS.load(std::sync::atomic::Ordering::SeqCst),
-            1
-        );
-        assert_eq!(
-            EXTRACTION_BROKER_SERVICE_CLIENT_BUILDS.load(std::sync::atomic::Ordering::SeqCst),
             1
         );
     }
@@ -286,7 +258,7 @@ mod tests {
             client.execute(request).await.unwrap();
 
             let extraction = control_extraction_client::ExtractionBrokerClient::try_from_parts(
-                extraction_broker_service_client().unwrap(),
+                control_http_client::extraction_broker_service_client().unwrap(),
                 &server.uri(),
                 SECRET,
                 Duration::from_secs(2),
