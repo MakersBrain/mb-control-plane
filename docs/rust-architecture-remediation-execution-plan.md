@@ -40,8 +40,11 @@ must not be read as current counts.
 
 Current measured state:
 
-- The latest production checkpoint is `f315654` (`refactor: extract release
-  extension volume lifecycle`). The immediately preceding checkpoints moved
+- The latest production checkpoint is `632e9b9` (`refactor: neutralize
+  extraction client ownership`). The immediately preceding checkpoints removed
+  the release-retention DB adapter at `d21231f`, extracted the production
+  privacy gate at `6dd5ff1`, and extracted the release extension-volume
+  lifecycle at `f315654`. Other recent checkpoints moved
   structured-invoice parsing to the worker package at `99467f5`, extracted
   tenant-bridge authorization at `6c7834e`, and extracted release tenant
   preparation at `fb4b4ec`. Other recent checkpoints extracted
@@ -94,11 +97,11 @@ Current measured state:
   and all 12 stable executable names. Earlier prose counted 32 before the first
   ten internal rows were retired; the checked TSV is authoritative.
 - Compatibility-source SQL inventory currently contains 17 lexical query
-  constructors in `src/worker.rs` (all inline test fixtures), 26 across
+  constructors in `src/worker.rs` (all inline test fixtures), 25 across
   `src/api.rs` and `src/api/**`, and
-  180 across `src/docker_driver.rs` and `src/docker_driver/**`. These are mixed
+  176 across `src/docker_driver.rs` and `src/docker_driver/**`. These are mixed
   production and inline-test counts, not a claim that every occurrence is a
-  production query. Root `src/api.rs` retains 12 production SQL constructors;
+  production query. Root `src/api.rs` retains 11 production SQL constructors;
   root `src/docker_driver/release.rs` now retains zero.
 
 Execute the remaining work in this order:
@@ -157,6 +160,9 @@ Execute the remaining work in this order:
    authorization is complete at `6c7834e`: package and persistence capabilities
    own exact bearer validation and workshop/Odoo secret-reference lookup, the
    root helper and SQL are deleted, and disposable PostgreSQL evidence passes.
+   The global production privacy gate is complete at `6dd5ff1`: package policy
+   and persistence own exact bypass and singleton decisions, the root SQL is
+   deleted, and exact 503/500 behavior has disposable PostgreSQL evidence.
    Finish route-state,
    router, authentication/error, OpenAPI, application-startup, and binary-facade
    ownership only after their named persistence capabilities exist. Each commit
@@ -181,8 +187,11 @@ Execute the remaining work in this order:
    persistence. Invoice-review policy moved to `control-domain` at `7110c00`,
    removing one extraction prerequisite. Structured-invoice parsing moved to
    `control-worker` at `99467f5`, preserving bounded PDF/XML behavior and
-   deleting the root parser. Extraction retains the neutral Paperless and
-   broker ownership prerequisites described in W4.
+   deleting the root parser. The extraction broker client moved to the neutral
+   foundational `control-extraction-client` package at `632e9b9`; the root
+   facade and worker-owned copy are deleted, and the public trace boundary is a
+   narrow validated W3C Level 2 carrier. Extraction retains neutral Paperless
+   ownership and Odoo/service composition prerequisites described in W4.
    Extraction-policy inputs and PDF page estimation are consolidated at
    `72dfb2b`, deleting the duplicate root config types, normalization mapping,
    estimator, and test-only forwarding surface. Shared Paperless transport,
@@ -199,7 +208,10 @@ Execute the remaining work in this order:
    and failure semantics have disposable PostgreSQL evidence. Extension-volume
    preparation, verification, and garbage collection moved at `f315654`; its
    typed effect protocol removes the final five root release SQL constructors
-   and has disposable PostgreSQL evidence. Next move the
+   and has disposable PostgreSQL evidence. The 577-line release-overlay
+   retention DB adapter is deleted at `d21231f`; its four SQL sites now use the
+   existing persistence capability directly, with acquired/replay/fence/finalize
+   PostgreSQL evidence. Next move the
    release-route workflows, recovery, startup, route-set publication/recovery,
    retention, runtime observation, task supervision, application startup, and
    both driver binary facades. Dormant route-set modules must be activated,
