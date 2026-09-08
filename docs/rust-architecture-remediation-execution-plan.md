@@ -247,6 +247,10 @@ Current measured state:
   secrets at startup`). `BackupSchedulerConfig` now retains private boxed
   values and consumes them while constructing PostgreSQL and driver clients;
   its runtime state no longer carries `SecretString` fields.
+- The worker Rauthy checkpoint is `c5b08fb` (`refactor: consume rauthy key at
+  worker startup`). `RauthyInputs` now retains a private boxed key and hands a
+  plain value directly to the client constructor, removing another
+  `SecretString` from worker runtime inputs while preserving redacted errors.
 - The latest dormant-driver cleanup is `77398bb` (`refactor: remove dormant
   route publication coordinator`). The unreachable 4,379-line speculative
   coordinator and its three source scans are deleted; active startup continues
