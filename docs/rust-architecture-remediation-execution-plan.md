@@ -1043,6 +1043,10 @@ python3 tools/check_rust_compatibility_artifacts.py
 npm --prefix web run check
 ```
 
+Standalone package verification (2026-09-08): `control-api` builds and its 97
+unit tests plus doctests pass. Its database-backed integration targets remain
+correctly ignored until `CONTROL_TEST_ADMIN_URL` is configured.
+
 The startup-facade tranche is intentionally staged behind a transport
 preparatory change. `AppState::new` still constructs the DNS, deployment-driver,
 and extraction-broker clients through root-only transport and telemetry
