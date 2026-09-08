@@ -40,8 +40,13 @@ must not be read as current counts.
 
 Current measured state:
 
-- The latest production checkpoint is `641da54` (`refactor: neutralize Odoo
-  client ownership`). The immediately preceding checkpoints removed the
+- The latest production checkpoint is `4a9393e` (`refactor: activate driver
+  service persistence`). It removes the final two production SQL sites from
+  `src/docker_driver/services.rs` by activating its already-owned persistence
+  capabilities, with exact active-pair selection and tenant/service-isolated
+  Paperless runtime-spec evidence on disposable digest-pinned PostgreSQL 17.
+  The immediately preceding checkpoint is `641da54` (`refactor: neutralize Odoo
+  client ownership`); earlier checkpoints removed the
   universal route-set retention DB adapter at `50db718`, extracted workshop
   route membership at `9655109`, and neutralized extraction client ownership at
   `632e9b9`. Other recent checkpoints removed
@@ -102,7 +107,7 @@ Current measured state:
 - Compatibility-source SQL inventory currently contains 17 lexical query
   constructors in `src/worker.rs` (all inline test fixtures), 24 across
   `src/api.rs` and `src/api/**`, and
-  172 across `src/docker_driver.rs` and `src/docker_driver/**`. These are mixed
+  170 across `src/docker_driver.rs` and `src/docker_driver/**`. These are mixed
   production and inline-test counts, not a claim that every occurrence is a
   production query. Root `src/api.rs` retains 10 production SQL constructors;
   root `src/docker_driver/release.rs` now retains zero.
@@ -223,7 +228,12 @@ Execute the remaining work in this order:
    existing persistence capability directly, with acquired/replay/fence/finalize
    PostgreSQL evidence. Its universal-generation twin is deleted at `50db718`,
    removing another 582 root lines and four SQL sites with the same live
-   PostgreSQL fence/replay evidence. Next move the
+   PostgreSQL fence/replay evidence. Driver service persistence is active at
+   `4a9393e`: Odoo active-pair facts and exact Paperless runtime-spec writes now
+   use their existing named persistence capabilities, deleting the final two
+   production SQL sites from `src/docker_driver/services.rs` while retaining
+   manifest validation, subject-digest matching, and update-after-health
+   ordering in orchestration. Next move the
    release-route workflows, recovery, startup, route-set publication/recovery,
    retention, runtime observation, task supervision, application startup, and
    both driver binary facades. Dormant route-set modules must be activated,
