@@ -310,6 +310,10 @@ Current measured state:
   extraction trace capture through api`). All root extraction-client consumers
   now use the package-owned validated trace carrier, allowing the obsolete root
   extraction trace helper to be deleted.
+- The persistence migration checkpoint is `448c794` (`refactor: move embedded
+  registry migration to persistence`). Registry parsing, digest calculation,
+  and migration invocation now live in `control-persistence`; the root module
+  is only a compatibility wrapper for existing binaries and integration tests.
 - The worker database-secret checkpoint is `37dc17b` (`refactor: consume
   worker database URL at startup`). `WorkerStartupInputs` now stores a private
   boxed URL and the worker binary consumes it only while opening the store;
