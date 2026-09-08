@@ -9,6 +9,7 @@ use control_runtime_secrets::SecretString;
 use thiserror::Error;
 use tokio::net::{TcpListener, UnixListener};
 
+use crate::runtime::RuntimeBackendKind;
 use crate::task_supervision::{DriverTaskSupervisor, TaskAdmissionError};
 
 /// Process-selected listener transport preserving both driver-server modes.
@@ -20,7 +21,69 @@ pub enum DriverListen {
     SystemdUnix(PathBuf),
 }
 
+/// Bounded failure while resolving the driver's listener from process configuration.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum DriverListenConfigurationError {
+    /// The required listener setting was absent or empty.
+    #[error("driver listener configuration is missing")]
+    Missing,
+    /// The TCP listener setting was not a socket address.
+    #[error("driver listener configuration is invalid")]
+    InvalidAddress,
+    /// The systemd runtime directory is required for the Quadlet backend.
+    #[error("driver systemd runtime directory is missing")]
+    MissingRuntimeDirectory,
+    /// The inherited Unix socket is not below the configured runtime directory.
+    #[error("driver Unix socket must be an absolute path below the systemd runtime directory")]
+    InvalidUnixSocket,
+}
+
 impl DriverListen {
+    /// Resolves and validates the listener settings for a selected backend.
+    ///
+    /// This keeps backend-specific process configuration at the driver boundary;
+    /// callers receive only the typed listener transport and cannot bypass the
+    /// Quadlet path containment check.
+    ///
+    /// # Errors
+    ///
+    /// Returns a bounded configuration error when the required setting is
+    /// absent, malformed, or outside the configured systemd runtime directory.
+    pub fn from_environment(
+        backend: RuntimeBackendKind,
+        systemd_runtime_dir: Option<&std::path::Path>,
+    ) -> Result<Self, DriverListenConfigurationError> {
+        let value = control_runtime_secrets::required_configuration(match backend {
+            RuntimeBackendKind::Docker => "DRIVER_LISTEN",
+            RuntimeBackendKind::Quadlet => "DRIVER_UNIX_SOCKET",
+        })
+        .map_err(|_| DriverListenConfigurationError::Missing)?;
+        Self::from_value(backend, Some(value.as_str()), systemd_runtime_dir)
+    }
+
+    fn from_value(
+        backend: RuntimeBackendKind,
+        value: Option<&str>,
+        systemd_runtime_dir: Option<&std::path::Path>,
+    ) -> Result<Self, DriverListenConfigurationError> {
+        let value = value.ok_or(DriverListenConfigurationError::Missing)?;
+        match backend {
+            RuntimeBackendKind::Docker => value
+                .parse()
+                .map(Self::Tcp)
+                .map_err(|_| DriverListenConfigurationError::InvalidAddress),
+            RuntimeBackendKind::Quadlet => {
+                let runtime_dir = systemd_runtime_dir
+                    .ok_or(DriverListenConfigurationError::MissingRuntimeDirectory)?;
+                let socket = PathBuf::from(value);
+                if !socket.is_absolute() || !socket.starts_with(runtime_dir) {
+                    return Err(DriverListenConfigurationError::InvalidUnixSocket);
+                }
+                Ok(Self::SystemdUnix(socket))
+            }
+        }
+    }
+
     /// Binds the configured listener, including systemd socket activation.
     ///
     /// Keeping listener acquisition here ensures binary composition cannot
@@ -209,6 +272,41 @@ pub struct StartupSecretsCannotEscape;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listener_configuration_rejects_missing_or_malformed_values() {
+        assert_eq!(
+            DriverListen::from_value(RuntimeBackendKind::Docker, None, None),
+            Err(DriverListenConfigurationError::Missing)
+        );
+        assert_eq!(
+            DriverListen::from_value(RuntimeBackendKind::Docker, Some("not-an-address"), None),
+            Err(DriverListenConfigurationError::InvalidAddress)
+        );
+    }
+
+    #[test]
+    fn quadlet_listener_configuration_is_contained_by_runtime_directory() {
+        let runtime = std::path::Path::new("/run/mb-driver");
+        assert_eq!(
+            DriverListen::from_value(
+                RuntimeBackendKind::Quadlet,
+                Some("/run/mb-driver/driver.sock"),
+                Some(runtime)
+            ),
+            Ok(DriverListen::SystemdUnix(std::path::PathBuf::from(
+                "/run/mb-driver/driver.sock"
+            )))
+        );
+        assert_eq!(
+            DriverListen::from_value(
+                RuntimeBackendKind::Quadlet,
+                Some("/run/other/driver.sock"),
+                Some(runtime)
+            ),
+            Err(DriverListenConfigurationError::InvalidUnixSocket)
+        );
+    }
 
     #[test]
     fn startup_error_display_is_bounded() {

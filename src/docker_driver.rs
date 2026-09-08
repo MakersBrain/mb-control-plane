@@ -308,21 +308,7 @@ impl DockerDriverConfig {
         {
             anyhow::bail!("DRIVER_WORKSPACE_NAMESPACE contains unsafe characters");
         }
-        let listen = match backend {
-            DriverBackendKind::Docker => DriverListen::Tcp(required("DRIVER_LISTEN")?.parse()?),
-            DriverBackendKind::Quadlet => {
-                let socket = PathBuf::from(required("DRIVER_UNIX_SOCKET")?);
-                let runtime_dir = systemd_runtime_dir
-                    .as_ref()
-                    .expect("validated Quadlet runtime directory");
-                if !socket.is_absolute() || !socket.starts_with(runtime_dir) {
-                    anyhow::bail!(
-                        "DRIVER_UNIX_SOCKET must be an absolute path below DRIVER_SYSTEMD_RUNTIME_DIR"
-                    );
-                }
-                DriverListen::SystemdUnix(socket)
-            }
-        };
+        let listen = DriverListen::from_environment(backend, systemd_runtime_dir.as_deref())?;
         Ok(Self {
             listen,
             token,
