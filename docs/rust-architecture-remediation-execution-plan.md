@@ -102,6 +102,8 @@ Current measured state:
   configuration errors are package-owned and consumed directly by both driver
   binaries. Root retains only the runtime application construction and listener
   binding transport.
+- The root `command` compatibility module is removed; API and PostgreSQL
+  evidence now import `control_persistence::api_commands` directly.
 - The complete five-route webshop HTTP family is owned by `control-api` at
   `de196ff` (`refactor: move webshop routes to API package`):
   platform and workshop dashboards, refresh, completion, and deactivation use
