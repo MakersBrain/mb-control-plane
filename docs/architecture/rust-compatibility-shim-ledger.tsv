@@ -1,7 +1,7 @@
 # Planned compatibility facades created by R1-R3 plus existing foundational re-exports.
 # "repository search" means R4 must prove zero consumers before removal.
 old_path	replacement	known_consumers	class	removal_tranche
-mb_control_plane::api	control_api	src/bin/control-api.rs,src/bin/control-openapi.rs,tests	internal	R4
+mb_control_plane::api	control_api	src/bin/control-api.rs	internal	R4
 mb_control_plane::api_error	control_api::api_error	api routes and tests	internal	R4
 mb_control_plane::auth	control_api::auth	control-api composition and tests	internal	R4
 mb_control_plane::app	control_api::app	control-api composition	internal	R4

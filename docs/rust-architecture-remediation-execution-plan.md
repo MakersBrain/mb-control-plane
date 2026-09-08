@@ -21,14 +21,14 @@ overview/duplication/download/creation/restore workflows, processor-task
 acknowledgement, worker email/domain/route/onboarding provider cutovers, and
 typed driver orchestration tranche are implemented and independently reviewed.
 The root invitation facade and the simple driver host/filesystem projection
-facades are removed. The source-inspection registry is down to 32 tests (58
+facades are removed. The source-inspection registry is down to 31 tests (57
 literal reads, zero dynamic scans), and all four required
 golden-artifact families have independent checked-in evidence. The full local
 workspace test and strict Clippy gates pass. The canonical PostgreSQL 17 wrapper,
 real digest-pinned Odoo bridge suite, and local exact-SHA five-image release
 dry-run also pass. Remaining work includes the
 rest of the platform API, router/binary facade extraction, production cutover of
-the remaining driver implementation, the final 32 semantic scan replacements,
+the remaining driver implementation, the final 31 semantic scan replacements,
 compatibility-root removal, Docker recovery, and the remote exact-SHA release
 workflow status.
 
@@ -303,7 +303,7 @@ Execute the remaining work in this order:
    and exactly-once fenced finalization, including durable inconclusive
    finalization on invalid observation identity. Its root facade is deleted;
    runtime transport observation remains.
-5. **Retire the 32 source-inspection tests with semantic evidence.** Delete each
+5. **Retire the 31 source-inspection tests with semantic evidence.** Delete each
    allowlist row in the same commit as its executable PostgreSQL, filesystem,
    recording-port, compile-fail, graph, activation, or deletion proof. Never
    broaden a target list or replace a scan with differently spelled source
