@@ -10,7 +10,7 @@ use control_persistence::W3cTraceContext;
 use control_persistence::backup_scheduler::{
     BackupPersistenceError, BackupSchedulerPersistence, RehearsalClaim, RehearsalResult,
 };
-use control_runtime_secrets::{SecretResolutionError, SecretString};
+use control_runtime_secrets::SecretResolutionError;
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use serde_json::json;
 use url::Url;
@@ -25,12 +25,12 @@ const MAX_INTERVAL_SECONDS: u64 = 86_400;
 /// This type intentionally has no `Debug` implementation and is consumed when
 /// the authenticated runtime is constructed.
 pub struct BackupSchedulerConfig {
-    database_url: SecretString,
+    database_url: Box<str>,
     release_id: String,
     enabled: bool,
     interval: Duration,
     driver_url: Url,
-    driver_token: SecretString,
+    driver_token: Box<str>,
     driver_socket: Option<PathBuf>,
 }
 
@@ -93,12 +93,12 @@ impl BackupSchedulerConfig {
             ));
         }
         Ok(Self {
-            database_url: SecretString::new(database_url),
+            database_url: database_url.into_boxed_str(),
             release_id,
             enabled,
             interval,
             driver_url,
-            driver_token: SecretString::new(driver_token),
+            driver_token: driver_token.into_boxed_str(),
             driver_socket,
         })
     }
@@ -151,15 +151,11 @@ impl BackupScheduler {
         config: BackupSchedulerConfig,
         trace_context: fn() -> W3cTraceContext,
     ) -> Result<Self, BackupSchedulerStartupError> {
-        let store =
-            control_persistence::Store::connect(&config.database_url.expose_for_construction())
-                .await
-                .map_err(BackupSchedulerStartupError::Database)?;
-        let mut authorization = HeaderValue::from_str(&format!(
-            "Bearer {}",
-            config.driver_token.expose_for_construction()
-        ))
-        .map_err(|_| BackupSchedulerStartupError::Authorization)?;
+        let store = control_persistence::Store::connect(&config.database_url)
+            .await
+            .map_err(BackupSchedulerStartupError::Database)?;
+        let mut authorization = HeaderValue::from_str(&format!("Bearer {}", config.driver_token))
+            .map_err(|_| BackupSchedulerStartupError::Authorization)?;
         authorization.set_sensitive(true);
         let driver_client = crate::outbound_http::deployment_driver_client(
             Duration::from_secs(900),
