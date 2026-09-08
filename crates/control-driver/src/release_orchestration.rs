@@ -2,6 +2,7 @@
 
 use async_trait::async_trait;
 use thiserror::Error;
+use uuid::Uuid;
 
 /// Release target class with the distinct initial empty-fleet precondition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +91,120 @@ pub fn selected_release_platform(
         .find(|value| value.platform == runtime.platform)
         .ok_or(ReleasePlatformError::PairQualificationMissing)?;
     Ok((runtime, extension, pair))
+}
+
+/// One tenant route replacement prepared for an immutable release exchange.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ReleaseRouteCandidate {
+    workshop_id: Uuid,
+    previous: Vec<u8>,
+    candidate: Vec<u8>,
+}
+
+impl ReleaseRouteCandidate {
+    /// Creates a route replacement bound to the tenant's prior route bytes.
+    #[must_use]
+    pub fn new(workshop_id: Uuid, previous: Vec<u8>, candidate: Vec<u8>) -> Self {
+        Self {
+            workshop_id,
+            previous,
+            candidate,
+        }
+    }
+
+    /// Returns the tenant whose route is being replaced.
+    #[must_use]
+    pub const fn workshop_id(&self) -> Uuid {
+        self.workshop_id
+    }
+
+    /// Returns the authenticated prior route bytes used for recovery.
+    #[must_use]
+    pub fn previous(&self) -> &[u8] {
+        &self.previous
+    }
+
+    /// Returns the candidate route bytes to publish.
+    #[must_use]
+    pub fn candidate(&self) -> &[u8] {
+        &self.candidate
+    }
+}
+
+/// Effects needed to exchange an already-authenticated release route set.
+#[async_trait]
+pub trait ReleaseRoutePublicationPort {
+    /// Bounded effect failure.
+    type Error: Send;
+
+    /// Atomically replace one tenant route file.
+    async fn write_route(&mut self, workshop_id: Uuid, candidate: &[u8])
+    -> Result<(), Self::Error>;
+    /// Atomically publish the release gateway generation identity.
+    async fn write_generation(&mut self, generation: &[u8]) -> Result<(), Self::Error>;
+    /// Reload the gateway after all candidate files are installed.
+    async fn reload(&mut self, digest: &str) -> Result<(), Self::Error>;
+    /// Restore one route to its maintenance-safe prior bytes.
+    async fn restore_route(
+        &mut self,
+        workshop_id: Uuid,
+        previous: &[u8],
+    ) -> Result<(), Self::Error>;
+    /// Restore or remove the prior generation identity.
+    async fn restore_generation(&mut self, previous: Option<&[u8]>) -> Result<(), Self::Error>;
+}
+
+/// Failure while exchanging a release route set.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ReleaseRoutePublicationError<E> {
+    /// A forward effect failed before gateway reload.
+    #[error("release route publication effect failed")]
+    Effect(E),
+    /// Gateway reload failed and recovery could not be confirmed.
+    #[error("release gateway reload failed and route recovery could not be confirmed")]
+    Recovery {
+        /// Original gateway reload failure.
+        reload: E,
+        /// Recovery failure returned by the first failed restore effect.
+        recovery: E,
+    },
+}
+
+/// Exchanges a complete release route set and restores maintenance routes when
+/// the gateway reload fails.
+pub async fn publish_release_routes<P>(
+    port: &mut P,
+    candidates: &[ReleaseRouteCandidate],
+    generation: &[u8],
+    previous_generation: Option<&[u8]>,
+    digest: &str,
+) -> Result<(), ReleaseRoutePublicationError<P::Error>>
+where
+    P: ReleaseRoutePublicationPort + Send,
+{
+    for candidate in candidates {
+        port.write_route(candidate.workshop_id(), candidate.candidate())
+            .await
+            .map_err(ReleaseRoutePublicationError::Effect)?;
+    }
+    port.write_generation(generation)
+        .await
+        .map_err(ReleaseRoutePublicationError::Effect)?;
+    if let Err(reload) = port.reload(digest).await {
+        for candidate in candidates {
+            if let Err(recovery) = port
+                .restore_route(candidate.workshop_id(), candidate.previous())
+                .await
+            {
+                return Err(ReleaseRoutePublicationError::Recovery { reload, recovery });
+            }
+        }
+        if let Err(recovery) = port.restore_generation(previous_generation).await {
+            return Err(ReleaseRoutePublicationError::Recovery { reload, recovery });
+        }
+        return Err(ReleaseRoutePublicationError::Effect(reload));
+    }
+    Ok(())
 }
 
 /// Closed durable disposition for any failed or uncertain release dispatch.
@@ -500,5 +615,83 @@ mod tests {
             assert_eq!(error, expected_error);
             assert_eq!(port.effects, expected_effects);
         }
+    }
+
+    struct RouteRecording {
+        effects: Vec<String>,
+        reload_fails: bool,
+        recovery_fails: bool,
+    }
+
+    #[async_trait]
+    impl ReleaseRoutePublicationPort for RouteRecording {
+        type Error = &'static str;
+
+        async fn write_route(
+            &mut self,
+            workshop_id: Uuid,
+            _candidate: &[u8],
+        ) -> Result<(), Self::Error> {
+            self.effects.push(format!("write:{workshop_id}"));
+            Ok(())
+        }
+
+        async fn write_generation(&mut self, _generation: &[u8]) -> Result<(), Self::Error> {
+            self.effects.push("generation".into());
+            Ok(())
+        }
+
+        async fn reload(&mut self, _digest: &str) -> Result<(), Self::Error> {
+            self.effects.push("reload".into());
+            (!self.reload_fails).then_some(()).ok_or("reload")
+        }
+
+        async fn restore_route(
+            &mut self,
+            workshop_id: Uuid,
+            _previous: &[u8],
+        ) -> Result<(), Self::Error> {
+            self.effects.push(format!("restore:{workshop_id}"));
+            (!self.recovery_fails).then_some(()).ok_or("recovery")
+        }
+
+        async fn restore_generation(
+            &mut self,
+            _previous: Option<&[u8]>,
+        ) -> Result<(), Self::Error> {
+            self.effects.push("restore-generation".into());
+            (!self.recovery_fails).then_some(()).ok_or("recovery")
+        }
+    }
+
+    #[tokio::test]
+    async fn release_route_exchange_restores_every_route_after_reload_failure() {
+        let first = Uuid::from_u128(1);
+        let second = Uuid::from_u128(2);
+        let candidates = vec![
+            ReleaseRouteCandidate::new(first, b"first-old".into(), b"first-new".into()),
+            ReleaseRouteCandidate::new(second, b"second-old".into(), b"second-new".into()),
+        ];
+        let mut port = RouteRecording {
+            effects: Vec::new(),
+            reload_fails: true,
+            recovery_fails: false,
+        };
+        assert_eq!(
+            publish_release_routes(&mut port, &candidates, b"generation", None, "digest").await,
+            Err(ReleaseRoutePublicationError::Effect("reload"))
+        );
+        assert_eq!(
+            port.effects,
+            [
+                format!("write:{first}"),
+                format!("write:{second}"),
+                "generation".into(),
+                "reload".into(),
+                format!("restore:{first}"),
+                format!("restore:{second}"),
+                "restore-generation".into(),
+            ]
+        );
     }
 }

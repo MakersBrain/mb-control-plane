@@ -4,6 +4,9 @@ use async_trait::async_trait;
 
 use crate::outbound_http::TraceRequestBuilderExt as _;
 use control_driver::executor_quiescence::{ReleaseExecutorBinding, ReleaseExecutorIdentity};
+use control_driver::release_orchestration::{
+    ReleaseRouteCandidate, ReleaseRoutePublicationError, ReleaseRoutePublicationPort,
+};
 
 #[tracing::instrument(
     name = "deployment_driver.release.execute",
@@ -1897,12 +1900,16 @@ async fn activate_release_routes(
         let previous_text = std::str::from_utf8(&previous)
             .map_err(|_| DriverError::internal("saved tenant route is not UTF-8"))?;
         let candidate = select_odoo_route_upstream(previous_text, runtime_container)?.into_bytes();
-        replacements.push((tenant.workshop_id, previous, candidate));
+        replacements.push(ReleaseRouteCandidate::new(
+            tenant.workshop_id,
+            previous,
+            candidate,
+        ));
     }
     let digest = route_set_digest(
         replacements
             .iter()
-            .map(|(workshop, _, candidate)| (*workshop, candidate.as_slice())),
+            .map(|candidate| (candidate.workshop_id(), candidate.candidate())),
     );
     if gateway_identity.gateway_configuration_digest != digest {
         return Err(DriverError::internal(
@@ -1911,32 +1918,81 @@ async fn activate_release_routes(
     }
     let generation_path = selected.join(RELEASE_GATEWAY_GENERATION_FILE);
     let previous_generation = std::fs::read(&generation_path).ok();
-    for (workshop, _, candidate) in &replacements {
-        renew_release_driver_lease(state, lease).await?;
-        let path = selected.join(format!("{workshop}.conf"));
-        let temporary = selected.join(format!("{workshop}.release.tmp"));
-        write_gateway_file(&temporary, candidate).map_err(DriverError::internal)?;
-        std::fs::rename(&temporary, &path).map_err(DriverError::internal)?;
-    }
-    let generation_temporary = selected.join(format!("{RELEASE_GATEWAY_GENERATION_FILE}.tmp"));
-    write_gateway_file(
-        &generation_temporary,
-        release_gateway_generation_config(gateway_identity)?,
+    let generation = release_gateway_generation_config(gateway_identity)?;
+    let mut effects = LiveReleaseRoutePublication {
+        state,
+        lease,
+        selected: &selected,
+        generation_path: &generation_path,
+    };
+    control_driver::release_orchestration::publish_release_routes(
+        &mut effects,
+        &replacements,
+        generation.as_bytes(),
+        previous_generation.as_deref(),
+        &digest,
     )
-    .map_err(DriverError::internal)?;
-    std::fs::rename(&generation_temporary, &generation_path).map_err(DriverError::internal)?;
-    renew_release_driver_lease(state, lease).await?;
-    if let Err(error) = reload_gateway_runtime(state, &digest).await {
-        for (workshop, previous, _) in &replacements {
-            renew_release_driver_lease(state, lease).await?;
-            let maintenance = previous_route_maintenance(previous)?;
-            write_gateway_file(&selected.join(format!("{workshop}.conf")), maintenance)
-                .map_err(DriverError::internal)?;
-        }
-        restore_release_gateway_identity(&generation_path, previous_generation.as_deref())?;
-        return Err(error);
-    }
+    .await
+    .map_err(|error| match error {
+        ReleaseRoutePublicationError::Effect(error) => error,
+        ReleaseRoutePublicationError::Recovery { recovery, .. } => recovery,
+    })?;
     Ok(digest)
+}
+
+struct LiveReleaseRoutePublication<'a> {
+    state: &'a DriverState,
+    lease: &'a ReleaseDriverLease,
+    selected: &'a Path,
+    generation_path: &'a Path,
+}
+
+#[async_trait]
+impl ReleaseRoutePublicationPort for LiveReleaseRoutePublication<'_> {
+    type Error = DriverError;
+
+    async fn write_route(
+        &mut self,
+        workshop_id: Uuid,
+        candidate: &[u8],
+    ) -> Result<(), Self::Error> {
+        renew_release_driver_lease(self.state, self.lease).await?;
+        let path = self.selected.join(format!("{workshop_id}.conf"));
+        let temporary = self.selected.join(format!("{workshop_id}.release.tmp"));
+        write_gateway_file(&temporary, candidate).map_err(DriverError::internal)?;
+        std::fs::rename(&temporary, &path).map_err(DriverError::internal)
+    }
+
+    async fn write_generation(&mut self, generation: &[u8]) -> Result<(), Self::Error> {
+        let temporary = self
+            .selected
+            .join(format!("{RELEASE_GATEWAY_GENERATION_FILE}.tmp"));
+        write_gateway_file(&temporary, generation).map_err(DriverError::internal)?;
+        std::fs::rename(&temporary, self.generation_path).map_err(DriverError::internal)
+    }
+
+    async fn reload(&mut self, digest: &str) -> Result<(), Self::Error> {
+        renew_release_driver_lease(self.state, self.lease).await?;
+        reload_gateway_runtime(self.state, digest).await
+    }
+
+    async fn restore_route(
+        &mut self,
+        workshop_id: Uuid,
+        previous: &[u8],
+    ) -> Result<(), Self::Error> {
+        renew_release_driver_lease(self.state, self.lease).await?;
+        let maintenance = previous_route_maintenance(previous)?;
+        write_gateway_file(
+            &self.selected.join(format!("{workshop_id}.conf")),
+            maintenance,
+        )
+        .map_err(DriverError::internal)
+    }
+
+    async fn restore_generation(&mut self, previous: Option<&[u8]>) -> Result<(), Self::Error> {
+        restore_release_gateway_identity(self.generation_path, previous)
+    }
 }
 
 async fn remove_release_route_backups(

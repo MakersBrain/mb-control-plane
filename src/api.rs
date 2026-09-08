@@ -299,6 +299,7 @@ fn app_with_route_lookup(
         webshop_state(&state),
         platform_read_state(&state),
         platform_mutation_state(&state),
+        platform_privacy_mutation_state(&state),
     )
         .merge(routes::build_internal(
             state.clone(),
@@ -433,6 +434,16 @@ fn platform_mutation_state(state: &AppState) -> Arc<control_api::platform::Platf
     Arc::new(control_api::platform::PlatformMutationState::new(
         platform_overview_store(&state.store),
         platform_mutation_store(&state.store, &state.tenant_store),
+    ))
+}
+
+fn platform_privacy_mutation_state(
+    state: &AppState,
+) -> Arc<control_api::platform::PrivacyMutationState> {
+    Arc::new(control_api::platform::PrivacyMutationState::new(
+        platform_overview_store(&state.store),
+        platform_mutation_store(&state.store, &state.tenant_store),
+        Arc::new(crate::telemetry::current_trace_context),
     ))
 }
 

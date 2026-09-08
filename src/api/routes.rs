@@ -393,6 +393,20 @@ async fn bridge_platform_mutation_authority(
     next.run(request).await
 }
 
+async fn bridge_privacy_mutation_authority(
+    Extension(state): Extension<Arc<control_api::platform::PrivacyMutationState>>,
+    Extension(scope): Extension<PlatformScope>,
+    mut request: AxumRequest,
+    next: axum::middleware::Next,
+) -> Response {
+    let authority = match state.authorize(scope.principal(), scope.permission()).await {
+        Ok(authority) => authority,
+        Err(error) => return super::platform::platform_error(error).into_response(),
+    };
+    request.extensions_mut().insert(authority);
+    next.run(request).await
+}
+
 fn platform_mutation_router<S>(
     lookup: Arc<dyn RouteAuthorizationLookup>,
     state: Arc<control_api::platform::PlatformMutationState>,
@@ -473,6 +487,58 @@ where
         ),
     );
     platform.merge(subject)
+}
+
+fn privacy_mutation_router<S>(
+    lookup: Arc<dyn RouteAuthorizationLookup>,
+    state: Arc<control_api::platform::PrivacyMutationState>,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let [
+        retention,
+        decision,
+        processor,
+        incident,
+        assessment,
+        hold,
+        release,
+    ] = control_api::platform::privacy_mutation_route_specs();
+    let route =
+        |router: Router<S>, access: RouteAccess, lookup: Arc<dyn RouteAuthorizationLookup>| {
+            router
+                .route_layer(axum::middleware::from_fn(bridge_privacy_mutation_authority))
+                .route_layer(axum::middleware::from_fn_with_state(
+                    RouteAuthorization { lookup, access },
+                    enforce_route_access,
+                ))
+        };
+    let retention_router = route(
+        control_api::platform::privacy_retention_router::<S>(state.clone()),
+        retention.access,
+        lookup.clone(),
+    );
+    let review_router = route(
+        control_api::platform::privacy_review_router::<S>(state.clone()),
+        decision.access,
+        lookup.clone(),
+    );
+    let security_router = route(
+        control_api::platform::privacy_security_response_router::<S>(state.clone()),
+        incident.access,
+        lookup.clone(),
+    );
+    let assessment_router = route(
+        control_api::platform::privacy_incident_assessment_router::<S>(state),
+        assessment.access,
+        lookup,
+    );
+    let _ = (processor, hold, release);
+    retention_router
+        .merge(review_router)
+        .merge(security_router)
+        .merge(assessment_router)
 }
 
 async fn bridge_email_domain_scope(
@@ -797,6 +863,7 @@ macro_rules! public_routes {
             webshop: Arc<control_api::webshop::WebshopState>,
             platform_read: Arc<control_api::platform::PlatformReadState>,
             platform_mutation: Arc<control_api::platform::PlatformMutationState>,
+            platform_privacy_mutation: Arc<control_api::platform::PrivacyMutationState>,
         ) -> Router<Arc<AppState>> {
             let router = control_api::router::version_router::<Arc<AppState>>()
                 .merge(current_identity_router(lookup.clone()))
@@ -820,6 +887,7 @@ macro_rules! public_routes {
             let mut router = router.merge(privacy_read_router(lookup.clone(), platform_read.clone()));
             router = router.merge(platform_read_router(lookup.clone(), platform_read));
             router = router.merge(platform_mutation_router(lookup.clone(), platform_mutation));
+            router = router.merge(privacy_mutation_router(lookup.clone(), platform_privacy_mutation));
             $(
                 let mut methods = MethodRouter::<Arc<AppState>>::new();
                 $(
@@ -843,6 +911,7 @@ macro_rules! public_routes {
             specs.extend(control_api::platform::read_route_specs());
             specs.extend(control_api::platform::privacy_read_route_specs());
             specs.extend(control_api::platform::mutation_route_specs());
+            specs.extend(control_api::platform::privacy_mutation_route_specs());
             specs.extend([
                 $($(
                     PublicRouteSpec {
@@ -880,13 +949,6 @@ public_routes! {
     "/v1/platform/releases/{id}/tenants" => [get(platform::platform_release_tenants) => Platform(ViewPlatform)];
     "/v1/platform/email-deliveries" => [get(platform::platform_email_deliveries) => Platform(ViewPlatform)];
     "/v1/platform/audit-events" => [get(platform::platform_audit_events) => Platform(ViewPlatform)];
-    "/v1/platform/privacy/retention-runs" => [post(platform_privacy_retention_run) => Platform(RunRetention)];
-    "/v1/platform/privacy/requests/{id}/decision" => [post(platform_privacy_request_decision) => Platform(ReviewPrivacy)];
-    "/v1/platform/privacy/processor-tasks/{id}/acknowledge" => [post(platform_privacy_processor_task_acknowledge) => Platform(ReviewPrivacy)];
-    "/v1/platform/privacy/incidents" => [post(platform_privacy_incident_create) => Platform(RespondSecurity)];
-    "/v1/platform/privacy/incidents/{id}/assessment" => [post(platform_privacy_incident_assess) => Platform(AssessIncident)];
-    "/v1/platform/privacy/legal-holds" => [post(platform_privacy_legal_hold_create) => Platform(ReviewPrivacy)];
-    "/v1/platform/privacy/legal-holds/{id}/release" => [post(platform_privacy_legal_hold_release) => Platform(ReviewPrivacy)];
     "/v1/privacy/requests" => [post(create_privacy_request) => Authenticated];
     "/v1/privacy/requests/{id}/export" => [post(consume_privacy_export) => Authenticated];
     "/v1/workshops" => [get(workshops::workshops) => Authenticated, post(workshops::create_workshop) => Authenticated];
@@ -1982,6 +2044,7 @@ mod tests {
         let webshop = crate::api::webshop_state(&state);
         let platform_read = crate::api::platform_read_state(&state);
         let platform_mutation = crate::api::platform_mutation_state(&state);
+        let platform_privacy_mutation = crate::api::platform_privacy_mutation_state(&state);
         let app = build(
             lookup,
             identity_link,
@@ -1991,6 +2054,7 @@ mod tests {
             webshop,
             platform_read,
             platform_mutation,
+            platform_privacy_mutation,
         )
         .with_state(state);
         let method = Method::from_bytes(route.method.to_ascii_uppercase().as_bytes())
@@ -2151,6 +2215,7 @@ mod tests {
             crate::api::webshop_state(&state),
             crate::api::platform_read_state(&state),
             crate::api::platform_mutation_state(&state),
+            crate::api::platform_privacy_mutation_state(&state),
         )
         .with_state(state.clone())
         .oneshot(
@@ -2173,6 +2238,7 @@ mod tests {
             crate::api::webshop_state(&state),
             crate::api::platform_read_state(&state),
             crate::api::platform_mutation_state(&state),
+            crate::api::platform_privacy_mutation_state(&state),
         )
         .with_state(state.clone())
         .oneshot(

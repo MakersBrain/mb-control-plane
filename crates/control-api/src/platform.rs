@@ -20,6 +20,9 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+/// Supplies the current trace carrier at a command boundary.
+pub type TraceContextSupplier = Arc<dyn Fn() -> control_persistence::W3cTraceContext + Send + Sync>;
+
 use crate::authentication::{PlatformAuthority, PlatformPermission, Principal};
 use crate::contracts::{
     ApplicationReleaseDetailResponse, ApplicationReleaseResponse, AttentionOperationResponse,
@@ -702,6 +705,39 @@ pub struct PlatformMutationState {
     mutations: PlatformMutationStore,
 }
 
+/// Least-capability state for platform privacy command routes.
+#[derive(Clone)]
+pub struct PrivacyMutationState {
+    overview: PlatformOverviewStore,
+    mutations: PlatformMutationStore,
+    trace: TraceContextSupplier,
+}
+
+impl PrivacyMutationState {
+    /// Constructs the platform privacy mutation application state.
+    #[must_use]
+    pub fn new(
+        overview: PlatformOverviewStore,
+        mutations: PlatformMutationStore,
+        trace: TraceContextSupplier,
+    ) -> Self {
+        Self {
+            overview,
+            mutations,
+            trace,
+        }
+    }
+
+    /// Revalidates current durable platform roles for a privacy command.
+    pub async fn authorize(
+        &self,
+        principal: &Principal,
+        permission: PlatformPermission,
+    ) -> Result<PlatformAuthority, PlatformError> {
+        authorize(&self.overview, principal, permission).await
+    }
+}
+
 impl PlatformMutationState {
     /// Constructs the platform-role mutation application state.
     #[must_use]
@@ -775,6 +811,69 @@ pub const fn mutation_route_specs() -> [crate::router::PublicRouteSpec; 3] {
         PLATFORM_ROLES_ROUTE,
         PLATFORM_ROLE_GRANT_ROUTE,
         PLATFORM_ROLE_REVOKE_ROUTE,
+    ]
+}
+
+const PRIVACY_RETENTION_RUN_ROUTE: crate::router::PublicRouteSpec =
+    crate::router::PublicRouteSpec {
+        path: "/v1/platform/privacy/retention-runs",
+        method: "post",
+        handler: "platform::privacy_retention_run",
+        access: crate::router::RouteAccess::Platform(PlatformPermission::RunRetention),
+    };
+const PRIVACY_DECISION_ROUTE: crate::router::PublicRouteSpec = crate::router::PublicRouteSpec {
+    path: "/v1/platform/privacy/requests/{id}/decision",
+    method: "post",
+    handler: "platform::privacy_request_decision",
+    access: crate::router::RouteAccess::Platform(PlatformPermission::ReviewPrivacy),
+};
+const PRIVACY_PROCESSOR_ACK_ROUTE: crate::router::PublicRouteSpec =
+    crate::router::PublicRouteSpec {
+        path: "/v1/platform/privacy/processor-tasks/{id}/acknowledge",
+        method: "post",
+        handler: "platform::privacy_processor_task_acknowledge",
+        access: crate::router::RouteAccess::Platform(PlatformPermission::ReviewPrivacy),
+    };
+const PRIVACY_INCIDENT_CREATE_ROUTE: crate::router::PublicRouteSpec =
+    crate::router::PublicRouteSpec {
+        path: "/v1/platform/privacy/incidents",
+        method: "post",
+        handler: "platform::privacy_incident_create",
+        access: crate::router::RouteAccess::Platform(PlatformPermission::RespondSecurity),
+    };
+const PRIVACY_INCIDENT_ASSESS_ROUTE: crate::router::PublicRouteSpec =
+    crate::router::PublicRouteSpec {
+        path: "/v1/platform/privacy/incidents/{id}/assessment",
+        method: "post",
+        handler: "platform::privacy_incident_assess",
+        access: crate::router::RouteAccess::Platform(PlatformPermission::AssessIncident),
+    };
+const PRIVACY_LEGAL_HOLD_CREATE_ROUTE: crate::router::PublicRouteSpec =
+    crate::router::PublicRouteSpec {
+        path: "/v1/platform/privacy/legal-holds",
+        method: "post",
+        handler: "platform::privacy_legal_hold_create",
+        access: crate::router::RouteAccess::Platform(PlatformPermission::ReviewPrivacy),
+    };
+const PRIVACY_LEGAL_HOLD_RELEASE_ROUTE: crate::router::PublicRouteSpec =
+    crate::router::PublicRouteSpec {
+        path: "/v1/platform/privacy/legal-holds/{id}/release",
+        method: "post",
+        handler: "platform::privacy_legal_hold_release",
+        access: crate::router::RouteAccess::Platform(PlatformPermission::ReviewPrivacy),
+    };
+
+/// Returns authoritative metadata for platform privacy command routes.
+#[must_use]
+pub const fn privacy_mutation_route_specs() -> [crate::router::PublicRouteSpec; 7] {
+    [
+        PRIVACY_RETENTION_RUN_ROUTE,
+        PRIVACY_DECISION_ROUTE,
+        PRIVACY_PROCESSOR_ACK_ROUTE,
+        PRIVACY_INCIDENT_CREATE_ROUTE,
+        PRIVACY_INCIDENT_ASSESS_ROUTE,
+        PRIVACY_LEGAL_HOLD_CREATE_ROUTE,
+        PRIVACY_LEGAL_HOLD_RELEASE_ROUTE,
     ]
 }
 
@@ -867,6 +966,286 @@ async fn platform_role_revoke_handler(
         &scope,
         revoke,
         PlatformRoleRevokeCommand {
+            idempotency_key: required_idempotency(&headers)?,
+            expected_version: required_version(&headers, &resource)?,
+            correlation_id: Uuid::new_v4(),
+        },
+    )
+    .await?;
+    Ok((
+        version_header(&resource, outcome.version)?,
+        Json(outcome.body),
+    ))
+}
+
+/// Builds the package-owned platform privacy command routes.
+pub fn privacy_mutation_router<S>(state: Arc<PrivacyMutationState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(
+            PRIVACY_RETENTION_RUN_ROUTE.path,
+            post(privacy_retention_run_handler),
+        )
+        .route(
+            PRIVACY_DECISION_ROUTE.path,
+            post(privacy_request_decision_handler),
+        )
+        .route(
+            PRIVACY_PROCESSOR_ACK_ROUTE.path,
+            post(privacy_processor_task_acknowledge_handler),
+        )
+        .route(
+            PRIVACY_INCIDENT_CREATE_ROUTE.path,
+            post(privacy_incident_create_handler),
+        )
+        .route(
+            PRIVACY_INCIDENT_ASSESS_ROUTE.path,
+            post(privacy_incident_assess_handler),
+        )
+        .route(
+            PRIVACY_LEGAL_HOLD_CREATE_ROUTE.path,
+            post(privacy_legal_hold_create_handler),
+        )
+        .route(
+            PRIVACY_LEGAL_HOLD_RELEASE_ROUTE.path,
+            post(privacy_legal_hold_release_handler),
+        )
+        .layer(Extension(state))
+}
+
+/// Builds the retention command route.
+pub fn privacy_retention_router<S>(state: Arc<PrivacyMutationState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(
+            PRIVACY_RETENTION_RUN_ROUTE.path,
+            post(privacy_retention_run_handler),
+        )
+        .layer(Extension(state))
+}
+
+/// Builds privacy-review command routes.
+pub fn privacy_review_router<S>(state: Arc<PrivacyMutationState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(
+            PRIVACY_DECISION_ROUTE.path,
+            post(privacy_request_decision_handler),
+        )
+        .route(
+            PRIVACY_PROCESSOR_ACK_ROUTE.path,
+            post(privacy_processor_task_acknowledge_handler),
+        )
+        .route(
+            PRIVACY_LEGAL_HOLD_CREATE_ROUTE.path,
+            post(privacy_legal_hold_create_handler),
+        )
+        .route(
+            PRIVACY_LEGAL_HOLD_RELEASE_ROUTE.path,
+            post(privacy_legal_hold_release_handler),
+        )
+        .layer(Extension(state))
+}
+
+/// Builds security-response command routes.
+pub fn privacy_security_response_router<S>(state: Arc<PrivacyMutationState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(
+            PRIVACY_INCIDENT_CREATE_ROUTE.path,
+            post(privacy_incident_create_handler),
+        )
+        .layer(Extension(state))
+}
+
+/// Builds incident-assessment command routes.
+pub fn privacy_incident_assessment_router<S>(state: Arc<PrivacyMutationState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(
+            PRIVACY_INCIDENT_ASSESS_ROUTE.path,
+            post(privacy_incident_assess_handler),
+        )
+        .layer(Extension(state))
+}
+
+async fn privacy_retention_run_handler(
+    Extension(state): Extension<Arc<PrivacyMutationState>>,
+    Extension(scope): Extension<PlatformAuthority>,
+    headers: HeaderMap,
+    Json(body): Json<CreateRetentionRun>,
+) -> Result<(StatusCode, Json<RetentionRunCommandResponse>), PlatformHttpError> {
+    let run = validate_retention_run(scope.principal(), body)?;
+    let outcome = create_retention_run(
+        &state.mutations,
+        &scope,
+        run,
+        RetentionRunCommand {
+            idempotency_key: required_idempotency(&headers)?,
+            run_id: Uuid::new_v4(),
+            correlation_id: Uuid::new_v4(),
+            trace_context: (state.trace)(),
+        },
+    )
+    .await?;
+    Ok((
+        StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::ACCEPTED),
+        Json(outcome.body),
+    ))
+}
+
+async fn privacy_request_decision_handler(
+    Extension(state): Extension<Arc<PrivacyMutationState>>,
+    Extension(scope): Extension<PlatformAuthority>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<Uuid>,
+    Json(body): Json<PrivacyDecision>,
+) -> Result<(StatusCode, HeaderMap, Json<Value>), PlatformHttpError> {
+    let decision = validate_privacy_decision(&state.overview, scope.principal(), id, body).await?;
+    let resource = format!("privacy-request-{id}");
+    let outcome = decide_privacy_request(
+        &state.mutations,
+        &scope,
+        decision,
+        PrivacyDecisionCommand {
+            idempotency_key: required_idempotency(&headers)?,
+            expected_version: required_version(&headers, &resource)?,
+            correlation_id: Uuid::new_v4(),
+            trace_context: (state.trace)(),
+        },
+    )
+    .await?;
+    Ok((
+        StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::OK),
+        version_header(&resource, outcome.version)?,
+        Json(outcome.body),
+    ))
+}
+
+async fn privacy_processor_task_acknowledge_handler(
+    Extension(state): Extension<Arc<PrivacyMutationState>>,
+    Extension(scope): Extension<PlatformAuthority>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<Uuid>,
+    Json(body): Json<ProcessorTaskAcknowledgement>,
+) -> Result<(HeaderMap, Json<Value>), PlatformHttpError> {
+    let acknowledgement = validate_processor_task_acknowledgement(scope.principal(), id, body)?;
+    let resource = format!("privacy-processor-task-{id}");
+    let outcome = acknowledge_processor_task(
+        &state.mutations,
+        &scope,
+        acknowledgement,
+        ProcessorTaskAcknowledgementCommand {
+            idempotency_key: required_idempotency(&headers)?,
+            expected_version: required_version(&headers, &resource)?,
+            correlation_id: Uuid::new_v4(),
+        },
+    )
+    .await?;
+    Ok((
+        version_header(&resource, outcome.version)?,
+        Json(outcome.body),
+    ))
+}
+
+async fn privacy_incident_create_handler(
+    Extension(state): Extension<Arc<PrivacyMutationState>>,
+    Extension(scope): Extension<PlatformAuthority>,
+    headers: HeaderMap,
+    Json(body): Json<CreatePrivacyIncident>,
+) -> Result<(StatusCode, Json<Value>), PlatformHttpError> {
+    let creation = validate_privacy_incident_creation(body)?;
+    let outcome = create_privacy_incident(
+        &state.mutations,
+        &scope,
+        creation,
+        PrivacyIncidentCreationCommand {
+            idempotency_key: required_idempotency(&headers)?,
+            incident_id: Uuid::new_v4(),
+            correlation_id: Uuid::new_v4(),
+        },
+    )
+    .await?;
+    Ok((
+        StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::CREATED),
+        Json(outcome.body),
+    ))
+}
+
+async fn privacy_incident_assess_handler(
+    Extension(state): Extension<Arc<PrivacyMutationState>>,
+    Extension(scope): Extension<PlatformAuthority>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<Uuid>,
+    Json(body): Json<PrivacyIncidentAssessment>,
+) -> Result<(HeaderMap, Json<Value>), PlatformHttpError> {
+    let assessment = validate_privacy_incident_assessment(scope.principal(), id, body)?;
+    let resource = format!("privacy-incident-{id}");
+    let outcome = assess_privacy_incident(
+        &state.mutations,
+        &scope,
+        assessment,
+        PrivacyIncidentAssessmentCommand {
+            idempotency_key: required_idempotency(&headers)?,
+            expected_version: required_version(&headers, &resource)?,
+            correlation_id: Uuid::new_v4(),
+        },
+    )
+    .await?;
+    Ok((
+        version_header(&resource, outcome.version)?,
+        Json(outcome.body),
+    ))
+}
+
+async fn privacy_legal_hold_create_handler(
+    Extension(state): Extension<Arc<PrivacyMutationState>>,
+    Extension(scope): Extension<PlatformAuthority>,
+    headers: HeaderMap,
+    Json(body): Json<CreateLegalHold>,
+) -> Result<(StatusCode, Json<Value>), PlatformHttpError> {
+    let creation = validate_legal_hold_creation(scope.principal(), body)?;
+    let outcome = create_legal_hold(
+        &state.mutations,
+        &scope,
+        creation,
+        LegalHoldCreationCommand {
+            idempotency_key: required_idempotency(&headers)?,
+            hold_id: Uuid::new_v4(),
+            correlation_id: Uuid::new_v4(),
+        },
+    )
+    .await?;
+    Ok((
+        StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::CREATED),
+        Json(outcome.body),
+    ))
+}
+
+async fn privacy_legal_hold_release_handler(
+    Extension(state): Extension<Arc<PrivacyMutationState>>,
+    Extension(scope): Extension<PlatformAuthority>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<Uuid>,
+    Json(body): Json<ReleaseLegalHold>,
+) -> Result<(HeaderMap, Json<Value>), PlatformHttpError> {
+    let release = validate_legal_hold_release(scope.principal(), id, body)?;
+    let resource = format!("privacy-legal-hold-{id}");
+    let outcome = release_legal_hold(
+        &state.mutations,
+        &scope,
+        release,
+        LegalHoldReleaseCommand {
             idempotency_key: required_idempotency(&headers)?,
             expected_version: required_version(&headers, &resource)?,
             correlation_id: Uuid::new_v4(),
