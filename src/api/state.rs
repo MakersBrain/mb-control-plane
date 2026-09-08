@@ -6,23 +6,7 @@ use axum::extract::FromRef;
 
 use super::AppState;
 use control_api::authentication::Authenticator;
-use control_persistence::{Store, TenantStore};
-
-#[derive(Clone)]
-pub struct PlatformState {
-    store: Store,
-    tenant_store: TenantStore,
-}
-
-impl PlatformState {
-    pub(crate) fn store(&self) -> &Store {
-        &self.store
-    }
-
-    pub(crate) fn tenant_store(&self) -> &TenantStore {
-        &self.tenant_store
-    }
-}
+use control_persistence::Store;
 
 /// Root adapter containing only the dependencies required by readiness probes.
 pub(crate) struct ReadinessAdapterState {
@@ -46,15 +30,6 @@ impl FromRef<Arc<AppState>> for ReadinessAdapterState {
         Self {
             store: state.store.clone(),
             auth: state.auth.clone(),
-        }
-    }
-}
-
-impl FromRef<Arc<AppState>> for PlatformState {
-    fn from_ref(state: &Arc<AppState>) -> Self {
-        Self {
-            store: state.store.clone(),
-            tenant_store: state.tenant_store.clone(),
         }
     }
 }
