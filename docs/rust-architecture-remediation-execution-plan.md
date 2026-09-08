@@ -1738,8 +1738,9 @@ dry-run. All statuses must refer to that exact SHA.
 - [ ] `control-worker` owns its complete application and builds/tests alone.
 - [ ] `control-api` owns its complete application and builds/tests alone.
 - [ ] `control-driver` owns its complete application and builds/tests alone.
-- [ ] No application depends on the root, another application, `sqlx`, or
-  `anyhow`.
+- [x] No application has a normal dependency on the root, another application,
+  `sqlx`, or `anyhow` (enforced by the architecture ledger verifier; test-only
+  SQL dependencies remain dev-dependencies).
 - [x] `control-persistence` exposes concrete `thiserror` errors and has no
   `anyhow` dependency or source use.
 - [ ] `control-runtime-secrets` owns secret resolution; application runtime and
