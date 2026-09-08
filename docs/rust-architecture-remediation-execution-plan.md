@@ -251,6 +251,13 @@ Current measured state:
   worker startup`). `RauthyInputs` now retains a private boxed key and hands a
   plain value directly to the client constructor, removing another
   `SecretString` from worker runtime inputs while preserving redacted errors.
+- The worker endpoint-secret checkpoint is `2338864` (`refactor: consume
+  worker endpoint secrets at startup`). `AuthenticatedEndpointInputs` now
+  retains a private boxed bearer value; extraction, deployment, and privacy
+  driver composition consume that value exactly once while constructing their
+  clients. No wire protocol or runtime behavior changes. Remaining worker
+  secret families (mail delivery, custom-hostname, email-domain, and privacy
+  cryptography inputs) still require the same boundary treatment.
 - The latest dormant-driver cleanup is `77398bb` (`refactor: remove dormant
   route publication coordinator`). The unreachable 4,379-line speculative
   coordinator and its three source scans are deleted; active startup continues
