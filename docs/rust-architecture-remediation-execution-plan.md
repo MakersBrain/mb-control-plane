@@ -306,6 +306,10 @@ Current measured state:
   capture into package`). `control-api::trace_context` now owns current-span
   W3C context capture, and API handlers/state builders no longer depend on the
   root telemetry module for request trace propagation.
+- The follow-up extraction-trace checkpoint is `b429217` (`refactor: route
+  extraction trace capture through api`). All root extraction-client consumers
+  now use the package-owned validated trace carrier, allowing the obsolete root
+  extraction trace helper to be deleted.
 - The worker database-secret checkpoint is `37dc17b` (`refactor: consume
   worker database URL at startup`). `WorkerStartupInputs` now stores a private
   boxed URL and the worker binary consumes it only while opening the store;
