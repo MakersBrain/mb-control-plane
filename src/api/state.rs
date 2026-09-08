@@ -59,44 +59,6 @@ impl FromRef<Arc<AppState>> for PlatformState {
     }
 }
 
-#[derive(Clone)]
-#[expect(
-    dead_code,
-    reason = "route-family migration proceeds one family at a time"
-)]
-pub struct WorkshopState {
-    tenant_store: TenantStore,
-}
-
-#[expect(
-    dead_code,
-    reason = "route-family migration proceeds one family at a time"
-)]
-impl WorkshopState {
-    pub(crate) fn tenant_store(&self) -> &TenantStore {
-        &self.tenant_store
-    }
-}
-
-impl FromRef<Arc<AppState>> for WorkshopState {
-    fn from_ref(state: &Arc<AppState>) -> Self {
-        Self {
-            tenant_store: state.tenant_store.clone(),
-        }
-    }
-}
-
-#[derive(Clone)]
-#[expect(
-    dead_code,
-    reason = "route-family migration proceeds one family at a time"
-)]
-pub struct PublicUrlState {
-    origin: url::Url,
-    tenant_domain: String,
-    tenant_public_port: Option<u16>,
-}
-
 /// Capabilities required by webshop dashboard and onboarding routes.
 #[derive(Clone)]
 pub struct WebshopState {
@@ -185,34 +147,6 @@ impl FromRef<Arc<AppState>> for WebshopState {
             tenant_store: state.tenant_store.clone(),
             public_scheme: state.public_origin.scheme().to_owned(),
             tenant_is_local: state.tenant_domain == "localhost",
-            tenant_public_port: state.tenant_public_port,
-        }
-    }
-}
-
-#[expect(
-    dead_code,
-    reason = "route-family migration proceeds one family at a time"
-)]
-impl PublicUrlState {
-    pub(crate) fn origin(&self) -> &url::Url {
-        &self.origin
-    }
-
-    pub(crate) fn tenant_domain(&self) -> &str {
-        &self.tenant_domain
-    }
-
-    pub(crate) fn tenant_public_port(&self) -> Option<u16> {
-        self.tenant_public_port
-    }
-}
-
-impl FromRef<Arc<AppState>> for PublicUrlState {
-    fn from_ref(state: &Arc<AppState>) -> Self {
-        Self {
-            origin: state.public_origin.clone(),
-            tenant_domain: state.tenant_domain.clone(),
             tenant_public_port: state.tenant_public_port,
         }
     }
