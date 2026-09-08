@@ -95,6 +95,24 @@ where
         .layer(Extension(state))
 }
 
+/// Builds the tenant-scoped product-lookup route with its explicit provider
+/// capability.
+pub fn product_lookup_router<S>(
+    state: Arc<InternalState>,
+    effects: Arc<dyn InternalEffects>,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(
+            "/internal/v1/workshops/{workshop_id}/inventory-product-lookups",
+            post(product_lookup_handler),
+        )
+        .layer(Extension(state))
+        .layer(Extension(effects))
+}
+
 async fn paperless_event_handler(
     Extension(state): Extension<Arc<InternalState>>,
     Path(workshop_id): Path<Uuid>,
@@ -116,6 +134,17 @@ async fn inventory_capture_handler(
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
     enqueue_inventory_capture(&state, workshop_id, payload, raw_key, (state.trace)())
+        .await
+        .map(|(status, body)| (status, Json(body)))
+}
+
+async fn product_lookup_handler(
+    Extension(state): Extension<Arc<InternalState>>,
+    Extension(effects): Extension<Arc<dyn InternalEffects>>,
+    Path(workshop_id): Path<Uuid>,
+    Json(payload): Json<Value>,
+) -> Result<(StatusCode, Json<Value>), InternalError> {
+    dispatch_product_lookup(&state, effects.as_ref(), workshop_id, &payload)
         .await
         .map(|(status, body)| (status, Json(body)))
 }
@@ -150,7 +179,7 @@ async fn mail_event_handler(
 }
 
 /// External operations intentionally kept behind the binary adapter.
-pub trait InternalEffects: Sync {
+pub trait InternalEffects: Send + Sync {
     /// Verifies a closed OIDC token request.
     fn verify_id_token<'a>(&'a self, command: &'a VerifyIdTokenCommand)
     -> EffectFuture<'a, String>;

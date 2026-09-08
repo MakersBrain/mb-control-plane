@@ -309,6 +309,7 @@ fn app_with_route_lookup(
                 Arc::new(MetricsRuntimeAdapter { auth: state.auth.clone() }),
             )),
             Arc::new(internal::application_state(&state)),
+            internal::effects(state.clone()),
         ))
         .merge(control_api::router::live_router::<Arc<AppState>>())
         .merge(control_api::router::readiness_router::<Arc<AppState>>(

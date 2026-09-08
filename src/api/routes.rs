@@ -1048,6 +1048,7 @@ macro_rules! internal_routes {
             lookup: Arc<dyn InternalRouteAuthorizationLookup>,
             metrics: Arc<control_api::metrics::MetricsState>,
             internal_state: Arc<control_api::internal::InternalState>,
+            internal_effects: Arc<dyn control_api::internal::InternalEffects>,
         ) -> Router<Arc<AppState>> {
             let mut router = Router::<Arc<AppState>>::new();
             $(
@@ -1095,6 +1096,19 @@ macro_rules! internal_routes {
                         enforce_internal_route_access,
                     )),
                 )
+                .merge(
+                    control_api::internal::product_lookup_router::<Arc<AppState>>(
+                        internal_state,
+                        internal_effects,
+                    )
+                    .route_layer(axum::middleware::from_fn_with_state(
+                        InternalRouteAuthorization {
+                            lookup: lookup.clone(),
+                            access: InternalRouteAccess::TenantBridgePath,
+                        },
+                        enforce_internal_route_access,
+                    )),
+                )
                 .merge(metrics_router(lookup, metrics))
         }
 
@@ -1132,6 +1146,12 @@ macro_rules! internal_routes {
                 handler: "control_api::internal::inventory_capture_handler",
                 access: InternalRouteAccess::TenantBridgePath,
             });
+            specs.insert(2, InternalRouteSpec {
+                path: "/internal/v1/workshops/{workshop_id}/inventory-product-lookups",
+                method: "post",
+                handler: "control_api::internal::product_lookup_handler",
+                access: InternalRouteAccess::TenantBridgePath,
+            });
             specs.extend(control_api::metrics::route_specs().map(|route| InternalRouteSpec {
                 path: route.path,
                 method: "get",
@@ -1144,7 +1164,6 @@ macro_rules! internal_routes {
 }
 
 internal_routes! {
-    "/internal/v1/workshops/{workshop_id}/inventory-product-lookups" => [post(internal::inventory_product_lookup) => TenantBridgePath];
     "/internal/v1/workshops/{workshop_id}/oidc/verify" => [post(internal::verify_odoo_id_token) => TenantBridgePath];
     "/internal/v1/tenants/{workshop_id}/reconcile" => [post(internal::reconcile_tenant) => InternalService];
     "/internal/v1/entitlements/{workshop_id}/ack" => [post(internal::ack_entitlement) => InternalService];

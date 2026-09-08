@@ -38,9 +38,13 @@ fn application_error(error: InternalError) -> ApiError {
     }
 }
 
-struct RootInternalEffects<'a>(&'a AppState);
+pub(super) struct RootInternalEffects(pub(super) Arc<AppState>);
 
-impl InternalEffects for RootInternalEffects<'_> {
+pub(super) fn effects(state: Arc<AppState>) -> Arc<dyn InternalEffects> {
+    Arc::new(RootInternalEffects(state))
+}
+
+impl InternalEffects for RootInternalEffects {
     fn verify_id_token<'a>(
         &'a self,
         command: &'a VerifyIdTokenCommand,
@@ -89,28 +93,10 @@ pub(super) async fn verify_odoo_id_token(
     authority.require(InternalRouteAccess::TenantBridgePath, Some(workshop_id))?;
     let command =
         control_api::internal::prepare_id_token(workshop_id, &body).map_err(application_error)?;
-    control_api::internal::dispatch_id_token(&RootInternalEffects(&state), &command)
+    control_api::internal::dispatch_id_token(&RootInternalEffects(state.clone()), &command)
         .await
         .map(Json)
         .map_err(application_error)
-}
-
-pub(super) async fn inventory_product_lookup(
-    State(state): State<Arc<AppState>>,
-    Extension(authority): Extension<InternalRouteAuthority>,
-    Path(workshop_id): Path<Uuid>,
-    Json(payload): Json<Value>,
-) -> ApiResult<(StatusCode, Json<Value>)> {
-    authority.require(InternalRouteAccess::TenantBridgePath, Some(workshop_id))?;
-    let (status, body) = control_api::internal::dispatch_product_lookup(
-        &application_state(&state),
-        &RootInternalEffects(&state),
-        workshop_id,
-        &payload,
-    )
-    .await
-    .map_err(application_error)?;
-    Ok((status, Json(body)))
 }
 
 #[cfg(test)]
