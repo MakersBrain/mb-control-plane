@@ -40,6 +40,12 @@ must not be read as current counts.
 
 Current measured state:
 
+- The latest worker ownership checkpoint is `9736469` (`refactor: move Rauthy
+  identity client to worker`). `control-worker` now owns the process-pooled,
+  bounded Rauthy transport and observe-before-revoke identity workflow; the
+  root integration module and forwarding effect are deleted. The full worker
+  suite passes with deterministic oversize, redirect, timeout, trace, status,
+  ordering, and credential-containment evidence.
 - The latest driver cleanup checkpoint is `cd75c1a` (`refactor: remove dormant
   route recovery adapter`). It deletes the unconsumed 2,513-line root duplicate
   and its six SQL constructors without adding a facade; the canonical
