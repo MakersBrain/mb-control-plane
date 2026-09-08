@@ -268,6 +268,10 @@ Current measured state:
   boxed database values, and the API binary consumes each value directly when
   opening its fleet and tenant stores. The application state remains free of
   raw database URLs.
+- The worker custom-hostname checkpoint is `f6f01ac` (`refactor: consume
+  custom hostname secret at startup`). `CustomHostnameInputs` now carries a
+  private boxed token, consumed while constructing the Cloudflare capability;
+  provider validation and request behavior remain unchanged.
 - The latest dormant-driver cleanup is `77398bb` (`refactor: remove dormant
   route publication coordinator`). The unreachable 4,379-line speculative
   coordinator and its three source scans are deleted; active startup continues
