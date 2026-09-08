@@ -159,8 +159,8 @@ pub struct EmailDeliveryInputs {
 
 /// Validated custom-hostname provider inputs.
 pub struct CustomHostnameInputs {
-    /// Provider API token.
-    pub token: SecretString,
+    /// Provider API token, available only by value for capability construction.
+    pub token: Box<str>,
     /// Provider zone identifier.
     pub zone_id: String,
 }
@@ -356,7 +356,7 @@ fn load_runtime(
             let zone_id = required_configuration(configuration, "CONTROL_CLOUDFLARE_ZONE_ID")?;
             validate_provider_component("CONTROL_CLOUDFLARE_ZONE_ID", &zone_id, 64)?;
             Ok::<_, WorkerConfigError>(CustomHostnameInputs {
-                token: SecretString::new(token_value),
+                token: token_value.into_boxed_str(),
                 zone_id,
             })
         })
@@ -843,7 +843,7 @@ mod tests {
             drop(email.token);
         }
         if let Some(provider) = provider {
-            drop(provider.token.expose_for_construction());
+            drop(provider.token);
         }
         if let Some(rauthy) = rauthy {
             drop(rauthy.key);

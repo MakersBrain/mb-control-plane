@@ -111,7 +111,7 @@ impl WorkerRuntimeConfig {
             custom_hostname_provider: custom_hostname_provider
                 .map(|input| {
                     CloudflareCustomHostnameClient::new(
-                        input.token.expose_for_construction(),
+                        input.token.into_string(),
                         input.zone_id,
                         Duration::from_secs(20),
                     )
