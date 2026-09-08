@@ -69,7 +69,7 @@ wave 5 unless its class lists an earlier prerequisite above.
 | `src/docker_driver/route_set_startup_publication_db.rs` | `request_and_fleet_lease_are_exact_without_a_fake_target` → P/C; `sql_surfaces_are_exact_and_dormant` → P/R |
 | `src/docker_driver/startup.rs` | `interrupted_publication_reconciliation_precedes_new_admission_and_is_bounded` → E/P; `interrupted_publication_crash_matrix_preserves_selector_evidence_order` → F; `staged_route_loop_uses_the_protocol_batch_bound` → B/P; `startup_tenant_discovery_is_keyset_batched_from_one_coherent_snapshot` → B/P |
 | `src/telemetry.rs` | `exporter_is_opt_in_and_never_defaults_to_localhost` → B — **complete:** a typed activation decision has no default-endpoint state, deterministic tests prove missing or blank endpoint configuration disables export, and either explicit OTLP endpoint enables it |
-| `src/worker.rs` | `worker_driver_call_sites_cannot_bypass_the_leased_operation_transport` → C/B — **complete:** worker composition calls the package-owned leased transport directly, with typed dispatcher policy tests and a captured-request test proving the exact worker lease tuple; `periodic_fleet_admission_stays_behind_bounded_database_capabilities` → C/P — **complete:** the worker receives only a typed periodic-admission capability, recording tests prove each workflow selects its bounded page operation, and PostgreSQL behavior tests cover durable domain admission and tenant cursor semantics |
+| `src/worker.rs` | `worker_driver_call_sites_cannot_bypass_the_leased_operation_transport` → C/B — **complete:** worker composition calls the package-owned leased transport directly, with typed dispatcher policy tests and a captured-request test proving the exact worker lease tuple; `periodic_fleet_admission_stays_behind_bounded_database_capabilities` → C/P — **complete:** the worker receives only a typed periodic-admission capability, recording tests prove each workflow selects its bounded page operation, and `crates/control-persistence/tests/worker_runtime_postgres.rs` proves durable lease/checkpoint fencing plus terminal domain re-admission without root worker SQL |
 | `src/workers/domains.rs` | `domain_execution_uses_only_the_transaction_scoped_capability` → C/P — **complete:** compiler-checked route and service loaders require `WorkshopTransaction`, while the PostgreSQL domain test rejects cross-workshop snapshots and fences stale operation attempts |
 | `crates/control-worker/src/release.rs`, `crates/control-persistence/src/worker_release.rs` | `activation_and_failure_paths_share_lock_order_and_terminal_cas` → E/P — **complete:** the production persistence capability acquires operation, release, then fleet-run locks and requires both terminal compare-and-swaps; typed tests cover error disposition and exact manifest/evidence binding, while PostgreSQL coverage exercises the durable transitions. `initial_and_fleet_release_evidence_require_the_exact_driver_receipt` → B/P — **complete:** the opaque persistence request binds driver identity, positive fence token, exact worker lease tuple, target key, and evidence before terminal mutation. |
 | `tests/tenant_isolation.rs` | `first_wave_manifest_tracks_touch_paths_grants_and_staged_rls_readiness` → P/C — **complete:** the manifest is validated as normalized structured data, while executable PostgreSQL role/policy tests prove cross-tenant rejection and capability grants without reading Rust source text |
@@ -118,8 +118,9 @@ workers/release.rs 13;
 workers/release_route_recovery_review_db.rs 1
 ```
 
-The privacy worker now has zero `Store::pool()` calls; its SQL is owned by
-`crates/control-persistence/src/worker_privacy.rs`.
+The worker runtime and privacy worker now have zero `Store::pool()` calls. Their
+SQL behavior is owned by `control-persistence`; the former root runtime fixtures
+are exercised by `crates/control-persistence/tests/worker_runtime_postgres.rs`.
 
 Direct pool access is migrated by vertical use case in Waves 3 and 8. Fixture
 setup keeps a separate explicit test authority; it must not keep the production
@@ -173,7 +174,8 @@ api/domains.rs 16, api/email_domains.rs 7, api/governance.rs 26,
 api/platform.rs 30, api/recovery.rs 14,
 api/routes.rs 13, api/webshop.rs 11, api/workshops.rs 35.
 
-Workers/schedulers: worker.rs 44, backup_scheduler.rs 21,
+Workers/schedulers: worker.rs 0 (its five PostgreSQL fixtures moved to the
+package-owned worker-runtime target), backup_scheduler.rs 21,
 workers/domains.rs 10, workers/email.rs 10, workers/email_domains.rs 10,
 workers/lifecycle.rs 51, workers/onboarding.rs 3,
 workers/release.rs 39,

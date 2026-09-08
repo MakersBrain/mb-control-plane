@@ -16,4 +16,3 @@ src/docker_driver/route_set_recovery_publication_db.rs	control-persistence	route
 src/docker_driver/route_set_startup_publication_db.rs	control-persistence	route-set-startup	R3	mixed
 src/docker_driver/startup.rs	control-persistence	driver-startup	R3	mixed
 src/docker_driver/startup_publication.rs	control-persistence	startup-publication	R3	mixed
-src/worker.rs	control-persistence	worker-core	R1	mixed

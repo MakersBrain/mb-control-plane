@@ -126,9 +126,10 @@ Current measured state:
 - The compatibility shim ledger has 20 data rows: eight internal root surfaces
   and all 12 stable executable names. Earlier prose counted 32 before the first
   ten internal rows were retired; the checked TSV is authoritative.
-- Compatibility-source SQL inventory currently contains 17 lexical query
-  constructors in `src/worker.rs` (all inline test fixtures), 20 across
-  `src/api.rs` and `src/api/**`, and
+- Compatibility-source SQL inventory currently contains zero lexical query
+  constructors in `src/worker.rs`; its former 17 inline test queries now live in
+  the package-owned `control-persistence` worker-runtime PostgreSQL target. The
+  remaining inventory contains 20 across `src/api.rs` and `src/api/**`, and
   166 across `src/docker_driver.rs` and `src/docker_driver/**`. These are mixed
   production and inline-test counts, not a claim that every occurrence is a
   production query. Root `src/api.rs` retains six production SQL constructors;

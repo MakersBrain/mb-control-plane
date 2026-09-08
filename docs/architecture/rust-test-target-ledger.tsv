@@ -13,6 +13,7 @@ crates/control-odoo-client/tests/bridge_compatibility.rs	control-odoo-client	W8	
 crates/control-persistence/tests/api_authentication_postgres.rs	control-persistence	A5	postgres	no
 crates/control-persistence/tests/driver_adapters_postgres.rs	control-persistence	D2	postgres	no
 crates/control-persistence/tests/driver_release_operation_postgres.rs	control-persistence	D6	postgres	no
+crates/control-persistence/tests/worker_runtime_postgres.rs	control-persistence	W1	postgres	no
 crates/control-worker/tests/lifecycle_orchestration.rs	control-worker	W3	postgres	no
 tests/api_carrier_secrets.rs	control-api	A2	postgres	no
 tests/api_email_domains.rs	control-api	A2	postgres	no
