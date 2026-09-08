@@ -136,8 +136,8 @@ pub enum DriverListener {
 
 /// Private-field startup inputs created by binary composition.
 pub struct DriverStartupInputs {
-    database_url: SecretString,
-    runtime_credential: SecretString,
+    database_url: Box<str>,
+    runtime_credential: Box<str>,
     listen: DriverListen,
     task_capacity: usize,
 }
@@ -152,8 +152,10 @@ impl DriverStartupInputs {
         task_capacity: usize,
     ) -> Self {
         Self {
-            database_url,
-            runtime_credential,
+            database_url: database_url.expose_for_construction().into_boxed_str(),
+            runtime_credential: runtime_credential
+                .expose_for_construction()
+                .into_boxed_str(),
             listen,
             task_capacity,
         }
@@ -168,7 +170,7 @@ pub trait RuntimeFactory {
     /// Consumes the credential and returns runtime state that contains no secret.
     async fn construct(
         &self,
-        credential: SecretString,
+        credential: Box<str>,
     ) -> Result<Self::Runtime, RuntimeConstructionError>;
 }
 
@@ -275,11 +277,9 @@ impl<R> DriverApplication<R> {
             listen,
             task_capacity,
         } = inputs;
-        let database_url = database_url.expose_for_construction();
         let store = Store::connect(&database_url)
             .await
             .map_err(DriverStartupError::Persistence)?;
-        drop(database_url);
         let runtime = runtime_factory
             .construct(runtime_credential)
             .await
