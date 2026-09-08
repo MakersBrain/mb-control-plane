@@ -18,7 +18,7 @@ use control_worker::runtime_config::{DeploymentDriverConfig, WorkerRuntimeConfig
 /// Fully validated root composition for one worker process.
 pub struct PreparedWorkerRuntime {
     config: WorkerRuntimeConfig,
-    privacy_crypto: Option<crate::privacy_crypto::PrivacyCrypto>,
+    privacy_crypto: Option<control_privacy_crypto::PrivacyCrypto>,
 }
 
 /// Constructs every worker runtime capability before telemetry or database effects.
@@ -42,11 +42,11 @@ pub fn prepare_runtime(
 }
 
 fn prepare_privacy_crypto(
-    inputs: Option<control_worker::config::PrivacyCryptoInputs>,
-) -> Result<Option<crate::privacy_crypto::PrivacyCrypto>, control_worker::config::WorkerConfigError>
+    inputs: Option<control_privacy_crypto::PrivacyCryptoInputs>,
+) -> Result<Option<control_privacy_crypto::PrivacyCrypto>, control_worker::config::WorkerConfigError>
 {
     inputs
-        .map(crate::privacy_crypto::PrivacyCrypto::from_inputs)
+        .map(control_privacy_crypto::PrivacyCrypto::from_inputs)
         .transpose()
         .map_err(|_| control_worker::config::WorkerConfigError::RuntimeAdapter)
 }
@@ -55,7 +55,7 @@ struct RootWorkerRuntime {
     store: Store,
     tenant_store: TenantStore,
     config: WorkerRuntimeConfig,
-    privacy_crypto: Option<crate::privacy_crypto::PrivacyCrypto>,
+    privacy_crypto: Option<control_privacy_crypto::PrivacyCrypto>,
     secrets: control_worker::service_secret::WorkerSecretResolver,
 }
 
@@ -774,8 +774,9 @@ fn extraction_broker(
 
 #[cfg(test)]
 mod preparation_tests {
+    use control_privacy_crypto::PrivacyCryptoInputs;
     use control_runtime_secrets::SecretString;
-    use control_worker::config::{PrivacyCryptoInputs, WorkerConfigError};
+    use control_worker::config::WorkerConfigError;
 
     use super::prepare_privacy_crypto;
 

@@ -274,7 +274,7 @@ impl control_api::platform::PrivacyExportArtifacts for RootPrivacyExportArtifact
         export_id: Uuid,
         storage_ref: &str,
     ) -> Result<Vec<u8>, control_api::platform::PrivacyExportArtifactError> {
-        crate::privacy_crypto::read_export_artifact(export_id, storage_ref).map_err(|error| {
+        control_privacy_crypto::read_export_artifact(export_id, storage_ref).map_err(|error| {
             match error {
                 control_domain::IntegrationError::ContractDrift => {
                     control_api::platform::PrivacyExportArtifactError::Contract
@@ -291,7 +291,7 @@ impl control_api::platform::PrivacyExportArtifacts for RootPrivacyExportArtifact
         nonce: &[u8],
         ciphertext: &[u8],
     ) -> Result<Vec<u8>, control_api::platform::PrivacyExportArtifactError> {
-        crate::privacy_crypto::decrypt_export_with_key_id(export_id, key_id, nonce, ciphertext)
+        control_privacy_crypto::decrypt_export_with_key_id(export_id, key_id, nonce, ciphertext)
             .map_err(|_| control_api::platform::PrivacyExportArtifactError::Authentication)
     }
 
@@ -300,7 +300,7 @@ impl control_api::platform::PrivacyExportArtifacts for RootPrivacyExportArtifact
         export_id: Uuid,
         storage_ref: &str,
     ) -> Result<(), control_api::platform::PrivacyExportArtifactError> {
-        crate::privacy_crypto::delete_export_artifact(export_id, storage_ref).map_err(|error| {
+        control_privacy_crypto::delete_export_artifact(export_id, storage_ref).map_err(|error| {
             match error {
                 control_domain::IntegrationError::ContractDrift => {
                     control_api::platform::PrivacyExportArtifactError::Contract

@@ -21,6 +21,7 @@ members = [
     "crates/control-odoo-client",
     "crates/control-paperless-client",
     "crates/control-persistence",
+    "crates/control-privacy-crypto",
     "crates/control-process-runtime",
     "crates/control-runtime-secrets",
     "crates/control-worker",
@@ -130,6 +131,7 @@ control-extraction-client = { path = "crates/control-extraction-client" }
 control-odoo-client = { path = "crates/control-odoo-client" }
 control-paperless-client = { path = "crates/control-paperless-client" }
 control-persistence = { path = "crates/control-persistence" }
+control-privacy-crypto = { path = "crates/control-privacy-crypto" }
 control-process-runtime = { path = "crates/control-process-runtime" }
 control-runtime-secrets = { path = "crates/control-runtime-secrets" }
 control-worker = { path = "crates/control-worker" }

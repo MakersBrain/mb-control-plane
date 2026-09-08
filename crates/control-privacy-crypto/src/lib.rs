@@ -1,3 +1,7 @@
+//! Shared privacy encryption, bounded artifacts, and neutral worker ports.
+#![deny(missing_docs)]
+#![forbid(unsafe_code)]
+
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use base64::Engine;
 use rand::RngCore;
@@ -7,13 +11,76 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 use control_domain::IntegrationError;
-use control_worker::config::PrivacyCryptoInputs;
+use control_runtime_secrets::SecretString;
+
+/// Filesystem and cryptographic capability used by privacy workflows.
+pub trait PrivacyArtifacts: Sync {
+    /// Maximum permitted export plaintext size.
+    fn maximum_export_bytes(&self) -> usize;
+    /// Returns the active export key identifier.
+    fn export_key_id(&self) -> Result<String, IntegrationError>;
+    /// Encrypts an export using its identifier as AEAD context.
+    fn encrypt_export(
+        &self,
+        export_id: Uuid,
+        plaintext: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u8>), IntegrationError>;
+    /// Atomically stores encrypted export bytes and returns their reference.
+    fn store_export(&self, export_id: Uuid, ciphertext: &[u8]) -> Result<String, IntegrationError>;
+    /// Idempotently deletes one exact export artifact.
+    fn delete_export(&self, export_id: Uuid, storage_ref: &str) -> Result<(), IntegrationError>;
+    /// Returns the active erasure-lookup key identifier.
+    fn lookup_key_id(&self) -> Result<String, IntegrationError>;
+    /// Encrypts a subject lookup using its tombstone as AEAD context.
+    fn encrypt_lookup(
+        &self,
+        tombstone_id: Uuid,
+        plaintext: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u8>), IntegrationError>;
+}
+
+/// Decrypted, validated subject identity used for one restored erasure effect.
+pub struct ErasureSubject {
+    /// Control-plane user identifier.
+    pub control_user_id: Uuid,
+    /// Identity-provider subject.
+    pub rauthy_subject: String,
+}
+
+/// Cryptographic capability required to recover one erased subject.
+pub trait ErasureSubjectDecryptor: Sync {
+    /// Decrypts and validates the subject bound to one durable replay row.
+    fn decrypt_subject(
+        &self,
+        tombstone_id: Uuid,
+        key_id: &str,
+        nonce: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<ErasureSubject, IntegrationError>;
+}
+
+/// Validated privacy cryptography inputs consumed during process composition.
+pub struct PrivacyCryptoInputs {
+    /// Current lookup-key identifier.
+    pub lookup_key_id: String,
+    /// Current lookup encryption key.
+    pub lookup_key: SecretString,
+    /// Current export-key identifier, when exports are published.
+    pub export_key_id: Option<String>,
+    /// Current export encryption key.
+    pub export_key: Option<SecretString>,
+    /// Absolute export artifact root.
+    pub export_root: Option<PathBuf>,
+    /// Optional absolute retained decryption key-ring file.
+    pub retained_export_keys_file: Option<PathBuf>,
+}
 
 const NONCE_BYTES: usize = 12;
-pub(crate) const MAX_EXPORT_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum plaintext size accepted for one privacy export.
+pub const MAX_EXPORT_BYTES: usize = 128 * 1024 * 1024;
 
 /// Startup-constructed privacy cryptography and artifact capability.
-pub(crate) struct PrivacyCrypto {
+pub struct PrivacyCrypto {
     lookup_key_id: String,
     lookup_key: LessSafeKey,
     export: Option<ExportCrypto>,
@@ -28,7 +95,8 @@ struct ExportCrypto {
 }
 
 impl PrivacyCrypto {
-    pub(crate) fn from_inputs(inputs: PrivacyCryptoInputs) -> Result<Self, IntegrationError> {
+    /// Constructs and validates the configured keys and artifact root.
+    pub fn from_inputs(inputs: PrivacyCryptoInputs) -> Result<Self, IntegrationError> {
         let lookup_key_id = validate_key_id(inputs.lookup_key_id)?;
         let lookup_key = decode_key(&inputs.lookup_key.expose_for_construction())?;
         let export = match (inputs.export_key_id, inputs.export_key, inputs.export_root) {
@@ -159,7 +227,7 @@ impl PrivacyCrypto {
     }
 }
 
-impl control_worker::privacy::PrivacyArtifacts for PrivacyCrypto {
+impl PrivacyArtifacts for PrivacyCrypto {
     fn maximum_export_bytes(&self) -> usize {
         MAX_EXPORT_BYTES
     }
@@ -180,11 +248,8 @@ impl control_worker::privacy::PrivacyArtifacts for PrivacyCrypto {
         PrivacyCrypto::store_export(self, export_id, ciphertext)
     }
 
-    fn delete_export(
-        &self,
-        artifact: &control_persistence::worker_privacy::ExportArtifact,
-    ) -> Result<(), IntegrationError> {
-        PrivacyCrypto::delete_export(self, artifact.id, &artifact.storage_ref)
+    fn delete_export(&self, export_id: Uuid, storage_ref: &str) -> Result<(), IntegrationError> {
+        PrivacyCrypto::delete_export(self, export_id, storage_ref)
     }
 
     fn lookup_key_id(&self) -> Result<String, IntegrationError> {
@@ -200,19 +265,21 @@ impl control_worker::privacy::PrivacyArtifacts for PrivacyCrypto {
     }
 }
 
-impl control_worker::lifecycle::ErasureSubjectDecryptor for PrivacyCrypto {
+impl ErasureSubjectDecryptor for PrivacyCrypto {
     fn decrypt_subject(
         &self,
-        replay: &control_persistence::lifecycle::ErasureReplay,
-    ) -> Result<control_worker::lifecycle::ErasureSubject, IntegrationError> {
-        if replay.key_id != self.lookup_key_id() {
+        tombstone_id: Uuid,
+        key_id: &str,
+        nonce: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<ErasureSubject, IntegrationError> {
+        if key_id != self.lookup_key_id() {
             return Err(IntegrationError::Unauthorized);
         }
-        let plaintext =
-            self.decrypt_lookup(replay.tombstone_id, &replay.nonce, &replay.ciphertext)?;
+        let plaintext = self.decrypt_lookup(tombstone_id, nonce, ciphertext)?;
         let lookup: serde_json::Value =
             serde_json::from_slice(&plaintext).map_err(|_| IntegrationError::ContractDrift)?;
-        Ok(control_worker::lifecycle::ErasureSubject {
+        Ok(ErasureSubject {
             control_user_id: lookup
                 .get("control_user_id")
                 .and_then(serde_json::Value::as_str)
@@ -400,7 +467,8 @@ pub(crate) fn validate_configuration() -> Result<(), IntegrationError> {
     Ok(())
 }
 
-pub(crate) fn validate_export_configuration() -> Result<(), IntegrationError> {
+/// Validates process-wide export encryption and artifact configuration.
+pub fn validate_export_configuration() -> Result<(), IntegrationError> {
     let _ = export_key_id()?;
     let _ = key("CONTROL_PRIVACY_EXPORT_KEY")?;
     let _ = export_root()?;
@@ -418,7 +486,8 @@ pub(crate) fn lookup_key_id() -> Result<String, IntegrationError> {
     configured_key_id("CONTROL_PRIVACY_LOOKUP_KEY_ID")
 }
 
-pub(crate) fn export_key_id() -> Result<String, IntegrationError> {
+/// Resolves and validates the process-wide active export key identifier.
+pub fn export_key_id() -> Result<String, IntegrationError> {
     configured_key_id("CONTROL_PRIVACY_EXPORT_KEY_ID")
 }
 
@@ -504,10 +573,8 @@ pub(crate) fn store_export_artifact(
     Ok(format!("file:{}", artifact_name(export)))
 }
 
-pub(crate) fn read_export_artifact(
-    export: Uuid,
-    storage_ref: &str,
-) -> Result<Vec<u8>, IntegrationError> {
+/// Reads one exact bounded encrypted export artifact.
+pub fn read_export_artifact(export: Uuid, storage_ref: &str) -> Result<Vec<u8>, IntegrationError> {
     let path = artifact_path(export, storage_ref)?;
     let metadata = fs::symlink_metadata(&path).map_err(|_| IntegrationError::NotFound)?;
     let length = usize::try_from(metadata.len()).map_err(|_| IntegrationError::TooLarge)?;
@@ -534,10 +601,8 @@ pub(crate) fn read_export_artifact(
     Ok(value)
 }
 
-pub(crate) fn delete_export_artifact(
-    export: Uuid,
-    storage_ref: &str,
-) -> Result<(), IntegrationError> {
+/// Idempotently deletes one exact encrypted export artifact.
+pub fn delete_export_artifact(export: Uuid, storage_ref: &str) -> Result<(), IntegrationError> {
     let path = artifact_path(export, storage_ref)?;
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -587,7 +652,8 @@ fn decrypt_export(
     decrypt_export_with_key_id(export, &export_key_id()?, nonce, ciphertext)
 }
 
-pub(crate) fn decrypt_export_with_key_id(
+/// Decrypts an export with its active or explicitly retained key identifier.
+pub fn decrypt_export_with_key_id(
     export: Uuid,
     key_id: &str,
     nonce: &[u8],
@@ -674,7 +740,7 @@ mod tests {
 
     #[test]
     fn startup_crypto_directly_satisfies_the_worker_artifact_capability() {
-        fn assert_capability<T: control_worker::privacy::PrivacyArtifacts>() {}
+        fn assert_capability<T: PrivacyArtifacts>() {}
         assert_capability::<PrivacyCrypto>();
 
         let root = std::env::temp_dir().join(format!("mb-direct-artifacts-{}", Uuid::new_v4()));
@@ -691,7 +757,7 @@ mod tests {
             retained_export_keys_file: None,
         })
         .unwrap();
-        let artifacts: &dyn control_worker::privacy::PrivacyArtifacts = &crypto;
+        let artifacts: &dyn PrivacyArtifacts = &crypto;
         assert_eq!(artifacts.maximum_export_bytes(), 128 * 1024 * 1024);
         assert_eq!(artifacts.lookup_key_id().unwrap(), "lookup-key-1");
         assert_eq!(artifacts.export_key_id().unwrap(), "export-key-1");
@@ -719,14 +785,25 @@ mod tests {
             nonce,
             ciphertext,
         };
-        let subject =
-            control_worker::lifecycle::ErasureSubjectDecryptor::decrypt_subject(&crypto, &replay)
-                .unwrap();
+        let subject = ErasureSubjectDecryptor::decrypt_subject(
+            &crypto,
+            replay.tombstone_id,
+            &replay.key_id,
+            &replay.nonce,
+            &replay.ciphertext,
+        )
+        .unwrap();
         assert_eq!(subject.control_user_id, control_user_id);
         assert_eq!(subject.rauthy_subject, "subject-1");
         replay.key_id = "retired-key".into();
         assert!(matches!(
-            control_worker::lifecycle::ErasureSubjectDecryptor::decrypt_subject(&crypto, &replay),
+            ErasureSubjectDecryptor::decrypt_subject(
+                &crypto,
+                replay.tombstone_id,
+                &replay.key_id,
+                &replay.nonce,
+                &replay.ciphertext,
+            ),
             Err(IntegrationError::Unauthorized)
         ));
         let (nonce, ciphertext) = artifacts.encrypt_lookup(tombstone, b"{}").unwrap();
@@ -734,7 +811,13 @@ mod tests {
         replay.nonce = nonce;
         replay.ciphertext = ciphertext;
         assert!(matches!(
-            control_worker::lifecycle::ErasureSubjectDecryptor::decrypt_subject(&crypto, &replay),
+            ErasureSubjectDecryptor::decrypt_subject(
+                &crypto,
+                replay.tombstone_id,
+                &replay.key_id,
+                &replay.nonce,
+                &replay.ciphertext,
+            ),
             Err(IntegrationError::ContractDrift)
         ));
 
@@ -742,12 +825,7 @@ mod tests {
         let (_, ciphertext) = artifacts.encrypt_export(export, b"private export").unwrap();
         let storage_ref = artifacts.store_export(export, &ciphertext).unwrap();
         assert!(root.join(format!("{export}.aead")).is_file());
-        artifacts
-            .delete_export(&control_persistence::worker_privacy::ExportArtifact {
-                id: export,
-                storage_ref,
-            })
-            .unwrap();
+        artifacts.delete_export(export, &storage_ref).unwrap();
         assert!(!root.join(format!("{export}.aead")).exists());
         fs::remove_dir(root).unwrap();
     }

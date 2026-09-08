@@ -177,7 +177,7 @@ async fn export_snapshot(
     if serde_json::to_vec(&result)
         .map_err(DriverError::internal)?
         .len()
-        > crate::privacy_crypto::MAX_EXPORT_BYTES - 1024 * 1024
+        > control_privacy_crypto::MAX_EXPORT_BYTES - 1024 * 1024
     {
         return Err(DriverError(
             StatusCode::PAYLOAD_TOO_LARGE,

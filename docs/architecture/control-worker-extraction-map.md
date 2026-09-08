@@ -65,7 +65,9 @@ be rehomed without creating a forbidden application dependency:
   integrations; worker-owned clients use a private bounded transport and trace
   policy inside `control-worker`;
 - `invitation` is shared with API;
-- `privacy_crypto` is shared with API governance and driver privacy.
+- `control-privacy-crypto` now owns the shared concrete cryptography,
+  filesystem artifact capability, input type, and neutral worker ports. API,
+  driver, and worker consumers import it directly without a root facade.
 
 These require either a dependency-light capability/contract destination or
 separate application adapters over shared DTOs. Callers import canonical types

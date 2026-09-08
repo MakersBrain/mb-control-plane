@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use control_persistence::PersistenceError;
+use control_privacy_crypto::PrivacyCryptoInputs;
 use control_runtime_secrets::{SecretResolutionError, SecretString};
 use thiserror::Error;
 
@@ -194,22 +195,6 @@ pub struct ReleaseProvenanceInputs {
     pub repository: String,
     /// ORAS executable path or command.
     pub oras_executable: String,
-}
-
-/// Validated privacy cryptography inputs consumed by root composition.
-pub struct PrivacyCryptoInputs {
-    /// Current lookup-key identifier.
-    pub lookup_key_id: String,
-    /// Current lookup encryption key.
-    pub lookup_key: SecretString,
-    /// Current export-key identifier, when this queue publishes exports.
-    pub export_key_id: Option<String>,
-    /// Current export encryption key.
-    pub export_key: Option<SecretString>,
-    /// Absolute export artifact root.
-    pub export_root: Option<PathBuf>,
-    /// Optional absolute retained decryption key-ring file.
-    pub retained_export_keys_file: Option<PathBuf>,
 }
 
 /// Validated hosted email-domain provider inputs.

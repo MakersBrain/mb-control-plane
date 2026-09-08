@@ -7,9 +7,8 @@ use std::time::Duration;
 use url::Url;
 
 use crate::config::{
-    AuthenticatedEndpointInputs, InventoryExtractionInputs, InvoiceExtractionInputs,
-    PrivacyCryptoInputs, RauthyInputs, ReleaseProvenanceInputs, WorkerConfigError,
-    WorkerRuntimeInputs,
+    AuthenticatedEndpointInputs, InventoryExtractionInputs, InvoiceExtractionInputs, RauthyInputs,
+    ReleaseProvenanceInputs, WorkerConfigError, WorkerRuntimeInputs,
 };
 use crate::email_delivery::{EmailDeliveryConfig, EmailDeliveryConfigError};
 #[cfg(test)]
@@ -17,6 +16,7 @@ use crate::queue_policy::{
     requires_custom_hostname_provider, requires_deployment_driver, requires_rauthy,
     requires_tenant_domain,
 };
+use control_privacy_crypto::PrivacyCryptoInputs;
 
 use crate::domains::CloudflareCustomHostnameClient;
 use crate::privacy_client::PrivacyProcessorClient;

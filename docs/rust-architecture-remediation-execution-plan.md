@@ -40,6 +40,17 @@ must not be read as current counts.
 
 Current measured state:
 
+- The email-domain API family is package-owned end to end: four Axum handlers,
+  method-specific route metadata, least-capability state, request-time trace
+  injection, bounded errors, and strict replay projection live in
+  `control-api`. The root compatibility handler and its sole adapter state are
+  deleted; root composition retains only workshop authorization and scope
+  bridging. Existing disposable-PostgreSQL workflow evidence remains canonical.
+- Shared privacy cryptography is now owned by the dependency-light
+  `control-privacy-crypto` crate. Its concrete capability, startup inputs,
+  artifact/decryptor ports, and six semantic tests moved together; API,
+  driver, and worker composition import it directly, and the root module and
+  validation facade are deleted.
 - The current dormant-driver cleanup deletes the zero-consumer 1,695-line
   startup route-set persistence helper, its 18 SQL constructors, and its
   unreachable speculative semantics rather than migrating them. The separate

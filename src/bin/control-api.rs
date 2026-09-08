@@ -23,7 +23,7 @@ async fn main() -> ExitCode {
         Ok(config) => config.into_api_bootstrap_parts(),
         Err(_) => return startup_failure("configuration_invalid"),
     };
-    if mb_control_plane::validate_privacy_export_configuration().is_err() {
+    if control_privacy_crypto::validate_export_configuration().is_err() {
         return startup_failure("privacy_export_configuration_invalid");
     }
     let _telemetry = match mb_control_plane::telemetry::init("mb-control-api") {

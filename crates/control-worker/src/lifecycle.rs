@@ -327,22 +327,7 @@ fn persistence_error(error: LifecyclePersistenceError) -> IntegrationError {
     }
 }
 
-/// Decrypted, validated subject identity used for one restored erasure effect.
-pub struct ErasureSubject {
-    /// Control-plane user identifier.
-    pub control_user_id: Uuid,
-    /// Identity-provider subject.
-    pub rauthy_subject: String,
-}
-
-/// Narrow cryptographic capability required to recover one erased subject.
-///
-/// Implementations retain ownership of encryption keys and return only the
-/// bounded subject fields required by the replay protocol.
-pub trait ErasureSubjectDecryptor: Sync {
-    /// Decrypts and validates the subject bound to one durable replay row.
-    fn decrypt_subject(&self, replay: &ErasureReplay) -> Result<ErasureSubject, IntegrationError>;
-}
+use control_privacy_crypto::{ErasureSubject, ErasureSubjectDecryptor};
 
 /// Narrow external-effect capability for lifecycle orchestration.
 #[async_trait::async_trait]
@@ -470,7 +455,12 @@ impl<D: ErasureSubjectDecryptor> LifecycleEffects for DriverLifecycleEffects<'_,
     }
 
     fn decrypt_subject(&self, replay: &ErasureReplay) -> Result<ErasureSubject, IntegrationError> {
-        self.decryptor.decrypt_subject(replay)
+        self.decryptor.decrypt_subject(
+            replay.tombstone_id,
+            &replay.key_id,
+            &replay.nonce,
+            &replay.ciphertext,
+        )
     }
 
     async fn replay_erasure(
@@ -1118,7 +1108,13 @@ mod tests {
     struct FixedDecryptor;
 
     impl ErasureSubjectDecryptor for FixedDecryptor {
-        fn decrypt_subject(&self, _: &ErasureReplay) -> Result<ErasureSubject, IntegrationError> {
+        fn decrypt_subject(
+            &self,
+            _: Uuid,
+            _: &str,
+            _: &[u8],
+            _: &[u8],
+        ) -> Result<ErasureSubject, IntegrationError> {
             Ok(ErasureSubject {
                 control_user_id: Uuid::from_u128(41),
                 rauthy_subject: "subject-41".into(),

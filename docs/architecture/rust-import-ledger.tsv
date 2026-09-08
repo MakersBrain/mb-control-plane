@@ -3,7 +3,6 @@
 application	root_import	destination	prerequisite	scope	class
 control-worker	integrations	control-worker	R1	production	application-integration-adapter
 control-worker	outbound_http	control-worker	R1	production	application-integration-adapter
-control-worker	privacy_crypto	control-worker	R1	production	application-integration-adapter
 control-worker	telemetry	control-worker	R1	production	application-integration-adapter
 control-api	Config	api-binary-composition	R2	temporary	process-composition
 control-api	api	control-api	R2	production	process-composition
@@ -16,12 +15,10 @@ control-api	integrations	control-api	R2	production	application-integration-adapt
 control-api	modules	control-domain	R2	production	foundational-policy
 control-api	openapi	control-api	R2	production	application-integration-adapter
 control-api	outbound_http	control-api	R2	production	application-integration-adapter
-control-api	privacy_crypto	control-api	R2	production	application-integration-adapter
 control-api	telemetry	control-api	R2	production	application-integration-adapter
 control-api	test_tracing	control-api	R2	development-only	test-infrastructure
 control-driver	docker_driver	control-driver	R3	production	process-composition
 control-driver	error_reporting	control-driver	R3	production	application-integration-adapter
 control-driver	modules	control-domain	R3	development-only	test-infrastructure
 control-driver	outbound_http	control-driver	R3	production	application-integration-adapter
-control-driver	privacy_crypto	control-driver	R3	production	application-integration-adapter
 control-driver	test_tracing	control-driver	R3	development-only	test-infrastructure

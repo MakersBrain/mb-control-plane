@@ -98,11 +98,11 @@ crate-graph property.
 ### `Store::pool()` consumers
 
 `Store::pool()` is public at `src/persistence.rs:465`. The targeted lexical
-scan finds 246 calls across 23 `src` files (including inline tests):
+scan finds 245 calls across 22 `src` files (including inline tests):
 
 ```text
 api.rs 18; api/domains.rs 1;
-api/email_domains.rs 1; api/governance.rs 14; api/internal.rs 1;
+api/governance.rs 14; api/internal.rs 1;
 api/platform.rs 29; api/recovery.rs 1; api/routes.rs 14;
 api/webshop.rs 3; api/workshops.rs 6; auth.rs 1;
 docker_driver.rs 17; docker_driver/recovery.rs 5; worker.rs 24;
@@ -122,11 +122,11 @@ method public.
 
 ### `state.config` consumers
 
-There are 265 field/method occurrences across 21 files:
+There are 264 field/method occurrences across 20 files:
 
 ```text
 api.rs 8; api/carrier_secrets.rs 3; api/domains.rs 2;
-api/email_domains.rs 1; api/internal.rs 1; api/platform.rs 1;
+api/internal.rs 1; api/platform.rs 1;
 api/recovery.rs 2; api/workshops.rs 4;
 docker_driver.rs 24; docker_driver/docker_client.rs 4;
 docker_driver/gateway.rs 15; docker_driver/postgres.rs 9;
@@ -151,8 +151,7 @@ priority.
 `inventory_label`, `invoice`, `invoice_cli`, `invoice_input`,
 `invoice_pdf`, `mail_gateway`, `modules`, `openapi`, `startup_config`,
 `telemetry`, and `worker`.
-It also re-exports `api::app` and `config::Config`, and exports
-`validate_privacy_export_configuration`. Shutdown reason, signal observation,
+It also re-exports `api::app` and `config::Config`. Shutdown reason, signal observation,
 and service-drain supervision now belong to `control-process-runtime`; the
 remaining public root items form the compatibility-facade migration list for
 Wave 8.
@@ -160,11 +159,11 @@ Wave 8.
 ### Application SQL call sites
 
 Excluding `src/persistence.rs` and any future `src/persistence/**`, the lexical
-query-construction scan finds 659 occurrences in 45 files. Concentrations are:
+query-construction scan finds 652 occurrences in 44 files. Concentrations are:
 
 ```text
 API/auth: api.rs 31, auth.rs 2,
-api/domains.rs 16, api/email_domains.rs 7, api/governance.rs 26,
+api/domains.rs 16, api/governance.rs 26,
 api/platform.rs 30, api/recovery.rs 14,
 api/routes.rs 13, api/webshop.rs 11, api/workshops.rs 35.
 

@@ -693,6 +693,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "control-privacy-crypto"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "control-domain",
+ "control-driver-os",
+ "control-persistence",
+ "control-runtime-secrets",
+ "rand 0.9.5",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "control-process-runtime"
 version = "0.1.0"
 dependencies = [
@@ -719,6 +734,7 @@ dependencies = [
  "control-odoo-client",
  "control-paperless-client",
  "control-persistence",
+ "control-privacy-crypto",
  "control-runtime-secrets",
  "futures-util",
  "jsonwebtoken",
@@ -1910,6 +1926,7 @@ dependencies = [
  "control-odoo-client",
  "control-paperless-client",
  "control-persistence",
+ "control-privacy-crypto",
  "control-process-runtime",
  "control-runtime-secrets",
  "control-worker",

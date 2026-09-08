@@ -2,10 +2,11 @@
 
 use control_domain::IntegrationError;
 use control_persistence::worker_privacy::{
-    self, DataSubjectRequest, DataSubjectRequestKind, DataSubjectRequestStatus, ExportArtifact,
-    ExportCleanupLease, ExportReservation, PrivacyPersistenceError, RetentionOutcome,
+    self, DataSubjectRequest, DataSubjectRequestKind, DataSubjectRequestStatus, ExportCleanupLease,
+    ExportReservation, PrivacyPersistenceError, RetentionOutcome,
 };
 use control_persistence::{LeasedOperation, PersistenceError, Store, TenantStore};
+use control_privacy_crypto::PrivacyArtifacts;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -18,32 +19,6 @@ const MAX_ERASURE_WORKSHOPS: usize = 500;
 const MAX_EXPORT_CLEANUP_BATCH: i64 = 100;
 const RETENTION_BATCH_SIZE: i32 = 200;
 const EXPORT_OVERHEAD_BYTES: usize = 1024 * 1024;
-
-/// Filesystem and cryptographic capability injected by root composition.
-pub trait PrivacyArtifacts: Sync {
-    /// Maximum permitted export plaintext size.
-    fn maximum_export_bytes(&self) -> usize;
-    /// Active export key identifier.
-    fn export_key_id(&self) -> Result<String, IntegrationError>;
-    /// Encrypts an export using `export_id` as AEAD context.
-    fn encrypt_export(
-        &self,
-        export_id: Uuid,
-        plaintext: &[u8],
-    ) -> Result<(Vec<u8>, Vec<u8>), IntegrationError>;
-    /// Atomically stores encrypted export bytes and returns their exact reference.
-    fn store_export(&self, export_id: Uuid, ciphertext: &[u8]) -> Result<String, IntegrationError>;
-    /// Idempotently deletes one exact export artifact.
-    fn delete_export(&self, artifact: &ExportArtifact) -> Result<(), IntegrationError>;
-    /// Active erasure-lookup key identifier.
-    fn lookup_key_id(&self) -> Result<String, IntegrationError>;
-    /// Encrypts a subject lookup using the tombstone identifier as AEAD context.
-    fn encrypt_lookup(
-        &self,
-        tombstone_id: Uuid,
-        plaintext: &[u8],
-    ) -> Result<(Vec<u8>, Vec<u8>), IntegrationError>;
-}
 
 fn persistence_error(error: PrivacyPersistenceError) -> IntegrationError {
     match error {
@@ -117,7 +92,7 @@ async fn cleanup_with_lease(
         worker_privacy::renew_export_cleanup(store, lease)
             .await
             .map_err(persistence_error)?;
-        artifacts.delete_export(&artifact)?;
+        artifacts.delete_export(artifact.id, &artifact.storage_ref)?;
         worker_privacy::mark_export_artifact_purged(store, lease, &artifact)
             .await
             .map_err(persistence_error)?;

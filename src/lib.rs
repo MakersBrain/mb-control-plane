@@ -17,18 +17,12 @@ pub mod mail_gateway;
 pub mod modules;
 pub mod openapi;
 pub(crate) mod outbound_http;
-pub(crate) mod privacy_crypto;
 pub mod startup_config;
 pub mod telemetry;
 pub mod worker;
 
 pub use api::app;
 pub use config::Config;
-
-pub fn validate_privacy_export_configuration() -> anyhow::Result<()> {
-    privacy_crypto::validate_export_configuration()
-        .map_err(|_| anyhow::anyhow!("privacy export encryption is not configured"))
-}
 
 #[cfg(test)]
 pub(crate) mod test_tracing {
