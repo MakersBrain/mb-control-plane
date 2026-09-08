@@ -1,8 +1,13 @@
 //! Webshop email-domain wire contracts, validation, and safe projection.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use axum::http::StatusCode;
+use axum::extract::Path;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Extension, Json, Router};
 use control_domain::{OperationKind, WorkshopPermission, WorkshopRole};
 use control_persistence::api_commands::{
     CommandAdmission, CommandError, CommandResult, CommandTransaction as _, NewCommand,
@@ -18,13 +23,72 @@ use thiserror::Error;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::error::{ApiErrorKind, BoundedInternalError};
+use crate::router::{PublicRouteSpec, RouteAccess};
 use crate::timestamp::{TimestampError, format_api_timestamp};
+
+const LIST_ROUTE: PublicRouteSpec = PublicRouteSpec {
+    path: "/v1/workshops/{id}/email-domains",
+    method: "get",
+    handler: "email_domains::list",
+    access: RouteAccess::Workshop(WorkshopPermission::ViewWorkshop),
+};
+const CREATE_ROUTE: PublicRouteSpec = PublicRouteSpec {
+    path: "/v1/workshops/{id}/email-domains",
+    method: "post",
+    handler: "email_domains::create",
+    access: RouteAccess::Workshop(WorkshopPermission::ManageModules),
+};
+const CHECK_ROUTE: PublicRouteSpec = PublicRouteSpec {
+    path: "/v1/workshops/{id}/email-domains/{domain_id}/check",
+    method: "post",
+    handler: "email_domains::check",
+    access: RouteAccess::Workshop(WorkshopPermission::ManageModules),
+};
+const DISCONNECT_ROUTE: PublicRouteSpec = PublicRouteSpec {
+    path: "/v1/workshops/{id}/email-domains/{domain_id}",
+    method: "delete",
+    handler: "email_domains::disconnect",
+    access: RouteAccess::Workshop(WorkshopPermission::ManageModules),
+};
 
 /// Least-capability application state for email-domain handlers.
 #[derive(Clone)]
 pub struct EmailDomainsState {
     tenant_store: TenantStore,
     tenant_domain: String,
+}
+
+/// Request-time trace supplier used by mutation handlers.
+pub type TraceContextSupplier = Arc<dyn Fn() -> W3cTraceContext + Send + Sync>;
+
+/// Builds the package-owned read route.
+pub fn list_router<S>(state: Arc<EmailDomainsState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(LIST_ROUTE.path, get(list_handler))
+        .layer(Extension(state))
+}
+
+/// Builds the package-owned mutation routes.
+pub fn mutation_router<S>(state: Arc<EmailDomainsState>, trace: TraceContextSupplier) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(CREATE_ROUTE.path, post(create_handler))
+        .route(CHECK_ROUTE.path, post(check_handler))
+        .route(DISCONNECT_ROUTE.path, delete(disconnect_handler))
+        .layer(Extension(trace))
+        .layer(Extension(state))
+}
+
+/// Returns authoritative route and authorization metadata.
+#[must_use]
+pub const fn route_specs() -> [PublicRouteSpec; 4] {
+    [LIST_ROUTE, CREATE_ROUTE, CHECK_ROUTE, DISCONNECT_ROUTE]
 }
 
 impl EmailDomainsState {
@@ -61,9 +125,69 @@ pub struct EmailDomainsReply {
     pub body: Value,
 }
 
+async fn list_handler(
+    Extension(state): Extension<Arc<EmailDomainsState>>,
+    Extension(scope): Extension<EmailDomainsScope>,
+) -> Result<Json<Vec<EmailDomainResponse>>, EmailDomainsError> {
+    list(&state, scope).await.map(Json)
+}
+
+async fn create_handler(
+    Extension(state): Extension<Arc<EmailDomainsState>>,
+    Extension(trace): Extension<TraceContextSupplier>,
+    Extension(scope): Extension<EmailDomainsScope>,
+    headers: HeaderMap,
+    Json(body): Json<EmailDomainCreateBody>,
+) -> Result<(StatusCode, Json<Value>), EmailDomainsError> {
+    let key = http_idempotency_key(&headers)?;
+    let reply = create(&state, scope, key, body, trace()).await?;
+    Ok((reply.status, Json(reply.body)))
+}
+
+async fn check_handler(
+    Extension(state): Extension<Arc<EmailDomainsState>>,
+    Extension(trace): Extension<TraceContextSupplier>,
+    Extension(scope): Extension<EmailDomainsScope>,
+    headers: HeaderMap,
+    Path((_workshop, domain_id)): Path<(Uuid, Uuid)>,
+) -> Result<(StatusCode, Json<Value>), EmailDomainsError> {
+    let key = http_idempotency_key(&headers)?;
+    let reply = check(&state, scope, domain_id, key, trace()).await?;
+    Ok((reply.status, Json(reply.body)))
+}
+
+async fn disconnect_handler(
+    Extension(state): Extension<Arc<EmailDomainsState>>,
+    Extension(trace): Extension<TraceContextSupplier>,
+    Extension(scope): Extension<EmailDomainsScope>,
+    headers: HeaderMap,
+    Path((_workshop, domain_id)): Path<(Uuid, Uuid)>,
+) -> Result<(StatusCode, Json<Value>), EmailDomainsError> {
+    let key = http_idempotency_key(&headers)?;
+    let reply = disconnect(&state, scope, domain_id, key, trace()).await?;
+    Ok((reply.status, Json(reply.body)))
+}
+
+fn http_idempotency_key(headers: &HeaderMap) -> Result<&str, EmailDomainsError> {
+    headers
+        .get("idempotency-key")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| {
+            (1..=255).contains(&value.len())
+                && value.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'/' | b'-')
+                })
+        })
+        .ok_or(EmailDomainsError::Precondition)
+}
+
 /// Bounded application failures from email-domain handlers.
 #[derive(Debug, Error)]
 pub enum EmailDomainsError {
+    /// The required HTTP idempotency key is absent or malformed.
+    #[error("email-domain idempotency precondition failed")]
+    Precondition,
     /// Route authorization evidence does not authorize this handler.
     #[error("email-domain route is forbidden")]
     Forbidden,
@@ -99,6 +223,41 @@ pub enum EmailDomainsError {
     ContractDrift,
 }
 
+impl IntoResponse for EmailDomainsError {
+    fn into_response(self) -> Response {
+        let kind = match self {
+            Self::Precondition => ApiErrorKind::Precondition("Idempotency-Key is required"),
+            Self::Forbidden | Self::StaleAuthority => ApiErrorKind::Forbidden,
+            Self::NotFound | Self::Persistence(PersistenceError::NotFound) => {
+                ApiErrorKind::NotFound
+            }
+            Self::WebshopDisabled => ApiErrorKind::Conflict("The webshop must be enabled first"),
+            Self::AlreadyClaimed => ApiErrorKind::Conflict("This email domain is already claimed"),
+            Self::Validation(message) => ApiErrorKind::Validation(message),
+            Self::Command(CommandError::InvalidIdempotencyKey) => {
+                ApiErrorKind::Validation("Idempotency-Key contains invalid characters")
+            }
+            Self::Command(CommandError::PayloadMismatch) => {
+                ApiErrorKind::Conflict("Idempotency-Key was already used for another request")
+            }
+            Self::Command(CommandError::Persistence(PersistenceError::NotFound)) => {
+                ApiErrorKind::NotFound
+            }
+            Self::Command(CommandError::Persistence(_)) | Self::Persistence(_) => {
+                internal("database")
+            }
+            Self::Command(CommandError::Canonicalization) => internal("canonicalization"),
+            Self::Timestamp(_) => internal("timestamp"),
+            Self::Serialization(_) | Self::ContractDrift => internal("contract_drift"),
+        };
+        crate::error::into_response(kind)
+    }
+}
+
+fn internal(class: &'static str) -> ApiErrorKind {
+    ApiErrorKind::Internal(BoundedInternalError::new([class], false))
+}
+
 /// Request body for creating a sending domain.
 #[derive(Deserialize, ToSchema)]
 pub struct EmailDomainCreateBody {
@@ -114,20 +273,23 @@ fn default_sender() -> String {
 }
 
 /// One allowlisted DNS record returned to an API caller.
-#[derive(Serialize, ToSchema)]
+#[derive(Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct EmailDnsRecordResponse {
     name: Option<String>,
     value: Option<String>,
 }
 
 /// One allowlisted provider-verification result.
-#[derive(Serialize, ToSchema)]
+#[derive(Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct EmailDomainVerificationResponse {
     status: String,
 }
 
 /// Public webshop email-domain state.
-#[derive(Serialize, ToSchema)]
+#[derive(Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct EmailDomainResponse {
     id: Uuid,
     domain_name: String,
@@ -271,27 +433,89 @@ enum AdmissionPath {
     Existing(EmailDomainsReply),
 }
 
-fn admission_path(admission: CommandAdmission) -> AdmissionPath {
-    match admission {
+#[derive(Clone, Copy)]
+enum ReplayShape {
+    Domain,
+    Command,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CommandReply {
+    command_id: Uuid,
+    operation_id: Uuid,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct InProgressReply {
+    command_id: Uuid,
+    operation_id: Option<Uuid>,
+    in_progress: bool,
+}
+
+fn admission_path(
+    admission: CommandAdmission,
+    shape: ReplayShape,
+) -> Result<AdmissionPath, EmailDomainsError> {
+    Ok(match admission {
         CommandAdmission::Replay {
+            command_id,
+            operation_id,
             response_status,
             response_body,
-            ..
-        } => AdmissionPath::Existing(EmailDomainsReply {
-            status: StatusCode::from_u16(response_status).unwrap_or(StatusCode::ACCEPTED),
-            body: response_body.unwrap_or_else(|| json!({"replayed":true})),
-        }),
+            result_ref,
+        } => {
+            if response_status != StatusCode::ACCEPTED.as_u16() || result_ref.is_some() {
+                return Err(EmailDomainsError::ContractDrift);
+            }
+            let operation_id = operation_id.ok_or(EmailDomainsError::ContractDrift)?;
+            let body = response_body.ok_or(EmailDomainsError::ContractDrift)?;
+            let body = match shape {
+                ReplayShape::Domain => {
+                    let response = serde_json::from_value::<EmailDomainResponse>(body)
+                        .map_err(|_| EmailDomainsError::ContractDrift)?;
+                    if response.operation_id != Some(operation_id) {
+                        return Err(EmailDomainsError::ContractDrift);
+                    }
+                    serde_json::to_value(response)?
+                }
+                ReplayShape::Command => {
+                    let response = serde_json::from_value::<CommandReply>(body)
+                        .map_err(|_| EmailDomainsError::ContractDrift)?;
+                    if response.command_id != command_id || response.operation_id != operation_id {
+                        return Err(EmailDomainsError::ContractDrift);
+                    }
+                    serde_json::to_value(response)?
+                }
+            };
+            AdmissionPath::Existing(EmailDomainsReply {
+                status: StatusCode::ACCEPTED,
+                body,
+            })
+        }
         CommandAdmission::InProgress {
             command_id,
             operation_id,
         } => AdmissionPath::Existing(EmailDomainsReply {
             status: StatusCode::ACCEPTED,
-            body: json!({
-                "command_id":command_id,"operation_id":operation_id,"in_progress":true
-            }),
+            body: serde_json::to_value(InProgressReply {
+                command_id,
+                operation_id,
+                in_progress: true,
+            })
+            .expect("typed response serializes"),
         }),
         CommandAdmission::New { command_id } => AdmissionPath::New(command_id),
-    }
+    })
+}
+
+fn create_replay_matches_durable_domain(
+    response: &EmailDomainResponse,
+    durable_domain_id: Option<Uuid>,
+    operation_id: Uuid,
+) -> bool {
+    durable_domain_id == Some(response.id) && response.operation_id == Some(operation_id)
 }
 
 /// Lists visible email domains for an authorized workshop.
@@ -340,8 +564,23 @@ pub async fn create(
             expected_version: None,
         })
         .await?;
-    let command_id = match admission_path(admission) {
+    let command_id = match admission_path(admission, ReplayShape::Domain)? {
         AdmissionPath::Existing(reply) => {
+            let response = serde_json::from_value::<EmailDomainResponse>(reply.body.clone())
+                .map_err(|_| EmailDomainsError::ContractDrift)?;
+            let operation_id = response
+                .operation_id
+                .ok_or(EmailDomainsError::ContractDrift)?;
+            let durable_domain_id =
+                control_persistence::api_email_domains::create_replay_domain_id(
+                    &mut transaction,
+                    scope.workshop_id,
+                    operation_id,
+                )
+                .await?;
+            if !create_replay_matches_durable_domain(&response, durable_domain_id, operation_id) {
+                return Err(EmailDomainsError::ContractDrift);
+            }
             transaction.commit().await?;
             return Ok(reply);
         }
@@ -497,7 +736,7 @@ async fn queue(
             expected_version: None,
         })
         .await?;
-    let command_id = match admission_path(admission) {
+    let command_id = match admission_path(admission, ReplayShape::Command)? {
         AdmissionPath::Existing(reply) => {
             transaction.commit().await?;
             return Ok(reply);
@@ -635,17 +874,192 @@ mod tests {
         let command_id = Uuid::new_v4();
         let operation_id = Uuid::new_v4();
         let expected = json!({"command_id":command_id,"operation_id":operation_id});
-        let path = admission_path(CommandAdmission::Replay {
-            command_id,
-            operation_id: Some(operation_id),
-            response_status: StatusCode::ACCEPTED.as_u16(),
-            response_body: Some(expected.clone()),
-            result_ref: None,
-        });
+        let path = admission_path(
+            CommandAdmission::Replay {
+                command_id,
+                operation_id: Some(operation_id),
+                response_status: StatusCode::ACCEPTED.as_u16(),
+                response_body: Some(expected.clone()),
+                result_ref: None,
+            },
+            ReplayShape::Command,
+        )
+        .unwrap();
         let AdmissionPath::Existing(reply) = path else {
             panic!("completed command was treated as a new command");
         };
         assert_eq!(reply.status, StatusCode::ACCEPTED);
         assert_eq!(reply.body, expected);
+    }
+
+    #[test]
+    fn replay_projection_rejects_missing_foreign_and_wrong_endpoint_shapes() {
+        let command_id = Uuid::new_v4();
+        let operation_id = Uuid::new_v4();
+        for body in [
+            None,
+            Some(json!({"command_id":command_id,"operation_id":operation_id,"foreign":true})),
+            Some(json!({"id":Uuid::new_v4(),"state":"pending"})),
+        ] {
+            assert!(matches!(
+                admission_path(
+                    CommandAdmission::Replay {
+                        command_id,
+                        operation_id: Some(operation_id),
+                        response_status: 202,
+                        response_body: body,
+                        result_ref: None,
+                    },
+                    ReplayShape::Command
+                ),
+                Err(EmailDomainsError::ContractDrift)
+            ));
+        }
+        assert!(matches!(
+            admission_path(
+                CommandAdmission::Replay {
+                    command_id,
+                    operation_id: Some(operation_id),
+                    response_status: 200,
+                    response_body: Some(
+                        json!({"command_id":command_id,"operation_id":operation_id})
+                    ),
+                    result_ref: None,
+                },
+                ReplayShape::Command
+            ),
+            Err(EmailDomainsError::ContractDrift)
+        ));
+        for (operation_id, result_ref) in [
+            (None, None),
+            (Some(operation_id), Some("unexpected-result".to_owned())),
+        ] {
+            assert!(matches!(
+                admission_path(
+                    CommandAdmission::Replay {
+                        command_id,
+                        operation_id,
+                        response_status: 202,
+                        response_body: Some(
+                            json!({"command_id":command_id,"operation_id":operation_id})
+                        ),
+                        result_ref,
+                    },
+                    ReplayShape::Command
+                ),
+                Err(EmailDomainsError::ContractDrift)
+            ));
+        }
+        let domain = json!({
+            "id":Uuid::new_v4(), "domain_name":"mail.example.test", "sender_local_part":"bonjour",
+            "state":"pending", "desired_state":"active", "provider_status":null,
+            "dns_records":{}, "verification":{}, "test_delivered_at":null,
+            "last_health_checked_at":null, "last_error_class":null,
+            "operation_id":operation_id, "version":1, "can_manage":true
+        });
+        let mut foreign = domain.clone();
+        foreign["foreign"] = json!(true);
+        for body in [foreign, {
+            let mut value = domain;
+            value["operation_id"] = json!(Uuid::new_v4());
+            value
+        }] {
+            assert!(matches!(
+                admission_path(
+                    CommandAdmission::Replay {
+                        command_id,
+                        operation_id: Some(operation_id),
+                        response_status: 202,
+                        response_body: Some(body),
+                        result_ref: None,
+                    },
+                    ReplayShape::Domain
+                ),
+                Err(EmailDomainsError::ContractDrift)
+            ));
+        }
+    }
+
+    #[test]
+    fn create_replay_rejects_a_well_formed_foreign_domain_identity() {
+        let durable_domain_id = Uuid::new_v4();
+        let operation_id = Uuid::new_v4();
+        let response: EmailDomainResponse = serde_json::from_value(json!({
+            "id":Uuid::new_v4(), "domain_name":"foreign.example.test",
+            "sender_local_part":"bonjour", "state":"pending", "desired_state":"active",
+            "provider_status":null, "dns_records":{}, "verification":{},
+            "test_delivered_at":null, "last_health_checked_at":null,
+            "last_error_class":null, "operation_id":operation_id, "version":1,
+            "can_manage":true
+        }))
+        .unwrap();
+        assert!(!create_replay_matches_durable_domain(
+            &response,
+            Some(durable_domain_id),
+            operation_id
+        ));
+        assert!(!create_replay_matches_durable_domain(
+            &response,
+            None,
+            operation_id
+        ));
+    }
+
+    #[test]
+    fn http_key_and_error_projection_preserve_wire_contract() {
+        let mut headers = HeaderMap::new();
+        assert!(matches!(
+            http_idempotency_key(&headers),
+            Err(EmailDomainsError::Precondition)
+        ));
+        headers.insert("idempotency-key", " invalid key ".parse().unwrap());
+        assert!(matches!(
+            http_idempotency_key(&headers),
+            Err(EmailDomainsError::Precondition)
+        ));
+        headers.insert("idempotency-key", " valid:key-1 ".parse().unwrap());
+        assert_eq!(http_idempotency_key(&headers).unwrap(), "valid:key-1");
+        for (error, status) in [
+            (
+                EmailDomainsError::Precondition,
+                StatusCode::PRECONDITION_REQUIRED,
+            ),
+            (EmailDomainsError::Forbidden, StatusCode::FORBIDDEN),
+            (EmailDomainsError::NotFound, StatusCode::NOT_FOUND),
+            (EmailDomainsError::WebshopDisabled, StatusCode::CONFLICT),
+        ] {
+            assert_eq!(error.into_response().status(), status);
+        }
+    }
+
+    #[test]
+    fn route_metadata_preserves_exact_method_specific_authority() {
+        let [list, create, check, disconnect] = route_specs();
+        assert_eq!(
+            (list.method, list.path, list.access),
+            (
+                "get",
+                "/v1/workshops/{id}/email-domains",
+                RouteAccess::Workshop(WorkshopPermission::ViewWorkshop)
+            )
+        );
+        for route in [create, check, disconnect] {
+            assert_eq!(
+                route.access,
+                RouteAccess::Workshop(WorkshopPermission::ManageModules)
+            );
+        }
+        assert_eq!(
+            (create.method, create.handler),
+            ("post", "email_domains::create")
+        );
+        assert_eq!(
+            (check.method, check.handler),
+            ("post", "email_domains::check")
+        );
+        assert_eq!(
+            (disconnect.method, disconnect.handler),
+            ("delete", "email_domains::disconnect")
+        );
     }
 }

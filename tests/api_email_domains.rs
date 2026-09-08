@@ -131,6 +131,89 @@ async fn command_and_audit_counts(store: &Store, scope: EmailDomainsScope) -> (i
     .unwrap()
 }
 
+async fn assert_operation_trace(store: &Store, operation_id: Uuid, expected: &W3cTraceContext) {
+    let actual: (Option<String>, Option<String>) =
+        sqlx::query_as("select trace_parent,trace_state from control.operations where id=$1")
+            .bind(operation_id)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        actual,
+        (expected.trace_parent.clone(), expected.trace_state.clone())
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable CONTROL_TEST_DATABASE_URL"]
+async fn every_email_domain_mutation_persists_exact_trace_context() {
+    let (store, state, scope, _) = fixture().await;
+    let contexts = [
+        W3cTraceContext {
+            trace_parent: Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".into()),
+            trace_state: Some("vendor=create".into()),
+        },
+        W3cTraceContext {
+            trace_parent: Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01".into()),
+            trace_state: Some("vendor=check".into()),
+        },
+        W3cTraceContext {
+            trace_parent: Some("00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01".into()),
+            trace_state: Some("vendor=disconnect".into()),
+        },
+    ];
+    let created = create(
+        &state,
+        scope,
+        &format!("trace-create-{}", Uuid::new_v4()),
+        body(&format!("trace-{}.customer.fr", Uuid::new_v4().simple())),
+        contexts[0].clone(),
+    )
+    .await
+    .unwrap();
+    let domain_id = created.body["id"].as_str().unwrap().parse().unwrap();
+    let create_operation = created.body["operation_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let checked = check(
+        &state,
+        scope,
+        domain_id,
+        &format!("trace-check-{}", Uuid::new_v4()),
+        contexts[1].clone(),
+    )
+    .await
+    .unwrap();
+    let check_operation = checked.body["operation_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let disconnected = disconnect(
+        &state,
+        scope,
+        domain_id,
+        &format!("trace-disconnect-{}", Uuid::new_v4()),
+        contexts[2].clone(),
+    )
+    .await
+    .unwrap();
+    let disconnect_operation = disconnected.body["operation_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    for (operation_id, context) in [
+        (create_operation, &contexts[0]),
+        (check_operation, &contexts[1]),
+        (disconnect_operation, &contexts[2]),
+    ] {
+        assert_operation_trace(&store, operation_id, context).await;
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires a disposable CONTROL_TEST_DATABASE_URL"]
 async fn public_email_domain_mutations_replay_after_disable_without_new_effects() {
@@ -225,6 +308,49 @@ async fn public_email_domain_mutations_replay_after_disable_without_new_effects(
         command_and_audit_counts(&store, scope).await,
         command_and_audit_counts_before_replay
     );
+
+    sqlx::query(
+        "update control.commands set response_body=jsonb_set(response_body,'{id}',to_jsonb($3::text))
+          where actor_user_id=$1 and idempotency_key=$2",
+    )
+    .bind(scope.principal_id)
+    .bind(&create_key)
+    .bind(Uuid::new_v4())
+    .execute(store.pool())
+    .await
+    .unwrap();
+    assert!(matches!(
+        create(
+            &state,
+            scope,
+            &create_key,
+            body(&domain),
+            W3cTraceContext::default(),
+        )
+        .await,
+        Err(EmailDomainsError::ContractDrift)
+    ));
+
+    sqlx::query(
+        "update control.commands set response_body=response_body||'{\"foreign\":true}'::jsonb
+          where actor_user_id=$1 and idempotency_key=$2",
+    )
+    .bind(scope.principal_id)
+    .bind(&check_key)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    assert!(matches!(
+        check(
+            &state,
+            scope,
+            domain_id,
+            &check_key,
+            W3cTraceContext::default(),
+        )
+        .await,
+        Err(EmailDomainsError::ContractDrift)
+    ));
 }
 
 #[tokio::test]

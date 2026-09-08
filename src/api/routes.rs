@@ -365,6 +365,57 @@ where
     ))
 }
 
+async fn bridge_email_domain_scope(
+    mut request: AxumRequest,
+    next: axum::middleware::Next,
+) -> Response {
+    let Some(scope) = request.extensions().get::<WorkshopScope>().cloned() else {
+        return ApiError::Internal(anyhow::anyhow!("email-domain route authority is missing"))
+            .into_response();
+    };
+    request
+        .extensions_mut()
+        .insert(control_api::email_domains::EmailDomainsScope {
+            workshop_id: scope.workshop_id,
+            principal_id: scope.principal_id,
+            role: scope.role,
+            authority_epoch: scope.authority_epoch,
+            permission: scope.permission,
+        });
+    next.run(request).await
+}
+
+fn email_domains_router<S>(
+    lookup: Arc<dyn RouteAuthorizationLookup>,
+    state: Arc<control_api::email_domains::EmailDomainsState>,
+    trace: control_api::email_domains::TraceContextSupplier,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let [list, create, _, _] = control_api::email_domains::route_specs();
+    let bridge = axum::middleware::from_fn(bridge_email_domain_scope);
+    let reads = control_api::email_domains::list_router::<S>(state.clone())
+        .route_layer(bridge.clone())
+        .route_layer(axum::middleware::from_fn_with_state(
+            RouteAuthorization {
+                lookup: lookup.clone(),
+                access: list.access,
+            },
+            enforce_route_access,
+        ));
+    let mutations = control_api::email_domains::mutation_router::<S>(state, trace)
+        .route_layer(bridge)
+        .route_layer(axum::middleware::from_fn_with_state(
+            RouteAuthorization {
+                lookup,
+                access: create.access,
+            },
+            enforce_route_access,
+        ));
+    reads.merge(mutations)
+}
+
 #[derive(Clone)]
 struct InternalRouteAuthorization {
     lookup: Arc<dyn InternalRouteAuthorizationLookup>,
@@ -464,11 +515,17 @@ macro_rules! public_routes {
             lookup: Arc<dyn RouteAuthorizationLookup>,
             identity_link: Arc<control_api::identity::IdentityLinkState>,
             operations: Arc<control_api::operations::OperationState>,
+            email_domains: Arc<control_api::email_domains::EmailDomainsState>,
         ) -> Router<Arc<AppState>> {
-            let mut router = control_api::router::version_router::<Arc<AppState>>()
+            let router = control_api::router::version_router::<Arc<AppState>>()
                 .merge(current_identity_router(lookup.clone()))
                 .merge(identity_link_router(lookup.clone(), identity_link))
                 .merge(operation_router(lookup.clone(), operations));
+            let mut router = router.merge(email_domains_router(
+                lookup.clone(),
+                email_domains,
+                Arc::new(crate::telemetry::current_trace_context),
+            ));
             $(
                 let mut methods = MethodRouter::<Arc<AppState>>::new();
                 $(
@@ -499,6 +556,8 @@ macro_rules! public_routes {
                     },
                 )+)+
             ]);
+            let email_index = specs.iter().position(|spec| spec.path == "/v1/workshops/{id}/email/smtp").expect("SMTP route remains registered");
+            specs.splice(email_index..email_index, control_api::email_domains::route_specs());
             specs.extend(control_api::operations::route_specs());
             specs
         }
@@ -569,9 +628,6 @@ public_routes! {
     "/v1/workshops/{id}/domains/{domain_id}/verify" => [post(domains::verify) => Workshop(ManageModules)];
     "/v1/workshops/{id}/domains/{domain_id}/canonical" => [post(domains::make_canonical) => Workshop(ManageModules)];
     "/v1/workshops/{id}/domains/{domain_id}" => [delete(domains::disconnect) => Workshop(ManageModules)];
-    "/v1/workshops/{id}/email-domains" => [get(email_domains::list) => Workshop(ViewWorkshop), post(email_domains::create) => Workshop(ManageModules)];
-    "/v1/workshops/{id}/email-domains/{domain_id}/check" => [post(email_domains::check) => Workshop(ManageModules)];
-    "/v1/workshops/{id}/email-domains/{domain_id}" => [delete(email_domains::disconnect) => Workshop(ManageModules)];
     "/v1/workshops/{id}/email/smtp" => [get(smtp::get) => Workshop(ViewWorkshop), post(smtp::configure) => Workshop(ManageModules), delete(smtp::reset) => Workshop(ManageModules)];
     "/v1/workshops/{id}/database" => [get(recovery::database) => Workshop(ViewWorkshop)];
     "/v1/workshops/{id}/database/snapshots" => [post(recovery::create_snapshot) => Workshop(ManageDatabase)];
@@ -1012,7 +1068,8 @@ mod tests {
     #[tokio::test]
     async fn operation_retry_authentication_precedes_header_validation() {
         let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgresql://unused:unused@127.0.0.1:1/unused")
+            .acquire_timeout(std::time::Duration::from_millis(50))
+            .connect_lazy("postgresql://unused:unused@127.0.0.1:1/unused?connect_timeout=1")
             .expect("syntactically valid lazy test pool");
         let store = control_persistence::Store::from_existing_pool(pool);
         let state = Arc::new(control_api::operations::OperationState::new(
@@ -1049,6 +1106,79 @@ mod tests {
             .await
             .expect("authenticated retry response");
         assert_eq!(response.status(), StatusCode::PRECONDITION_REQUIRED);
+    }
+
+    #[tokio::test]
+    async fn email_domain_workshop_authority_precedes_header_validation() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql://unused:unused@127.0.0.1:1/unused")
+            .expect("syntactically valid lazy test pool");
+        let store = control_persistence::Store::from_existing_pool(pool);
+        let state = Arc::new(control_api::email_domains::EmailDomainsState::new(
+            store.worker_tenant_scope(),
+            "example.test".into(),
+        ));
+        let workshop = Uuid::new_v4();
+        let (lookup, _) = fake_lookup(workshop, Some(WorkshopRole::StudioManager));
+        let route = format!(
+            "/v1/workshops/{workshop}/email-domains/{}/check",
+            Uuid::new_v4()
+        );
+        let trace_calls = Arc::new(AtomicUsize::new(0));
+        let counted_trace_calls = trace_calls.clone();
+        let app = email_domains_router::<()>(
+            lookup,
+            state,
+            Arc::new(move || {
+                counted_trace_calls.fetch_add(1, Ordering::SeqCst);
+                control_persistence::W3cTraceContext::default()
+            }),
+        );
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(&route)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(trace_calls.load(Ordering::SeqCst), 0);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(route)
+                    .header(header::AUTHORIZATION, "Bearer email-domain-test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PRECONDITION_REQUIRED);
+        assert_eq!(trace_calls.load(Ordering::SeqCst), 0);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!(
+                        "/v1/workshops/{workshop}/email-domains/{}/check",
+                        Uuid::new_v4()
+                    ))
+                    .header(header::AUTHORIZATION, "Bearer email-domain-test")
+                    .header("idempotency-key", "valid-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(trace_calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -1497,7 +1627,8 @@ mod tests {
     ) -> StatusCode {
         let identity_link = crate::api::identity_link_state(&state);
         let operations = crate::api::operation_state(&state);
-        let app = build(lookup, identity_link, operations).with_state(state);
+        let email_domains = crate::api::email_domains_state(&state);
+        let app = build(lookup, identity_link, operations, email_domains).with_state(state);
         let method = Method::from_bytes(route.method.to_ascii_uppercase().as_bytes())
             .expect("registry method");
         let mut request = Request::builder()
@@ -1651,6 +1782,7 @@ mod tests {
             lookup.clone(),
             crate::api::identity_link_state(&state),
             crate::api::operation_state(&state),
+            crate::api::email_domains_state(&state),
         )
         .with_state(state.clone())
         .oneshot(
@@ -1668,6 +1800,7 @@ mod tests {
             lookup,
             crate::api::identity_link_state(&state),
             crate::api::operation_state(&state),
+            crate::api::email_domains_state(&state),
         )
         .with_state(state.clone())
         .oneshot(

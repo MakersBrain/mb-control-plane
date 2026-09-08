@@ -352,6 +352,36 @@ async fn find(
     .map_err(PersistenceError::from)
 }
 
+/// Returns the domain identity bound into an original create operation.
+///
+/// Later checks and disconnects replace the domain row's current operation,
+/// so replay identity is recovered from the immutable operation payload.
+pub async fn create_replay_domain_id(
+    transaction: &mut WorkshopTransaction<'_>,
+    workshop_id: Uuid,
+    operation_id: Uuid,
+) -> Result<Option<Uuid>, PersistenceError> {
+    require_workshop_scope(transaction, workshop_id)?;
+    sqlx::query_scalar(
+        "select (operation.payload->>'email_domain_id')::uuid
+           from control.operations operation
+          where operation.id=$2
+            and operation.workshop_id=$1
+            and operation.kind='webshop-email-domain.reconcile'
+            and operation.payload->>'reason'='created'
+            and exists(
+                select 1 from control.webshop_email_domains domain
+                 where domain.id=(operation.payload->>'email_domain_id')::uuid
+                   and domain.workshop_id=$1
+            )",
+    )
+    .bind(workshop_id)
+    .bind(operation_id)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(PersistenceError::from)
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

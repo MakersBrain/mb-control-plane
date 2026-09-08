@@ -76,25 +76,6 @@ pub struct DomainsState {
     dns_client: reqwest::Client,
 }
 
-/// Root composition adapter for the package-owned email-domain state.
-#[derive(Clone)]
-pub struct EmailDomainsAdapterState(control_api::email_domains::EmailDomainsState);
-
-impl EmailDomainsAdapterState {
-    pub(crate) fn application(&self) -> &control_api::email_domains::EmailDomainsState {
-        &self.0
-    }
-}
-
-impl FromRef<Arc<AppState>> for EmailDomainsAdapterState {
-    fn from_ref(state: &Arc<AppState>) -> Self {
-        Self(control_api::email_domains::EmailDomainsState::new(
-            state.tenant_store.clone(),
-            state.tenant_domain.clone(),
-        ))
-    }
-}
-
 impl DomainsState {
     pub(crate) fn application(&self) -> &control_api::domains::DomainsState {
         &self.application
