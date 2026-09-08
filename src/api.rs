@@ -35,9 +35,8 @@ use control_api::request_id::{REQUEST_ID_HEADER, RequestId as HttpRequestId, ens
 use control_api::trace_context::remote_trace_context;
 
 pub(crate) mod governance;
+use control_api::contracts::*;
 use governance::*;
-pub(crate) mod contracts;
-use contracts::*;
 pub(crate) mod carrier_secrets;
 pub(crate) mod domains;
 pub(crate) mod email_domains;
