@@ -90,6 +90,9 @@ async fn fixture() -> Fixture {
            if not exists(select 1 from pg_roles where rolname='odoo') then
              create role odoo nologin;
            end if;
+           if not exists(select 1 from pg_roles where rolname='postgres') then
+             create role postgres nologin superuser;
+           end if;
          end $$",
     )
     .execute(&admin)
