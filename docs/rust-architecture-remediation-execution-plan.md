@@ -67,6 +67,14 @@ Current measured state:
   method-specific authorization bridge, replay headers, handlers, and route
   metadata. The duplicate root governance handlers are deleted; remaining
   platform governance and release routes are still root-owned.
+- Privacy read ownership is now package-owned for platform privacy overview,
+  platform request listing, and authenticated subject request listing/detail.
+  `control-api` owns their least-capability state, route metadata, authorization
+  bridges, ETag projection, and bounded errors; duplicate root read handlers are
+  deleted while privacy mutations remain in the root composition boundary.
+- Internal bearer comparison is now a package-owned authentication primitive;
+  the root credential adapter delegates to `control-api` and retains no duplicate
+  constant-time parser.
 - The complete five-route webshop HTTP family is owned by `control-api` at
   `de196ff` (`refactor: move webshop routes to API package`):
   platform and workshop dashboards, refresh, completion, and deactivation use
