@@ -1673,59 +1673,12 @@ async fn verify_release_database(
     tenant: &ReleaseTenant,
     manifest: &control_domain::release::ApplicationReleaseManifest,
 ) -> Result<(), DriverError> {
-    verify_release_database_identity(state, &tenant.database_ref, tenant.workshop_id, manifest)
+    let pool = database_pool(state, &tenant.database_ref).await?;
+    control_persistence::driver_release_database_identity::ReleaseDatabaseIdentityReader::new(pool)
+        .verify(tenant.workshop_id, &manifest.addons)
         .await
-}
-
-pub(super) async fn verify_release_database_identity(
-    state: &DriverState,
-    database_ref: &str,
-    workshop_id: Uuid,
-    manifest: &control_domain::release::ApplicationReleaseManifest,
-) -> Result<(), DriverError> {
-    let pool = database_pool(state, database_ref).await?;
-    let registry = sqlx::query_scalar::<_, bool>(
-        "select to_regclass('public.ir_module_module') is not null
-             and to_regclass('public.ir_model_data') is not null",
-    )
-    .fetch_one(&pool)
-    .await
-    .map_err(DriverError::internal)?;
-    if !registry {
-        pool.close().await;
-        return Err(DriverError::internal(
-            "Odoo registry tables are unavailable",
-        ));
-    }
-    for (module, expected_version) in &manifest.addons {
-        let installed = sqlx::query_as::<_, (String, Option<String>)>(
-            "select state,latest_version from ir_module_module where name=$1",
-        )
-        .bind(module)
-        .fetch_optional(&pool)
-        .await
-        .map_err(DriverError::internal)?;
-        if !matches!(installed,Some((ref state,Some(ref version))) if state=="installed" && version==expected_version)
-        {
-            pool.close().await;
-            return Err(DriverError::internal(format!(
-                "installed addon {module} does not match the release manifest"
-            )));
-        }
-    }
-    let workshop = sqlx::query_scalar::<_, Option<String>>(
-        "select mb_control_workshop_id from res_company where mb_control_workshop_id is not null limit 1",
-    )
-    .fetch_one(&pool)
-    .await
-    .map_err(DriverError::internal)?;
-    pool.close().await;
-    if workshop.as_deref() != Some(workshop_id.to_string().as_str()) {
-        return Err(DriverError::internal(
-            "tenant postcondition resolved another workshop identity",
-        ));
-    }
-    Ok(())
+        .map(|_| ())
+        .map_err(DriverError::internal)
 }
 
 async fn ensure_release_runtime(

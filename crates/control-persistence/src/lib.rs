@@ -50,6 +50,8 @@ pub mod driver_fleet_reconciliation;
 pub mod driver_fleet_reconciliation_state;
 /// Administrative PostgreSQL workflows owned by the deployment driver.
 pub mod driver_postgres;
+/// Read-only Odoo database identity verification for release workflows.
+pub mod driver_release_database_identity;
 /// Durable shared-runtime release operation authority.
 pub mod driver_release_operation;
 /// Immutable fleet-release overlay retention claims and completion.

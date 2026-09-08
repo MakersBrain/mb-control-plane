@@ -1,4 +1,9 @@
+use std::collections::BTreeMap;
+
 use control_persistence::Store;
+use control_persistence::driver_release_database_identity::{
+    ReleaseDatabaseIdentityError, ReleaseDatabaseIdentityReader,
+};
 use control_persistence::driver_release_operation::{
     AdmissionRequest, InitialRuntimeSlotSelection, NewPreparedInitialRuntime,
     PrepareInitialRuntimeOutcome, ReleaseDatabaseIsolation, ReleaseDatabaseIsolationProof,
@@ -12,13 +17,14 @@ use control_persistence::driver_release_operation::{
 };
 use serde_json::json;
 use sqlx::AssertSqlSafe;
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use uuid::Uuid;
 
 struct Fixture {
     store: Store,
     admin: sqlx::PgPool,
     database_name: String,
+    database_url: String,
 }
 
 #[derive(sqlx::FromRow)]
@@ -102,7 +108,44 @@ async fn fixture() -> Fixture {
         store,
         admin,
         database_name,
+        database_url,
     }
+}
+
+async fn release_identity_pool(fixture: &Fixture) -> sqlx::PgPool {
+    named_release_identity_pool(&fixture.database_url, "release-identity-test").await
+}
+
+async fn named_release_identity_pool(database_url: &str, application_name: &str) -> sqlx::PgPool {
+    let options = database_url
+        .parse::<PgConnectOptions>()
+        .expect("parse release identity database URL")
+        .application_name(application_name);
+    PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .expect("connect dedicated release identity pool")
+}
+
+async fn verify_release_identity(
+    fixture: &Fixture,
+    workshop_id: Uuid,
+    addons: &BTreeMap<String, String>,
+) -> Result<
+    control_persistence::driver_release_database_identity::ReleaseDatabaseIdentitySnapshot,
+    ReleaseDatabaseIdentityError,
+> {
+    let pool = release_identity_pool(fixture).await;
+    let closure_probe = pool.clone();
+    let result = ReleaseDatabaseIdentityReader::new(pool)
+        .verify(workshop_id, addons)
+        .await;
+    assert!(
+        closure_probe.is_closed(),
+        "release identity reader must close its dedicated pool"
+    );
+    result
 }
 
 fn digest(character: char) -> String {
@@ -135,6 +178,249 @@ async fn set_recovery_verification(store: &Store, recovery_point_id: Uuid, verif
     .execute(store.pool())
     .await
     .expect("set rollback recovery verification state");
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn release_database_identity_snapshot_is_exact_fail_closed_and_closes_every_pool() {
+    let fixture = fixture().await;
+    let workshop_id = Uuid::new_v4();
+    let addons = BTreeMap::from([
+        ("mb_control_bridge".to_owned(), "19.0.1.0.0".to_owned()),
+        ("mb_webshop".to_owned(), "19.0.2.0.0".to_owned()),
+    ]);
+
+    assert_eq!(
+        verify_release_identity(&fixture, workshop_id, &BTreeMap::new()).await,
+        Err(ReleaseDatabaseIdentityError::AddonsMissing)
+    );
+    assert_eq!(
+        verify_release_identity(&fixture, workshop_id, &addons).await,
+        Err(ReleaseDatabaseIdentityError::RegistryUnavailable)
+    );
+
+    for statement in [
+        "create table public.ir_module_module(
+             name text primary key,state text,latest_version text)",
+        "create table public.ir_model_data(id bigint primary key)",
+        "create table public.res_company(
+             id bigint primary key,mb_control_workshop_id text)",
+    ] {
+        sqlx::query(statement)
+            .execute(fixture.store.pool())
+            .await
+            .expect("create Odoo release identity table");
+    }
+    assert_eq!(
+        verify_release_identity(&fixture, workshop_id, &addons).await,
+        Err(ReleaseDatabaseIdentityError::AddonMissing {
+            module: "mb_control_bridge".to_owned(),
+        })
+    );
+
+    sqlx::query(
+        "insert into public.ir_module_module(name,state,latest_version)
+         values('mb_webshop','installed','19.0.2.0.0'),
+               ('mb_control_bridge','uninstalled','19.0.1.0.0')",
+    )
+    .execute(fixture.store.pool())
+    .await
+    .expect("seed Odoo addon observations");
+    assert_eq!(
+        verify_release_identity(&fixture, workshop_id, &addons).await,
+        Err(ReleaseDatabaseIdentityError::AddonNotInstalled {
+            module: "mb_control_bridge".to_owned(),
+        })
+    );
+
+    sqlx::query(
+        "update public.ir_module_module set state='installed',latest_version=null
+          where name='mb_control_bridge'",
+    )
+    .execute(fixture.store.pool())
+    .await
+    .expect("remove Odoo addon version");
+    assert_eq!(
+        verify_release_identity(&fixture, workshop_id, &addons).await,
+        Err(ReleaseDatabaseIdentityError::AddonVersionMissing {
+            module: "mb_control_bridge".to_owned(),
+        })
+    );
+
+    sqlx::query(
+        "update public.ir_module_module set latest_version='19.0.9.0.0'
+          where name='mb_control_bridge'",
+    )
+    .execute(fixture.store.pool())
+    .await
+    .expect("drift Odoo addon version");
+    assert_eq!(
+        verify_release_identity(&fixture, workshop_id, &addons).await,
+        Err(ReleaseDatabaseIdentityError::AddonVersionDrift {
+            module: "mb_control_bridge".to_owned(),
+        })
+    );
+
+    sqlx::query(
+        "update public.ir_module_module set latest_version='19.0.1.0.0'
+          where name='mb_control_bridge'",
+    )
+    .execute(fixture.store.pool())
+    .await
+    .expect("restore Odoo addon version");
+    assert_eq!(
+        verify_release_identity(&fixture, workshop_id, &addons).await,
+        Err(ReleaseDatabaseIdentityError::WorkshopIdentityMissing)
+    );
+
+    sqlx::query(
+        "insert into public.res_company(id,mb_control_workshop_id)
+         values(1,$1),(2,$1)",
+    )
+    .bind(workshop_id.to_string())
+    .execute(fixture.store.pool())
+    .await
+    .expect("seed multiple Odoo workshop identities");
+    assert_eq!(
+        verify_release_identity(&fixture, workshop_id, &addons).await,
+        Err(ReleaseDatabaseIdentityError::WorkshopIdentityMultiple)
+    );
+
+    sqlx::query("delete from public.res_company")
+        .execute(fixture.store.pool())
+        .await
+        .expect("remove multiple Odoo workshop identities");
+    sqlx::query("insert into public.res_company(id,mb_control_workshop_id) values(1,$1)")
+        .bind(Uuid::new_v4().to_string())
+        .execute(fixture.store.pool())
+        .await
+        .expect("seed conflicting Odoo workshop identity");
+    assert_eq!(
+        verify_release_identity(&fixture, workshop_id, &addons).await,
+        Err(ReleaseDatabaseIdentityError::WorkshopIdentityConflict)
+    );
+
+    sqlx::query("update public.res_company set mb_control_workshop_id=$1 where id=1")
+        .bind(workshop_id.to_string())
+        .execute(fixture.store.pool())
+        .await
+        .expect("restore exact Odoo workshop identity");
+    let snapshot = verify_release_identity(&fixture, workshop_id, &addons)
+        .await
+        .expect("verify exact release database identity");
+    assert_eq!(snapshot.workshop_id(), workshop_id);
+    assert_eq!(snapshot.installed_addons(), &addons);
+
+    let mut mutation = fixture
+        .store
+        .begin()
+        .await
+        .expect("begin concurrent Odoo identity mutation");
+    sqlx::query("lock table public.ir_module_module in access exclusive mode")
+        .execute(&mut *mutation)
+        .await
+        .expect("hold release addon observation behind concurrent mutation");
+    let observation_name = format!("release-identity-snapshot-{}", Uuid::new_v4());
+    let observation_database_url = fixture.database_url.clone();
+    let observation_addons = addons.clone();
+    let observation_application_name = observation_name.clone();
+    let observation = tokio::spawn(async move {
+        let pool =
+            named_release_identity_pool(&observation_database_url, &observation_application_name)
+                .await;
+        let closure_probe = pool.clone();
+        let result = ReleaseDatabaseIdentityReader::new(pool)
+            .verify(workshop_id, &observation_addons)
+            .await;
+        (result, closure_probe.is_closed())
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let blocked = sqlx::query_scalar::<_, bool>(
+                "select exists(
+                   select 1 from pg_stat_activity
+                    where application_name=$1 and wait_event_type='Lock')",
+            )
+            .bind(&observation_name)
+            .fetch_one(&fixture.admin)
+            .await
+            .expect("observe blocked release identity reader");
+            if blocked {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("release identity reader must reach the controlled relation lock");
+
+    let drifted_workshop_id = Uuid::new_v4();
+    sqlx::query(
+        "update public.ir_module_module set latest_version='19.0.9.0.0'
+          where name='mb_control_bridge'",
+    )
+    .execute(&mut *mutation)
+    .await
+    .expect("concurrently drift Odoo addon version");
+    sqlx::query("update public.res_company set mb_control_workshop_id=$1 where id=1")
+        .bind(drifted_workshop_id.to_string())
+        .execute(&mut *mutation)
+        .await
+        .expect("concurrently drift Odoo workshop identity");
+    mutation
+        .commit()
+        .await
+        .expect("publish concurrent Odoo identity mutation");
+
+    let (concurrent_result, concurrent_pool_closed) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), observation)
+            .await
+            .expect("release identity reader must complete after mutation")
+            .expect("release identity reader task must not panic");
+    assert!(
+        concurrent_pool_closed,
+        "concurrent release identity reader must close its dedicated pool"
+    );
+    let concurrent_snapshot = concurrent_result
+        .expect("repeatable-read observation must retain its pre-mutation snapshot");
+    assert_eq!(concurrent_snapshot.workshop_id(), workshop_id);
+    assert_eq!(concurrent_snapshot.installed_addons(), &addons);
+    assert_eq!(
+        verify_release_identity(&fixture, workshop_id, &addons).await,
+        Err(ReleaseDatabaseIdentityError::AddonVersionDrift {
+            module: "mb_control_bridge".to_owned(),
+        }),
+        "the next snapshot must fail closed on the committed addon drift"
+    );
+
+    sqlx::query(
+        "update public.ir_module_module set latest_version='19.0.1.0.0'
+          where name='mb_control_bridge'",
+    )
+    .execute(fixture.store.pool())
+    .await
+    .expect("restore Odoo addon version after concurrent mutation");
+    assert_eq!(
+        verify_release_identity(&fixture, workshop_id, &addons).await,
+        Err(ReleaseDatabaseIdentityError::WorkshopIdentityConflict),
+        "the next snapshot must fail closed on the committed workshop drift"
+    );
+    sqlx::query("update public.res_company set mb_control_workshop_id=$1 where id=1")
+        .bind(workshop_id.to_string())
+        .execute(fixture.store.pool())
+        .await
+        .expect("restore exact Odoo workshop identity after concurrent mutation");
+
+    sqlx::query("drop table public.ir_model_data")
+        .execute(fixture.store.pool())
+        .await
+        .expect("remove required Odoo registry table");
+    assert_eq!(
+        verify_release_identity(&fixture, workshop_id, &addons).await,
+        Err(ReleaseDatabaseIdentityError::RegistryUnavailable)
+    );
+
+    fixture.cleanup().await;
 }
 
 #[tokio::test]

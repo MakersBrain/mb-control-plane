@@ -629,13 +629,13 @@ async fn observe_release_runtime_with_fs<F: ReleaseRuntimeObservationFsPort>(
         {
             return Err(DriverError::internal("database authority drifted"));
         }
-        super::release::verify_release_database_identity(
-            state,
-            &tenant.database_ref,
-            tenant.workshop_id,
-            request.manifest,
+        let database = super::recovery::database_pool(state, &tenant.database_ref).await?;
+        control_persistence::driver_release_database_identity::ReleaseDatabaseIdentityReader::new(
+            database,
         )
-        .await?;
+        .verify(tenant.workshop_id, &request.manifest.addons)
+        .await
+        .map_err(DriverError::internal)?;
         if !super::release::observe_release_runtime_identity_once(
             state,
             &runtime_container,
