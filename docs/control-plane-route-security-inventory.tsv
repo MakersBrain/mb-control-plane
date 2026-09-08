@@ -92,5 +92,5 @@ internal	POST	/internal/v1/tenants/{workshop_id}/reconcile	InternalService	inter
 internal	POST	/internal/v1/entitlements/{workshop_id}/ack	InternalService	internal::ack_entitlement
 internal	POST	/internal/v1/carrier-secrets/resolve	TenantBridgeBody	carrier_secrets::resolve
 internal	POST	/internal/v1/application-releases	ReleasePublisher	platform::publish_release
-internal	GET	/internal/metrics	MetricsReader	metrics
-internal	GET	/internal/metrics/live	MetricsReader	live_metrics
+internal	GET	/internal/metrics	MetricsReader	metrics::metrics
+internal	GET	/internal/metrics/live	MetricsReader	metrics::live_metrics

@@ -26,6 +26,8 @@ pub mod api_domains;
 pub mod api_email_domains;
 /// Durable internal-API workflows.
 pub mod api_internal;
+/// Coherent durable snapshot for internal Prometheus metrics.
+pub mod api_metrics;
 /// Durable operation-detail visibility and projection.
 pub mod api_operations;
 /// Platform-administration persistence workflows.

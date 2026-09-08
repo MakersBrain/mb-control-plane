@@ -28,6 +28,8 @@ pub mod identity;
 pub mod internal;
 /// Signed invitation verification and opaque acceptance authority.
 pub mod invitation;
+/// Internal Prometheus metrics application projection.
+pub mod metrics;
 /// Stable OpenAPI document construction from executable route metadata.
 pub mod openapi;
 /// Authenticated operation-detail application workflow.

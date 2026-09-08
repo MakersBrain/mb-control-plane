@@ -49,6 +49,7 @@ pub(crate) mod smtp;
 pub(crate) mod webshop;
 use recovery::{ensure_lifecycle_idle, lock_lifecycle};
 pub(crate) mod internal;
+pub(crate) mod metrics;
 #[cfg(test)]
 use internal::valid_gtin14;
 pub(crate) mod operations;
@@ -574,116 +575,6 @@ async fn tenant_bridge(state: &AppState, headers: &HeaderMap, workshop: Uuid) ->
         return Err(ApiError::Unauthenticated);
     }
     Ok(())
-}
-
-async fn metrics(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> ApiResult<(HeaderMap, String)> {
-    metrics_reader(&state, &headers)?;
-    let queues=sqlx::query_as::<_,(String,i64,i64,i64,f64)>("with known(queue) as (values ('tenant-provisioning'),('membership-provisioning'),('invoice-capture'),('inventory-capture'),('email-delivery'),('tenant-reconciliation'),('tenant-lifecycle'),('release-adoption'),('privacy-operations')) select known.queue,count(o.id) filter(where o.state in ('pending','awaiting_reconciliation')),count(o.id) filter(where o.state='in_flight'),count(o.id) filter(where o.state='dead_letter'),coalesce(extract(epoch from now()-min(o.next_attempt_at) filter(where o.state in ('pending','awaiting_reconciliation') and o.next_attempt_at<=now())),0)::float8 from known left join control.operations o on o.queue=known.queue group by known.queue order by known.queue")
-        .fetch_all(state.store.pool()).await?;
-    let operation_lifecycle=sqlx::query_as::<_,(String,i64,i64,i64,i64,i64)>("select kind,count(*),count(*) filter(where state='succeeded'),coalesce(sum(greatest(attempt-1,0)),0),count(*) filter(where state='dead_letter'),count(*) filter(where state='in_flight' and lease_expires_at<now()) from control.operations group by kind order by kind")
-        .fetch_all(state.store.pool()).await?;
-    let workers=sqlx::query_as::<_,(String,i64)>("with known(queue) as (values ('tenant-provisioning'),('membership-provisioning'),('invoice-capture'),('inventory-capture'),('email-delivery'),('tenant-reconciliation'),('tenant-lifecycle'),('release-adoption'),('privacy-operations')) select known.queue,count(h.worker_id) filter(where h.shutdown_at is null and h.last_heartbeat_at>now()-interval '30 seconds') from known left join control.worker_heartbeats h on h.queue=known.queue group by known.queue order by known.queue")
-        .fetch_all(state.store.pool()).await?;
-    let adoptions = sqlx::query_as::<_, (String, i64)>(
-        "select state,count(*) from control.tenant_release_adoptions group by state order by state",
-    )
-    .fetch_all(state.store.pool())
-    .await?;
-    let integrations = sqlx::query_as::<_, (String, String, i64)>(
-        "select service,health,count(*) from control.service_instances group by service,health order by service,health",
-    )
-    .fetch_all(state.store.pool())
-    .await?;
-    let identity_available = state.auth.ready().await;
-    let backup_age=sqlx::query_scalar::<_,Option<f64>>("select extract(epoch from now()-max(ready_at))::float8 from control.workshop_recovery_points where kind='backup' and state='ready' and verification_state='verified'")
-        .fetch_one(state.store.pool()).await?;
-    let rehearsal_age=sqlx::query_scalar::<_,Option<f64>>("select extract(epoch from now()-max(finished_at))::float8 from control.workshop_recovery_rehearsals where state='succeeded'")
-        .fetch_one(state.store.pool()).await?;
-    let abandoned=sqlx::query_scalar::<_,i64>("select count(*) from control.operations where state='in_flight' and lease_expires_at<now()")
-        .fetch_one(state.store.pool()).await?;
-    let mut body = String::from(
-        "# HELP mb_queue_depth Due or queued durable operations.\n\
-# TYPE mb_queue_depth gauge\n\
-# HELP mb_queue_in_flight Durable operations with an active or expired lease.\n\
-# TYPE mb_queue_in_flight gauge\n\
-# HELP mb_queue_dead_letters Durable operations in the dead-letter state.\n\
-# TYPE mb_queue_dead_letters gauge\n\
-# HELP mb_queue_oldest_due_age_seconds Age of the oldest due durable operation.\n\
-# TYPE mb_queue_oldest_due_age_seconds gauge\n",
-    );
-    for (queue, depth, in_flight, dead, age) in queues {
-        body.push_str(&format!("mb_queue_depth{{queue=\"{queue}\"}} {depth}\nmb_queue_in_flight{{queue=\"{queue}\"}} {in_flight}\nmb_queue_dead_letters{{queue=\"{queue}\"}} {dead}\nmb_queue_oldest_due_age_seconds{{queue=\"{queue}\"}} {age}\n"));
-    }
-    body.push_str("# HELP mb_operation_admissions_total Durable operations admitted by closed operation kind.\n# TYPE mb_operation_admissions_total counter\n# HELP mb_operation_completions_total Durable operations completed successfully by closed operation kind.\n# TYPE mb_operation_completions_total counter\n# HELP mb_operation_retries_total Durable operation retries derived from persisted attempts by closed operation kind.\n# TYPE mb_operation_retries_total counter\n# HELP mb_operation_dead_letters Durable operations in the dead-letter state by closed operation kind.\n# TYPE mb_operation_dead_letters gauge\n# HELP mb_operation_expired_leases In-flight durable operations with expired leases by closed operation kind.\n# TYPE mb_operation_expired_leases gauge\n");
-    for (kind, admissions, completions, retries, dead_letters, expired_leases) in
-        operation_lifecycle
-    {
-        body.push_str(&format!("mb_operation_admissions_total{{kind=\"{kind}\"}} {admissions}\nmb_operation_completions_total{{kind=\"{kind}\"}} {completions}\nmb_operation_retries_total{{kind=\"{kind}\"}} {retries}\nmb_operation_dead_letters{{kind=\"{kind}\"}} {dead_letters}\nmb_operation_expired_leases{{kind=\"{kind}\"}} {expired_leases}\n"));
-    }
-    body.push_str(
-        "# HELP mb_worker_fresh Fresh worker heartbeats by queue.\n# TYPE mb_worker_fresh gauge\n",
-    );
-    for (queue, count) in workers {
-        body.push_str(&format!("mb_worker_fresh{{queue=\"{queue}\"}} {count}\n"));
-    }
-    for (adoption_state, count) in adoptions {
-        body.push_str(&format!(
-            "mb_release_adoptions{{state=\"{adoption_state}\"}} {count}\n"
-        ));
-    }
-    body.push_str("# HELP mb_integration_instances Connected integration instances by bounded integration and health.\n# TYPE mb_integration_instances gauge\n");
-    for (integration, health, count) in integrations {
-        body.push_str(&format!(
-            "mb_integration_instances{{integration=\"{integration}\",health=\"{health}\"}} {count}\n"
-        ));
-    }
-    body.push_str(&format!(
-        "mb_integration_instances{{integration=\"rauthy\",health=\"{}\"}} 1\n",
-        if identity_available {
-            "ready"
-        } else {
-            "failed"
-        }
-    ));
-    body.push_str(&format!("mb_abandoned_operation_leases {abandoned}\nmb_backup_freshness_seconds {}\nmb_restore_rehearsal_age_seconds {}\n",backup_age.unwrap_or(-1.0),rehearsal_age.unwrap_or(-1.0)));
-    body.push_str("# HELP mb_http_requests_total HTTP requests by templated route and status class.\n# TYPE mb_http_requests_total counter\n# HELP mb_http_latency_seconds_sum Accumulated HTTP latency by templated route and status class.\n# TYPE mb_http_latency_seconds_sum counter\n");
-    if let Ok(metrics) = HTTP_METRICS
-        .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
-        .lock()
-    {
-        let mut rows = metrics.iter().collect::<Vec<_>>();
-        rows.sort_by(|left, right| left.0.cmp(right.0));
-        for ((route, status_class), metric) in rows {
-            body.push_str(&format!("mb_http_requests_total{{route=\"{route}\",status_class=\"{status_class}xx\"}} {}\nmb_http_latency_seconds_sum{{route=\"{route}\",status_class=\"{status_class}xx\"}} {}\n",metric.requests,metric.latency_micros as f64/1_000_000.0));
-        }
-    }
-    let mut response_headers = HeaderMap::new();
-    response_headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
-    );
-    response_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok((response_headers, body))
-}
-
-async fn live_metrics(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> ApiResult<(HeaderMap, &'static str)> {
-    metrics_reader(&state, &headers)?;
-    let mut response_headers = HeaderMap::new();
-    response_headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
-    );
-    response_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok((
-        response_headers,
-        "# TYPE mb_application_live gauge\nmb_application_live 1\n",
-    ))
 }
 
 async fn platform_roles(state: &AppState, who: &Principal) -> ApiResult<Vec<String>> {
