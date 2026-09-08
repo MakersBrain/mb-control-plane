@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -55,4 +56,16 @@ pub struct ApiStateConfig {
     pub request_timeout: Duration,
     /// Whether synthetic data mode is enabled.
     pub synthetic_data_only: bool,
+}
+
+/// Process-bootstrap values handed to the API binary composition boundary.
+pub struct ApiBootstrapParts {
+    /// API listen address.
+    pub listen: SocketAddr,
+    /// Fleet/platform database credential.
+    pub database_url: SecretString,
+    /// Tenant database credential.
+    pub tenant_database_url: SecretString,
+    /// API runtime state configuration.
+    pub state: ApiStateConfig,
 }

@@ -50,13 +50,6 @@ pub struct Config {
     synthetic_data_only: bool,
 }
 
-pub struct ApiBootstrapParts {
-    pub listen: SocketAddr,
-    pub database_url: SecretString,
-    pub tenant_database_url: SecretString,
-    pub state: ApiStateConfig,
-}
-
 /// Immutable configuration for the one-shot schema migration process.
 pub struct MigrationConfig {
     database_url: String,
@@ -81,8 +74,8 @@ impl MigrationConfig {
 }
 
 impl Config {
-    pub fn into_api_bootstrap_parts(self) -> ApiBootstrapParts {
-        ApiBootstrapParts {
+    pub fn into_api_bootstrap_parts(self) -> control_api::config::ApiBootstrapParts {
+        control_api::config::ApiBootstrapParts {
             listen: self.listen,
             database_url: self.database_url,
             tenant_database_url: self.tenant_database_url,
