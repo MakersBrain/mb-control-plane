@@ -61,7 +61,7 @@ pub struct WorkerRuntime<P> {
 }
 
 #[async_trait::async_trait]
-impl<P> crate::legacy_application::LegacyWorkerEffects for WorkerRuntime<P>
+impl<P> crate::membership::MembershipEffects for WorkerRuntime<P>
 where
     P: PrivacyArtifacts + ErasureSubjectDecryptor,
 {
@@ -115,7 +115,7 @@ where
         )
         .map_err(|_| IntegrationError::ContractDrift)?;
         let groups = client
-            .ensure_groups(crate::legacy_application::paperless_groups(&snapshot.role)?)
+            .ensure_groups(crate::membership::paperless_groups(&snapshot.role)?)
             .await?;
         client
             .reconcile_user(
@@ -159,7 +159,7 @@ where
 }
 
 #[async_trait::async_trait]
-impl<P> crate::legacy_modules::WorkerApplicationEffects for WorkerRuntime<P>
+impl<P> crate::module_convergence::ModuleConvergenceEffects for WorkerRuntime<P>
 where
     P: PrivacyArtifacts + ErasureSubjectDecryptor,
 {
@@ -226,12 +226,12 @@ where
         &self,
         operation: &LeasedOperation,
         workshop: Uuid,
-        action: crate::legacy_modules::TenantAction,
+        action: crate::module_convergence::TenantAction,
         payload: &Value,
     ) -> Result<Value, IntegrationError> {
         let action = match action {
-            crate::legacy_modules::TenantAction::Provision => TenantDriverAction::Provision,
-            crate::legacy_modules::TenantAction::Reconcile => TenantDriverAction::Reconcile,
+            crate::module_convergence::TenantAction::Provision => TenantDriverAction::Provision,
+            crate::module_convergence::TenantAction::Reconcile => TenantDriverAction::Reconcile,
         };
         driver_request(
             DriverOperationLease::new(operation.id, operation.attempt, &operation.leased_by),
@@ -330,7 +330,7 @@ where
                 .await
                 .map_err(|_| crate::runner::PeriodicError)?
             {
-                tracing::info!(operation = %admission.operation_id, reason_class = crate::legacy_modules::restriction_reason_class(&admission.reason), "capability restriction admitted");
+                tracing::info!(operation = %admission.operation_id, reason_class = crate::module_convergence::restriction_reason_class(&admission.reason), "capability restriction admitted");
             }
             if due.domains {
                 let admitted = self
@@ -481,7 +481,7 @@ where
         operation: &LeasedOperation,
     ) -> Result<(), OperationExecutionError> {
         let trace = (self.trace.current)();
-        crate::legacy_application::reconcile_membership(
+        crate::membership::reconcile_membership(
             &self.tenant_store,
             workshop,
             operation,
@@ -500,7 +500,7 @@ where
         operation: &LeasedOperation,
     ) -> Result<(), OperationExecutionError> {
         let _ = operation;
-        crate::legacy_application::apply_entitlement(&self.tenant_store, workshop, self)
+        crate::membership::apply_entitlement(&self.tenant_store, workshop, self)
             .await
             .map_err(Into::into)
     }
@@ -545,10 +545,10 @@ where
         _: Uuid,
         operation: &LeasedOperation,
     ) -> Result<(), OperationExecutionError> {
-        crate::legacy_modules::converge_tenant(
+        crate::module_convergence::converge_tenant(
             &self.tenant_store,
             operation,
-            crate::legacy_modules::TenantAction::Provision,
+            crate::module_convergence::TenantAction::Provision,
             tenant_domain(&self.config)?,
             self,
         )
@@ -561,10 +561,10 @@ where
         _: Uuid,
         operation: &LeasedOperation,
     ) -> Result<(), OperationExecutionError> {
-        crate::legacy_modules::converge_tenant(
+        crate::module_convergence::converge_tenant(
             &self.tenant_store,
             operation,
-            crate::legacy_modules::TenantAction::Reconcile,
+            crate::module_convergence::TenantAction::Reconcile,
             tenant_domain(&self.config)?,
             self,
         )
@@ -612,7 +612,7 @@ where
         _: Uuid,
         operation: &LeasedOperation,
     ) -> Result<(), OperationExecutionError> {
-        crate::legacy_modules::enable_module(
+        crate::module_convergence::enable_module(
             &self.store,
             &self.tenant_store,
             operation,
@@ -627,7 +627,7 @@ where
         _: Uuid,
         operation: &LeasedOperation,
     ) -> Result<(), OperationExecutionError> {
-        crate::legacy_modules::restrict_module(
+        crate::module_convergence::restrict_module(
             &self.store,
             &self.tenant_store,
             operation,

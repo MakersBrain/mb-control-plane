@@ -10,10 +10,7 @@ async fn application_authority(
         scope.permission(),
     )
     .await
-    .map_err(|error| match error {
-        control_api::platform::PlatformError::Forbidden => ApiError::Forbidden,
-        error => ApiError::Internal(error.into()),
-    })
+    .map_err(platform_error)
 }
 
 pub(super) fn platform_error(error: control_api::platform::PlatformError) -> ApiError {
@@ -41,10 +38,7 @@ pub(super) async fn platform_overview(
     control_api::platform::overview(&platform_overview_store(&state.store), &authority)
         .await
         .map(Json)
-        .map_err(|error| match error {
-            control_api::platform::PlatformError::Forbidden => ApiError::Forbidden,
-            error => ApiError::Internal(error.into()),
-        })
+        .map_err(platform_error)
 }
 
 pub(super) async fn platform_workshops(
@@ -55,10 +49,7 @@ pub(super) async fn platform_workshops(
     control_api::platform::workshops(&platform_overview_store(&state.store), &authority)
         .await
         .map(Json)
-        .map_err(|error| match error {
-            control_api::platform::PlatformError::Forbidden => ApiError::Forbidden,
-            error => ApiError::Internal(error.into()),
-        })
+        .map_err(platform_error)
 }
 
 pub(super) async fn platform_workshop(
@@ -154,13 +145,7 @@ pub(super) async fn platform_operations(
     control_api::platform::operations(&platform_overview_store(&state.store), &authority, query)
         .await
         .map(Json)
-        .map_err(|error| match error {
-            control_api::platform::PlatformError::Forbidden => ApiError::Forbidden,
-            control_api::platform::PlatformError::Validation(message) => {
-                ApiError::Validation(message)
-            }
-            error => ApiError::Internal(error.into()),
-        })
+        .map_err(platform_error)
 }
 
 pub(super) async fn platform_users(
@@ -171,10 +156,7 @@ pub(super) async fn platform_users(
     control_api::platform::users(&platform_overview_store(&state.store), &authority)
         .await
         .map(Json)
-        .map_err(|error| match error {
-            control_api::platform::PlatformError::Forbidden => ApiError::Forbidden,
-            error => ApiError::Internal(error.into()),
-        })
+        .map_err(platform_error)
 }
 
 pub(super) async fn platform_status(
@@ -201,10 +183,7 @@ pub(super) async fn platform_releases(
     control_api::platform::releases(&platform_overview_store(&state.store), &authority)
         .await
         .map(Json)
-        .map_err(|error| match error {
-            control_api::platform::PlatformError::Forbidden => ApiError::Forbidden,
-            error => ApiError::Internal(error.into()),
-        })
+        .map_err(platform_error)
 }
 
 pub(super) async fn publish_release(
@@ -362,10 +341,7 @@ pub(super) async fn platform_email_deliveries(
     control_api::platform::email_deliveries(&platform_overview_store(&state.store), &authority)
         .await
         .map(Json)
-        .map_err(|error| match error {
-            control_api::platform::PlatformError::Forbidden => ApiError::Forbidden,
-            error => ApiError::Internal(error.into()),
-        })
+        .map_err(platform_error)
 }
 
 pub(super) async fn platform_audit_events(

@@ -15,7 +15,7 @@ use crate::rauthy::RauthyClient;
 
 /// External effects required by membership and entitlement reconciliation.
 #[async_trait]
-pub trait LegacyWorkerEffects: Sync {
+pub trait MembershipEffects: Sync {
     /// Reconciles membership into Odoo.
     async fn reconcile_odoo_membership(
         &self,
@@ -71,7 +71,7 @@ pub fn paperless_groups(role: &str) -> Result<&'static [&'static str], Integrati
 
 /// Reconciles every required membership target and records each result before
 /// proceeding to the next effect.
-pub async fn reconcile_membership<E: LegacyWorkerEffects>(
+pub async fn reconcile_membership<E: MembershipEffects>(
     tenant_store: &TenantStore,
     workshop: Uuid,
     operation: &LeasedOperation,
@@ -144,7 +144,7 @@ pub async fn reconcile_membership<E: LegacyWorkerEffects>(
 }
 
 /// Loads and applies one tenant entitlement after its snapshot transaction commits.
-pub async fn apply_entitlement<E: LegacyWorkerEffects>(
+pub async fn apply_entitlement<E: MembershipEffects>(
     tenant_store: &TenantStore,
     workshop: Uuid,
     effects: &E,

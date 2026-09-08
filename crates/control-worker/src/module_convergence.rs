@@ -1,4 +1,4 @@
-//! Legacy module and tenant convergence orchestration.
+//! Module and tenant convergence orchestration.
 
 use async_trait::async_trait;
 use control_domain::IntegrationError;
@@ -53,7 +53,7 @@ impl TenantAction {
 
 /// Narrow external-effect ports for module and tenant convergence.
 #[async_trait]
-pub trait WorkerApplicationEffects: Sync {
+pub trait ModuleConvergenceEffects: Sync {
     /// Verifies standard extraction readiness.
     async fn extraction_ready(&self) -> Result<(), IntegrationError>;
     /// Verifies multimodal extraction readiness.
@@ -193,7 +193,7 @@ pub fn restriction_reason_class(reason: &str) -> &'static str {
 }
 
 /// Executes one pinned module activation in its legacy effect order.
-pub async fn enable_module<E: WorkerApplicationEffects>(
+pub async fn enable_module<E: ModuleConvergenceEffects>(
     store: &Store,
     tenant_store: &TenantStore,
     operation: &LeasedOperation,
@@ -264,7 +264,7 @@ pub async fn enable_module<E: WorkerApplicationEffects>(
         .map_err(persistence)
 }
 
-async fn enable_paperless<E: WorkerApplicationEffects>(
+async fn enable_paperless<E: ModuleConvergenceEffects>(
     tenant_store: &TenantStore,
     operation: &LeasedOperation,
     workshop_id: Uuid,
@@ -321,7 +321,7 @@ async fn enable_paperless<E: WorkerApplicationEffects>(
 }
 
 /// Executes one pinned module restriction in its legacy effect order.
-pub async fn restrict_module<E: WorkerApplicationEffects>(
+pub async fn restrict_module<E: ModuleConvergenceEffects>(
     store: &Store,
     tenant_store: &TenantStore,
     operation: &LeasedOperation,
@@ -406,7 +406,7 @@ pub async fn restrict_module<E: WorkerApplicationEffects>(
 }
 
 /// Converges provisioned or reconciled tenant services and their route projection.
-pub async fn converge_tenant<E: WorkerApplicationEffects>(
+pub async fn converge_tenant<E: ModuleConvergenceEffects>(
     tenant_store: &TenantStore,
     operation: &LeasedOperation,
     action: TenantAction,

@@ -23,12 +23,12 @@ pub mod email_domains;
 /// Durable extraction orchestration and effect-order policy.
 pub mod extraction;
 mod invitation_signing;
-/// Membership and entitlement application orchestration.
-pub mod legacy_application;
-/// Module activation, restriction, and tenant convergence orchestration.
-pub mod legacy_modules;
 /// Durable lifecycle command and route-maintenance authority policy.
 pub mod lifecycle;
+/// Membership and entitlement application orchestration.
+pub mod membership;
+/// Module activation, restriction, and tenant convergence orchestration.
+pub mod module_convergence;
 /// Webshop-onboarding reconciliation application workflow.
 pub mod onboarding;
 /// Durable-operation execution errors and dispatcher policy.
