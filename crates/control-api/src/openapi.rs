@@ -415,6 +415,172 @@ pub fn document(
     json!({"openapi":"3.1.0","info":{"title":"MakersBrain control API","version":env!("CARGO_PKG_VERSION")},"servers":[{"url":"/"}],"paths":paths,"components":{"schemas":schemas,"responses":{"ValidationError":response("Validation failed"),"AuthenticationError":response("Authentication required"),"AuthorityError":response("Authority refused"),"ConflictError":response("Command conflict or illegal state"),"GoneError":response("The one-time resource is expired, consumed, or unavailable"),"StaleWriteError":response("If-Match is stale"),"PreconditionError":response("A required command header is absent"),"PrivacyGateError":response("Personal-data processing is blocked pending formal approvals")},"securitySchemes":{"rauthy":{"type":"http","scheme":"bearer","bearerFormat":"JWT","description":"Rauthy member access token; workshop authority is resolved from PostgreSQL."},"rauthyOperator":{"type":"http","scheme":"bearer","bearerFormat":"JWT","description":"Rauthy operator-client token plus a current platform role. Sensitive operations require recent strong authentication."}}}})
 }
 
+/// Generates the TypeScript client contract from an OpenAPI document.
+///
+/// The input is deliberately a value rather than route or handler state: the
+/// executable composition root remains responsible for assembling its public
+/// schemas, while this package owns the stable client projection.
+#[must_use]
+pub fn typescript_client(contract: &Value) -> String {
+    fn typescript_type(schema: &Value) -> String {
+        if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+            return reference.rsplit('/').next().unwrap_or("unknown").to_owned();
+        }
+        if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+            return values
+                .iter()
+                .map(|value| serde_json::to_string(value).expect("serialize enum value"))
+                .collect::<Vec<_>>()
+                .join(" | ");
+        }
+        if let Some(variants) = schema
+            .get("oneOf")
+            .or_else(|| schema.get("anyOf"))
+            .and_then(Value::as_array)
+        {
+            return variants
+                .iter()
+                .map(typescript_type)
+                .collect::<Vec<_>>()
+                .join(" | ");
+        }
+        if let Some(types) = schema.get("type").and_then(Value::as_array) {
+            return types
+                .iter()
+                .map(|kind| typescript_type(&json!({"type":kind})))
+                .collect::<Vec<_>>()
+                .join(" | ");
+        }
+        match schema.get("type").and_then(Value::as_str) {
+            Some("string") => "string".into(),
+            Some("integer" | "number") => "number".into(),
+            Some("boolean") => "boolean".into(),
+            Some("null") => "null".into(),
+            Some("array") => format!(
+                "Array<{}>",
+                typescript_type(schema.get("items").unwrap_or(&Value::Null))
+            ),
+            Some("object") => {
+                let properties = schema
+                    .get("properties")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                if properties.is_empty() {
+                    return match schema.get("additionalProperties") {
+                        Some(Value::Object(additional)) => format!(
+                            "Record<string, {}>",
+                            typescript_type(&Value::Object(additional.clone()))
+                        ),
+                        _ => "Record<string, unknown>".into(),
+                    };
+                }
+                let required = schema
+                    .get("required")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect::<std::collections::HashSet<_>>();
+                let fields = properties
+                    .iter()
+                    .map(|(name, value)| {
+                        format!(
+                            "{}{}: {}",
+                            name,
+                            if required.contains(name.as_str()) {
+                                ""
+                            } else {
+                                "?"
+                            },
+                            typescript_type(value)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                format!("{{ {fields} }}")
+            }
+            _ => "unknown".into(),
+        }
+    }
+
+    let mut operations = Map::new();
+    for (path, item) in contract["paths"].as_object().expect("OpenAPI paths") {
+        for (method, operation) in item.as_object().expect("OpenAPI path item") {
+            let parameters = operation["parameters"]
+                .as_array()
+                .expect("operation parameters");
+            let header = |name: &str| {
+                parameters.iter().any(|parameter| {
+                    parameter["in"] == "header"
+                        && parameter["name"] == name
+                        && parameter["required"] == true
+                })
+            };
+            let path_parameters = parameters
+                .iter()
+                .filter(|parameter| parameter["in"] == "path")
+                .filter_map(|parameter| parameter["name"].as_str())
+                .collect::<Vec<_>>();
+            operations.insert(
+                operation["operationId"]
+                    .as_str()
+                    .expect("operation ID")
+                    .into(),
+                json!({
+                    "method":method.to_ascii_uppercase(),
+                    "path":path,
+                    "pathParameters":path_parameters,
+                    "requiresIdempotencyKey":header("Idempotency-Key"),
+                    "requiresIfMatch":header("If-Match")
+                }),
+            );
+        }
+    }
+    let serialized = serde_json::to_string_pretty(&operations).expect("serialize operations");
+    let schema_types = contract["components"]["schemas"]
+        .as_object()
+        .expect("component schemas")
+        .iter()
+        .filter(|(name, _)| name.as_str() != "Error")
+        .map(|(name, schema)| format!("export type {name} = {};", typescript_type(schema)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "// Generated by control-openapi. Do not edit by hand.\n\\
+export interface ControlApiError {{ error: string; message?: string }}\n\\
+{schema_types}\n\\
+export const controlApiOperations = {serialized} as const;\n\\
+export type ControlApiOperationId = keyof typeof controlApiOperations;\n\\
+export interface ControlApiCallOptions {{\n\\
+  path?: Record<string, string>;\n\\
+  query?: Record<string, string | number | boolean | undefined>;\n\\
+  body?: unknown;\n\\
+  idempotencyKey?: string;\n\\
+  ifMatch?: string;\n\\
+  signal?: AbortSignal;\n\\
+}}\n\\
+export async function callControlApi<T = unknown>(baseUrl: string, bearerToken: string, operationId: ControlApiOperationId, options: ControlApiCallOptions = {{}}): Promise<T> {{\n\\
+  const operation = controlApiOperations[operationId];\n\\
+  let path: string = operation.path;\n\\
+  for (const name of operation.pathParameters) {{\n\\
+    const value = options.path?.[name];\n\\
+    if (!value) throw new Error(`Missing path parameter ${{name}}`);\n\\
+    path = path.replace(`{{${{name}}}}`, encodeURIComponent(value));\n\\
+  }}\n\\
+  if (operation.requiresIdempotencyKey && !options.idempotencyKey) throw new Error('Idempotency-Key is required');\n\\
+  if (operation.requiresIfMatch && !options.ifMatch) throw new Error('If-Match is required');\n\\
+  const url = new URL(path, baseUrl || window.location.origin);\n\\
+  for (const [name, value] of Object.entries(options.query ?? {{}})) if (value !== undefined) url.searchParams.set(name, String(value));\n\\
+  const response = await fetch(url, {{method: operation.method, signal: options.signal, headers: {{authorization: `Bearer ${{bearerToken}}`, 'content-type': 'application/json', ...(options.idempotencyKey ? {{'idempotency-key': options.idempotencyKey}} : {{}}), ...(options.ifMatch ? {{'if-match': options.ifMatch}} : {{}})}}, ...(options.body === undefined ? {{}} : {{body: JSON.stringify(options.body)}})}});\n\\
+  if (response.status === 204) return undefined as T;\n\\
+  const value: unknown = await response.json().catch(() => ({{error: 'invalid_response'}}));\n\\
+  if (!response.ok) {{ const error = value as ControlApiError; throw new Error(error.message ?? error.error ?? `Request failed (${{response.status}})`); }}\n\\
+  return value as T;\n\\
+}}\n"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use crate::authentication::PlatformPermission;
