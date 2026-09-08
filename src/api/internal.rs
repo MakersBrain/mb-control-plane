@@ -76,6 +76,7 @@ impl InternalEffects for RootInternalEffects {
     fn product_lookup<'a>(&'a self, provider: &'a str, gtin14: &'a str) -> EffectFuture<'a, Value> {
         Box::pin(async move {
             self.0
+                .transport
                 .extraction_broker
                 .product_lookup(provider, gtin14)
                 .await

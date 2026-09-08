@@ -41,6 +41,9 @@ pub mod recovery;
 /// Fallible API timestamp conversion.
 pub mod timestamp;
 
+/// Startup-validated outbound transport capabilities.
+pub mod transport;
+
 /// Inbound W3C trace-context validation.
 pub mod trace_context;
 

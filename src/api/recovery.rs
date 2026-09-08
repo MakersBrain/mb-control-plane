@@ -68,9 +68,9 @@ pub(super) async fn download_backup(
     Path((_, recovery)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Json<Value>> {
     let driver = control_api::recovery::BackupDownloadDriver::try_new(
-        state.deployment_driver_client.clone(),
-        &state.deployment_driver_url,
-        &state.deployment_driver_authorization,
+        state.transport.deployment_driver_client.clone(),
+        &state.transport.deployment_driver_url,
+        &state.transport.deployment_driver_authorization,
     )
     .map_err(recovery_error)?;
     control_api::recovery::download_backup(

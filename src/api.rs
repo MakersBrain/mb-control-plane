@@ -92,11 +92,7 @@ pub struct AppState {
     request_timeout: Duration,
     synthetic_data_only: bool,
     invitation_signing_key_id: String,
-    deployment_driver_url: url::Url,
-    deployment_driver_authorization: HeaderValue,
-    dns_client: reqwest::Client,
-    deployment_driver_client: reqwest::Client,
-    extraction_broker: ExtractionBrokerClient,
+    transport: control_api::transport::ApiTransportConfig,
 }
 
 fn platform_overview_store(
@@ -191,11 +187,13 @@ impl AppState {
             request_timeout: config.request_timeout,
             synthetic_data_only: config.synthetic_data_only,
             invitation_signing_key_id: config.invitation_signing_key_id,
-            deployment_driver_url: config.deployment_driver_url,
-            deployment_driver_authorization,
-            dns_client,
-            deployment_driver_client,
-            extraction_broker,
+            transport: control_api::transport::ApiTransportConfig::new(
+                dns_client,
+                deployment_driver_client,
+                extraction_broker,
+                config.deployment_driver_url,
+                deployment_driver_authorization,
+            ),
         })
     }
 }
@@ -365,7 +363,7 @@ fn domains_state(state: &AppState) -> Arc<control_api::domains::DomainsState> {
     Arc::new(control_api::domains::DomainsState::new(
         control_persistence::api_domains::DomainPersistence::new(state.tenant_store.clone()),
         state.tenant_domain.clone(),
-        state.dns_client.clone(),
+        state.transport.dns_client.clone(),
     ))
 }
 

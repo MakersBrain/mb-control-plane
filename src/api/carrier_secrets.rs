@@ -98,14 +98,15 @@ async fn driver(
     payload: &Value,
 ) -> ApiResult<Value> {
     let response = state
+        .transport
         .deployment_driver_client
         .post(format!(
             "{}v1/tenants/{workshop}/{action}",
-            state.deployment_driver_url.as_str()
+            state.transport.deployment_driver_url.as_str()
         ))
         .header(
             header::AUTHORIZATION,
-            state.deployment_driver_authorization.clone(),
+            state.transport.deployment_driver_authorization.clone(),
         )
         .header("idempotency-key", idempotency_key)
         .json(payload)

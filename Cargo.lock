@@ -555,6 +555,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "control-domain",
+ "control-extraction-client",
  "control-persistence",
  "jsonwebtoken",
  "opentelemetry",
