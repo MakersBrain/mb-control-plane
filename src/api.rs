@@ -22,8 +22,8 @@ use uuid::Uuid;
 
 use crate::api::routes::{Principal, VerifiedToken, WorkshopScope};
 use crate::api_error::ApiError;
-use crate::config::ApiStateConfig;
 use control_api::authentication::Authenticator;
+use control_api::config::ApiStateConfig;
 use control_api::invitation::InvitationVerifier;
 use control_domain::normalize_email;
 use control_extraction_client::ExtractionBrokerClient;
