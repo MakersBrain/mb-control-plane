@@ -204,6 +204,7 @@ pub(super) async fn ensure_odoo_database(
     tenant_key: &str,
 ) -> Result<(), DriverError> {
     let bridge_token = super::odoo_bridge_token(state)?;
+    let odoo_postgres_password = super::odoo_postgres_password(state)?;
     let (image, extension_volume) = active_odoo_artifacts(state).await?;
     let container = state
         .config
@@ -230,7 +231,7 @@ pub(super) async fn ensure_odoo_database(
             "HostConfig":{"NetworkMode":state.config.docker_network,"ReadonlyRootfs":true,"CapDrop":["ALL"],"Tmpfs":{"/tmp":"rw,noexec,nosuid,size=64m","/var/run/odoo":"rw,noexec,nosuid,size=16m"},"Binds":[format!("{}:/var/lib/odoo",state.config.odoo_volume),format!("{extension_volume}:/opt/mb-extension:ro")]}
         }),
         &[
-            ("odoo.conf", &super::release::odoo_configuration(state, "odoo", &state.config.odoo_postgres_password)?),
+            ("odoo.conf", &super::release::odoo_configuration(state, "odoo", &odoo_postgres_password)?),
             ("bridge-token", bridge_token.as_str()),
         ],
     )
@@ -271,6 +272,7 @@ pub(super) async fn ensure_odoo_break_glass(
     database_ref: &str,
     tenant_key: &str,
 ) -> Result<(), DriverError> {
+    let odoo_postgres_password = super::odoo_postgres_password(state)?;
     let (image, extension_volume) = active_odoo_artifacts(state).await?;
     let container = state
         .config
@@ -310,7 +312,7 @@ pub(super) async fn ensure_odoo_break_glass(
                 )?]
             }
         }),
-        &[("odoo.conf", &super::release::odoo_configuration(state, "odoo", &state.config.odoo_postgres_password)?)],
+        &[("odoo.conf", &super::release::odoo_configuration(state, "odoo", &odoo_postgres_password)?)],
     )
     .await?;
     Ok(())
