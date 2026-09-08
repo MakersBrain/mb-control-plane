@@ -1,6 +1,6 @@
 //! PostgreSQL workflows used by workshop and membership API routes.
 
-use control_domain::{WorkshopPermission, WorkshopRole};
+use control_domain::{OperationKind, WorkshopPermission, WorkshopRole};
 use serde_json::Value;
 use sqlx::PgConnection;
 use time::OffsetDateTime;
@@ -102,6 +102,67 @@ pub struct AcceptInvitationInput<'a> {
     pub idempotency_key: &'a str,
     /// Propagated trace context.
     pub trace: W3cTraceContext,
+}
+
+/// Exact observed authority, catalog contract, and command inputs for enabling
+/// one workshop module.
+pub struct EnableModuleInput<'a> {
+    /// Workshop selected by the authenticated route.
+    pub workshop_id: Uuid,
+    /// Authenticated principal.
+    pub principal_id: Uuid,
+    /// Role observed by route authorization.
+    pub role: WorkshopRole,
+    /// Authority epoch observed by route authorization.
+    pub authority_epoch: i32,
+    /// Stable capability key.
+    pub module_key: &'a str,
+    /// Catalog-owned dependency keys in their canonical order.
+    pub dependencies: &'a [&'a str],
+    /// Catalog-owned Odoo implementation modules.
+    pub odoo_modules: &'a [&'a str],
+    /// Catalog-owned separately provisioned service.
+    pub service: Option<&'a str>,
+    /// Exact optimistic version from If-Match.
+    pub expected_version: i64,
+    /// Stable request identity.
+    pub idempotency_key: &'a str,
+    /// Correlation identifier for operation and audit evidence.
+    pub correlation_id: Uuid,
+    /// Propagated trace context.
+    pub trace: W3cTraceContext,
+}
+
+/// Closed persistence outcomes for module-enable admission.
+pub enum EnableModuleOutcome {
+    /// A previously completed command was loaded for strict application decoding.
+    Replay {
+        /// Stored HTTP status.
+        status: u16,
+        /// Stored response body.
+        body: Option<Value>,
+    },
+    /// The exact command is already being processed.
+    InProgress {
+        /// Durable command identifier.
+        command_id: Uuid,
+        /// Durable operation identifier, when already attached.
+        operation_id: Option<Uuid>,
+        /// Version used to construct the stable response ETag.
+        version: i64,
+    },
+    /// The module was already enabled and no operation was created.
+    Enabled {
+        /// Unchanged module version.
+        version: i64,
+    },
+    /// A new module-enable operation was admitted atomically.
+    Requested {
+        /// Durable operation identifier.
+        operation_id: Uuid,
+        /// New module version.
+        version: i64,
+    },
 }
 
 /// Closed failures from complete workshop transactions.
@@ -1176,6 +1237,261 @@ impl WorkshopPersistence {
             registry_version: active_release.map(|release| release.1),
             release_capabilities,
             modules,
+        })
+    }
+
+    /// Atomically validates and admits one module-enable command in a coherent
+    /// tenant snapshot.
+    pub async fn enable_module(
+        &self,
+        input: EnableModuleInput<'_>,
+    ) -> Result<EnableModuleOutcome, WorkshopWorkflowError> {
+        let mut tx = self.tenant_store.begin(input.workshop_id).await?;
+        sqlx::query("select pg_advisory_xact_lock(hashtextextended($1,0))")
+            .bind(input.workshop_id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(PersistenceError::from)?;
+        match authority_matches(
+            &mut tx,
+            input.workshop_id,
+            input.principal_id,
+            input.role,
+            input.authority_epoch,
+            WorkshopPermission::ManageModules,
+        )
+        .await?
+        {
+            AuthorityMatch::Current => {}
+            AuthorityMatch::Missing => return Err(WorkshopWorkflowError::NotFound),
+            AuthorityMatch::InvalidRole => return Err(WorkshopWorkflowError::ContractDrift),
+            AuthorityMatch::Stale => return Err(WorkshopWorkflowError::Forbidden),
+        }
+        let activation = sqlx::query_as::<
+            _,
+            (i64, String, i32, Vec<String>, Vec<String>, Option<String>),
+        >(
+            "select e.version,a.release_id,a.registry_version,c.dependencies,c.odoo_modules,c.service
+             from control.entitlements e
+             join control.tenant_release_adoptions a
+               on a.workshop_id=e.workshop_id and a.state='active'
+             join control.capability_registry_entries c
+               on c.registry_version=a.registry_version and c.capability_key=$2
+             where e.workshop_id=$1 and e.status='active'
+               and (e.expires_at is null or e.expires_at>now())
+               and (coalesce(e.limits->'capabilities','[]'::jsonb) ? $2
+                    or coalesce(e.limits->'capabilities','[]'::jsonb) ? '*')
+             order by a.activated_at desc,a.id
+             limit 1
+             for share of e,a,c",
+        )
+        .bind(input.workshop_id)
+        .bind(input.module_key)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?
+        .ok_or(WorkshopWorkflowError::Forbidden)?;
+        if activation.3.as_slice() != input.dependencies
+            || activation.4.as_slice() != input.odoo_modules
+            || activation.5.as_deref() != input.service
+        {
+            return Err(WorkshopWorkflowError::Conflict(
+                "active release capability registry does not match this control release",
+            ));
+        }
+        if !input.dependencies.is_empty() {
+            let enabled = sqlx::query_scalar::<_, String>(
+                "select module_key from control.workshop_modules
+                 where workshop_id=$1 and state='enabled' and module_key = any($2)
+                 for share",
+            )
+            .bind(input.workshop_id)
+            .bind(input.dependencies)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(PersistenceError::from)?
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
+            if let Some(missing) = input
+                .dependencies
+                .iter()
+                .find(|dependency| !enabled.contains(**dependency))
+            {
+                return Err(WorkshopWorkflowError::Conflict(match *missing {
+                    "documents" => "enable Documents first",
+                    "invoice-capture" => "enable Invoice capture first",
+                    _ => "enable the required module first",
+                }));
+            }
+        }
+        let resolved_implementation = serde_json::json!({
+            "odoo_modules": activation.4,
+            "service": activation.5,
+        });
+        let payload = serde_json::json!({
+            "module_key": input.module_key,
+            "registry_version": activation.2,
+            "application_release_id": activation.1,
+            "entitlement_version": activation.0,
+            "resolved_implementation": resolved_implementation,
+        });
+        let command_scope = format!(
+            "workshop:{}:capability:{}",
+            input.workshop_id, input.module_key
+        );
+        let command_id = match tx
+            .admit_command(NewCommand {
+                actor_user_id: input.principal_id,
+                scope: &command_scope,
+                command_kind: "capability.enable",
+                idempotency_key: input.idempotency_key,
+                semantic_request: &payload,
+                expected_version: Some(input.expected_version),
+            })
+            .await?
+        {
+            CommandAdmission::New { command_id } => command_id,
+            CommandAdmission::Replay {
+                response_status,
+                response_body,
+                ..
+            } => {
+                tx.commit().await?;
+                return Ok(EnableModuleOutcome::Replay {
+                    status: response_status,
+                    body: response_body,
+                });
+            }
+            CommandAdmission::InProgress {
+                command_id,
+                operation_id,
+            } => {
+                tx.commit().await?;
+                return Ok(EnableModuleOutcome::InProgress {
+                    command_id,
+                    operation_id,
+                    version: input.expected_version,
+                });
+            }
+        };
+        let lifecycle_active = sqlx::query_scalar::<_, bool>(
+            "select
+               exists(select 1 from control.operations where workshop_id=$1 and kind='tenant.lifecycle' and state in ('pending','in_flight','awaiting_reconciliation'))
+               or exists(select 1 from control.tenant_release_adoptions where workshop_id=$1 and state in ('pending','isolating','backing_up','upgrading','verifying','prepared','failed','restoring'))",
+        )
+        .bind(input.workshop_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?;
+        if lifecycle_active {
+            return Err(WorkshopWorkflowError::Conflict(
+                "another database operation is already running",
+            ));
+        }
+        let current = sqlx::query_as::<_, (String, i64)>(
+            "select state,version from control.workshop_modules
+             where workshop_id=$1 and module_key=$2 for update",
+        )
+        .bind(input.workshop_id)
+        .bind(input.module_key)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?;
+        if current.as_ref().map_or(1, |row| row.1) != input.expected_version {
+            return Err(WorkshopWorkflowError::PreconditionFailed);
+        }
+        if current.as_ref().is_some_and(|row| row.0 == "enabled") {
+            let response = serde_json::json!({
+                "state": "enabled",
+                "version": input.expected_version,
+            });
+            tx.complete_command(
+                command_id,
+                CommandResult {
+                    operation_id: None,
+                    response_status: 200,
+                    response_body: Some(&response),
+                    result_ref: None,
+                },
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(EnableModuleOutcome::Enabled {
+                version: input.expected_version,
+            });
+        }
+        let operation_id = Store::enqueue(
+            &mut tx,
+            NewOperation {
+                kind: OperationKind::ModuleEnable,
+                workshop_id: Some(input.workshop_id),
+                target_user_id: None,
+                desired_epoch: None,
+                payload: &payload,
+                requested_by: Some(input.principal_id),
+                correlation_id: input.correlation_id,
+                idempotency_key: &format!("command:{command_id}"),
+            },
+            input.trace,
+        )
+        .await?;
+        let changed = sqlx::query(
+            "insert into control.workshop_modules(workshop_id,module_key,state,operation_id,requested_by,version,registry_version,application_release_id,entitlement_version,resolved_implementation)
+             values($1,$2,'requested',$3,$4,2,$6,$7,$8,$9)
+             on conflict(workshop_id,module_key) do update set
+               state='requested',operation_id=excluded.operation_id,requested_by=excluded.requested_by,
+               requested_at=now(),enabled_at=null,version=control.workshop_modules.version+1,
+               registry_version=excluded.registry_version,application_release_id=excluded.application_release_id,
+               entitlement_version=excluded.entitlement_version,resolved_implementation=excluded.resolved_implementation
+             where control.workshop_modules.version=$5",
+        )
+        .bind(input.workshop_id)
+        .bind(input.module_key)
+        .bind(operation_id)
+        .bind(input.principal_id)
+        .bind(input.expected_version)
+        .bind(activation.2)
+        .bind(&activation.1)
+        .bind(activation.0)
+        .bind(&resolved_implementation)
+        .execute(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?
+        .rows_affected();
+        if changed != 1 {
+            return Err(WorkshopWorkflowError::PreconditionFailed);
+        }
+        let version = input.expected_version + 1;
+        audit_command(
+            &mut tx,
+            Some(input.principal_id),
+            Some(input.workshop_id),
+            "module.enable",
+            "workshop_module",
+            input.module_key,
+            input.correlation_id,
+            command_id,
+        )
+        .await?;
+        let response = serde_json::json!({
+            "operation_id": operation_id,
+            "version": version,
+            "state": "requested",
+        });
+        tx.complete_command(
+            command_id,
+            CommandResult {
+                operation_id: Some(operation_id),
+                response_status: 202,
+                response_body: Some(&response),
+                result_ref: None,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(EnableModuleOutcome::Requested {
+            operation_id,
+            version,
         })
     }
 

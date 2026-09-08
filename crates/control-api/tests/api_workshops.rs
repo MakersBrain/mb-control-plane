@@ -1,9 +1,10 @@
 use control_api::invitation::{InvitationVerifier, VerifiedInvitation};
 use control_api::workshops::{
-    CreateWorkshop, IntegrationOrigins, InviteBody, RoleBody, WorkshopError, WorkshopState,
-    accept_invitation, accept_ownership_transfer, create_ownership_transfer, create_workshop,
-    integrations, invite, modules, prepare_ownership_acceptance, remove_member, resend_invitation,
-    revoke_invitation, update_member,
+    CreateWorkshop, IntegrationOrigins, InviteBody, ModuleEnableScope, RoleBody, WorkshopError,
+    WorkshopState, accept_invitation, accept_ownership_transfer, create_ownership_transfer,
+    create_workshop, enable_module, integrations, invite, modules, prepare_module_enable,
+    prepare_ownership_acceptance, remove_member, resend_invitation, revoke_invitation,
+    update_member,
 };
 use control_domain::{WorkshopPermission, WorkshopRole};
 use control_persistence::Store;
@@ -339,6 +340,579 @@ async fn module_snapshot_is_tenant_bound_and_revalidates_exact_authority() {
         modules(&state, authority).await,
         Err(WorkshopError::Forbidden)
     ));
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn module_enable_is_atomic_replayable_and_revalidates_authority() {
+    let fixture = fixture().await;
+    let actor = user(&fixture.store, "module-operator").await;
+    let owner = user(&fixture.store, "module-owner").await;
+    let workshop_id = workshop(&fixture.store, "module-enable").await;
+    membership(&fixture.store, workshop_id, owner, "owner", 1).await;
+    membership(&fixture.store, workshop_id, actor, "studio_manager", 7).await;
+
+    let digest = |byte: char| format!("sha256:{}", byte.to_string().repeat(64));
+    let release_id = format!("odoo-2026.09.08-{}", &actor.simple().to_string()[..12]);
+    sqlx::query(
+        "insert into control.capability_registry_versions(version,source_digest,active)
+         values(1,$1,true)",
+    )
+    .bind(digest('1'))
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert registry version");
+    sqlx::query(
+        "insert into control.capability_registry_entries(
+           registry_version,capability_key,dependencies,odoo_modules,service,
+           minimum_release,enforcement_adapter)
+         values
+           (1,'documents','{}','{}','paperless','0.1.0','paperless_service'),
+           (1,'invoice-capture',array['documents'],array['mb_invoice_capture'],null,
+            '0.1.0','odoo_modules')",
+    )
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert registry entries");
+    sqlx::query(
+        "insert into control.application_releases(
+           id,source_commit,odoo_version,odoo_subject_digest,extension_subject_digest,
+           odoo_runtime,extension_bundle,pair_qualifications,manifest_digest,addon_versions,
+           compatibility,bridge_contract,schema_epoch,change_class,required_postconditions,
+           manifest,signature_bundle_ref,extension_signature_ref,sbom_ref,published_at,status,
+           publication_idempotency_key,publication_request_digest)
+         values($1,$2,'19.0',$3,$4,'{}','{}','[{}]',$5,'{}','{}','mb_control/v1',1,'A',
+                '[]',$6,'oci://signature','oci://extension-signature','oci://sbom',now(),
+                'active',$7,$8)",
+    )
+    .bind(&release_id)
+    .bind("a".repeat(40))
+    .bind(digest('2'))
+    .bind(digest('3'))
+    .bind(digest('4'))
+    .bind(serde_json::json!({"release_id":release_id,"capability_registry_version":1}))
+    .bind(format!("publish-{release_id}"))
+    .bind(vec![8_u8; 32])
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert active release");
+    let database_id = Uuid::new_v4();
+    sqlx::query(
+        "insert into control.odoo_databases(
+           id,workshop_id,kind,database_ref,public_hostname,label,state,routable)
+         values($1,$2,'primary',$3,$4,'Module enable database','ready',true)",
+    )
+    .bind(database_id)
+    .bind(workshop_id)
+    .bind(format!("mb_{}", database_id.simple()))
+    .bind(format!("{}.example.test", database_id.simple()))
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert database");
+    sqlx::query(
+        "insert into control.tenant_release_adoptions(
+           id,workshop_id,database_id,release_id,registry_version,state,target_schema_epoch,
+           activated_at)
+         values($1,$2,$3,$4,1,'active',1,now())",
+    )
+    .bind(Uuid::new_v4())
+    .bind(workshop_id)
+    .bind(database_id)
+    .bind(&release_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert active adoption");
+    sqlx::query(
+        "insert into control.entitlements(workshop_id,version,plan,status,limits,signature)
+         values($1,3,'studio','active',$2,'fixture-signature')",
+    )
+    .bind(workshop_id)
+    .bind(serde_json::json!({"capabilities":["documents","invoice-capture"]}))
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert entitlement");
+
+    let state = state(&fixture);
+    let scope = ModuleEnableScope {
+        workshop_id,
+        principal_id: actor,
+        role: WorkshopRole::StudioManager,
+        authority_epoch: 7,
+    };
+    let trace = W3cTraceContext {
+        trace_parent: Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".into()),
+        trace_state: Some("vendor=module-enable".into()),
+    };
+    let semantic_request = serde_json::json!({
+        "module_key":"documents",
+        "registry_version":1,
+        "application_release_id":release_id,
+        "entitlement_version":3,
+        "resolved_implementation":{"odoo_modules":[],"service":"paperless"},
+    });
+    let pending_command = Uuid::new_v4();
+    sqlx::query(
+        "insert into control.commands(
+           id,actor_user_id,scope,command_kind,idempotency_key,request_digest,expected_version)
+         values($1,$2,$3,'capability.enable','module-enable-pending',$4,1)",
+    )
+    .bind(pending_command)
+    .bind(actor)
+    .bind(format!("workshop:{workshop_id}:capability:documents"))
+    .bind(
+        control_persistence::api_commands::request_digest(&semantic_request)
+            .expect("pending command digest")
+            .as_slice(),
+    )
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert pending module command");
+    let in_progress = enable_module(
+        &state,
+        scope,
+        prepare_module_enable("documents").expect("documents catalog entry"),
+        1,
+        "module-enable-pending",
+        W3cTraceContext::default(),
+    )
+    .await
+    .expect("project pending command");
+    assert_eq!(in_progress.status, axum::http::StatusCode::ACCEPTED);
+    assert_eq!(in_progress.version, 1);
+    assert_eq!(
+        in_progress.body,
+        serde_json::json!({
+            "command_id":pending_command,
+            "operation_id":null,
+            "in_progress":true,
+        })
+    );
+    sqlx::query("delete from control.commands where id=$1")
+        .bind(pending_command)
+        .execute(fixture.store.pool())
+        .await
+        .expect("remove pending command fixture");
+
+    sqlx::query(
+        "update control.capability_registry_entries set dependencies=array['invoice-capture']
+         where registry_version=1 and capability_key='documents'",
+    )
+    .execute(fixture.store.pool())
+    .await
+    .expect("drift registry entry");
+    assert!(matches!(
+        enable_module(
+            &state,
+            scope,
+            prepare_module_enable("documents").expect("documents catalog entry"),
+            1,
+            "module-enable-registry-drift",
+            W3cTraceContext::default(),
+        )
+        .await,
+        Err(WorkshopError::Conflict(
+            "active release capability registry does not match this control release"
+        ))
+    ));
+    sqlx::query(
+        "update control.capability_registry_entries set dependencies='{}'
+         where registry_version=1 and capability_key='documents'",
+    )
+    .execute(fixture.store.pool())
+    .await
+    .expect("restore registry entry");
+    sqlx::query(
+        "update control.entitlements set expires_at=now()-interval '1 second'
+         where workshop_id=$1",
+    )
+    .bind(workshop_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("expire entitlement");
+    assert!(matches!(
+        enable_module(
+            &state,
+            scope,
+            prepare_module_enable("documents").expect("documents catalog entry"),
+            1,
+            "module-enable-expired-entitlement",
+            W3cTraceContext::default(),
+        )
+        .await,
+        Err(WorkshopError::Forbidden)
+    ));
+    sqlx::query("update control.entitlements set expires_at=null where workshop_id=$1")
+        .bind(workshop_id)
+        .execute(fixture.store.pool())
+        .await
+        .expect("restore entitlement expiry");
+
+    let mut lifecycle_writer = fixture.store.begin().await.expect("begin lifecycle writer");
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended($1,0))")
+        .bind(workshop_id.to_string())
+        .execute(&mut *lifecycle_writer)
+        .await
+        .expect("lock lifecycle writer");
+    let lifecycle_id = Uuid::new_v4();
+    let concurrent_state = state.clone();
+    let mut enable_task = tokio::spawn(async move {
+        enable_module(
+            &concurrent_state,
+            scope,
+            prepare_module_enable("documents").expect("documents catalog entry"),
+            1,
+            "module-enable-behind-lifecycle",
+            W3cTraceContext::default(),
+        )
+        .await
+    });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut enable_task)
+            .await
+            .is_err(),
+        "module enable must wait for the lifecycle lock"
+    );
+    sqlx::query(
+        "insert into control.operations(
+           id,kind,queue,workshop_id,payload,requested_by,correlation_id,idempotency_key)
+         values($1,'tenant.lifecycle','tenant-lifecycle',$2,'{}',$3,$4,$5)",
+    )
+    .bind(lifecycle_id)
+    .bind(workshop_id)
+    .bind(actor)
+    .bind(Uuid::new_v4())
+    .bind(format!("lifecycle-{lifecycle_id}"))
+    .execute(&mut *lifecycle_writer)
+    .await
+    .expect("insert concurrent lifecycle operation");
+    lifecycle_writer
+        .commit()
+        .await
+        .expect("commit lifecycle writer");
+    assert!(matches!(
+        enable_task.await.expect("join blocked module enable"),
+        Err(WorkshopError::Conflict(
+            "another database operation is already running"
+        ))
+    ));
+    let serialized_writes = sqlx::query_as::<_, (i64, i64)>(
+        "select
+           (select count(*) from control.commands where idempotency_key='module-enable-behind-lifecycle'),
+           (select count(*) from control.workshop_modules where workshop_id=$1)",
+    )
+    .bind(workshop_id)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("load serialized no-write evidence");
+    assert_eq!(serialized_writes, (0, 0));
+    sqlx::query("delete from control.operations where id=$1")
+        .bind(lifecycle_id)
+        .execute(fixture.store.pool())
+        .await
+        .expect("remove lifecycle fixture");
+
+    let first = enable_module(
+        &state,
+        scope,
+        prepare_module_enable("documents").expect("documents catalog entry"),
+        1,
+        "module-enable-documents",
+        trace.clone(),
+    )
+    .await
+    .expect("enable documents");
+    assert_eq!(first.status, axum::http::StatusCode::ACCEPTED);
+    assert_eq!(first.version, 2);
+    assert_eq!(first.body["state"], "requested");
+    let replay = enable_module(
+        &state,
+        scope,
+        prepare_module_enable("documents").expect("documents catalog entry"),
+        1,
+        "module-enable-documents",
+        trace,
+    )
+    .await
+    .expect("replay documents");
+    assert_eq!(replay.status, first.status);
+    assert_eq!(replay.body, first.body);
+
+    let operation_id = Uuid::parse_str(
+        first.body["operation_id"]
+            .as_str()
+            .expect("operation response id"),
+    )
+    .expect("operation UUID");
+    let evidence = sqlx::query_as::<_, (String, i64, String, String, Option<String>, i64, i64)>(
+        "select wm.state,wm.version,o.kind,c.command_kind,c.result_ref,
+                (select count(*) from control.audit_events where action='module.enable'
+                   and workshop_id=$1 and target_id='documents'),
+                (select count(*) from control.operations where id=$2 and workshop_id=$1
+                   and trace_parent is not null and trace_state='vendor=module-enable')
+         from control.workshop_modules wm
+         join control.operations o on o.id=wm.operation_id
+         join control.commands c on c.operation_id=o.id
+         where wm.workshop_id=$1 and wm.module_key='documents'",
+    )
+    .bind(workshop_id)
+    .bind(operation_id)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("load atomic module evidence");
+    assert_eq!(
+        evidence,
+        (
+            "requested".into(),
+            2,
+            "module.enable".into(),
+            "capability.enable".into(),
+            None,
+            1,
+            1
+        )
+    );
+    let durable_operation = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            serde_json::Value,
+            Option<Uuid>,
+            String,
+            Uuid,
+            Option<String>,
+            Option<String>,
+        ),
+    >(
+        "select kind,queue,payload,requested_by,idempotency_key,correlation_id,
+                trace_parent,trace_state
+         from control.operations where id=$1",
+    )
+    .bind(operation_id)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("load exact operation evidence");
+    assert_eq!(durable_operation.0, "module.enable");
+    assert_eq!(durable_operation.1, "tenant-reconciliation");
+    assert_eq!(durable_operation.2, semantic_request);
+    assert_eq!(durable_operation.3, Some(actor));
+    assert!(durable_operation.4.starts_with("command:"));
+    assert_eq!(
+        durable_operation.6.as_deref(),
+        Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+    );
+    assert_eq!(durable_operation.7.as_deref(), Some("vendor=module-enable"));
+    let durable_command = sqlx::query_as::<
+        _,
+        (
+            Uuid,
+            Option<i32>,
+            Option<serde_json::Value>,
+            Vec<u8>,
+            Option<String>,
+            Uuid,
+            serde_json::Value,
+        ),
+    >(
+        "select c.id,c.response_status,c.response_body,c.request_digest,c.result_ref,
+                a.correlation_id,a.detail
+         from control.commands c
+         join control.audit_events a on a.workshop_id=$2 and a.action='module.enable'
+           and a.target_id='documents' and a.detail->>'command_id'=c.id::text
+         where c.operation_id=$1",
+    )
+    .bind(operation_id)
+    .bind(workshop_id)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("load exact command and audit evidence");
+    assert_eq!(durable_command.1, Some(202));
+    assert_eq!(durable_command.2.as_ref(), Some(&first.body));
+    assert_eq!(
+        durable_command.3,
+        control_persistence::api_commands::request_digest(&semantic_request)
+            .expect("expected command digest")
+    );
+    assert_eq!(durable_command.4, None);
+    assert_eq!(durable_command.5, durable_operation.5);
+    assert_eq!(
+        durable_command.6["command_id"],
+        durable_command.0.to_string()
+    );
+    assert_eq!(durable_command.6["result_class"], "accepted");
+
+    let missing_dependency = enable_module(
+        &state,
+        scope,
+        prepare_module_enable("invoice-capture").expect("invoice catalog entry"),
+        1,
+        "module-enable-invoice",
+        W3cTraceContext::default(),
+    )
+    .await;
+    assert!(matches!(
+        missing_dependency,
+        Err(WorkshopError::Conflict("enable Documents first"))
+    ));
+    assert!(matches!(
+        enable_module(
+            &state,
+            scope,
+            prepare_module_enable("documents").expect("documents catalog entry"),
+            1,
+            "module-enable-stale-cas",
+            W3cTraceContext::default(),
+        )
+        .await,
+        Err(WorkshopError::PreconditionFailed("If-Match is stale"))
+    ));
+    sqlx::query(
+        "update control.memberships set authority_epoch=8
+         where workshop_id=$1 and user_id=$2",
+    )
+    .bind(workshop_id)
+    .bind(actor)
+    .execute(fixture.store.pool())
+    .await
+    .expect("rotate module authority");
+    assert!(matches!(
+        enable_module(
+            &state,
+            scope,
+            prepare_module_enable("documents").expect("documents catalog entry"),
+            2,
+            "module-enable-after-revocation",
+            W3cTraceContext::default(),
+        )
+        .await,
+        Err(WorkshopError::Forbidden)
+    ));
+    let current_scope = ModuleEnableScope {
+        authority_epoch: 8,
+        ..scope
+    };
+    sqlx::query("update control.entitlements set status='revoked' where workshop_id=$1")
+        .bind(workshop_id)
+        .execute(fixture.store.pool())
+        .await
+        .expect("revoke entitlement");
+    assert!(matches!(
+        enable_module(
+            &state,
+            current_scope,
+            prepare_module_enable("documents").expect("documents catalog entry"),
+            2,
+            "module-enable-revoked-entitlement",
+            W3cTraceContext::default(),
+        )
+        .await,
+        Err(WorkshopError::Forbidden)
+    ));
+    sqlx::query("update control.entitlements set status='active' where workshop_id=$1")
+        .bind(workshop_id)
+        .execute(fixture.store.pool())
+        .await
+        .expect("restore entitlement");
+    sqlx::query(
+        "update control.workshop_modules
+         set state='installing',version=version+1
+         where workshop_id=$1 and module_key='documents'",
+    )
+    .bind(workshop_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("start documents installation");
+    sqlx::query(
+        "update control.workshop_modules
+         set state='enabled',version=version+1,enabled_at=now()
+         where workshop_id=$1 and module_key='documents'",
+    )
+    .bind(workshop_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("finish documents installation");
+    let already_enabled = enable_module(
+        &state,
+        current_scope,
+        prepare_module_enable("documents").expect("documents catalog entry"),
+        4,
+        "module-enable-already-enabled",
+        W3cTraceContext::default(),
+    )
+    .await
+    .expect("complete already-enabled command");
+    assert_eq!(already_enabled.status, axum::http::StatusCode::OK);
+    assert_eq!(already_enabled.version, 4);
+    assert_eq!(
+        already_enabled.body,
+        serde_json::json!({"state":"enabled","version":4})
+    );
+    let unchanged_effects = sqlx::query_as::<_, (i64, i64)>(
+        "select
+           (select count(*) from control.operations where workshop_id=$1 and kind='module.enable'),
+           (select count(*) from control.audit_events where workshop_id=$1 and action='module.enable')",
+    )
+    .bind(workshop_id)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("load already-enabled no-effect evidence");
+    assert_eq!(unchanged_effects, (1, 1));
+    sqlx::query(
+        "create function control.reject_module_enable_audit() returns trigger
+         language plpgsql as $$ begin
+           if new.action='module.enable' and new.target_id='invoice-capture' then
+             raise exception 'forced module audit failure';
+           end if;
+           return new;
+         end $$",
+    )
+    .execute(fixture.store.pool())
+    .await
+    .expect("create scoped late-failure function");
+    sqlx::query(
+        "create trigger reject_module_enable_audit before insert on control.audit_events
+         for each row execute function control.reject_module_enable_audit()",
+    )
+    .execute(fixture.store.pool())
+    .await
+    .expect("create scoped late-failure trigger");
+    assert!(matches!(
+        enable_module(
+            &state,
+            current_scope,
+            prepare_module_enable("invoice-capture").expect("invoice catalog entry"),
+            1,
+            "module-enable-late-failure",
+            W3cTraceContext::default(),
+        )
+        .await,
+        Err(WorkshopError::Persistence(_))
+    ));
+    let rolled_back = sqlx::query_as::<_, (i64, i64, i64)>(
+        "select
+           (select count(*) from control.workshop_modules
+             where workshop_id=$1 and module_key='invoice-capture'),
+           (select count(*) from control.operations
+             where workshop_id=$1 and kind='module.enable'),
+           (select count(*) from control.commands where scope=$2)",
+    )
+    .bind(workshop_id)
+    .bind(format!("workshop:{workshop_id}:capability:invoice-capture"))
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("load late rollback evidence");
+    assert_eq!(rolled_back, (0, 1, 0));
+    let counts = sqlx::query_as::<_, (i64, i64)>(
+        "select (select count(*) from control.operations where workshop_id=$1),
+                (select count(*) from control.commands where scope like $2)",
+    )
+    .bind(workshop_id)
+    .bind(format!("workshop:{workshop_id}:capability:%"))
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("load no-write counts");
+    assert_eq!(counts, (1, 2));
     fixture.cleanup().await;
 }
 

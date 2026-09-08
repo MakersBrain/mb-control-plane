@@ -880,7 +880,9 @@ pub struct OwnershipTransferAcceptResponse {
 }
 
 #[derive(Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ModuleEnableCommandResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<Uuid>,
     pub version: i64,
     pub state: String,

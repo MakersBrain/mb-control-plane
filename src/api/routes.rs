@@ -538,7 +538,7 @@ public_routes! {
     "/v1/ownership-transfers/{id}/accept" => [post(workshops::accept_ownership_transfer) => Authenticated];
     "/v1/workshops/{id}/integrations" => [get(workshops::integrations) => Workshop(ViewWorkshop)];
     "/v1/workshops/{id}/modules" => [get(workshops::modules) => Workshop(ViewWorkshop)];
-    "/v1/workshops/{id}/modules/{module_key}/enable" => [post(enable_module) => Workshop(ManageModules)];
+    "/v1/workshops/{id}/modules/{module_key}/enable" => [post(workshops::enable_module) => Workshop(ManageModules)];
     "/v1/workshops/{id}/webshop" => [get(webshop::get) => Workshop(ViewWorkshop)];
     "/v1/workshops/{id}/webshop/onboarding/refresh" => [post(webshop::refresh) => Workshop(ManageModules)];
     "/v1/workshops/{id}/webshop/onboarding/complete" => [post(webshop::complete) => Workshop(ManageModules)];
@@ -1073,6 +1073,22 @@ mod tests {
         assert_eq!(
             route.access,
             RouteAccess::Workshop(WorkshopPermission::ViewWorkshop)
+        );
+    }
+
+    #[test]
+    fn workshop_module_enable_route_uses_canonical_handler_and_manage_authority() {
+        let route = specs()
+            .into_iter()
+            .find(|route| {
+                route.method == "post"
+                    && route.path == "/v1/workshops/{id}/modules/{module_key}/enable"
+            })
+            .expect("workshop module-enable route");
+        assert_eq!(route.handler, "workshops::enable_module");
+        assert_eq!(
+            route.access,
+            RouteAccess::Workshop(WorkshopPermission::ManageModules)
         );
     }
 

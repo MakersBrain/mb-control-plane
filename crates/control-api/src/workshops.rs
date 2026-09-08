@@ -1,8 +1,9 @@
 //! Workshop, invitation, membership, and ownership-transfer request contracts.
 
 use crate::contracts::{
-    IntegrationResponse, InvitationResponse, MemberDetailResponse, MemberResponse, ModuleResponse,
-    OwnershipTransferResponse, WorkshopSummaryResponse,
+    CommandInProgressResponse, IntegrationResponse, InvitationResponse, MemberDetailResponse,
+    MemberResponse, ModuleEnableCommandResponse, ModuleResponse, OwnershipTransferResponse,
+    WorkshopSummaryResponse,
 };
 use axum::http::StatusCode;
 use control_domain::{WorkshopPermission, WorkshopRole, normalize_email};
@@ -84,6 +85,34 @@ pub struct WorkshopMutation {
     /// HTTP status.
     pub status: StatusCode,
     /// JSON response.
+    pub body: Value,
+}
+
+/// Exact middleware authority observed for a module-enable request.
+#[derive(Clone, Copy)]
+pub struct ModuleEnableScope {
+    /// Workshop selected by the route.
+    pub workshop_id: Uuid,
+    /// Authenticated principal.
+    pub principal_id: Uuid,
+    /// Role observed by route authorization.
+    pub role: WorkshopRole,
+    /// Authority epoch observed by route authorization.
+    pub authority_epoch: i32,
+}
+
+/// Catalog-bound module-enable request prepared before persistence.
+pub struct PreparedModuleEnable {
+    bundle: &'static control_domain::modules::ModuleBundle,
+}
+
+/// Exact HTTP projection of a module-enable outcome.
+pub struct ModuleEnableMutation {
+    /// HTTP status.
+    pub status: StatusCode,
+    /// Version used by the response ETag.
+    pub version: i64,
+    /// Strictly typed response serialized to its exact wire shape.
     pub body: Value,
 }
 
@@ -242,6 +271,112 @@ pub async fn modules(
         .await
         .map_err(workflow_error)?;
     Ok(project_modules(workshop_id, role, snapshot))
+}
+
+/// Binds a stable module key to the immutable catalog before database access.
+pub fn prepare_module_enable(module_key: &str) -> Result<PreparedModuleEnable, WorkshopError> {
+    control_domain::modules::bundle(module_key)
+        .map(|bundle| PreparedModuleEnable { bundle })
+        .ok_or(WorkshopError::NotFound)
+}
+
+/// Enables or replays one catalog-bound workshop capability atomically.
+pub async fn enable_module(
+    state: &WorkshopState,
+    scope: ModuleEnableScope,
+    prepared: PreparedModuleEnable,
+    expected_version: i64,
+    idempotency_key: &str,
+    trace: W3cTraceContext,
+) -> Result<ModuleEnableMutation, WorkshopError> {
+    let bundle = prepared.bundle;
+    let outcome = state
+        .persistence
+        .enable_module(workshop_db::EnableModuleInput {
+            workshop_id: scope.workshop_id,
+            principal_id: scope.principal_id,
+            role: scope.role,
+            authority_epoch: scope.authority_epoch,
+            module_key: bundle.key,
+            dependencies: bundle.dependencies,
+            odoo_modules: bundle.odoo_modules,
+            service: bundle.service,
+            expected_version,
+            idempotency_key,
+            correlation_id: Uuid::new_v4(),
+            trace,
+        })
+        .await
+        .map_err(workflow_error)?;
+    project_module_enable(outcome)
+}
+
+fn project_module_enable(
+    outcome: workshop_db::EnableModuleOutcome,
+) -> Result<ModuleEnableMutation, WorkshopError> {
+    match outcome {
+        workshop_db::EnableModuleOutcome::Replay { status, body } => {
+            let status = StatusCode::from_u16(status).map_err(|_| WorkshopError::ContractDrift)?;
+            let body = body.ok_or(WorkshopError::ContractDrift)?;
+            let response: ModuleEnableCommandResponse =
+                serde_json::from_value(body).map_err(|_| WorkshopError::ContractDrift)?;
+            if response.version <= 0
+                || !matches!(
+                    (status, response.state.as_str(), response.operation_id),
+                    (StatusCode::OK, "enabled", None)
+                        | (StatusCode::ACCEPTED, "requested", Some(_))
+                )
+            {
+                return Err(WorkshopError::ContractDrift);
+            }
+            module_enable_response(status, response)
+        }
+        workshop_db::EnableModuleOutcome::InProgress {
+            command_id,
+            operation_id,
+            version,
+        } => Ok(ModuleEnableMutation {
+            status: StatusCode::ACCEPTED,
+            version,
+            body: serde_json::to_value(CommandInProgressResponse {
+                command_id: Some(command_id),
+                operation_id,
+                in_progress: true,
+            })
+            .map_err(|_| WorkshopError::ContractDrift)?,
+        }),
+        workshop_db::EnableModuleOutcome::Enabled { version } => module_enable_response(
+            StatusCode::OK,
+            ModuleEnableCommandResponse {
+                operation_id: None,
+                version,
+                state: "enabled".into(),
+            },
+        ),
+        workshop_db::EnableModuleOutcome::Requested {
+            operation_id,
+            version,
+        } => module_enable_response(
+            StatusCode::ACCEPTED,
+            ModuleEnableCommandResponse {
+                operation_id: Some(operation_id),
+                version,
+                state: "requested".into(),
+            },
+        ),
+    }
+}
+
+fn module_enable_response(
+    status: StatusCode,
+    response: ModuleEnableCommandResponse,
+) -> Result<ModuleEnableMutation, WorkshopError> {
+    let version = response.version;
+    Ok(ModuleEnableMutation {
+        status,
+        version,
+        body: serde_json::to_value(response).map_err(|_| WorkshopError::ContractDrift)?,
+    })
 }
 
 fn project_modules(
@@ -1006,5 +1141,65 @@ mod tests {
         assert_eq!(by_key["ceramics-production"].state, "unavailable");
         assert_eq!(by_key["ceramics-production"].version, 1);
         assert_eq!(by_key["catalogue"].state, "available");
+    }
+
+    #[test]
+    fn module_enable_projection_is_strict_and_preserves_distinct_wire_shapes() {
+        assert!(prepare_module_enable("documents").is_ok());
+        assert!(matches!(
+            prepare_module_enable("unknown"),
+            Err(WorkshopError::NotFound)
+        ));
+
+        let enabled =
+            project_module_enable(workshop_db::EnableModuleOutcome::Enabled { version: 3 })
+                .expect("enabled response");
+        assert_eq!(enabled.status, StatusCode::OK);
+        assert_eq!(enabled.body, json!({"state":"enabled","version":3}));
+
+        let operation_id = Uuid::new_v4();
+        let requested = project_module_enable(workshop_db::EnableModuleOutcome::Requested {
+            operation_id,
+            version: 2,
+        })
+        .expect("requested response");
+        assert_eq!(requested.status, StatusCode::ACCEPTED);
+        assert_eq!(
+            requested.body,
+            json!({"operation_id":operation_id,"state":"requested","version":2})
+        );
+
+        let command_id = Uuid::new_v4();
+        let in_progress = project_module_enable(workshop_db::EnableModuleOutcome::InProgress {
+            command_id,
+            operation_id: None,
+            version: 1,
+        })
+        .expect("in-progress response");
+        assert_eq!(
+            in_progress.body,
+            json!({"command_id":command_id,"operation_id":null,"in_progress":true})
+        );
+
+        for body in [
+            json!({"state":"enabled","version":3,"operation_id":operation_id}),
+            json!({"state":"requested","version":2}),
+            json!({"state":"enabled","version":3,"unexpected":true}),
+        ] {
+            assert!(matches!(
+                project_module_enable(workshop_db::EnableModuleOutcome::Replay {
+                    status: 200,
+                    body: Some(body),
+                }),
+                Err(WorkshopError::ContractDrift)
+            ));
+        }
+        assert!(matches!(
+            project_module_enable(workshop_db::EnableModuleOutcome::Replay {
+                status: 200,
+                body: None,
+            }),
+            Err(WorkshopError::ContractDrift)
+        ));
     }
 }

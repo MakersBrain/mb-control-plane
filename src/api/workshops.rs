@@ -144,6 +144,39 @@ pub(super) async fn modules(
         .map_err(workshop_error)
 }
 
+pub(super) async fn enable_module(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Extension(scope): Extension<WorkshopScope>,
+    Path((_, module_key)): Path<(Uuid, String)>,
+) -> ApiResult<(StatusCode, HeaderMap, Json<Value>)> {
+    let client_key = idempotency(&headers)?.to_owned();
+    let resource = format!("capability-{}-{module_key}", scope.workshop_id);
+    let expected = expected_version(&headers, &resource)?;
+    let prepared =
+        control_api::workshops::prepare_module_enable(&module_key).map_err(workshop_error)?;
+    let result = control_api::workshops::enable_module(
+        &workshop_state(&state),
+        control_api::workshops::ModuleEnableScope {
+            workshop_id: scope.workshop_id,
+            principal_id: scope.principal_id,
+            role: scope.role,
+            authority_epoch: scope.authority_epoch,
+        },
+        prepared,
+        expected,
+        &client_key,
+        crate::telemetry::current_trace_context(),
+    )
+    .await
+    .map_err(workshop_error)?;
+    Ok((
+        result.status,
+        etag(&resource, result.version)?,
+        Json(result.body),
+    ))
+}
+
 pub(super) async fn members(
     State(state): State<Arc<AppState>>,
     Extension(scope): Extension<WorkshopScope>,

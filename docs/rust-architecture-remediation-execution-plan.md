@@ -134,10 +134,10 @@ Current measured state:
 - Compatibility-source SQL inventory currently contains zero lexical query
   constructors in `src/worker.rs`; its former 17 inline test queries now live in
   the package-owned `control-persistence` worker-runtime PostgreSQL target. The
-  remaining inventory contains 20 across `src/api.rs` and `src/api/**`, and
+  remaining inventory contains 16 across `src/api.rs` and `src/api/**`, and
   166 across `src/docker_driver.rs` and `src/docker_driver/**`. These are mixed
   production and inline-test counts, not a claim that every occurrence is a
-  production query. Root `src/api.rs` retains six production SQL constructors;
+  production query. Root `src/api.rs` retains two production SQL constructors;
   root `src/docker_driver/release.rs` now retains zero.
 
 Execute the remaining work in this order:
