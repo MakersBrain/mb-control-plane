@@ -24,9 +24,10 @@ The root invitation facade and the simple driver host/filesystem projection
 facades are removed. The source-inspection registry is down to 0 tests (0
 literal reads, zero dynamic scans), and all four required
 golden-artifact families have independent checked-in evidence. The full local
-workspace test and strict Clippy gates pass. The canonical PostgreSQL 17 wrapper,
-real digest-pinned Odoo bridge suite, and local exact-SHA five-image release
-dry-run also pass. Remaining work includes the
+workspace test and strict Clippy gates pass. The canonical PostgreSQL 17
+wrapper, Odoo/release wrapper self-tests, and local exact-SHA release
+preflight pass; live Odoo and publishing-free release environments remain
+unconfigured. Remaining work includes the
 rest of the platform API, router/binary facade extraction, production cutover of
 the remaining driver implementation,
 compatibility-root removal, Docker recovery, and the remote exact-SHA release
