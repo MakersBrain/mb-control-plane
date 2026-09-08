@@ -1711,11 +1711,11 @@ dry-run. All statuses must refer to that exact SHA.
 - [ ] `control-driver` owns its complete application and builds/tests alone.
 - [ ] No application depends on the root, another application, `sqlx`, or
   `anyhow`.
-- [ ] `control-persistence` exposes concrete `thiserror` errors and has no
+- [x] `control-persistence` exposes concrete `thiserror` errors and has no
   `anyhow` dependency or source use.
 - [ ] `control-runtime-secrets` owns secret resolution; application runtime and
   handler state contain no `SecretString`, raw database URL, or bearer value.
-- [ ] Only `control-driver` depends on `control-driver-os`; only
+- [x] Only `control-driver` depends on `control-driver-os`; only
   `control-driver-os` contains registered unsafe code.
 - [ ] `control-persistence` owns every production SQL workflow and migration.
 - [ ] The compatibility root contains no domain, contract, persistence, worker,
