@@ -239,6 +239,10 @@ Current measured state:
   redundant platform api substate`). The two remaining privacy handlers now
   consume the composed `AppState` directly; the obsolete root `PlatformState`
   adapter and its `FromRef` shim are deleted.
+- The current API secret-boundary checkpoint is `e8939f6` (`refactor: hide api
+  secrets behind package values`). `ApiStateConfig` now carries package-owned
+  one-shot secret values rather than `SecretString` fields; startup consumes
+  each value while constructing the narrow credential or transport capability.
 - The latest dormant-driver cleanup is `77398bb` (`refactor: remove dormant
   route publication coordinator`). The unreachable 4,379-line speculative
   coordinator and its three source scans are deleted; active startup continues
