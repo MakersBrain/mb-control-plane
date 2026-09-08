@@ -1069,6 +1069,9 @@ foundational package.
 The provider conversion is now centralized in the telemetry boundary and all
 extraction-client callers consume it directly, removing the former outbound
 HTTP compatibility helper.
+The foundational transport package now has independent profile and socket
+validation tests, keeping its redirect, proxy, and listener invariants
+verified outside the compatibility root.
 
 ## Phase 3: extract `control-driver`
 

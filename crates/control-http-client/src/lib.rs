@@ -74,3 +74,26 @@ pub fn extraction_broker_service_client() -> Result<reqwest::Client, String> {
         .cloned()
         .map_err(Clone::clone)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_and_internal_profiles_build_with_bounded_defaults() {
+        external_api_builder("test-external")
+            .build()
+            .expect("external transport profile");
+        internal_service_builder("test-internal")
+            .build()
+            .expect("internal transport profile");
+    }
+
+    #[test]
+    fn deployment_driver_rejects_relative_socket_paths() {
+        assert!(matches!(
+            deployment_driver_client(Duration::from_secs(1), Some(Path::new("relative.sock"))),
+            Err(DeploymentDriverClientError::InvalidSocket)
+        ));
+    }
+}
