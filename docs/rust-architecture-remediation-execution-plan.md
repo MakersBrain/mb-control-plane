@@ -66,12 +66,19 @@ Current measured state:
   `control-api` owns their least-capability mutation state, validation,
   method-specific authorization bridge, replay headers, handlers, and route
   metadata. The duplicate root governance handlers are deleted; remaining
-  platform governance and release routes are still root-owned.
+  platform dashboard and release lifecycle handlers are still root-owned.
+- Privacy read and mutation ownership is now package-owned for platform privacy
+  overview, request reads, retention runs, request decisions, processor-task
+  acknowledgements, incident commands, and legal-hold commands. Each mutation
+  route has package-owned validation, idempotency/version handling, trace
+  propagation, typed errors, and method-specific authorization middleware;
+  duplicate root handlers are deleted and the checked-in security inventory is
+  regenerated.
 - Privacy read ownership is now package-owned for platform privacy overview,
   platform request listing, and authenticated subject request listing/detail.
   `control-api` owns their least-capability state, route metadata, authorization
   bridges, ETag projection, and bounded errors; duplicate root read handlers are
-  deleted while privacy mutations remain in the root composition boundary.
+  deleted.
 - Internal bearer comparison is now a package-owned authentication primitive;
   the root credential adapter delegates to `control-api` and retains no duplicate
   constant-time parser.
@@ -80,6 +87,11 @@ Current measured state:
   extension image, and pair qualification are selected as one mutually-bound
   capability with closed typed errors. Release preparation, extension
   materialization, and runtime observation no longer duplicate that selector.
+- Release route publication is now owned by
+  `control-driver::release_orchestration`: ordered route writes, generation
+  publication, gateway reload, and exact route/generation rollback on reload
+  failure are expressed through a typed effect port with recording evidence.
+  Root code retains only concrete Docker/filesystem transport and lease renewal.
 - The complete five-route webshop HTTP family is owned by `control-api` at
   `de196ff` (`refactor: move webshop routes to API package`):
   platform and workshop dashboards, refresh, completion, and deactivation use
