@@ -29,7 +29,6 @@ use crate::command::{
     CommandAdmission, CommandError, CommandResult, CommandTransaction, NewCommand,
 };
 use crate::config::ApiStateConfig;
-use crate::outbound_http::TraceRequestBuilderExt as _;
 use control_api::invitation::InvitationVerifier;
 use control_domain::{OperationKind, WorkshopRole, normalize_email};
 use control_extraction_client::ExtractionBrokerClient;
@@ -196,7 +195,7 @@ impl AppState {
             config.extraction_broker_url.as_str(),
             &extraction_broker_token,
             Duration::from_secs(12),
-            Arc::new(|request| request.with_current_trace_context()),
+            Arc::new(crate::outbound_http::current_extraction_trace_context),
         )?;
         let deployment_driver_authorization =
             sensitive_bearer_header(config.deployment_driver_token.expose_for_construction())?;

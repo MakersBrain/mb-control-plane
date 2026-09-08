@@ -626,6 +626,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "control-extraction-client"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "control-contracts",
+ "control-domain",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.19",
+ "tokio",
+ "url",
+ "wiremock",
+]
+
+[[package]]
 name = "control-persistence"
 version = "0.1.0"
 dependencies = [
@@ -665,7 +681,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
- "control-contracts",
  "control-domain",
  "control-persistence",
  "control-runtime-secrets",
@@ -1856,6 +1871,7 @@ dependencies = [
  "control-domain",
  "control-driver",
  "control-driver-os",
+ "control-extraction-client",
  "control-persistence",
  "control-process-runtime",
  "control-runtime-secrets",

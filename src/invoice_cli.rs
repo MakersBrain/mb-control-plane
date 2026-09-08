@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -9,7 +10,6 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
-use crate::integrations::extraction::{ExtractionBrokerClient, InvoiceJobClientError};
 use crate::invoice_input::{
     InspectedInput, LogicalGroup, LogicalSource, MediaType, groups_for_file_mode,
     groups_for_page_mode, inspect_inputs_best_effort, inspect_manifest,
@@ -18,6 +18,7 @@ use control_contracts::{
     INVOICE_JOB_SCHEMA_VERSION, InvoiceCapabilities, InvoiceJobFailureStage, InvoiceJobState,
     InvoiceJobStatusEnvelope, InvoiceJobTask,
 };
+use control_extraction_client::{ExtractionBrokerClient, InvoiceJobClientError};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -314,10 +315,12 @@ async fn run(cli: Cli) -> anyhow::Result<std::process::ExitCode> {
             };
             let token = control_runtime_secrets::required("CONTROL_INVOICE_CLI_BROKER_TOKEN")
                 .map_err(anyhow::Error::msg)?;
-            let client = ExtractionBrokerClient::new(
+            let client = ExtractionBrokerClient::try_from_parts(
+                crate::outbound_http::extraction_broker_service_client()?,
                 &endpoint,
                 &token,
                 Duration::from_secs(args.timeout_seconds),
+                Arc::new(crate::outbound_http::current_extraction_trace_context),
             )?;
             let capabilities = client
                 .invoice_capabilities()
@@ -393,7 +396,13 @@ async fn run(cli: Cli) -> anyhow::Result<std::process::ExitCode> {
         let token = control_runtime_secrets::required("CONTROL_INVOICE_CLI_BROKER_TOKEN")
             .map_err(anyhow::Error::msg)?;
         let timeout = Duration::from_secs(args.timeout_seconds);
-        let client = ExtractionBrokerClient::new(&endpoint, &token, timeout)?;
+        let client = ExtractionBrokerClient::try_from_parts(
+            crate::outbound_http::extraction_broker_service_client()?,
+            &endpoint,
+            &token,
+            timeout,
+            Arc::new(crate::outbound_http::current_extraction_trace_context),
+        )?;
         let capabilities = client
             .invoice_capabilities()
             .await
@@ -1756,7 +1765,7 @@ mod tests {
             state: InvoiceJobState::Failed,
             retryable: false,
             retry_after_seconds: None,
-            error: Some(crate::integrations::extraction::InvoiceJobError {
+            error: Some(control_contracts::InvoiceJobError {
                 stage: InvoiceJobFailureStage::Provider,
                 class: class.into(),
                 retryable: false,
@@ -1787,7 +1796,7 @@ mod tests {
         let capabilities = InvoiceCapabilities {
             schema_version: 1,
             broker_instance_id: "instance-1".into(),
-            providers: vec![crate::integrations::extraction::InvoiceProviderCapability {
+            providers: vec![control_contracts::InvoiceProviderCapability {
                 id: "azure-document-intelligence".into(),
                 model: "prebuilt-invoice".into(),
                 version: "0.1.0".into(),
@@ -1798,7 +1807,7 @@ mod tests {
                 page_probe: true,
                 multi_page: true,
             }],
-            limits: crate::integrations::extraction::InvoiceJobLimits {
+            limits: control_contracts::InvoiceJobLimits {
                 maximum_source_bytes: crate::invoice_input::MAX_SOURCE_BYTES,
                 maximum_selected_pages: 100,
                 maximum_provider_policy: 1,

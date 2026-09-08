@@ -22,8 +22,6 @@ pub mod email_delivery;
 pub mod email_domains;
 /// Durable extraction orchestration and effect-order policy.
 pub mod extraction;
-/// Versioned extraction broker client and wire validation.
-pub mod extraction_client;
 mod invitation_signing;
 /// Membership and entitlement application orchestration.
 pub mod legacy_application;

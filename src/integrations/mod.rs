@@ -1,6 +1,5 @@
 pub mod azure;
 pub mod deployment_driver;
-pub mod extraction;
 pub mod inventory_vision;
 pub mod odoo;
 pub mod openai_document;

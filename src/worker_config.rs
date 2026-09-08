@@ -18,9 +18,9 @@ use control_worker::queue_policy::{
 };
 
 use crate::config::ConfigError;
-use crate::integrations::extraction::ExtractionBrokerClient;
 use crate::integrations::rauthy::RauthyClient;
 use crate::outbound_http::TraceRequestBuilderExt as _;
+use control_extraction_client::ExtractionBrokerClient;
 use control_worker::domains::CloudflareCustomHostnameClient;
 use control_worker::privacy_client::PrivacyProcessorClient;
 
@@ -141,10 +141,17 @@ impl WorkerConfig {
             .transpose()?;
         let extraction_broker = requires_extraction_broker(queue)
             .then(|| {
-                ExtractionBrokerClient::new(
+                ExtractionBrokerClient::try_from_parts(
+                    crate::outbound_http::extraction_broker_service_client().map_err(|_| {
+                        ConfigError::Invalid {
+                            name: "CONTROL_EXTRACTION_BROKER_URL",
+                            reason: "could not initialize the extraction broker capability".into(),
+                        }
+                    })?,
                     &required(configuration, "CONTROL_EXTRACTION_BROKER_URL")?,
                     &required(secret, "CONTROL_EXTRACTION_BROKER_TOKEN")?,
                     Duration::from_secs(120),
+                    Arc::new(crate::outbound_http::current_extraction_trace_context),
                 )
                 .map_err(|_| ConfigError::Invalid {
                     name: "CONTROL_EXTRACTION_BROKER_URL",
@@ -422,10 +429,17 @@ fn deployment_driver_config(
 fn build_extraction_broker(
     inputs: AuthenticatedEndpointInputs,
 ) -> Result<ExtractionBrokerClient, ConfigError> {
-    ExtractionBrokerClient::new(
+    ExtractionBrokerClient::try_from_parts(
+        crate::outbound_http::extraction_broker_service_client().map_err(|_| {
+            ConfigError::Invalid {
+                name: "CONTROL_EXTRACTION_BROKER_URL",
+                reason: "could not initialize the extraction broker capability".into(),
+            }
+        })?,
         inputs.url.as_str(),
         &inputs.token.expose_for_construction(),
         Duration::from_secs(120),
+        Arc::new(crate::outbound_http::current_extraction_trace_context),
     )
     .map_err(|_| ConfigError::Invalid {
         name: "CONTROL_EXTRACTION_BROKER_URL",

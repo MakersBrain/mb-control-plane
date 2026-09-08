@@ -484,6 +484,7 @@ def check_package_edges() -> None:
     foundational = {
         "control-domain",
         "control-contracts",
+        "control-extraction-client",
         "control-persistence",
         "control-process-runtime",
     }

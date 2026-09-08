@@ -5,10 +5,10 @@ use serde_json::Value;
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::integrations::extraction::ExtractionBrokerClient;
 use crate::integrations::paperless::PaperlessClient;
 use crate::worker_config::{DeploymentDriverConfig, WorkerConfig};
 use control_domain::IntegrationError;
+use control_extraction_client::ExtractionBrokerClient;
 #[cfg(test)]
 use control_persistence::lock_current_operation_lease;
 use control_persistence::{LeaseRenewal, LeasedOperation, OperationStoreError, Store, TenantStore};

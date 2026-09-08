@@ -8,12 +8,17 @@ const EXTERNAL_API_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 #[allow(dead_code)]
 static TENANT_SERVICE_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
 static PAPERLESS_SERVICE_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+static EXTRACTION_BROKER_SERVICE_CLIENT: OnceLock<Result<reqwest::Client, String>> =
+    OnceLock::new();
 
 #[cfg(test)]
 static TENANT_SERVICE_CLIENT_BUILDS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 #[cfg(test)]
 static PAPERLESS_SERVICE_CLIENT_BUILDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static EXTRACTION_BROKER_SERVICE_CLIENT_BUILDS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 fn bounded_builder(user_agent: &'static str) -> reqwest::ClientBuilder {
@@ -86,6 +91,31 @@ pub(crate) fn paperless_service_client() -> anyhow::Result<reqwest::Client> {
         .map_err(|error| anyhow::anyhow!(error.clone()))
 }
 
+/// Returns the process-scoped transport pool used for authenticated calls to
+/// the platform-owned extraction broker.
+pub(crate) fn extraction_broker_service_client() -> anyhow::Result<reqwest::Client> {
+    let client = EXTRACTION_BROKER_SERVICE_CLIENT.get_or_init(|| {
+        #[cfg(test)]
+        EXTRACTION_BROKER_SERVICE_CLIENT_BUILDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+        internal_service_builder("mb-extraction-client")
+            .build()
+            .map_err(|error| error.to_string())
+    });
+    client
+        .as_ref()
+        .cloned()
+        .map_err(|error| anyhow::anyhow!(error.clone()))
+}
+
+/// Captures the current span as an optional validated extraction-client trace carrier.
+pub(crate) fn current_extraction_trace_context() -> Option<control_extraction_client::TraceContext>
+{
+    let context = crate::telemetry::current_trace_context();
+    let parent = context.trace_parent.as_deref()?;
+    control_extraction_client::TraceContext::try_new(parent, context.trace_state.as_deref()).ok()
+}
+
 /// Adds the current W3C trace context immediately before an outbound request is sent.
 ///
 /// This belongs on the request builder rather than the client builder: clients are
@@ -156,12 +186,18 @@ mod tests {
         tenant_service_client().expect("second shared tenant-service client");
         paperless_service_client().expect("first shared Paperless client");
         paperless_service_client().expect("second shared Paperless client");
+        extraction_broker_service_client().expect("first shared extraction-broker client");
+        extraction_broker_service_client().expect("second shared extraction-broker client");
         assert_eq!(
             TENANT_SERVICE_CLIENT_BUILDS.load(std::sync::atomic::Ordering::SeqCst),
             1
         );
         assert_eq!(
             PAPERLESS_SERVICE_CLIENT_BUILDS.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            EXTRACTION_BROKER_SERVICE_CLIENT_BUILDS.load(std::sync::atomic::Ordering::SeqCst),
             1
         );
     }
@@ -254,6 +290,18 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
+        Mock::given(method("GET"))
+            .and(path("/health/ready"))
+            .and(header("authorization", format!("Bearer {SECRET}")))
+            .and(header_regex(
+                "traceparent",
+                "^00-4bf92f3577b34da6a3ce929d0e0e4736-[0-9a-f]{16}-01$",
+            ))
+            .and(header("tracestate", "vendor=value"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
 
         async {
             let client = external_api_builder("mb-policy-test")
@@ -271,6 +319,16 @@ mod tests {
             // and the correlation carrier.
             tracing::trace!(request = ?request, "test outbound request prepared");
             client.execute(request).await.unwrap();
+
+            let extraction = control_extraction_client::ExtractionBrokerClient::try_from_parts(
+                extraction_broker_service_client().unwrap(),
+                &server.uri(),
+                SECRET,
+                Duration::from_secs(2),
+                Arc::new(current_extraction_trace_context),
+            )
+            .unwrap();
+            extraction.ready().await.unwrap();
         }
         .instrument(request_span)
         .await;

@@ -17,6 +17,7 @@ members = [
     "crates/control-driver",
     "crates/control-driver-os",
     "crates/control-domain",
+    "crates/control-extraction-client",
     "crates/control-persistence",
     "crates/control-process-runtime",
     "crates/control-runtime-secrets",
@@ -123,6 +124,7 @@ control-contracts = { path = "crates/control-contracts" }
 control-api = { path = "crates/control-api" }
 control-driver = { path = "crates/control-driver" }
 control-driver-os = { path = "crates/control-driver-os" }
+control-extraction-client = { path = "crates/control-extraction-client" }
 control-persistence = { path = "crates/control-persistence" }
 control-process-runtime = { path = "crates/control-process-runtime" }
 control-runtime-secrets = { path = "crates/control-runtime-secrets" }

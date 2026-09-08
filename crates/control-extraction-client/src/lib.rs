@@ -1,5 +1,8 @@
-//! Authenticated extraction-broker transport owned by the worker application.
+//! Authenticated, bounded extraction-broker transport shared by control-plane applications.
+#![deny(missing_docs)]
+#![forbid(unsafe_code)]
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,9 +19,60 @@ use url::Url;
 
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
-/// Adds composition-owned request metadata, such as the current trace context.
-pub type RequestDecorator =
-    Arc<dyn Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder + Send + Sync>;
+/// Supplies the current validated W3C trace context at request-send time.
+///
+/// The provider cannot observe or mutate the request, so URL, authentication,
+/// timeout, and body policy remain owned by this client.
+///
+/// ```compile_fail
+/// use std::sync::Arc;
+/// use control_extraction_client::TraceContextProvider;
+///
+/// let _provider: TraceContextProvider = Arc::new(|request: reqwest::RequestBuilder| {
+///     request.header("x-uncontrolled", "value")
+/// });
+/// ```
+pub type TraceContextProvider = Arc<dyn Fn() -> Option<TraceContext> + Send + Sync>;
+
+/// A semantically validated W3C trace carrier.
+///
+/// Its header values are opaque and can only be injected by the client.
+#[derive(Clone)]
+pub struct TraceContext {
+    trace_parent: HeaderValue,
+    trace_state: Option<HeaderValue>,
+}
+
+/// A supplied W3C trace carrier is malformed.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[error("outbound trace context is invalid")]
+pub struct TraceContextError;
+
+impl TraceContext {
+    /// Validates and protects a W3C trace parent and optional trace state.
+    pub fn try_new(
+        trace_parent: &str,
+        trace_state: Option<&str>,
+    ) -> Result<Self, TraceContextError> {
+        if !valid_trace_parent(trace_parent) || trace_state.is_some_and(|v| !valid_trace_state(v)) {
+            return Err(TraceContextError);
+        }
+        let mut trace_parent =
+            HeaderValue::from_str(trace_parent).map_err(|_| TraceContextError)?;
+        trace_parent.set_sensitive(true);
+        let trace_state = trace_state
+            .map(|value| {
+                let mut value = HeaderValue::from_str(value).map_err(|_| TraceContextError)?;
+                value.set_sensitive(true);
+                Ok(value)
+            })
+            .transpose()?;
+        Ok(Self {
+            trace_parent,
+            trace_state,
+        })
+    }
+}
 
 /// Authenticated, bounded extraction-broker capability.
 #[derive(Clone)]
@@ -27,7 +81,7 @@ pub struct ExtractionBrokerClient {
     endpoint: Url,
     authorization: HeaderValue,
     timeout: Duration,
-    decorate: RequestDecorator,
+    trace_context: TraceContextProvider,
 }
 
 /// Concrete failure from the durable invoice-job protocol.
@@ -75,7 +129,7 @@ impl ExtractionBrokerClient {
         endpoint: &str,
         token: &str,
         timeout: Duration,
-        decorate: RequestDecorator,
+        trace_context: TraceContextProvider,
     ) -> Result<Self, ExtractionClientConfigError> {
         let endpoint = Url::parse(endpoint.trim_end_matches('/'))
             .map_err(|_| ExtractionClientConfigError::Endpoint)?;
@@ -93,7 +147,7 @@ impl ExtractionBrokerClient {
             endpoint,
             authorization,
             timeout,
-            decorate,
+            trace_context,
         ))
     }
 
@@ -102,24 +156,30 @@ impl ExtractionBrokerClient {
         endpoint: Url,
         authorization: HeaderValue,
         timeout: Duration,
-        decorate: RequestDecorator,
+        trace_context: TraceContextProvider,
     ) -> Self {
         Self {
             http,
             endpoint,
             authorization,
             timeout,
-            decorate,
+            trace_context,
         }
     }
 
     fn request(&self, method: reqwest::Method, url: Url) -> reqwest::RequestBuilder {
-        (self.decorate)(
-            self.http
-                .request(method, url)
-                .header(reqwest::header::AUTHORIZATION, self.authorization.clone())
-                .timeout(self.timeout),
-        )
+        let mut request = self
+            .http
+            .request(method, url)
+            .header(reqwest::header::AUTHORIZATION, self.authorization.clone())
+            .timeout(self.timeout);
+        if let Some(context) = (self.trace_context)() {
+            request = request.header("traceparent", context.trace_parent);
+            if let Some(trace_state) = context.trace_state {
+                request = request.header("tracestate", trace_state);
+            }
+        }
+        request
     }
 
     /// Performs the legacy immediate invoice extraction request.
@@ -348,6 +408,81 @@ impl ExtractionBrokerClient {
     }
 }
 
+fn valid_trace_parent(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() < 55 || bytes[2] != b'-' || bytes[35] != b'-' || bytes[52] != b'-' {
+        return false;
+    }
+    let version = &bytes[..2];
+    lowercase_hex(version)
+        && version != b"ff"
+        && lowercase_hex(&bytes[3..35])
+        && bytes[3..35].iter().any(|byte| *byte != b'0')
+        && lowercase_hex(&bytes[36..52])
+        && bytes[36..52].iter().any(|byte| *byte != b'0')
+        && lowercase_hex(&bytes[53..55])
+        && if version == b"00" {
+            bytes.len() == 55
+        } else {
+            bytes.len() == 55 || bytes.get(55) == Some(&b'-')
+        }
+}
+
+fn lowercase_hex(value: &[u8]) -> bool {
+    value
+        .iter()
+        .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+}
+
+fn valid_trace_state(value: &str) -> bool {
+    if value.len() > 512 {
+        return false;
+    }
+    let mut keys = HashSet::new();
+    for (index, member) in value.split(',').enumerate() {
+        if index == 32 {
+            return false;
+        }
+        let member = member.trim_matches([' ', '\t']);
+        if member.is_empty() {
+            continue;
+        }
+        let Some((key, member_value)) = member.split_once('=') else {
+            return false;
+        };
+        if !valid_trace_state_key(key)
+            || !valid_trace_state_value(member_value)
+            || !keys.insert(key)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn valid_trace_state_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    (1..=256).contains(&bytes.len())
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes[1..].iter().all(|byte| trace_key_byte(*byte))
+}
+
+fn trace_key_byte(byte: u8) -> bool {
+    byte.is_ascii_lowercase()
+        || byte.is_ascii_digit()
+        || matches!(byte, b'_' | b'-' | b'*' | b'/' | b'@')
+}
+
+fn valid_trace_state_value(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    (1..=256).contains(&bytes.len())
+        && bytes
+            .iter()
+            .all(|byte| matches!(byte, 0x20..=0x7e) && !matches!(byte, b',' | b'='))
+        && matches!(bytes[bytes.len() - 1], 0x21..=0x7e)
+        && !matches!(bytes[bytes.len() - 1], b',' | b'=')
+}
+
 fn map_post_transport(error: reqwest::Error) -> IntegrationError {
     if error.is_connect() || error.is_builder() {
         IntegrationError::Unavailable
@@ -487,6 +622,8 @@ mod tests {
     use wiremock::matchers::{body_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    const TRACE_PARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
     fn live_client(endpoint: &str, timeout: Duration) -> ExtractionBrokerClient {
         ExtractionBrokerClient::try_from_parts(
             reqwest::Client::builder()
@@ -496,7 +633,7 @@ mod tests {
             endpoint,
             "fixture-token",
             timeout,
-            Arc::new(|request| request.header("x-trace-fixture", "present")),
+            Arc::new(|| TraceContext::try_new(TRACE_PARENT, Some("vendor=value")).ok()),
         )
         .unwrap()
     }
@@ -548,7 +685,7 @@ mod tests {
             endpoint.clone(),
             authorization,
             Duration::from_secs(17),
-            Arc::new(|request| request.header("x-test-context", "present")),
+            Arc::new(|| TraceContext::try_new(TRACE_PARENT, Some("vendor=value")).ok()),
         );
         let request = client
             .request(
@@ -566,9 +703,180 @@ mod tests {
             request.headers()[reqwest::header::AUTHORIZATION],
             "Bearer fixture-token"
         );
-        assert_eq!(request.headers()["x-test-context"], "present");
+        assert_eq!(request.headers()["traceparent"], TRACE_PARENT);
+        assert_eq!(request.headers()["tracestate"], "vendor=value");
+        assert!(request.headers()["traceparent"].is_sensitive());
+        assert!(request.headers()["tracestate"].is_sensitive());
         assert_eq!(request.timeout(), Some(&Duration::from_secs(17)));
         assert!(bare.headers().get(reqwest::header::AUTHORIZATION).is_none());
+    }
+
+    fn request_with_trace(provider: TraceContextProvider) -> reqwest::Request {
+        let endpoint = Url::parse("https://broker.example.test").unwrap();
+        let mut authorization = HeaderValue::from_static("Bearer fixture-token");
+        authorization.set_sensitive(true);
+        ExtractionBrokerClient::from_validated_parts(
+            reqwest::Client::new(),
+            endpoint.clone(),
+            authorization,
+            Duration::from_secs(1),
+            provider,
+        )
+        .request(reqwest::Method::GET, endpoint)
+        .build()
+        .unwrap()
+    }
+
+    #[test]
+    fn absent_or_invalid_trace_context_injects_no_trace_headers() {
+        let absent = request_with_trace(Arc::new(|| None));
+        assert!(!absent.headers().contains_key("traceparent"));
+        assert!(!absent.headers().contains_key("tracestate"));
+
+        for (parent, state) in [
+            ("not-a-traceparent", Some("vendor=value")),
+            (
+                "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+                None,
+            ),
+            (
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+                None,
+            ),
+            (
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-G1",
+                None,
+            ),
+            (
+                "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                None,
+            ),
+            (TRACE_PARENT, Some("Upper=value")),
+            (TRACE_PARENT, Some("vendor=value,vendor=duplicate")),
+        ] {
+            let parent = parent.to_owned();
+            let state = state.map(str::to_owned);
+            let request = request_with_trace(Arc::new(move || {
+                TraceContext::try_new(&parent, state.as_deref()).ok()
+            }));
+            assert!(!request.headers().contains_key("traceparent"));
+            assert!(!request.headers().contains_key("tracestate"));
+        }
+    }
+
+    #[test]
+    fn trace_parent_accepts_level_two_flags_and_future_versions() {
+        for parent in [
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-02",
+            "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-fe",
+            "7e-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03-",
+            "7e-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03-future-field",
+        ] {
+            assert!(TraceContext::try_new(parent, None).is_ok(), "{parent}");
+        }
+    }
+
+    #[test]
+    fn trace_parent_rejects_invalid_version_extension_syntax() {
+        for parent in [
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03-extension",
+            "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03extension",
+        ] {
+            assert!(TraceContext::try_new(parent, None).is_err(), "{parent}");
+        }
+    }
+
+    #[test]
+    fn trace_state_accepts_level_two_members_keys_and_boundaries() {
+        let simple_key = format!("a{}", "b".repeat(255));
+        let members_32 = (0..32)
+            .map(|index| format!("k{index}=v"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let bytes_512 = format!("{simple_key}={}", "v".repeat(255));
+
+        for state in [
+            String::new(),
+            " \t".to_owned(),
+            ",a=v".to_owned(),
+            "a=v,".to_owned(),
+            "a=v,,b=w".to_owned(),
+            "a=v, \t,b=w".to_owned(),
+            "a=v".to_owned(),
+            "1key=v".to_owned(),
+            "a0_-*/=v".to_owned(),
+            "a@system=v".to_owned(),
+            "a@@system=v".to_owned(),
+            "a= value with spaces".to_owned(),
+            "a=v \t, \tb=w".to_owned(),
+            format!("a={}", "v".repeat(256)),
+            format!("{simple_key}=v"),
+            members_32,
+            ",".repeat(31),
+            bytes_512.clone(),
+        ] {
+            assert!(
+                TraceContext::try_new(TRACE_PARENT, Some(&state)).is_ok(),
+                "{state}"
+            );
+        }
+        assert_eq!(bytes_512.len(), 512);
+    }
+
+    #[test]
+    fn trace_state_rejects_malformed_duplicate_and_out_of_bounds_members() {
+        let simple_too_long = format!("a{}=v", "b".repeat(256));
+        let value_too_long = format!("a={}", "v".repeat(257));
+        let members_32 = (0..32)
+            .map(|index| format!("k{index}=v"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let bytes_513 = format!("a{}={}", "b".repeat(255), "v".repeat(256));
+
+        for state in [
+            "Upper=v".to_owned(),
+            "@system=v".to_owned(),
+            "tenant.name@system=v".to_owned(),
+            "a=".to_owned(),
+            "a=value=other".to_owned(),
+            "a=value\tother".to_owned(),
+            "a=v,a=w".to_owned(),
+            simple_too_long,
+            value_too_long,
+            format!("{members_32},overflow=v"),
+            ",".repeat(32),
+            bytes_513,
+        ] {
+            assert!(
+                TraceContext::try_new(TRACE_PARENT, Some(&state)).is_err(),
+                "{state}"
+            );
+        }
+    }
+
+    #[test]
+    fn construction_rejects_relative_endpoints_and_blank_credentials() {
+        let trace_context: TraceContextProvider = Arc::new(|| None);
+        assert!(matches!(
+            ExtractionBrokerClient::try_from_parts(
+                reqwest::Client::new(),
+                "relative",
+                "fixture-token",
+                Duration::ZERO,
+                trace_context.clone(),
+            ),
+            Err(ExtractionClientConfigError::Endpoint)
+        ));
+        assert!(matches!(
+            ExtractionBrokerClient::try_from_parts(
+                reqwest::Client::new(),
+                "https://broker.example.test",
+                " ",
+                Duration::ZERO,
+                trace_context,
+            ),
+            Err(ExtractionClientConfigError::Authorization)
+        ));
     }
 
     #[test]
@@ -601,7 +909,8 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/health/ready"))
             .and(header("authorization", "Bearer fixture-token"))
-            .and(header("x-trace-fixture", "present"))
+            .and(header("traceparent", TRACE_PARENT))
+            .and(header("tracestate", "vendor=value"))
             .and(header("user-agent", "mb-extraction-client"))
             .respond_with(ResponseTemplate::new(401))
             .expect(1)
