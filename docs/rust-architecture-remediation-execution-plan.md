@@ -12,10 +12,11 @@ This plan is complete only when the final gate in this document passes at one
 revision. Passing an earlier tranche does not waive a later compatibility,
 database, Docker, Odoo, or release check.
 
-## Checkpoint status (2026-09-07)
+## Checkpoint status (2026-09-08)
 
 The release-database rollback consolidation, worker extraction,
-authentication/error boundary, domain and workshop API verticals, recovery
+authentication/error boundary, domain and workshop API verticals, identity
+linking, internal metrics, recovery
 overview/duplication/download/creation/restore workflows, processor-task
 acknowledgement, worker email/domain/route/onboarding provider cutovers, and
 typed driver orchestration tranche are implemented and independently reviewed.
@@ -39,8 +40,14 @@ must not be read as current counts.
 
 Current measured state:
 
-- The latest production checkpoint is `55a9b40` (`refactor: extract operation
-  retry`), following fleet reconciliation at `28156a0`, worker runner-shadow
+- The latest production checkpoint is `fb4b4ec` (`refactor: extract release
+  tenant preparation`). The immediately preceding checkpoints extracted
+  internal metrics at `7d5eb0c`, moved invoice-review policy to the domain at
+  `7110c00`, removed worker driver forwarding exports at `d5121e3`, extracted
+  identity linking at `ab70a6d`, extracted release-database identity at
+  `6a084fe`, removed the worker release adapter at `20fbef7`, and moved shared
+  release policy to `control-domain` at `91f456a`. Earlier checkpoints include
+  operation retry at `55a9b40`, fleet reconciliation at `28156a0`, worker runner-shadow
   removal at `4abb295`, operation detail at `bc16551`, executor-quiescence at
   `e0b4461`, extraction-policy input
   consolidation at `72dfb2b`, workshop integrations at `2997ef2`, the worker
@@ -55,8 +62,10 @@ Current measured state:
   domain/route/onboarding shims, removed five driver facades, and retired one
   registered lexical source test.
 - The last clean full local Rust architecture run passed on exact checkpoint
-  `081b39e`, including lifecycle, workshop-integration, privacy-export, and
-  privacy-worker cutovers. Every gate passed. The rollback,
+  `89be255`. Every gate passed. Focused compile, strict Clippy, architecture,
+  and semantic PostgreSQL gates also pass for the current checkpoints. A later
+  full-wrapper attempt was discarded because it overlapped an uncommitted
+  worker import edit; it is not evidence for or against a clean revision. The rollback,
   recovery-creation, and recovery-restore PostgreSQL evidence also passed
   against fresh disposable digest-pinned PostgreSQL 17 clusters. Restore
   evidence includes cross-tenant substitution rejection, late-write atomic
@@ -82,12 +91,13 @@ Current measured state:
   and all 12 stable executable names. Earlier prose counted 32 before the first
   ten internal rows were retired; the checked TSV is authoritative.
 - Compatibility-source SQL inventory currently contains 17 lexical query
-  constructors in `src/worker.rs` (all inline test fixtures), 41 across
+  constructors in `src/worker.rs` (all inline test fixtures), 27 across
   `src/api.rs` and `src/api/**`, and
-  191 across `src/docker_driver.rs` and `src/docker_driver/**`. These are mixed
+  185 across `src/docker_driver.rs` and `src/docker_driver/**`. These are mixed
   production and inline-test counts, not a claim that every occurrence is a
-  production query. After the current rollback extraction, root
-  `src/docker_driver/release.rs` retains 11 sites.
+  production query. Root `src/api.rs` retains 13 production SQL constructors;
+  root `src/docker_driver/release.rs` retains five, all in the extension-volume
+  lifecycle.
 
 Execute the remaining work in this order:
 
@@ -133,6 +143,15 @@ Execute the remaining work in this order:
    is NULL instead of violating the command constraint. The two root SQL sites,
    policy helper, and duplicate tests are removed, with exact disposable
    PostgreSQL evidence passing.
+   Identity linking is complete at `ab70a6d`: the package owns the canonical
+   route and strict 200/201/202 contracts, persistence owns one serialized
+   atomic transaction, disabled identities and users fail closed, and the four
+   root SQL constructors and old handler are deleted. Seven disposable
+   PostgreSQL cases cover concurrency, replay, rollback, and the real HTTP
+   route. Internal metrics are complete at `7d5eb0c`: eight root SQL
+   constructors moved behind one read-only repeatable-read snapshot, package
+   rendering preserves exact labels and headers, and root keeps only guarded
+   composition plus its process-local HTTP recorder.
    Finish route-state,
    router, authentication/error, OpenAPI, application-startup, and binary-facade
    ownership only after their named persistence capabilities exist. Each commit
@@ -149,17 +168,30 @@ Execute the remaining work in this order:
    processor client once. The root lifecycle adapter is removed at `4103e4e`:
    package-owned production effects preserve live trace resolution inside the
    lifecycle span, and the obsolete deployment-driver forwarding functions are
-   also deleted. Extraction and release retain the cross-boundary prerequisites
-   described in W4 and W5.
+   also deleted. The release adapter is removed at `20fbef7`; live dispatch
+   calls the package directly and shared release policy is owned by
+   `control-domain` at `91f456a`. Worker-only deployment-driver forwarding
+   exports are removed at `d5121e3`. All 17 remaining `src/worker.rs` SQL
+   constructors are unique cfg(test) PostgreSQL fixtures, not production
+   persistence. Invoice-review policy moved to `control-domain` at `7110c00`,
+   removing one extraction prerequisite. Extraction retains the neutral
+   Paperless, structured-invoice, and broker ownership prerequisites described
+   in W4.
    Extraction-policy inputs and PDF page estimation are consolidated at
    `72dfb2b`, deleting the duplicate root config types, normalization mapping,
-   estimator, and test-only forwarding surface. The shared Paperless and invoice
-   capabilities still gate deletion of the remaining extraction adapter.
+   estimator, and test-only forwarding surface. Shared Paperless transport,
+   structured invoice parsing, and broker ownership still gate deletion of the
+   remaining extraction adapter.
    The cfg(test)-only root runner shadow is removed at `4abb295`; production-path
    package tests now cover renewal shutdown, scope validation, terminal
    dispositions, and privacy-safe logging, retiring its stale import-ledger row.
    This removed 321 net lines without changing the live loop.
-4. **Finish driver production cutover.** After the 11 release sites, move the
+4. **Finish driver production cutover.** Release-database identity moved to a
+   coherent persistence-owned reader at `6a084fe`, reducing root release SQL
+   from 11 to eight. Typed tenant-preparation ownership moved at `fb4b4ec`,
+   reducing it from eight to five; exact authority, phase, replay, recovery,
+   and failure semantics have disposable PostgreSQL evidence. The five
+   remaining release sites are the extension-volume lifecycle. After those, move the
    release-route workflows, recovery, startup, route-set publication/recovery,
    retention, runtime observation, task supervision, application startup, and
    both driver binary facades. Dormant route-set modules must be activated,
