@@ -403,7 +403,7 @@ impl control_worker::runner::TerminalHandlers for RootWorkerRuntime {
         &self,
         operation: &LeasedOperation,
     ) -> Result<(), OperationExecutionError> {
-        crate::workers::release::failed(&self.store, operation).await
+        control_worker::release::failed(&self.store, operation).await
     }
     async fn onboarding_failed(
         &self,
@@ -648,13 +648,14 @@ impl control_worker::runner::OperationHandlers for RootWorkerRuntime {
             .map_err(Into::into)
     }
     async fn release(&self, operation: &LeasedOperation) -> Result<(), OperationExecutionError> {
-        crate::workers::release::adopt(
+        control_worker::release::adopt(
             &self.store,
             operation,
             deployment_driver(&self.config)?,
             self.config
                 .release_provenance()
                 .ok_or(IntegrationError::ContractDrift)?,
+            crate::integrations::deployment_driver::traced,
         )
         .await
     }

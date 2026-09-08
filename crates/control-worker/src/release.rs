@@ -1,25 +1,52 @@
-//! Durable release-adoption orchestration.
+//! Durable release-adoption orchestration and provenance verification.
+
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use async_trait::async_trait;
-use control_domain::IntegrationError;
+use control_domain::{IntegrationError, release::ApplicationReleaseManifest};
 use control_persistence::worker_release::{self, DriverReceipt, ReleasePersistenceError};
 use control_persistence::{LeasedOperation, Store};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::deployment_driver::{
     DeploymentDriverConfig, DriverOperationLease, release_driver_request_with_key,
 };
 use crate::operation_policy::OperationExecutionError;
 
-/// Release-manifest provenance verification supplied by process composition.
 #[async_trait]
-pub trait ReleaseVerifier: Send + Sync {
-    /// Parses and validates the complete typed manifest without external effects.
+trait ReleaseVerifier: Send + Sync {
     fn validate(&self, manifest: &Value) -> Result<Value, IntegrationError>;
 
-    /// Verifies all immutable provenance for an already validated manifest.
     async fn verify_provenance(&self, manifest: &Value) -> Result<(), IntegrationError>;
+}
+
+struct ProcessReleaseVerifier<'a>(&'a crate::config::ReleaseProvenanceInputs);
+
+#[async_trait]
+impl ReleaseVerifier for ProcessReleaseVerifier<'_> {
+    fn validate(&self, value: &Value) -> Result<Value, IntegrationError> {
+        validate_manifest(value)
+    }
+
+    async fn verify_provenance(&self, value: &Value) -> Result<(), IntegrationError> {
+        let manifest: ApplicationReleaseManifest =
+            serde_json::from_value(value.clone()).map_err(|_| IntegrationError::ContractDrift)?;
+        verify_release_provenance(&manifest, self.0).await
+    }
+}
+
+fn validate_manifest(value: &Value) -> Result<Value, IntegrationError> {
+    let manifest: ApplicationReleaseManifest =
+        serde_json::from_value(value.clone()).map_err(|_| IntegrationError::ContractDrift)?;
+    manifest
+        .validate()
+        .map_err(|_| IntegrationError::ContractDrift)?;
+    serde_json::to_value(manifest).map_err(|_| IntegrationError::ContractDrift)
 }
 
 /// Process-composition hook that attaches bounded outbound trace headers.
@@ -162,6 +189,23 @@ fn fleet_evidence_is_complete(evidence: &Value, release_id: &str) -> bool {
 /// Returns a typed execution error for invalid contracts, lost leases,
 /// persistence failure, or uncertain post-effect outcomes.
 pub async fn adopt(
+    store: &Store,
+    operation: &LeasedOperation,
+    deployment_driver: &DeploymentDriverConfig,
+    provenance: &crate::config::ReleaseProvenanceInputs,
+    decorate: RequestDecorator,
+) -> Result<(), OperationExecutionError> {
+    adopt_with_verifier(
+        store,
+        operation,
+        deployment_driver,
+        &ProcessReleaseVerifier(provenance),
+        decorate,
+    )
+    .await
+}
+
+async fn adopt_with_verifier(
     store: &Store,
     operation: &LeasedOperation,
     deployment_driver: &DeploymentDriverConfig,
@@ -374,19 +418,202 @@ async fn activate(
         .map_err(map_post_effect)
 }
 
+async fn verify_release_provenance(
+    manifest: &ApplicationReleaseManifest,
+    provenance: &crate::config::ReleaseProvenanceInputs,
+) -> Result<(), IntegrationError> {
+    run_cosign(
+        &provenance.cosign_executable,
+        &[
+            "verify",
+            "--certificate-oidc-issuer",
+            &provenance.oidc_issuer,
+            "--certificate-identity",
+            &provenance.identity,
+            "--certificate-github-workflow-repository",
+            &provenance.repository,
+            "--output=json",
+            &manifest.extension_bundle.oci_ref,
+        ],
+    )
+    .await?;
+    let mut evidence = vec![&manifest.admission_signature];
+    for runtime in &manifest.odoo_runtime.platforms {
+        evidence.push(&runtime.evidence.sbom);
+        evidence.push(&runtime.evidence.vulnerability_report);
+    }
+    for extension in &manifest.extension_bundle.platforms {
+        evidence.push(&extension.signature);
+        evidence.push(&extension.sbom);
+        evidence.push(&extension.vulnerability_report);
+    }
+    let mut admission_bundle = None;
+    for item in evidence {
+        let bytes = fetch_evidence(&provenance.oras_executable, item).await?;
+        if std::ptr::eq(item, &manifest.admission_signature) {
+            admission_bundle = Some(bytes);
+        }
+    }
+    let root = temporary_verification_root("admission")?;
+    let payload = root.join("application-release.json");
+    let bundle = root.join("admission.bundle");
+    std::fs::write(
+        &payload,
+        manifest
+            .admission_payload()
+            .map_err(|_| IntegrationError::ContractDrift)?,
+    )
+    .map_err(|_| IntegrationError::Unavailable)?;
+    std::fs::write(
+        &bundle,
+        admission_bundle.ok_or(IntegrationError::ContractDrift)?,
+    )
+    .map_err(|_| IntegrationError::Unavailable)?;
+    let verification = run_cosign(
+        &provenance.cosign_executable,
+        &[
+            "verify-blob",
+            "--bundle",
+            path_text(&bundle)?,
+            "--certificate-oidc-issuer",
+            &provenance.oidc_issuer,
+            "--certificate-identity",
+            &provenance.identity,
+            "--certificate-github-workflow-repository",
+            &provenance.repository,
+            path_text(&payload)?,
+        ],
+    )
+    .await;
+    let cleanup = std::fs::remove_dir_all(&root);
+    verification?;
+    cleanup.map_err(|_| IntegrationError::Unavailable)
+}
+
+fn path_text(path: &Path) -> Result<&str, IntegrationError> {
+    path.to_str().ok_or(IntegrationError::ContractDrift)
+}
+
+fn temporary_verification_root(kind: &str) -> Result<PathBuf, IntegrationError> {
+    let root = std::env::temp_dir().join(format!("mb-release-{kind}-{}", Uuid::new_v4()));
+    std::fs::create_dir(&root).map_err(|_| IntegrationError::Unavailable)?;
+    Ok(root)
+}
+
+async fn fetch_evidence(
+    oras: &str,
+    evidence: &control_domain::release::EvidenceObject,
+) -> Result<Vec<u8>, IntegrationError> {
+    const MAX_EVIDENCE_BYTES: u64 = 128 * 1024 * 1024;
+    let root = temporary_verification_root("evidence")?;
+    let output = tokio::time::timeout(
+        Duration::from_secs(120),
+        tokio::process::Command::new(oras)
+            .args(["pull", "--output", path_text(&root)?, &evidence.reference])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| IntegrationError::Unavailable)?
+    .map_err(|_| IntegrationError::Unavailable)?;
+    if !output.status.success() {
+        let _ = std::fs::remove_dir_all(&root);
+        return Err(IntegrationError::Rejected);
+    }
+    let files = bounded_regular_files(&root, MAX_EVIDENCE_BYTES)?;
+    if files.len() != 1 {
+        let _ = std::fs::remove_dir_all(&root);
+        return Err(IntegrationError::ContractDrift);
+    }
+    let bytes = std::fs::read(&files[0]).map_err(|_| IntegrationError::Unavailable)?;
+    let observed = format!("sha256:{:x}", Sha256::digest(&bytes));
+    let cleanup = std::fs::remove_dir_all(&root);
+    if observed != evidence.sha256_digest {
+        return Err(IntegrationError::Rejected);
+    }
+    cleanup.map_err(|_| IntegrationError::Unavailable)?;
+    Ok(bytes)
+}
+
+fn bounded_regular_files(root: &Path, maximum: u64) -> Result<Vec<PathBuf>, IntegrationError> {
+    let mut pending = vec![root.to_owned()];
+    let mut files = Vec::new();
+    let mut total = 0_u64;
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(directory).map_err(|_| IntegrationError::Unavailable)? {
+            let entry = entry.map_err(|_| IntegrationError::Unavailable)?;
+            let metadata = entry
+                .path()
+                .symlink_metadata()
+                .map_err(|_| IntegrationError::Unavailable)?;
+            if metadata.file_type().is_symlink() {
+                return Err(IntegrationError::ContractDrift);
+            }
+            if metadata.is_dir() {
+                pending.push(entry.path());
+            } else if metadata.is_file() {
+                total = total
+                    .checked_add(metadata.len())
+                    .ok_or(IntegrationError::ContractDrift)?;
+                if total > maximum {
+                    return Err(IntegrationError::ContractDrift);
+                }
+                files.push(entry.path());
+            } else {
+                return Err(IntegrationError::ContractDrift);
+            }
+        }
+    }
+    Ok(files)
+}
+
+async fn run_cosign(executable: &str, arguments: &[&str]) -> Result<Vec<u8>, IntegrationError> {
+    let output = tokio::time::timeout(
+        Duration::from_secs(120),
+        tokio::process::Command::new(executable)
+            .args(arguments)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| IntegrationError::Unavailable)?
+    .map_err(|_| IntegrationError::Unavailable)?;
+    if !output.status.success() {
+        return Err(IntegrationError::Rejected);
+    }
+    Ok(output.stdout)
+}
+
 /// Records terminal failure without regressing an activated release.
+#[tracing::instrument(
+    name = "release.record_terminal_failure",
+    skip_all,
+    fields(scope.kind = "fleet")
+)]
 pub async fn failed(
     store: &Store,
     operation: &LeasedOperation,
 ) -> Result<(), OperationExecutionError> {
-    let release_id = string(&operation.payload, "release_id")?;
-    worker_release::record_terminal_failure(store, operation, release_id)
-        .await
-        .map_err(map_persistence)
+    let result = async {
+        let release_id = string(&operation.payload, "release_id")?;
+        worker_release::record_terminal_failure(store, operation, release_id)
+            .await
+            .map_err(map_persistence)
+    }
+    .await;
+    if result.is_err() {
+        tracing::error!(
+            operation=%operation.id,
+            error_class="internal",
+            "failed to record terminal release failure"
+        );
+    }
+    result
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
@@ -427,6 +654,72 @@ mod tests {
             receipt(&evidence, "fleet/run").map(|value| value.fence_token()),
             Err(IntegrationError::ContractDrift)
         );
+    }
+
+    #[test]
+    fn process_verifier_rejects_malformed_and_platformless_manifests_before_effects() {
+        let provenance = crate::config::ReleaseProvenanceInputs {
+            cosign_executable: "must-not-run".into(),
+            oidc_issuer: "https://issuer.example".into(),
+            identity: "release@example.test".into(),
+            repository: "example/repository".into(),
+            oras_executable: "must-not-run".into(),
+        };
+        let verifier = ProcessReleaseVerifier(&provenance);
+        assert!(matches!(
+            verifier.validate(&json!({})),
+            Err(IntegrationError::ContractDrift)
+        ));
+        assert!(matches!(
+            verifier.validate(&json!({
+                "release_id":"release",
+                "odoo_runtime":{"platforms":[]},
+                "extension_bundle":{"platforms":[]}
+            })),
+            Err(IntegrationError::ContractDrift)
+        ));
+    }
+
+    #[test]
+    fn production_evidence_scan_requires_bounded_regular_files() {
+        let root = temporary_verification_root("scan-test").expect("temporary root");
+        let nested = root.join("nested");
+        fs::create_dir(&nested).expect("nested directory");
+        fs::write(nested.join("evidence.json"), b"evidence").expect("evidence file");
+        assert_eq!(
+            bounded_regular_files(&root, 8)
+                .expect("one bounded file")
+                .len(),
+            1
+        );
+        assert!(matches!(
+            bounded_regular_files(&root, 7),
+            Err(IntegrationError::ContractDrift)
+        ));
+        fs::write(root.join("second.json"), b"x").expect("second file");
+        assert_eq!(
+            bounded_regular_files(&root, 9)
+                .expect("two bounded files")
+                .len(),
+            2
+        );
+        fs::remove_dir_all(root).expect("temporary cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn production_evidence_scan_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = temporary_verification_root("symlink-test").expect("temporary root");
+        let target = root.join("target");
+        fs::write(&target, b"evidence").expect("target file");
+        symlink(&target, root.join("link")).expect("symlink");
+        assert!(matches!(
+            bounded_regular_files(&root, 16),
+            Err(IntegrationError::ContractDrift)
+        ));
+        fs::remove_dir_all(root).expect("temporary cleanup");
     }
 
     #[test]
