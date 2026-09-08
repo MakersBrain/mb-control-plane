@@ -644,10 +644,13 @@ fn operation_kind_class(value: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use std::future::pending;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use serde_json::json;
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Metadata, Subscriber};
 
     use super::*;
 
@@ -912,6 +915,28 @@ mod tests {
         }
     }
 
+    fn operation(
+        kind: OperationKind,
+        workshop_id: Option<Uuid>,
+        attempt: i32,
+        max_attempts: i32,
+    ) -> LeasedOperation {
+        LeasedOperation {
+            id: Uuid::new_v4(),
+            kind: kind.as_str().into(),
+            workshop_id,
+            target_user_id: None,
+            desired_epoch: None,
+            payload: json!({}),
+            attempt,
+            max_attempts,
+            leased_by: "worker".into(),
+            reconciling: false,
+            trace_parent: None,
+            trace_state: None,
+        }
+    }
+
     struct LeaseLossRuntime {
         events: Mutex<Vec<&'static str>>,
         leased: AtomicBool,
@@ -1102,23 +1127,197 @@ mod tests {
         assert_eq!(events.last(), Some(&"unregister"));
     }
 
-    #[test]
-    fn validation_rejects_cross_queue_or_missing_workshop_scope() {
-        let operation = LeasedOperation {
-            id: Uuid::new_v4(),
-            kind: OperationKind::MembershipReconcile.as_str().into(),
-            workshop_id: None,
-            target_user_id: None,
-            desired_epoch: None,
-            payload: json!({}),
-            attempt: 1,
-            max_attempts: 5,
-            leased_by: "worker".into(),
-            reconciling: false,
-            trace_parent: None,
-            trace_state: None,
+    #[tokio::test]
+    async fn completed_handler_stops_lease_renewal() {
+        let renewals = AtomicUsize::new(0);
+        let guarded =
+            guard_operation_lease(async { "completed" }, Duration::from_millis(1), || async {
+                renewals.fetch_add(1, Ordering::SeqCst);
+                Ok::<bool, &'static str>(true)
+            })
+            .await
+            .expect("lease guard");
+
+        assert_eq!(guarded, GuardedOperation::Completed("completed"));
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        assert_eq!(renewals.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn renewal_error_cancels_the_handler() {
+        struct DropNotification(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for DropNotification {
+            fn drop(&mut self) {
+                if let Some(sender) = self.0.take() {
+                    let _ = sender.send(());
+                }
+            }
+        }
+
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let handler = async move {
+            let _drop_notification = DropNotification(Some(dropped_tx));
+            pending::<()>().await
         };
-        assert!(validate_operation("membership-provisioning", &operation).is_err());
-        assert!(validate_operation("privacy-operations", &operation).is_err());
+        let error = guard_operation_lease(handler, Duration::from_millis(1), || async {
+            Err::<bool, &'static str>("database_unavailable")
+        })
+        .await
+        .expect_err("renewal error");
+
+        assert_eq!(error, "database_unavailable");
+        dropped_rx.await.expect("handler future must be dropped");
+    }
+
+    #[tokio::test]
+    async fn terminal_cleanup_boundaries_are_exact_across_owned_kinds() {
+        for (kind, queue, workshop_id) in [
+            (
+                OperationKind::TenantLifecycle,
+                "tenant-lifecycle",
+                Some(Uuid::new_v4()),
+            ),
+            (OperationKind::OdooReleaseAdopt, "release-adoption", None),
+            (
+                OperationKind::WebshopDomainReconcile,
+                "tenant-reconciliation",
+                Some(Uuid::new_v4()),
+            ),
+        ] {
+            for (error, attempt, expected_cleanup) in [
+                (IntegrationError::UnknownOutcome, 3, false),
+                (IntegrationError::Unavailable, 2, false),
+                (IntegrationError::Unavailable, 3, true),
+                (IntegrationError::Rejected, 1, true),
+            ] {
+                let runtime = runtime(false, false);
+                let operation = operation(kind, workshop_id, attempt, 3);
+                let validated = validate_operation(queue, &operation).expect("valid scope");
+                terminal_cleanup(
+                    &runtime,
+                    &validated,
+                    &Err(OperationExecutionError::Integration(error)),
+                )
+                .await
+                .expect("terminal cleanup");
+                assert_eq!(runtime.events().contains(&"cleanup"), expected_cleanup);
+            }
+        }
+    }
+
+    #[test]
+    fn validation_covers_the_complete_workshop_and_fleet_scope_matrix() {
+        let workshop = Uuid::new_v4();
+        let tenant = operation(OperationKind::MembershipReconcile, Some(workshop), 1, 5);
+        assert!(matches!(
+            validate_operation("membership-provisioning", &tenant),
+            Ok(ValidatedOperation::Workshop {
+                kind: OperationKind::MembershipReconcile,
+                workshop_id,
+                ..
+            }) if workshop_id == workshop
+        ));
+        assert!(validate_operation("privacy-operations", &tenant).is_err());
+
+        let missing = operation(OperationKind::MembershipReconcile, None, 1, 5);
+        assert!(validate_operation("membership-provisioning", &missing).is_err());
+        let nil = operation(OperationKind::MembershipReconcile, Some(Uuid::nil()), 1, 5);
+        assert!(validate_operation("membership-provisioning", &nil).is_err());
+
+        let release_with_workshop =
+            operation(OperationKind::OdooReleaseAdopt, Some(workshop), 1, 5);
+        assert!(validate_operation("release-adoption", &release_with_workshop).is_err());
+        let release = operation(OperationKind::OdooReleaseAdopt, None, 1, 5);
+        assert!(matches!(
+            validate_operation("release-adoption", &release),
+            Ok(ValidatedOperation::Fleet {
+                kind: OperationKind::OdooReleaseAdopt,
+                ..
+            })
+        ));
+
+        let mut unknown = operation(OperationKind::TenantLifecycle, Some(workshop), 1, 5);
+        unknown.kind = "private.operation".into();
+        assert!(validate_operation("tenant-lifecycle", &unknown).is_err());
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<String>>);
+
+    struct FieldCapture<'a>(&'a Arc<Mutex<String>>);
+
+    impl Visit for FieldCapture<'_> {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            use std::fmt::Write as _;
+            let mut capture = self.0.lock().expect("capture lock");
+            let _ = write!(capture, "{}={value:?};", field.name());
+        }
+    }
+
+    impl Subscriber for Captured {
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, attributes: &Attributes<'_>) -> Id {
+            attributes.record(&mut FieldCapture(&self.0));
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _: &Id, values: &Record<'_>) {
+            values.record(&mut FieldCapture(&self.0));
+        }
+
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            event.record(&mut FieldCapture(&self.0));
+        }
+
+        fn enter(&self, _: &Id) {}
+
+        fn exit(&self, _: &Id) {}
+    }
+
+    #[test]
+    fn operation_kind_and_outcome_logs_are_closed_and_payload_free() {
+        const TOKEN: &str = "Bearer worker-log-canary";
+        const EMAIL: &str = "private-subject@example.test";
+        const HOSTNAME: &str = "private-tenant.example.test";
+        const PAYLOAD: &str = "private invoice payload";
+        const SECRET_PATH: &str = "/run/secrets/private-worker-key";
+        let mut operation = operation(OperationKind::TenantReconcile, Some(Uuid::new_v4()), 2, 5);
+        operation.payload = json!({
+            "authorization":TOKEN,
+            "email":EMAIL,
+            "hostname":HOSTNAME,
+            "document":PAYLOAD,
+            "secret_path":SECRET_PATH,
+        });
+        operation.leased_by = EMAIL.into();
+        operation.trace_state = Some(TOKEN.into());
+        let capture = Captured::default();
+
+        tracing::subscriber::with_default(capture.clone(), || {
+            log_operation_result(
+                &operation,
+                &Err(OperationExecutionError::Integration(
+                    IntegrationError::Unauthorized,
+                )),
+            );
+        });
+
+        let rendered = capture.0.lock().expect("capture lock").clone();
+        assert!(rendered.contains(&operation.id.to_string()));
+        assert!(rendered.contains("unauthorized"));
+        assert!(rendered.contains("retryable=false"));
+        for sensitive in [TOKEN, EMAIL, HOSTNAME, PAYLOAD, SECRET_PATH] {
+            assert!(
+                !rendered.contains(sensitive),
+                "captured log leaked {sensitive}"
+            );
+        }
+        assert_eq!(operation_kind_class("tenant.reconcile"), "tenant.reconcile");
+        assert_eq!(operation_kind_class(EMAIL), "unknown");
     }
 }

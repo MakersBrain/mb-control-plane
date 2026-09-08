@@ -10,7 +10,6 @@ control-worker	outbound_http	control-worker	R1	production	application-integratio
 control-worker	privacy_crypto	control-worker	R1	production	application-integration-adapter
 control-worker	release	control-domain	R1	production	foundational-policy
 control-worker	telemetry	control-worker	R1	production	application-integration-adapter
-control-worker	test_tracing	control-worker	R1	development-only	test-infrastructure
 control-worker	worker_config	control-worker	R1	production	startup-validation
 control-worker	workers	control-worker	R1	production	process-composition
 control-api	Config	api-binary-composition	R2	temporary	process-composition
