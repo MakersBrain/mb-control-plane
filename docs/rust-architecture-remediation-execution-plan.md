@@ -75,6 +75,11 @@ Current measured state:
 - Internal bearer comparison is now a package-owned authentication primitive;
   the root credential adapter delegates to `control-api` and retains no duplicate
   constant-time parser.
+- Driver release-platform selection is now owned by
+  `control-driver::release_orchestration`: host architecture, runtime image,
+  extension image, and pair qualification are selected as one mutually-bound
+  capability with closed typed errors. Release preparation, extension
+  materialization, and runtime observation no longer duplicate that selector.
 - The complete five-route webshop HTTP family is owned by `control-api` at
   `de196ff` (`refactor: move webshop routes to API package`):
   platform and workshop dashboards, refresh, completion, and deactivation use
