@@ -40,7 +40,12 @@ must not be read as current counts.
 
 Current measured state:
 
-- The latest production checkpoint is `910a26f` (`refactor: extract workshop
+- The latest production checkpoint is `f746d74` (`refactor: activate release
+  runtime observations`). The existing persistence capabilities now own the
+  retained-slot, fenced tenant-set, database ACL, and connected-identity reads;
+  all four SQL sites and the duplicate row type are deleted from the root
+  observation module, with stricter closed validation and live PostgreSQL 17
+  evidence. The preceding checkpoint is `910a26f` (`refactor: extract workshop
   module listing`). The immutable capability catalogue now has one owner in
   `control-domain`; `control-persistence` owns a tenant-bound repeatable-read
   module snapshot with exact role/epoch revalidation; and `control-api` owns
@@ -260,7 +265,11 @@ Execute the remaining work in this order:
    use their existing named persistence capabilities, deleting the final two
    production SQL sites from `src/docker_driver/services.rs` while retaining
    manifest validation, subject-digest matching, and update-after-health
-   ordering in orchestration. Next move the
+   ordering in orchestration. Release-runtime observation is active at
+   `f746d74`: four root SQL reads and the duplicate tenant row are deleted;
+   persistence owns exact retained-slot, fenced tenant, ACL, and connected
+   identity facts while orchestration retains bounded connection and runtime
+   effect ordering. Next move the
    release-route workflows, recovery, startup, route-set publication/recovery,
    retention, runtime observation, task supervision, application startup, and
    both driver binary facades. Dormant route-set modules must be activated,
