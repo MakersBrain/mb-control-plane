@@ -1656,6 +1656,9 @@ Verification note (2026-09-08): `tools/verify-docker-recovery.sh --self-test`
 passes. A live recovery run still requires the configured Docker profile and
 its external image and secret inputs.
 
+Live-gate note (2026-09-08): the disposable profile currently stops before
+mutation because `TRUSTED_COSIGN_PUBLIC_KEY` is not configured.
+
 ### E3. Odoo bridge
 
 During status migration, the CI `bridge` and `odoo-bridge` aliases run this same
@@ -1671,6 +1674,10 @@ cargo test --locked -p control-worker --test bridge_compatibility -- --ignored -
 
 Do not substitute a mock server: this suite exists to prove the real Odoo
 controller, authentication, idempotency, and Rust client remain compatible.
+
+Live-gate note (2026-09-08): all eight ignored bridge tests fail closed before
+connecting because `MB_ODOO_BASE_URL` and `MB_ODOO_BOOTSTRAP_TOKEN` are not
+configured; no mock endpoint is substituted.
 
 ### E4. Release dry-run
 
@@ -1701,6 +1708,9 @@ status merely because the workflow was dispatched and skipped its build job.
 Verification note (2026-09-08): `tools/verify-release-dry-run.sh --self-test`
 and the external-wrapper test pass; a publishing-free release environment is
 still required for the live dry-run.
+
+Live-gate note (2026-09-08): the live wrapper currently stops before build
+selection because `REGISTRY` is not configured.
 
 ## Final verification sequence
 
