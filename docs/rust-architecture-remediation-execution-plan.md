@@ -1154,6 +1154,14 @@ Move task supervision and both driver servers. Preserve:
 - Docker API/runtime selection;
 - `control-docker-driver` and `control-container-driver` binary names.
 
+The current root driver audit shows that this cannot be completed by moving a
+single forwarding function: startup, reconciliation, publication, and recovery
+still share a root `DriverState` containing Docker transport, persistence pools,
+runtime configuration, and secret-backed capabilities. The required
+preparatory slice is a deliberate capability split of that state (runtime,
+persistence, secrets, and startup authority) before another orchestration path
+is moved.
+
 Expose `DriverApplication::from_startup_inputs` with the same consumption rule:
 the constructor creates persistence/runtime clients and drops resolved secrets
 before supervised tasks or server state are constructed.
