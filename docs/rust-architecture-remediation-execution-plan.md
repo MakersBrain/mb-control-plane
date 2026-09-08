@@ -1066,6 +1066,9 @@ extraction-broker singleton is package-owned there as well. The remaining
 startup work is moving the request-time trace provider behind a named boundary;
 the client pool's once-per-process invariant is now preserved by the
 foundational package.
+The provider conversion is now centralized in the telemetry boundary and all
+extraction-client callers consume it directly, removing the former outbound
+HTTP compatibility helper.
 
 ## Phase 3: extract `control-driver`
 

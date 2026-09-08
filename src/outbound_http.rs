@@ -57,14 +57,6 @@ pub(crate) fn tenant_service_client() -> anyhow::Result<reqwest::Client> {
         .map_err(|error| anyhow::anyhow!(error.clone()))
 }
 
-/// Captures the current span as an optional validated extraction-client trace carrier.
-pub(crate) fn current_extraction_trace_context() -> Option<control_extraction_client::TraceContext>
-{
-    let context = crate::telemetry::current_trace_context();
-    let parent = context.trace_parent.as_deref()?;
-    control_extraction_client::TraceContext::try_new(parent, context.trace_state.as_deref()).ok()
-}
-
 /// Adds the current W3C trace context immediately before an outbound request is sent.
 ///
 /// This belongs on the request builder rather than the client builder: clients are
@@ -262,7 +254,7 @@ mod tests {
                 &server.uri(),
                 SECRET,
                 Duration::from_secs(2),
-                Arc::new(current_extraction_trace_context),
+                Arc::new(crate::telemetry::current_extraction_trace_context),
             )
             .unwrap();
             extraction.ready().await.unwrap();

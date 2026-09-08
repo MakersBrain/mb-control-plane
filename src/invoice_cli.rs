@@ -321,7 +321,7 @@ async fn run(cli: Cli) -> anyhow::Result<std::process::ExitCode> {
                 &endpoint,
                 &token,
                 Duration::from_secs(args.timeout_seconds),
-                Arc::new(crate::outbound_http::current_extraction_trace_context),
+                Arc::new(crate::telemetry::current_extraction_trace_context),
             )?;
             let capabilities = client
                 .invoice_capabilities()
@@ -402,7 +402,7 @@ async fn run(cli: Cli) -> anyhow::Result<std::process::ExitCode> {
             &endpoint,
             &token,
             timeout,
-            Arc::new(crate::outbound_http::current_extraction_trace_context),
+            Arc::new(crate::telemetry::current_extraction_trace_context),
         )?;
         let capabilities = client
             .invoice_capabilities()

@@ -150,7 +150,7 @@ async fn export_snapshot(
                     &base_url,
                     token,
                     Duration::from_secs(120),
-                    std::sync::Arc::new(crate::outbound_http::current_extraction_trace_context),
+                    std::sync::Arc::new(crate::telemetry::current_extraction_trace_context),
                 )
                 .map_err(DriverError::internal)?;
                 paperless = Some(
