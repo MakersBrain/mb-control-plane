@@ -633,22 +633,23 @@ async fn prepare_initial_release(
     }
     let registry_version =
         i32::try_from(manifest.capability_registry_version).map_err(DriverError::internal)?;
-    let initial_preparable =
-        control_persistence::driver_release_operation::initial_release_preparable(
-            &state.store,
-            &lease.authority,
-            release_id,
-            registry_version,
-        )
-        .await
-        .map_err(DriverError::internal)?;
-    if !initial_preparable {
-        return Err(DriverError::bad(
-            "initial runtime preparation requires an active registry and completely empty fleet",
-        ));
-    }
-    renew_release_driver_lease(state, lease).await?;
-    let extension_volume = materialize_extension(state, &manifest, &lease.authority).await?;
+    let extension_volume = require_initial_empty_fleet_before(
+        || async {
+            control_persistence::driver_release_operation::initial_release_preparable(
+                &state.store,
+                &lease.authority,
+                release_id,
+                registry_version,
+            )
+            .await
+            .map_err(DriverError::internal)
+        },
+        || async {
+            renew_release_driver_lease(state, lease).await?;
+            materialize_extension(state, &manifest, &lease.authority).await
+        },
+    )
+    .await?;
     let (runtime_platform, extension_platform, pair_qualification) =
         selected_release_platform(&manifest)?;
     if let Some(prepared) = control_persistence::driver_release_operation::prepared_initial_runtime(
@@ -797,6 +798,24 @@ async fn prepare_initial_release(
         }
     }
     Ok(json!({"evidence":evidence}))
+}
+
+async fn require_initial_empty_fleet_before<T, Check, CheckFuture, Effect, EffectFuture>(
+    check: Check,
+    effect: Effect,
+) -> Result<T, DriverError>
+where
+    Check: FnOnce() -> CheckFuture,
+    CheckFuture: Future<Output = Result<bool, DriverError>>,
+    Effect: FnOnce() -> EffectFuture,
+    EffectFuture: Future<Output = Result<T, DriverError>>,
+{
+    if !check().await? {
+        return Err(DriverError::bad(
+            "initial runtime preparation requires an active registry and completely empty fleet",
+        ));
+    }
+    effect().await
 }
 
 pub(super) fn initial_runtime_inspection_matches(
@@ -2547,45 +2566,43 @@ mod tests {
         );
     }
 
-    #[test]
-    fn initial_empty_fleet_precondition_precedes_materialization() {
-        let source = include_str!("release.rs");
-        let initial = source
-            .split("async fn prepare_initial_release(")
-            .nth(1)
-            .unwrap()
-            .split("pub(super) fn initial_runtime_inspection_matches(")
-            .next()
-            .unwrap();
-        assert!(
-            initial.find("initial_release_preparable").unwrap()
-                < initial
-                    .find("materialize_extension(state, &manifest, &lease.authority)")
-                    .unwrap(),
-            "initial runtime materialization must follow the authoritative empty-fleet check"
+    #[tokio::test]
+    async fn initial_empty_fleet_precondition_gates_materialization() {
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let checked = events.clone();
+        let effected = events.clone();
+        let result = require_initial_empty_fleet_before(
+            move || async move {
+                checked.lock().unwrap().push("empty_fleet_checked");
+                Ok(true)
+            },
+            move || async move {
+                effected.lock().unwrap().push("runtime_materialized");
+                Ok(41)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, 41);
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["empty_fleet_checked", "runtime_materialized"]
         );
-        assert!(initial.contains("lease.reserved_workshops.is_empty()"));
-        for package_capability in [
-            "::initial_application_release(",
-            "::initial_release_preparable(",
-            "::prepared_initial_runtime(",
-            "::initial_runtime_slot(",
-            "::record_prepared_initial_runtime(",
-        ] {
-            assert!(
-                initial.contains(package_capability),
-                "initial runtime persistence must use {package_capability}"
-            );
-        }
-        for retired_table in [
-            "control.application_releases",
-            "control.runtime_release_slots",
-        ] {
-            assert!(
-                !initial.contains(retired_table),
-                "initial runtime root orchestration must not own {retired_table} SQL"
-            );
-        }
+
+        let effects = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempted = effects.clone();
+        assert!(
+            require_initial_empty_fleet_before(
+                || async { Ok(false) },
+                move || async move {
+                    attempted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(effects.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]

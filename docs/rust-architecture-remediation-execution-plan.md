@@ -21,14 +21,14 @@ overview/duplication/download/creation/restore workflows, processor-task
 acknowledgement, worker email/domain/route/onboarding provider cutovers, and
 typed driver orchestration tranche are implemented and independently reviewed.
 The root invitation facade and the simple driver host/filesystem projection
-facades are removed. The source-inspection registry is down to 6 tests (6
+facades are removed. The source-inspection registry is down to 3 tests (3
 literal reads, zero dynamic scans), and all four required
 golden-artifact families have independent checked-in evidence. The full local
 workspace test and strict Clippy gates pass. The canonical PostgreSQL 17 wrapper,
 real digest-pinned Odoo bridge suite, and local exact-SHA five-image release
 dry-run also pass. Remaining work includes the
 rest of the platform API, router/binary facade extraction, production cutover of
-the remaining driver implementation, the final 6 semantic scan replacements,
+the remaining driver implementation, the final 3 semantic scan replacements,
 compatibility-root removal, Docker recovery, and the remote exact-SHA release
 workflow status.
 
@@ -127,6 +127,10 @@ Current measured state:
   capability. The existing disposable-PostgreSQL duplicate-target test proves
   valid same-workshop resolution and rejects both cross-workshop target and
   source substitution. The obsolete root-source SQL scan is deleted.
+- Initial-release materialization is now gated by an executable ordering seam.
+  A recording test proves the authoritative empty-fleet check precedes the
+  effect on success and that a refused precondition invokes no materialization.
+  The former lexical ordering scan is deleted rather than respelled.
 - The latest worker boundary checkpoint is `54d72cd` (`refactor: move worker
   runtime configuration to package`). `control-worker` now owns concrete,
   queue-minimal runtime configuration and transport construction; the root
@@ -273,7 +277,7 @@ Current measured state:
   authorization precedence, locked in-transaction membership revalidation,
   scoped and global restriction holds, typed replay, access requests without
   holds, and late-write atomic rollback.
-- The source-inspection registry contains 6 tests and 6 literal source reads;
+- The source-inspection registry contains 3 tests and 3 literal source reads;
   the baseline was 48 tests and 91 literal reads plus one dynamic scan.
 - The compatibility-artifact checker recognizes 15 tracked artifacts and zero
   unsupported artifacts. The four required independent golden-artifact
@@ -1066,27 +1070,19 @@ python3 tools/check_rust_cli_compatibility.py
 ## Phase 4 / continuous lane S: eliminate Rust-source inspection tests
 
 The original baseline contained 48 tests. The current remaining inventory is
-the exact allowlist count reported in the consolidated status above (19 at this
+the exact allowlist count reported in the consolidated status above (3 at this
 checkpoint).
 
 Outstanding rows at this checkpoint:
 
 - src/docker_driver/release.rs::fleet_snapshot_is_canonical_and_verified_before_external_effects
-- src/docker_driver/release.rs::initial_empty_fleet_precondition_precedes_materialization
 - src/docker_driver/release.rs::release_effects_checkpoint_the_database_lease_and_publish_fenced_evidence
 - src/docker_driver/release.rs::release_persistence_is_package_owned
-- src/docker_driver/startup.rs::interrupted_publication_crash_matrix_preserves_selector_evidence_order
-- src/docker_driver/startup.rs::interrupted_publication_reconciliation_precedes_new_admission_and_is_bounded
 
 Owner matrix for the current row set (recommended burn-down order):
 
-- **D4 (runtime filesystem and startup orchestration):**
-  - `src/docker_driver/startup.rs::interrupted_publication_crash_matrix_preserves_selector_evidence_order`
-  - `src/docker_driver/startup.rs::interrupted_publication_reconciliation_precedes_new_admission_and_is_bounded`
-- **D5 (recovery orchestration):**
 - **D6 (release orchestration):**
   - `src/docker_driver/release.rs::fleet_snapshot_is_canonical_and_verified_before_external_effects`
-  - `src/docker_driver/release.rs::initial_empty_fleet_precondition_precedes_materialization`
   - `src/docker_driver/release.rs::release_effects_checkpoint_the_database_lease_and_publish_fenced_evidence`
   - `src/docker_driver/release.rs::release_persistence_is_package_owned`
 - **D7 (route-set/runtimes + binary handoff):**

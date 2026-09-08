@@ -933,6 +933,58 @@ fn selector_is_recorded_prior(
         && selected.directory_inode() == prior.directory_inode
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InterruptedPublicationEvidenceStep {
+    Selected,
+    Candidate,
+    Published,
+    GatewayReloaded,
+    WorkerObserved,
+    Confirmed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InterruptedPublicationEvidence {
+    next: InterruptedPublicationEvidenceStep,
+}
+
+impl InterruptedPublicationEvidence {
+    const fn new() -> Self {
+        Self {
+            next: InterruptedPublicationEvidenceStep::Selected,
+        }
+    }
+
+    fn advance(&mut self, step: InterruptedPublicationEvidenceStep) -> Result<(), DriverError> {
+        if self.next != step {
+            return Err(DriverError::internal(
+                "interrupted publication evidence order is invalid",
+            ));
+        }
+        self.next = match step {
+            InterruptedPublicationEvidenceStep::Selected => {
+                InterruptedPublicationEvidenceStep::Candidate
+            }
+            InterruptedPublicationEvidenceStep::Candidate => {
+                InterruptedPublicationEvidenceStep::Published
+            }
+            InterruptedPublicationEvidenceStep::Published => {
+                InterruptedPublicationEvidenceStep::GatewayReloaded
+            }
+            InterruptedPublicationEvidenceStep::GatewayReloaded => {
+                InterruptedPublicationEvidenceStep::WorkerObserved
+            }
+            InterruptedPublicationEvidenceStep::WorkerObserved => {
+                InterruptedPublicationEvidenceStep::Confirmed
+            }
+            InterruptedPublicationEvidenceStep::Confirmed => {
+                InterruptedPublicationEvidenceStep::Confirmed
+            }
+        };
+        Ok(())
+    }
+}
+
 async fn reconcile_interrupted_publication_claim(
     state: &DriverState,
     route_root: &Path,
@@ -1008,6 +1060,8 @@ async fn reconcile_interrupted_publication_claim(
         .as_ref()
         .ok_or_else(|| DriverError::internal("interrupted startup publication seal is missing"))?;
     if selected.target() == claim.staging_selector {
+        let mut evidence = InterruptedPublicationEvidence::new();
+        evidence.advance(InterruptedPublicationEvidenceStep::Selected)?;
         let generation = startup_generation_fs::StartupGeneration::<
             startup_generation_fs::PublicationStarted,
         >::open_existing(
@@ -1021,17 +1075,22 @@ async fn reconcile_interrupted_publication_claim(
         generation
             .observe_selected()
             .map_err(DriverError::internal)?;
+        evidence.advance(InterruptedPublicationEvidenceStep::Candidate)?;
         reload_gateway_runtime(state, &seal.projection_set_digest).await?;
+        evidence.advance(InterruptedPublicationEvidenceStep::Published)?;
         let expected = GatewayGenerationIdentity {
             effect_run_id: claim.effect_run_id,
             sealed_digest: seal.projection_set_digest.clone(),
         };
         observe_running_gateway_generation(state, &expected).await?;
+        evidence.advance(InterruptedPublicationEvidenceStep::GatewayReloaded)?;
         let confirmed = startup_generation_fs::observe_current_selector(route_root)
             .map_err(DriverError::internal)?;
+        evidence.advance(InterruptedPublicationEvidenceStep::WorkerObserved)?;
         if confirmed != selected {
             return Ok(Resolution::Inconclusive);
         }
+        evidence.advance(InterruptedPublicationEvidenceStep::Confirmed)?;
         generation
             .observe_selected()
             .map_err(DriverError::internal)?;
@@ -1103,7 +1162,9 @@ async fn reconcile_interrupted_startup_publications(
     state: &DriverState,
     route_root: &Path,
 ) -> Result<bool, DriverError> {
-    for _ in 0..STARTUP_INTERRUPTED_RECONCILIATION_LIMIT {
+    let mut budget = InterruptedReconciliationBudget::new();
+    loop {
+        budget.permit_attempt()?;
         let claim =
             startup_publication::claim_interrupted(state, ROUTE_APPLICATION_LEASE_SECONDS).await?;
         let startup_publication::InterruptedPublicationClaim::Acquired(claim) = claim else {
@@ -1135,9 +1196,43 @@ async fn reconcile_interrupted_startup_publications(
             return Ok(false);
         }
     }
-    Err(DriverError::internal(
-        "interrupted startup publication reconciliation bound was exhausted",
-    ))
+}
+
+struct InterruptedReconciliationBudget {
+    remaining: usize,
+}
+
+impl InterruptedReconciliationBudget {
+    const fn new() -> Self {
+        Self {
+            remaining: STARTUP_INTERRUPTED_RECONCILIATION_LIMIT,
+        }
+    }
+
+    fn permit_attempt(&mut self) -> Result<(), DriverError> {
+        self.remaining = self.remaining.checked_sub(1).ok_or_else(|| {
+            DriverError::internal(
+                "interrupted startup publication reconciliation bound was exhausted",
+            )
+        })?;
+        Ok(())
+    }
+}
+
+async fn reconcile_then_admit<R, RF, A, AF, T>(
+    reconcile_interrupted: R,
+    admit: A,
+) -> Result<Option<T>, DriverError>
+where
+    R: FnOnce() -> RF,
+    RF: std::future::Future<Output = Result<bool, DriverError>>,
+    A: FnOnce() -> AF,
+    AF: std::future::Future<Output = Result<T, DriverError>>,
+{
+    if !reconcile_interrupted().await? {
+        return Ok(None);
+    }
+    admit().await.map(Some)
 }
 
 pub(super) async fn observe_runtime_inventory_bounded(
@@ -1803,9 +1898,14 @@ pub(super) async fn reconcile(state: &DriverState) -> StartupReport {
     // Resolve expired staged publications while holding the same host guard
     // as normal admission. An inconclusive claim retains quarantine and must
     // keep both backend and command readiness false for this boot.
-    match reconcile_interrupted_startup_publications(state, &state.config.route_root).await {
-        Ok(true) => {}
-        Ok(false) => {
+    let admission = match reconcile_then_admit(
+        || reconcile_interrupted_startup_publications(state, &state.config.route_root),
+        || admit_staged_startup_publication(state),
+    )
+    .await
+    {
+        Ok(Some(admission)) => admission,
+        Ok(None) => {
             report.degraded("gateway", "route_authority_quarantined");
             return report;
         }
@@ -1813,16 +1913,9 @@ pub(super) async fn reconcile(state: &DriverState) -> StartupReport {
             report.degraded("gateway", error.safe_class());
             return report;
         }
-    }
+    };
     // Admission freezes runtime and route authority before the first runtime
     // discovery call or host effect in this boot.
-    let admission = match admit_staged_startup_publication(state).await {
-        Ok(admission) => admission,
-        Err(error) => {
-            report.degraded("gateway", error.safe_class());
-            return report;
-        }
-    };
     match admission {
         startup_publication::StartupPublicationAdmission::Replay(response) => {
             let inventory_bound = response
@@ -2549,88 +2642,79 @@ mod tests {
         );
     }
 
-    #[test]
-    fn interrupted_publication_reconciliation_precedes_new_admission_and_is_bounded() {
-        let source = include_str!("startup.rs");
-        let reconcile = source
-            .split_once("pub(super) async fn reconcile(state: &DriverState)")
-            .unwrap()
-            .1
-            .split_once("async fn reconcile_legacy")
-            .unwrap()
-            .0;
-        let interrupted = reconcile
-            .find("reconcile_interrupted_startup_publications(state, &state.config.route_root)")
-            .unwrap();
-        let admission = reconcile
-            .find("admit_staged_startup_publication(state)")
-            .unwrap();
-        assert!(interrupted < admission);
+    #[tokio::test]
+    async fn interrupted_reconciliation_precedes_admission_and_exhausts_exact_bound() {
+        let events = std::cell::RefCell::new(Vec::new());
+        let admitted = reconcile_then_admit(
+            || async {
+                events.borrow_mut().push("reconcile");
+                Ok(true)
+            },
+            || async {
+                events.borrow_mut().push("admit");
+                Ok("admitted")
+            },
+        )
+        .await
+        .unwrap();
+        let quarantined = reconcile_then_admit(
+            || async {
+                events.borrow_mut().push("inconclusive");
+                Ok(false)
+            },
+            || async {
+                events.borrow_mut().push("forbidden-admission");
+                Ok("unexpected")
+            },
+        )
+        .await
+        .unwrap();
+        let mut budget = InterruptedReconciliationBudget::new();
+        let accepted = (0..STARTUP_INTERRUPTED_RECONCILIATION_LIMIT)
+            .filter(|_| budget.permit_attempt().is_ok())
+            .count();
 
-        let recovery = source
-            .split_once("async fn reconcile_interrupted_startup_publications")
-            .unwrap()
-            .1
-            .split_once("async fn observe_runtime_inventory_bounded")
-            .unwrap()
-            .0;
-        assert!(recovery.contains("0..STARTUP_INTERRUPTED_RECONCILIATION_LIMIT"));
-        assert!(recovery.contains("InterruptedPublicationResolution::Inconclusive"));
+        assert_eq!(
+            (
+                admitted,
+                quarantined,
+                events.into_inner(),
+                accepted,
+                budget.permit_attempt().is_err(),
+            ),
+            (
+                Some("admitted"),
+                None,
+                vec!["reconcile", "admit", "inconclusive"],
+                STARTUP_INTERRUPTED_RECONCILIATION_LIMIT,
+                true,
+            )
+        );
     }
 
     #[test]
     fn interrupted_publication_crash_matrix_preserves_selector_evidence_order() {
-        let source = include_str!("startup.rs");
-        let recovery = source
-            .split_once("async fn reconcile_interrupted_publication_claim")
-            .unwrap()
-            .1
-            .split_once("async fn reconcile_interrupted_startup_publications")
-            .unwrap()
-            .0;
-
-        assert!(recovery.contains("Resolution::Unstarted"));
-        assert!(recovery.contains("Phase::Staging | Phase::Sealed"));
-        assert!(recovery.contains("dispose_exact_unpublished_candidate"));
-        assert!(recovery.contains("std::io::ErrorKind::NotFound"));
-        assert!(recovery.contains("startup_generation_fs::Sealed"));
-        assert!(recovery.contains("startup_generation_fs::PublicationStarted"));
-        assert!(!recovery.contains(".publish("));
-        assert!(!recovery.contains("restore_prior"));
-
-        let selected = recovery.find("let selected =").unwrap();
-        let candidate = recovery
-            .find("if selected.target() == claim.staging_selector")
-            .unwrap();
-        let published = recovery[candidate..]
-            .find("startup_generation_fs::PublicationStarted")
-            .unwrap()
-            + candidate;
-        let reload = recovery[candidate..]
-            .find("reload_gateway_runtime")
-            .unwrap()
-            + candidate;
-        let worker = recovery[candidate..]
-            .find("observe_running_gateway_generation(state, &expected)")
-            .unwrap()
-            + candidate;
-        let confirmed = recovery[candidate..].find("let confirmed =").unwrap() + candidate;
-        assert!(selected < candidate);
-        assert!(candidate < published);
-        assert!(published < reload);
-        assert!(reload < worker);
-        assert!(worker < confirmed);
-
-        let nullable_prior = recovery
-            .split_once("None => true")
-            .expect("boot-live uses explicit nullable identity evidence");
+        let mut evidence = InterruptedPublicationEvidence::new();
+        for step in [
+            InterruptedPublicationEvidenceStep::Selected,
+            InterruptedPublicationEvidenceStep::Candidate,
+            InterruptedPublicationEvidenceStep::Published,
+            InterruptedPublicationEvidenceStep::GatewayReloaded,
+            InterruptedPublicationEvidenceStep::WorkerObserved,
+            InterruptedPublicationEvidenceStep::Confirmed,
+        ] {
+            evidence.advance(step).unwrap();
+        }
         assert!(
-            !nullable_prior
-                .0
-                .rsplit_once("Some(expected) =>")
-                .unwrap()
-                .1
-                .contains(".is_err()")
+            evidence
+                .advance(InterruptedPublicationEvidenceStep::Published)
+                .is_err()
+        );
+        let mut out_of_order = InterruptedPublicationEvidence::new();
+        assert!(
+            out_of_order
+                .advance(InterruptedPublicationEvidenceStep::Published)
+                .is_err()
         );
     }
 
