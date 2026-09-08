@@ -11,7 +11,8 @@ use control_persistence::driver_release_retention::{
     finish as finish_release_retention, renew as renew_release_retention,
 };
 use control_persistence::driver_release_runtime_observation::{
-    RuntimeObservationError, TenantRequest, connected_identity, database_acl_matches, tenants,
+    RuntimeObservationError, TenantRequest, connected_identity, database_acl_matches,
+    retained_slot, tenants,
 };
 use control_persistence::driver_route_set_publication::{
     AdmissionRequest, CompletionEvidence, EntryEvidence, PriorEvidence, PublicationLease,
@@ -949,7 +950,7 @@ async fn store() -> Store {
 
 #[tokio::test]
 #[ignore = "requires a disposable CONTROL_TEST_DATABASE_URL"]
-async fn active_odoo_artifacts_selects_the_exact_active_paired_slot() {
+async fn active_runtime_adapters_select_the_exact_paired_and_retained_slots() {
     let store = store().await;
     assert!(
         active_odoo_artifacts(&store)
@@ -1007,6 +1008,16 @@ async fn active_odoo_artifacts_selects_the_exact_active_paired_slot() {
     .execute(store.pool())
     .await
     .expect("insert active paired Odoo slot");
+    assert_eq!(
+        retained_slot(&store, "green")
+            .await
+            .expect("read retained active runtime slot"),
+        "blue"
+    );
+    assert_eq!(
+        retained_slot(&store, "future").await,
+        Err(RuntimeObservationError::InvalidRequest)
+    );
     let artifacts = active_odoo_artifacts(&store)
         .await
         .expect("read active Odoo pair")

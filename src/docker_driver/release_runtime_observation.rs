@@ -16,6 +16,9 @@ use control_driver::executor_quiescence::{
 use control_driver::fleet_reconciliation::{
     FleetObservationError, FleetRuntimeObservation, FleetRuntimeObservationPort,
 };
+use control_persistence::driver_release_runtime_observation::{
+    ObservedTenant, TenantRequest, connected_identity, database_acl_matches, retained_slot, tenants,
+};
 
 use super::*;
 
@@ -138,16 +141,6 @@ pub(super) struct ReleaseRuntimeReconciliationAuthority {
     pub reconciliation_id: Uuid,
     pub instance_owner: Uuid,
     pub execution_token: Uuid,
-}
-
-#[derive(Debug, sqlx::FromRow)]
-struct ObservedTenant {
-    adoption_id: Uuid,
-    workshop_id: Uuid,
-    database_id: Uuid,
-    database_ref: String,
-    public_hostname: String,
-    component_scope: Vec<String>,
 }
 
 /// Secret text deliberately has no `Debug`, `Display`, or serialization
@@ -602,15 +595,9 @@ async fn observe_release_runtime_with_fs<F: ReleaseRuntimeObservationFsPort>(
     }
     observe_candidate_policy(state, &runtime_container, &candidate).await?;
 
-    let old_slot = sqlx::query_scalar::<_, String>(
-        "select slot from control.runtime_release_slots
-          where runtime_key='shared-odoo' and state='active' and slot<>$1",
-    )
-    .bind(target_slot)
-    .fetch_optional(&state.ledger)
-    .await
-    .map_err(DriverError::internal)?
-    .ok_or_else(|| DriverError::internal("retained runtime is absent"))?;
+    let old_slot = retained_slot(&state.store, target_slot)
+        .await
+        .map_err(|_| DriverError::internal("retained runtime observation failed"))?;
     let old_container = state.config.docker_resource(format!("odoo-{old_slot}"));
     let retained = inspect_container(state, &old_container).await?;
     if retained.pointer("/State/Running").and_then(Value::as_bool) != Some(false) {
@@ -721,28 +708,22 @@ async fn load_verified_tenants(
     let authority = request.reconciliation_authority.ok_or_else(|| {
         DriverError::internal("release runtime reconciliation authority is absent")
     })?;
-    let tenants = sqlx::query_as::<_, ObservedTenant>(
-        "select * from control.read_release_reconciliation_tenants(
-            $1,$2,$3,$4,$5,$6,$7,$8,$9)",
+    tenants(
+        &state.store,
+        &TenantRequest {
+            reconciliation_id: authority.reconciliation_id,
+            instance_owner: authority.instance_owner,
+            execution_token: authority.execution_token,
+            fleet_run_id: request.fleet_run_id,
+            release_id: request.release_id,
+            control_operation_id: request.control_operation_id,
+            driver_operation_id: request.driver_operation_id,
+            original_instance_owner: request.original_instance_owner,
+            original_global_fence_token: request.original_global_fence_token,
+        },
     )
-    .bind(authority.reconciliation_id)
-    .bind(authority.instance_owner)
-    .bind(authority.execution_token)
-    .bind(request.fleet_run_id)
-    .bind(request.release_id)
-    .bind(request.control_operation_id)
-    .bind(request.driver_operation_id)
-    .bind(request.original_instance_owner)
-    .bind(request.original_global_fence_token)
-    .fetch_all(&state.ledger)
     .await
-    .map_err(DriverError::internal)?;
-    if tenants.is_empty() || tenants.len() > control_domain::release::MAX_FLEET_TENANTS {
-        return Err(DriverError::internal(
-            "release runtime prepared tenant set is incomplete",
-        ));
-    }
-    Ok(tenants)
+    .map_err(|_| DriverError::internal("release runtime prepared tenant set is incomplete"))
 }
 
 fn tenant_evidence(tenants: &[ObservedTenant]) -> (Value, Value) {
@@ -849,25 +830,9 @@ async fn database_access_matches(
     if !safe_pg_identifier(database) || !safe_pg_identifier(target_role) {
         return Ok(false);
     }
-    let acl_matches = sqlx::query_scalar::<_, bool>(
-        "select has_database_privilege($1,$2,'CONNECT')
-             and not has_database_privilege('odoo',$2,'CONNECT')
-             and not exists(
-                 select 1 from pg_catalog.pg_database database,
-                      lateral aclexplode(coalesce(database.datacl,
-                          acldefault('d',database.datdba))) privilege
-                  where database.datname=$2 and privilege.grantee=0
-                    and privilege.privilege_type='CONNECT')
-             and not exists(
-                 select 1 from pg_catalog.pg_roles role
-                  where role.rolname like 'mb_runtime_%' and role.rolname<>$1
-                    and has_database_privilege(role.rolname,$2,'CONNECT'))",
-    )
-    .bind(target_role)
-    .bind(database)
-    .fetch_one(&state.postgres)
-    .await
-    .map_err(DriverError::internal)?;
+    let acl_matches = database_acl_matches(&state.postgres, target_role, database)
+        .await
+        .map_err(|_| DriverError::internal("database authority observation failed"))?;
     if !acl_matches {
         return Ok(false);
     }
@@ -889,12 +854,11 @@ async fn database_access_matches(
     .await
     .map_err(|_| DriverError::internal("target runtime database connection timed out"))?
     .map_err(DriverError::internal)?;
-    let identity = sqlx::query_as::<_, (String, String)>("select current_user,current_database()")
-        .fetch_one(&pool)
-        .await
-        .map_err(DriverError::internal)?;
+    let identity = connected_identity(&pool).await;
     pool.close().await;
-    Ok(identity.0 == target_role && identity.1 == database)
+    let identity =
+        identity.map_err(|_| DriverError::internal("database identity observation failed"))?;
+    Ok(identity.current_user == target_role && identity.current_database == database)
 }
 
 fn valid_runtime_container(value: &str, target_slot: &str) -> bool {
