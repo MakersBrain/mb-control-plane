@@ -21,14 +21,14 @@ overview/duplication/download/creation/restore workflows, processor-task
 acknowledgement, worker email/domain/route/onboarding provider cutovers, and
 typed driver orchestration tranche are implemented and independently reviewed.
 The root invitation facade and the simple driver host/filesystem projection
-facades are removed. The source-inspection registry is down to 30 tests (55
+facades are removed. The source-inspection registry is down to 28 tests (51
 literal reads, zero dynamic scans), and all four required
 golden-artifact families have independent checked-in evidence. The full local
 workspace test and strict Clippy gates pass. The canonical PostgreSQL 17 wrapper,
 real digest-pinned Odoo bridge suite, and local exact-SHA five-image release
 dry-run also pass. Remaining work includes the
 rest of the platform API, router/binary facade extraction, production cutover of
-the remaining driver implementation, the final 31 semantic scan replacements,
+the remaining driver implementation, the final 28 semantic scan replacements,
 compatibility-root removal, Docker recovery, and the remote exact-SHA release
 workflow status.
 
@@ -40,6 +40,12 @@ must not be read as current counts.
 
 Current measured state:
 
+- The latest dormant-driver cleanup is `b7bf813` (`refactor: remove dormant
+  retention coordinators`). Both unregistered root retention coordinators were
+  deleted after repository-wide zero-consumer proof; canonical bounded
+  orchestration, fenced persistence, descriptor-safe filesystem effects, and
+  the stable task-kind vocabulary remain. The source-scan registry dropped by
+  two tests and four literal reads without claiming runtime activation.
 - The latest dormant-driver cleanup is `c909cfa` (`refactor: remove dormant
   retention scheduler`). It deletes the unstarted 1,225-line root scheduler
   while preserving the stable task kind and active retention coordinators.
@@ -149,7 +155,7 @@ Current measured state:
   authorization precedence, locked in-transaction membership revalidation,
   scoped and global restriction holds, typed replay, access requests without
   holds, and late-write atomic rollback.
-- The source-inspection registry contains 30 tests and 55 literal source reads;
+- The source-inspection registry contains 28 tests and 51 literal source reads;
   the baseline was 48 tests and 91 literal reads plus one dynamic scan.
 - The compatibility-artifact checker recognizes 15 tracked artifacts and zero
   unsupported artifacts. The four required independent golden-artifact
@@ -315,7 +321,7 @@ Execute the remaining work in this order:
    and exactly-once fenced finalization, including durable inconclusive
    finalization on invalid observation identity. Its root facade is deleted;
    runtime transport observation remains.
-5. **Retire the 31 source-inspection tests with semantic evidence.** Delete each
+5. **Retire the 28 source-inspection tests with semantic evidence.** Delete each
    allowlist row in the same commit as its executable PostgreSQL, filesystem,
    recording-port, compile-fail, graph, activation, or deletion proof. Never
    broaden a target list or replace a scan with differently spelled source
