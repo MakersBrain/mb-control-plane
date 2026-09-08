@@ -1267,7 +1267,11 @@ targets, digest values, crash recovery, and bounded pagination.
 
 For each dormant module choose activation, feature isolation, or deletion. Do
 not keep a source scan whose only purpose is proving that a module has no
-callsite.
+callsite. The two parked persistence drafts
+(`driver_route_set_startup_publication` and
+`driver_route_set_recovery_publication`) are now explicitly feature-isolated
+behind `driver-route-set-drafts`; the default graph no longer compiles dormant
+draft code, while the feature-enabled package still checks successfully.
 
 ### S7. Zero ratchet
 
