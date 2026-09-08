@@ -125,6 +125,104 @@ impl Lease {
     }
 }
 
+/// Exact immutable extension-volume preparation identity.
+pub struct ExtensionVolumePreparationRequest<'a> {
+    /// Deterministic engine volume name.
+    pub volume_name: &'a str,
+    /// Application release that owns the preparation.
+    pub release_id: &'a str,
+    /// Selected extension manifest digest.
+    pub extension_manifest_digest: &'a str,
+    /// Verified extension payload digest.
+    pub payload_digest: &'a str,
+}
+
+/// Opaque live authority for one external extension-volume preparation effect.
+pub struct ExtensionVolumePreparation {
+    volume_name: String,
+    release_id: String,
+    extension_manifest_digest: String,
+    payload_digest: String,
+    lease_id: Uuid,
+}
+
+impl ExtensionVolumePreparation {
+    /// Deterministic engine volume name authorized by this capability.
+    #[must_use]
+    pub fn volume_name(&self) -> &str {
+        &self.volume_name
+    }
+}
+
+/// Closed result of extension-volume preparation admission.
+pub enum ExtensionVolumeAdmission {
+    /// A fresh preparation lease was acquired.
+    Acquired(ExtensionVolumePreparation),
+    /// The exact preparation lease was already acquired by this driver attempt.
+    Replayed(ExtensionVolumePreparation),
+    /// Another live attempt owns the exact immutable volume preparation.
+    Busy,
+    /// The deterministic volume name is bound to different immutable content.
+    IdentityConflict,
+    /// The release-operation authority or fence is no longer live.
+    AuthorityLost,
+}
+
+/// Closed result of recording successful external volume verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtensionVolumeVerification {
+    /// Verification was recorded exactly once.
+    Recorded,
+    /// The exact capability had already recorded verification.
+    Replayed,
+    /// The release-operation authority or fence is no longer live.
+    AuthorityLost,
+    /// The preparation lease expired or was replaced.
+    LeaseLost,
+}
+
+/// Opaque claim authorizing one failed-release extension-volume deletion effect.
+pub struct ExtensionVolumeGcClaim {
+    volume_name: String,
+    release_id: String,
+    extension_manifest_digest: String,
+    payload_digest: String,
+    lease_id: Uuid,
+}
+
+impl ExtensionVolumeGcClaim {
+    /// Engine volume selected for guarded deletion.
+    #[must_use]
+    pub fn volume_name(&self) -> &str {
+        &self.volume_name
+    }
+}
+
+/// Closed result of claiming the next failed-release extension volume.
+pub enum ExtensionVolumeGcClaimOutcome {
+    /// A fresh garbage-collection claim was acquired.
+    Claimed(ExtensionVolumeGcClaim),
+    /// The exact claim was already acquired before its response was lost.
+    Replayed(ExtensionVolumeGcClaim),
+    /// No eligible failed-release volume remains.
+    Empty,
+    /// The release-operation authority or fence is no longer live.
+    AuthorityLost,
+}
+
+/// Closed result of completing a definite Docker deletion or absence observation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtensionVolumeGcCompletion {
+    /// The durable preparation row was removed.
+    Completed,
+    /// The exact claimed row was already removed.
+    Replayed,
+    /// The release-operation authority or fence is no longer live.
+    AuthorityLost,
+    /// The claim was replaced, conflicted, or became referenced.
+    ClaimLost,
+}
+
 /// One tenant frozen into an admitted fleet release snapshot.
 #[derive(Debug, FromRow)]
 pub struct ReleaseTenant {
@@ -739,6 +837,370 @@ pub async fn renew(
         .fetch_one(store.pool())
         .await
         .map_err(mutation_error)
+}
+
+/// Admits one immutable extension-volume preparation under the exact release fence.
+pub async fn admit_extension_volume_preparation(
+    store: &Store,
+    lease: &Lease,
+    request: &ExtensionVolumePreparationRequest<'_>,
+) -> Result<ExtensionVolumeAdmission, ReleaseOperationError> {
+    let row = sqlx::query_as::<_, (bool, Option<String>, Option<String>, Option<String>, Option<Uuid>, Option<Uuid>)>(
+        "with authority as (
+           select 1
+             from control.deployment_driver_operations driver
+             join control.operations operation on operation.id=driver.control_operation_id
+             join control.deployment_driver_resource_leases resource
+               on resource.resource_key='runtime/shared-odoo'
+              and resource.driver_operation_id=driver.id
+            where driver.id=$6 and driver.action='release'
+              and driver.control_operation_id=$7
+              and driver.control_operation_attempt=$8
+              and driver.control_operation_lease_owner=$9
+              and driver.execution_token=$5 and driver.state='in_progress'
+              and driver.lease_expires_at>now()
+              and operation.id=$7 and operation.state='in_flight'
+              and operation.attempt=$8 and operation.leased_by=$9
+              and operation.lease_expires_at>now()
+              and resource.state='held' and resource.authority_kind='release'
+              and resource.lease_owner=$10 and resource.lease_token=$11
+              and resource.fence_token=$12 and resource.lease_expires_at>now()
+              and (($13::uuid is null and driver.target_key='initial/'||$2)
+                or ($13::uuid is not null and driver.target_key='fleet/'||$13::text
+                  and exists(select 1 from control.release_fleet_runs fleet
+                              where fleet.id=$13 and fleet.operation_id=$7
+                                and fleet.release_id=$2)))
+         ), prior as materialized (
+           select preparation.release_id,preparation.extension_manifest_digest,
+                  preparation.payload_digest,preparation.lease_id
+             from control.extension_volume_preparations preparation
+            where preparation.volume_name=$1 and exists(select 1 from authority)
+            for update
+         ), admitted as (
+           insert into control.extension_volume_preparations(
+             volume_name,release_id,extension_manifest_digest,payload_digest,lease_id,lease_expires_at)
+           select $1,$2,$3,$4,$5,now()+interval '2 hours' from authority
+           on conflict(volume_name) do update set
+             release_id=excluded.release_id,lease_id=excluded.lease_id,
+             lease_expires_at=excluded.lease_expires_at,verified_at=null,updated_at=now()
+           where control.extension_volume_preparations.extension_manifest_digest=excluded.extension_manifest_digest
+             and control.extension_volume_preparations.payload_digest=excluded.payload_digest
+             and (control.extension_volume_preparations.lease_id=excluded.lease_id
+               or control.extension_volume_preparations.lease_expires_at<=now()
+               or control.extension_volume_preparations.verified_at is not null)
+           returning lease_id
+         )
+         select exists(select 1 from authority),prior.release_id,
+                prior.extension_manifest_digest,prior.payload_digest,prior.lease_id,
+                (select lease_id from admitted)
+           from (values(1)) singleton(value) left join prior on true",
+    )
+    .bind(request.volume_name)
+    .bind(request.release_id)
+    .bind(request.extension_manifest_digest)
+    .bind(request.payload_digest)
+    .bind(lease.execution_token)
+    .bind(lease.driver_operation_id)
+    .bind(lease.control_operation_id)
+    .bind(lease.control_operation_attempt)
+    .bind(lease.control_operation_owner.as_str())
+    .bind(lease.instance_owner)
+    .bind(lease.resource_lease_token)
+    .bind(lease.fence_token)
+    .bind(lease.fleet_run_id)
+    .fetch_one(store.pool())
+    .await
+    .map_err(mutation_error)?;
+    if !row.0 {
+        return Ok(ExtensionVolumeAdmission::AuthorityLost);
+    }
+    let exact_prior = row.1.as_deref().is_some_and(|release_id| {
+        release_id == request.release_id
+            && row.2.as_deref() == Some(request.extension_manifest_digest)
+            && row.3.as_deref() == Some(request.payload_digest)
+    });
+    let Some(admitted_lease) = row.5 else {
+        return Ok(if exact_prior {
+            ExtensionVolumeAdmission::Busy
+        } else {
+            ExtensionVolumeAdmission::IdentityConflict
+        });
+    };
+    let preparation = ExtensionVolumePreparation {
+        volume_name: request.volume_name.to_owned(),
+        release_id: request.release_id.to_owned(),
+        extension_manifest_digest: request.extension_manifest_digest.to_owned(),
+        payload_digest: request.payload_digest.to_owned(),
+        lease_id: admitted_lease,
+    };
+    Ok(if exact_prior && row.4 == Some(admitted_lease) {
+        ExtensionVolumeAdmission::Replayed(preparation)
+    } else {
+        ExtensionVolumeAdmission::Acquired(preparation)
+    })
+}
+
+/// Records successful read-only verification under an exact live preparation capability.
+pub async fn record_verified_extension_volume(
+    store: &Store,
+    lease: &Lease,
+    preparation: &ExtensionVolumePreparation,
+) -> Result<ExtensionVolumeVerification, ReleaseOperationError> {
+    let (authorized, exact, already_verified, recorded) =
+        sqlx::query_as::<_, (bool, bool, bool, bool)>(
+            "with authority as (
+           select 1
+             from control.deployment_driver_operations driver
+             join control.operations operation on operation.id=driver.control_operation_id
+             join control.deployment_driver_resource_leases resource
+               on resource.resource_key='runtime/shared-odoo'
+              and resource.driver_operation_id=driver.id
+            where driver.id=$6 and driver.action='release'
+              and driver.control_operation_id=$7
+              and driver.control_operation_attempt=$8
+              and driver.control_operation_lease_owner=$9
+              and driver.execution_token=$5 and driver.state='in_progress'
+              and driver.lease_expires_at>now()
+              and operation.id=$7 and operation.state='in_flight'
+              and operation.attempt=$8 and operation.leased_by=$9
+              and operation.lease_expires_at>now()
+              and resource.state='held' and resource.authority_kind='release'
+              and resource.lease_owner=$10 and resource.lease_token=$11
+              and resource.fence_token=$12 and resource.lease_expires_at>now()
+         ), prior as materialized (
+           select verified_at,lease_expires_at
+             from control.extension_volume_preparations
+            where volume_name=$1 and release_id=$2
+              and extension_manifest_digest=$3 and payload_digest=$4 and lease_id=$5
+              and exists(select 1 from authority)
+            for update
+         ), recorded as (
+           update control.extension_volume_preparations preparation
+              set verified_at=now(),updated_at=now()
+            where preparation.volume_name=$1 and preparation.release_id=$2
+              and preparation.extension_manifest_digest=$3 and preparation.payload_digest=$4
+              and preparation.lease_id=$5 and preparation.lease_expires_at>now()
+              and preparation.verified_at is null and exists(select 1 from authority)
+           returning 1
+         )
+         select exists(select 1 from authority),exists(select 1 from prior),
+                coalesce((select verified_at is not null from prior),false),
+                exists(select 1 from recorded)",
+        )
+        .bind(&preparation.volume_name)
+        .bind(&preparation.release_id)
+        .bind(&preparation.extension_manifest_digest)
+        .bind(&preparation.payload_digest)
+        .bind(preparation.lease_id)
+        .bind(lease.driver_operation_id)
+        .bind(lease.control_operation_id)
+        .bind(lease.control_operation_attempt)
+        .bind(lease.control_operation_owner.as_str())
+        .bind(lease.instance_owner)
+        .bind(lease.resource_lease_token)
+        .bind(lease.fence_token)
+        .fetch_one(store.pool())
+        .await
+        .map_err(mutation_error)?;
+    Ok(if !authorized {
+        ExtensionVolumeVerification::AuthorityLost
+    } else if recorded {
+        ExtensionVolumeVerification::Recorded
+    } else if exact && already_verified {
+        ExtensionVolumeVerification::Replayed
+    } else {
+        ExtensionVolumeVerification::LeaseLost
+    })
+}
+
+/// Claims the next unreferenced extension volume owned by a terminal failed release.
+pub async fn claim_failed_extension_volume_gc(
+    store: &Store,
+    lease: &Lease,
+    claim_token: Uuid,
+) -> Result<ExtensionVolumeGcClaimOutcome, ReleaseOperationError> {
+    if claim_token.is_nil() {
+        return Err(ReleaseOperationError::InvalidRequest);
+    }
+    let row = sqlx::query_as::<
+        _,
+        (
+            bool,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<Uuid>,
+            bool,
+        ),
+    >(
+        "with authority as (
+           select 1
+             from control.deployment_driver_operations driver
+             join control.operations operation on operation.id=driver.control_operation_id
+             join control.deployment_driver_resource_leases resource
+               on resource.resource_key='runtime/shared-odoo'
+              and resource.driver_operation_id=driver.id
+            where driver.id=$2 and driver.action='release'
+              and driver.control_operation_id=$3
+              and driver.control_operation_attempt=$4
+              and driver.control_operation_lease_owner=$5
+              and driver.execution_token=$6 and driver.state='in_progress'
+              and driver.lease_expires_at>now()
+              and operation.id=$3 and operation.state='in_flight'
+              and operation.attempt=$4 and operation.leased_by=$5
+              and operation.lease_expires_at>now()
+              and resource.state='held' and resource.authority_kind='release'
+              and resource.lease_owner=$7 and resource.lease_token=$8
+              and resource.fence_token=$9 and resource.lease_expires_at>now()
+         ), replay as materialized (
+           select preparation.volume_name,preparation.release_id,
+                  preparation.extension_manifest_digest,preparation.payload_digest,
+                  preparation.lease_id,true as replayed
+             from control.extension_volume_preparations preparation
+             join control.application_releases release on release.id=preparation.release_id
+            where preparation.lease_id=$1 and preparation.lease_expires_at>now()
+              and release.status='failed'
+              and not exists(select 1 from control.runtime_release_slots runtime
+                              where runtime.extension_volume=preparation.volume_name)
+              and exists(select 1 from authority)
+            for update of preparation
+         ), candidate as materialized (
+           select preparation.volume_name
+             from control.extension_volume_preparations preparation
+             join control.application_releases release on release.id=preparation.release_id
+            where preparation.lease_expires_at<=now() and release.status='failed'
+              and not exists(select 1 from control.runtime_release_slots runtime
+                              where runtime.extension_volume=preparation.volume_name)
+              and not exists(select 1 from replay) and exists(select 1 from authority)
+            order by preparation.updated_at,preparation.volume_name
+            for update of preparation skip locked limit 1
+         ), claimed as (
+           update control.extension_volume_preparations preparation
+              set lease_id=$1,lease_expires_at=now()+interval '10 minutes',updated_at=now()
+             from candidate
+            where preparation.volume_name=candidate.volume_name
+              and not exists(select 1 from control.runtime_release_slots runtime
+                              where runtime.extension_volume=preparation.volume_name)
+           returning preparation.volume_name,preparation.release_id,
+                     preparation.extension_manifest_digest,preparation.payload_digest,
+                     preparation.lease_id,false as replayed
+         ), result as (
+           select * from replay union all select * from claimed
+         )
+         select exists(select 1 from authority),result.volume_name,result.release_id,
+                result.extension_manifest_digest,result.payload_digest,result.lease_id,
+                coalesce(result.replayed,false)
+           from (values(1)) singleton(value) left join result on true",
+    )
+    .bind(claim_token)
+    .bind(lease.driver_operation_id)
+    .bind(lease.control_operation_id)
+    .bind(lease.control_operation_attempt)
+    .bind(lease.control_operation_owner.as_str())
+    .bind(lease.execution_token)
+    .bind(lease.instance_owner)
+    .bind(lease.resource_lease_token)
+    .bind(lease.fence_token)
+    .fetch_one(store.pool())
+    .await
+    .map_err(mutation_error)?;
+    if !row.0 {
+        return Ok(ExtensionVolumeGcClaimOutcome::AuthorityLost);
+    }
+    let (
+        Some(volume_name),
+        Some(release_id),
+        Some(extension_manifest_digest),
+        Some(payload_digest),
+        Some(lease_id),
+    ) = (row.1, row.2, row.3, row.4, row.5)
+    else {
+        return Ok(ExtensionVolumeGcClaimOutcome::Empty);
+    };
+    let claim = ExtensionVolumeGcClaim {
+        volume_name,
+        release_id,
+        extension_manifest_digest,
+        payload_digest,
+        lease_id,
+    };
+    Ok(if row.6 {
+        ExtensionVolumeGcClaimOutcome::Replayed(claim)
+    } else {
+        ExtensionVolumeGcClaimOutcome::Claimed(claim)
+    })
+}
+
+/// Finalizes a claim only after Docker reported definite deletion or absence.
+pub async fn complete_extension_volume_gc(
+    store: &Store,
+    lease: &Lease,
+    claim: &ExtensionVolumeGcClaim,
+) -> Result<ExtensionVolumeGcCompletion, ReleaseOperationError> {
+    let (authorized, present, completed) = sqlx::query_as::<_, (bool, bool, bool)>(
+        "with authority as (
+           select 1
+             from control.deployment_driver_operations driver
+             join control.operations operation on operation.id=driver.control_operation_id
+             join control.deployment_driver_resource_leases resource
+               on resource.resource_key='runtime/shared-odoo'
+              and resource.driver_operation_id=driver.id
+            where driver.id=$6 and driver.action='release'
+              and driver.control_operation_id=$7
+              and driver.control_operation_attempt=$8
+              and driver.control_operation_lease_owner=$9
+              and driver.execution_token=$10 and driver.state='in_progress'
+              and driver.lease_expires_at>now()
+              and operation.id=$7 and operation.state='in_flight'
+              and operation.attempt=$8 and operation.leased_by=$9
+              and operation.lease_expires_at>now()
+              and resource.state='held' and resource.authority_kind='release'
+              and resource.lease_owner=$11 and resource.lease_token=$12
+              and resource.fence_token=$13 and resource.lease_expires_at>now()
+         ), prior as materialized (
+           select 1 from control.extension_volume_preparations
+            where volume_name=$1 and exists(select 1 from authority) for update
+         ), completed as (
+           delete from control.extension_volume_preparations preparation
+           using control.application_releases release
+            where preparation.volume_name=$1 and preparation.release_id=$2
+              and preparation.extension_manifest_digest=$3 and preparation.payload_digest=$4
+              and preparation.lease_id=$5 and preparation.lease_expires_at>now()
+              and release.id=preparation.release_id
+              and release.status='failed' and exists(select 1 from authority)
+              and not exists(select 1 from control.runtime_release_slots runtime
+                              where runtime.extension_volume=preparation.volume_name)
+           returning 1
+         )
+         select exists(select 1 from authority),exists(select 1 from prior),
+                exists(select 1 from completed)",
+    )
+    .bind(&claim.volume_name)
+    .bind(&claim.release_id)
+    .bind(&claim.extension_manifest_digest)
+    .bind(&claim.payload_digest)
+    .bind(claim.lease_id)
+    .bind(lease.driver_operation_id)
+    .bind(lease.control_operation_id)
+    .bind(lease.control_operation_attempt)
+    .bind(lease.control_operation_owner.as_str())
+    .bind(lease.execution_token)
+    .bind(lease.instance_owner)
+    .bind(lease.resource_lease_token)
+    .bind(lease.fence_token)
+    .fetch_one(store.pool())
+    .await
+    .map_err(mutation_error)?;
+    Ok(if !authorized {
+        ExtensionVolumeGcCompletion::AuthorityLost
+    } else if completed {
+        ExtensionVolumeGcCompletion::Completed
+    } else if !present {
+        ExtensionVolumeGcCompletion::Replayed
+    } else {
+        ExtensionVolumeGcCompletion::ClaimLost
+    })
 }
 
 /// Reads the fleet tenant snapshot under exact admitted release authority.

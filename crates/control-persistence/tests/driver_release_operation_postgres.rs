@@ -5,19 +5,22 @@ use control_persistence::driver_release_database_identity::{
     ReleaseDatabaseIdentityError, ReleaseDatabaseIdentityReader,
 };
 use control_persistence::driver_release_operation::{
-    AdmissionRequest, InitialRuntimeSlotSelection, Lease, NewPreparedInitialRuntime,
-    PrepareInitialRuntimeOutcome, ReleaseDatabaseIsolation, ReleaseDatabaseIsolationProof,
-    ReleaseDatabaseRollbackAdmission, ReleaseDatabaseRollbackProof,
-    ReleaseDatabaseRollbackRecording, ReleaseTenant, ReleaseTenantPreparation,
-    ReleaseTenantPreparationAdvance, ReleaseTenantPreparationFailure,
+    AdmissionRequest, ExtensionVolumeAdmission, ExtensionVolumeGcClaimOutcome,
+    ExtensionVolumeGcCompletion, ExtensionVolumePreparationRequest, ExtensionVolumeVerification,
+    InitialRuntimeSlotSelection, Lease, NewPreparedInitialRuntime, PrepareInitialRuntimeOutcome,
+    ReleaseDatabaseIsolation, ReleaseDatabaseIsolationProof, ReleaseDatabaseRollbackAdmission,
+    ReleaseDatabaseRollbackProof, ReleaseDatabaseRollbackRecording, ReleaseTenant,
+    ReleaseTenantPreparation, ReleaseTenantPreparationAdvance, ReleaseTenantPreparationFailure,
     ReleaseTenantPreparationFailureOutcome, ReleaseTenantPreparationOutcome,
     ReleaseTenantPreparationPhase, RuntimeRoleCreation, RuntimeRoleObservation,
-    VerifiedReleaseTenant, admit, admit_release_database_rollback,
-    advance_release_tenant_preparation, apply_release_database_rollback,
-    create_release_runtime_role, fail_release_tenant_preparation, fence_fleet_run, fleet_run,
-    initial_application_release, initial_release_preparable, initial_runtime_slot,
-    isolate_release_database, prepared_initial_runtime, record_prepared_initial_runtime,
-    record_release_database_rollback, release_runtime_role, release_tenant_preparation,
+    VerifiedReleaseTenant, admit, admit_extension_volume_preparation,
+    admit_release_database_rollback, advance_release_tenant_preparation,
+    apply_release_database_rollback, claim_failed_extension_volume_gc,
+    complete_extension_volume_gc, create_release_runtime_role, fail_release_tenant_preparation,
+    fence_fleet_run, fleet_run, initial_application_release, initial_release_preparable,
+    initial_runtime_slot, isolate_release_database, prepared_initial_runtime,
+    record_prepared_initial_runtime, record_release_database_rollback,
+    record_verified_extension_volume, release_runtime_role, release_tenant_preparation,
     verify_release_database_isolation, verify_release_database_rollback,
 };
 use control_persistence::{Store, TenantStore};
@@ -1253,6 +1256,95 @@ async fn initial_runtime_materialization_requires_exact_live_release_authority()
         InitialRuntimeSlotSelection::Available("blue".into())
     );
 
+    let extension_volume = "mb-ext-0123456789abcdef-fedcba9876543210";
+    let extension_manifest_digest = digest('6');
+    let payload_digest = digest('8');
+    let extension_request = ExtensionVolumePreparationRequest {
+        volume_name: extension_volume,
+        release_id: &release_id,
+        extension_manifest_digest: &extension_manifest_digest,
+        payload_digest: &payload_digest,
+    };
+    let preparation =
+        match admit_extension_volume_preparation(&fixture.store, &authority, &extension_request)
+            .await
+            .expect("admit extension-volume preparation")
+        {
+            ExtensionVolumeAdmission::Acquired(preparation) => preparation,
+            _ => panic!("expected fresh extension-volume admission"),
+        };
+    assert!(matches!(
+        admit_extension_volume_preparation(&fixture.store, &authority, &extension_request)
+            .await
+            .expect("replay extension-volume preparation"),
+        ExtensionVolumeAdmission::Replayed(_)
+    ));
+    sqlx::query(
+        "update control.extension_volume_preparations set lease_id=$2 where volume_name=$1",
+    )
+    .bind(extension_volume)
+    .bind(Uuid::new_v4())
+    .execute(fixture.store.pool())
+    .await
+    .expect("substitute extension-volume preparation lease");
+    assert!(matches!(
+        admit_extension_volume_preparation(&fixture.store, &authority, &extension_request)
+            .await
+            .expect("classify busy extension-volume preparation"),
+        ExtensionVolumeAdmission::Busy
+    ));
+    sqlx::query(
+        "update control.extension_volume_preparations set lease_id=$2 where volume_name=$1",
+    )
+    .bind(extension_volume)
+    .bind(authority.execution_token())
+    .execute(fixture.store.pool())
+    .await
+    .expect("restore exact extension-volume preparation lease");
+    assert_eq!(
+        record_verified_extension_volume(&fixture.store, &authority, &preparation)
+            .await
+            .expect("record extension-volume verification"),
+        ExtensionVolumeVerification::Recorded
+    );
+    let verified_at = sqlx::query_scalar::<_, time::OffsetDateTime>(
+        "select verified_at from control.extension_volume_preparations where volume_name=$1",
+    )
+    .bind(extension_volume)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("read exact extension-volume verification time");
+    assert_eq!(
+        record_verified_extension_volume(&fixture.store, &authority, &preparation)
+            .await
+            .expect("replay extension-volume verification"),
+        ExtensionVolumeVerification::Replayed
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, time::OffsetDateTime>(
+            "select verified_at from control.extension_volume_preparations where volume_name=$1",
+        )
+        .bind(extension_volume)
+        .fetch_one(fixture.store.pool())
+        .await
+        .expect("prove verification replay did not rewrite evidence"),
+        verified_at
+    );
+    let conflicting_manifest = digest('f');
+    assert!(matches!(
+        admit_extension_volume_preparation(
+            &fixture.store,
+            &authority,
+            &ExtensionVolumePreparationRequest {
+                extension_manifest_digest: &conflicting_manifest,
+                ..extension_request
+            },
+        )
+        .await
+        .expect("reject conflicting extension-volume identity"),
+        ExtensionVolumeAdmission::IdentityConflict
+    ));
+
     let substituted_role = "mb_runtime_ffffffffffffffff";
     let runtime_password = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0U1v2W3x4";
     assert_eq!(
@@ -1386,7 +1478,7 @@ async fn initial_runtime_materialization_requires_exact_live_release_authority()
         extension_manifest_digest: &extension_manifest_digest,
         extension_config_digest: &extension_config_digest,
         payload_digest: &payload_digest,
-        extension_volume: "mb-ext-0123456789abcdef-fedcba9876543210",
+        extension_volume,
         pair_qualification_digest: &pair_qualification_digest,
         bridge_contract_digest: &bridge_contract_digest,
         installed_addon_versions: &installed_addons,
@@ -1410,6 +1502,12 @@ async fn initial_runtime_materialization_requires_exact_live_release_authority()
             .expect("classify substituted authority"),
         PrepareInitialRuntimeOutcome::AuthorityLost
     );
+    assert!(matches!(
+        admit_extension_volume_preparation(&fixture.store, &authority, &extension_request)
+            .await
+            .expect("classify substituted extension-volume authority"),
+        ExtensionVolumeAdmission::AuthorityLost
+    ));
     assert_eq!(
         sqlx::query_scalar::<_, i64>("select count(*) from control.runtime_release_slots")
             .fetch_one(fixture.store.pool())
@@ -1536,6 +1634,61 @@ async fn initial_runtime_materialization_requires_exact_live_release_authority()
             .await
             .expect("count slots after fleet race"),
         1
+    );
+
+    sqlx::query(
+        "update control.application_releases set status='failed',version=version+1 where id=$1",
+    )
+    .bind(&release_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("make extension-volume release terminal");
+    sqlx::query(
+        "update control.extension_volume_preparations
+            set created_at=now()-interval '3 hours',lease_expires_at=now()-interval '1 hour'
+          where volume_name=$1",
+    )
+    .bind(extension_volume)
+    .execute(fixture.store.pool())
+    .await
+    .expect("expire failed-release extension-volume preparation");
+    assert!(matches!(
+        claim_failed_extension_volume_gc(&fixture.store, &authority, Uuid::new_v4())
+            .await
+            .expect("exclude referenced extension volume from garbage collection"),
+        ExtensionVolumeGcClaimOutcome::Empty
+    ));
+    sqlx::query("delete from control.runtime_release_slots where extension_volume=$1")
+        .bind(extension_volume)
+        .execute(fixture.store.pool())
+        .await
+        .expect("remove extension-volume runtime reference");
+    let claim_token = Uuid::new_v4();
+    let claim = match claim_failed_extension_volume_gc(&fixture.store, &authority, claim_token)
+        .await
+        .expect("claim failed-release extension volume")
+    {
+        ExtensionVolumeGcClaimOutcome::Claimed(claim) => claim,
+        _ => panic!("expected fresh extension-volume GC claim"),
+    };
+    assert_eq!(claim.volume_name(), extension_volume);
+    assert!(matches!(
+        claim_failed_extension_volume_gc(&fixture.store, &authority, claim_token)
+            .await
+            .expect("replay failed-release extension-volume claim"),
+        ExtensionVolumeGcClaimOutcome::Replayed(_)
+    ));
+    assert_eq!(
+        complete_extension_volume_gc(&fixture.store, &authority, &claim)
+            .await
+            .expect("complete definite extension-volume deletion"),
+        ExtensionVolumeGcCompletion::Completed
+    );
+    assert_eq!(
+        complete_extension_volume_gc(&fixture.store, &authority, &claim)
+            .await
+            .expect("replay extension-volume GC completion"),
+        ExtensionVolumeGcCompletion::Replayed
     );
 
     fixture.cleanup().await;

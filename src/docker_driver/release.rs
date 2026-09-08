@@ -114,7 +114,7 @@ pub(super) async fn release_fleet(
         ));
     }
     renew_release_driver_lease(state, lease).await?;
-    let extension_volume = materialize_extension(state, &manifest).await?;
+    let extension_volume = materialize_extension(state, &manifest, &lease.authority).await?;
     let (runtime_platform, extension_platform, pair_qualification) =
         selected_release_platform(&manifest)?;
 
@@ -648,7 +648,7 @@ async fn prepare_initial_release(
         ));
     }
     renew_release_driver_lease(state, lease).await?;
-    let extension_volume = materialize_extension(state, &manifest).await?;
+    let extension_volume = materialize_extension(state, &manifest, &lease.authority).await?;
     let (runtime_platform, extension_platform, pair_qualification) =
         selected_release_platform(&manifest)?;
     if let Some(prepared) = control_persistence::driver_release_operation::prepared_initial_runtime(
@@ -951,6 +951,7 @@ pub(super) fn selected_release_platform(
 async fn materialize_extension(
     state: &DriverState,
     manifest: &control_domain::release::ApplicationReleaseManifest,
+    authority: &control_persistence::driver_release_operation::Lease,
 ) -> Result<String, DriverError> {
     const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
     let (runtime, extension, _) = selected_release_platform(manifest)?;
@@ -976,15 +977,67 @@ async fn materialize_extension(
         &extension.manifest_digest[7..23],
         &extension.payload_digest[7..23]
     ));
-    garbage_collect_failed_extension_volumes(state).await?;
-    let preparation_lease = acquire_extension_volume_lease(
-        state,
-        &volume,
-        &manifest.release_id,
-        &extension.manifest_digest,
-        &extension.payload_digest,
+    for _ in 0..16 {
+        let claim = match control_persistence::driver_release_operation::claim_failed_extension_volume_gc(
+            &state.store,
+            authority,
+            Uuid::new_v4(),
+        )
+        .await
+        .map_err(DriverError::internal)?
+        {
+            control_persistence::driver_release_operation::ExtensionVolumeGcClaimOutcome::Claimed(claim)
+            | control_persistence::driver_release_operation::ExtensionVolumeGcClaimOutcome::Replayed(claim) => claim,
+            control_persistence::driver_release_operation::ExtensionVolumeGcClaimOutcome::Empty => break,
+            control_persistence::driver_release_operation::ExtensionVolumeGcClaimOutcome::AuthorityLost => {
+                return Err(DriverError::internal("extension-volume garbage collection lost release authority"));
+            }
+        };
+        // Both a deletion and a definite absence authorize durable completion.
+        let _deleted = docker_delete_extension_volume(state, claim.volume_name()).await?;
+        match control_persistence::driver_release_operation::complete_extension_volume_gc(
+            &state.store,
+            authority,
+            &claim,
+        )
+        .await
+        .map_err(DriverError::internal)?
+        {
+            control_persistence::driver_release_operation::ExtensionVolumeGcCompletion::Completed
+            | control_persistence::driver_release_operation::ExtensionVolumeGcCompletion::Replayed => {}
+            control_persistence::driver_release_operation::ExtensionVolumeGcCompletion::AuthorityLost => {
+                return Err(DriverError::internal("extension-volume garbage collection lost release authority"));
+            }
+            control_persistence::driver_release_operation::ExtensionVolumeGcCompletion::ClaimLost => {
+                return Err(DriverError::internal("extension-volume garbage-collection claim was fenced"));
+            }
+        }
+    }
+    let preparation = match control_persistence::driver_release_operation::admit_extension_volume_preparation(
+        &state.store,
+        authority,
+        &control_persistence::driver_release_operation::ExtensionVolumePreparationRequest {
+            volume_name: &volume,
+            release_id: &manifest.release_id,
+            extension_manifest_digest: &extension.manifest_digest,
+            payload_digest: &extension.payload_digest,
+        },
     )
-    .await?;
+    .await
+    .map_err(DriverError::internal)?
+    {
+        control_persistence::driver_release_operation::ExtensionVolumeAdmission::Acquired(preparation)
+        | control_persistence::driver_release_operation::ExtensionVolumeAdmission::Replayed(preparation) => preparation,
+        control_persistence::driver_release_operation::ExtensionVolumeAdmission::Busy => {
+            return Err(DriverError::bad("extension volume has an active preparation lease"));
+        }
+        control_persistence::driver_release_operation::ExtensionVolumeAdmission::IdentityConflict => {
+            return Err(DriverError::bad("extension volume has conflicting immutable identity"));
+        }
+        control_persistence::driver_release_operation::ExtensionVolumeAdmission::AuthorityLost => {
+            return Err(DriverError::internal("extension-volume preparation lost release authority"));
+        }
+    };
     if docker_volume_exists(state, &volume).await? {
         let verifier = state
             .config
@@ -996,7 +1049,23 @@ async fn materialize_extension(
             "User":"0:0","NetworkDisabled":true,
             "HostConfig":{"NetworkMode":"none","ReadonlyRootfs":true,"CapDrop":["ALL"],"PidsLimit":64,"Memory":536870912,"Tmpfs":{"/tmp":"rw,noexec,nosuid,size=64m"},"Binds":[format!("{volume}:/target:ro")]}
         })).await?;
-        mark_extension_volume_verified(state, &volume, preparation_lease).await?;
+        match control_persistence::driver_release_operation::record_verified_extension_volume(
+            &state.store,
+            authority,
+            &preparation,
+        )
+        .await
+        .map_err(DriverError::internal)?
+        {
+            control_persistence::driver_release_operation::ExtensionVolumeVerification::Recorded
+            | control_persistence::driver_release_operation::ExtensionVolumeVerification::Replayed => {}
+            control_persistence::driver_release_operation::ExtensionVolumeVerification::AuthorityLost => {
+                return Err(DriverError::internal("extension-volume verification lost release authority"));
+            }
+            control_persistence::driver_release_operation::ExtensionVolumeVerification::LeaseLost => {
+                return Err(DriverError::bad("extension volume preparation lease expired before verification"));
+            }
+        }
         return Ok(volume);
     }
     docker_create_extension_volume(
@@ -1055,120 +1124,24 @@ async fn materialize_extension(
     let cleanup = docker_delete_container(state, &source).await;
     extraction?;
     cleanup?;
-    mark_extension_volume_verified(state, &volume, preparation_lease).await?;
-    Ok(volume)
-}
-
-async fn acquire_extension_volume_lease(
-    state: &DriverState,
-    volume: &str,
-    release_id: &str,
-    manifest_digest: &str,
-    payload_digest: &str,
-) -> Result<Uuid, DriverError> {
-    let lease = Uuid::new_v4();
-    let acquired = sqlx::query_scalar::<_, Uuid>(
-        "insert into control.extension_volume_preparations(
-           volume_name,release_id,extension_manifest_digest,payload_digest,lease_id,lease_expires_at
-         ) values($1,$2,$3,$4,$5,now()+interval '2 hours')
-         on conflict(volume_name) do update set
-           release_id=excluded.release_id,lease_id=excluded.lease_id,
-           lease_expires_at=excluded.lease_expires_at,verified_at=null,updated_at=now()
-         where control.extension_volume_preparations.extension_manifest_digest=excluded.extension_manifest_digest
-           and control.extension_volume_preparations.payload_digest=excluded.payload_digest
-           and (control.extension_volume_preparations.lease_expires_at<=now()
-                or control.extension_volume_preparations.verified_at is not null)
-         returning lease_id",
+    match control_persistence::driver_release_operation::record_verified_extension_volume(
+        &state.store,
+        authority,
+        &preparation,
     )
-    .bind(volume)
-    .bind(release_id)
-    .bind(manifest_digest)
-    .bind(payload_digest)
-    .bind(lease)
-    .fetch_optional(&state.ledger)
-    .await
-    .map_err(DriverError::internal)?;
-    if acquired != Some(lease) {
-        return Err(DriverError::bad(
-            "extension volume has an active preparation lease or conflicting identity",
-        ));
-    }
-    Ok(lease)
-}
-
-async fn mark_extension_volume_verified(
-    state: &DriverState,
-    volume: &str,
-    lease: Uuid,
-) -> Result<(), DriverError> {
-    let changed = sqlx::query(
-        "update control.extension_volume_preparations
-         set verified_at=now(),updated_at=now()
-         where volume_name=$1 and lease_id=$2 and lease_expires_at>now()",
-    )
-    .bind(volume)
-    .bind(lease)
-    .execute(&state.ledger)
     .await
     .map_err(DriverError::internal)?
-    .rows_affected();
-    if changed != 1 {
-        return Err(DriverError::bad(
-            "extension volume preparation lease expired before verification",
-        ));
-    }
-    Ok(())
-}
-
-async fn garbage_collect_failed_extension_volumes(state: &DriverState) -> Result<(), DriverError> {
-    let candidates = sqlx::query_scalar::<_, String>(
-        "select p.volume_name
-         from control.extension_volume_preparations p
-         join control.application_releases r on r.id=p.release_id
-         where p.lease_expires_at<=now() and r.status='failed'
-           and not exists(
-             select 1 from control.runtime_release_slots s
-             where s.extension_volume=p.volume_name
-               and s.state in ('starting','verifying','prepared','active','retained')
-           )
-         order by p.updated_at,p.volume_name limit 16",
-    )
-    .fetch_all(&state.ledger)
-    .await
-    .map_err(DriverError::internal)?;
-    for volume in candidates {
-        let gc_lease = Uuid::new_v4();
-        let claimed = sqlx::query(
-            "update control.extension_volume_preparations p
-             set lease_id=$2,lease_expires_at=now()+interval '10 minutes',updated_at=now()
-             from control.application_releases r
-             where p.volume_name=$1 and r.id=p.release_id and r.status='failed'
-               and p.lease_expires_at<=now()
-               and not exists(select 1 from control.runtime_release_slots s where s.extension_volume=p.volume_name)",
-        )
-        .bind(&volume)
-        .bind(gc_lease)
-        .execute(&state.ledger)
-        .await
-        .map_err(DriverError::internal)?
-        .rows_affected();
-        if claimed != 1 {
-            continue;
+    {
+        control_persistence::driver_release_operation::ExtensionVolumeVerification::Recorded
+        | control_persistence::driver_release_operation::ExtensionVolumeVerification::Replayed => {}
+        control_persistence::driver_release_operation::ExtensionVolumeVerification::AuthorityLost => {
+            return Err(DriverError::internal("extension-volume verification lost release authority"));
         }
-        docker_delete_extension_volume(state, &volume).await?;
-        sqlx::query(
-            "delete from control.extension_volume_preparations p
-             using control.application_releases r
-             where p.volume_name=$1 and p.lease_id=$2 and r.id=p.release_id and r.status='failed'
-               and not exists(select 1 from control.runtime_release_slots s where s.extension_volume=p.volume_name)",
-        )
-        .bind(&volume)
-        .bind(gc_lease)
-        .execute(&state.ledger)
-        .await
-        .map_err(DriverError::internal)?;
+        control_persistence::driver_release_operation::ExtensionVolumeVerification::LeaseLost => {
+            return Err(DriverError::bad("extension volume preparation lease expired before verification"));
+        }
     }
-    Ok(())
+    Ok(volume)
 }
 
 fn verify_engine_image_identity(
@@ -2459,7 +2432,7 @@ mod tests {
     }
 
     #[test]
-    fn release_adoption_persistence_is_package_owned() {
+    fn release_persistence_is_package_owned() {
         let source = include_str!("release.rs");
 
         let retired_table = ["control.tenant_release_", "adoptions"].concat();
@@ -2468,11 +2441,53 @@ mod tests {
             "::release_tenant_preparation(",
             "::advance_release_tenant_preparation(",
             "::fail_release_tenant_preparation(",
+            "::admit_extension_volume_preparation(",
+            "::record_verified_extension_volume(",
+            "::claim_failed_extension_volume_gc(",
+            "::complete_extension_volume_gc(",
         ] {
             assert!(source.contains(capability), "missing {capability}");
         }
         let query_prefix = ["sqlx::", "query"].concat();
-        assert_eq!(source.matches(&query_prefix).count(), 5);
+        assert_eq!(source.matches(&query_prefix).count(), 0);
+        let retired_volume_table = ["control.extension_volume_", "preparations"].concat();
+        assert!(!source.contains(&retired_volume_table));
+
+        let materialization = source
+            .split("async fn materialize_extension(")
+            .nth(1)
+            .unwrap()
+            .split("fn verify_engine_image_identity(")
+            .next()
+            .unwrap();
+        assert!(
+            materialization
+                .find("claim_failed_extension_volume_gc(")
+                .unwrap()
+                < materialization
+                    .find("docker_delete_extension_volume(")
+                    .unwrap()
+        );
+        assert!(
+            materialization
+                .find("docker_delete_extension_volume(")
+                .unwrap()
+                < materialization
+                    .find("complete_extension_volume_gc(")
+                    .unwrap()
+        );
+        assert!(
+            materialization
+                .find("admit_extension_volume_preparation(")
+                .unwrap()
+                < materialization.find("docker_volume_exists(").unwrap()
+        );
+        assert!(
+            materialization.find("run_docker_job(").unwrap()
+                < materialization
+                    .find("record_verified_extension_volume(")
+                    .unwrap()
+        );
     }
 
     #[test]
@@ -2545,7 +2560,7 @@ mod tests {
         assert!(
             initial.find("initial_release_preparable").unwrap()
                 < initial
-                    .find("materialize_extension(state, &manifest)")
+                    .find("materialize_extension(state, &manifest, &lease.authority)")
                     .unwrap(),
             "initial runtime materialization must follow the authoritative empty-fleet check"
         );
@@ -2591,7 +2606,7 @@ mod tests {
             "fleet-wide materialization, tenant, runtime, routing, retirement and evidence boundaries must renew the database lease"
         );
         for effect in [
-            "materialize_extension(state, &manifest)",
+            "materialize_extension(state, &manifest, &lease.authority)",
             "prepare_release_tenant(",
             "ensure_release_runtime(",
             "smoke_release_runtime(",
