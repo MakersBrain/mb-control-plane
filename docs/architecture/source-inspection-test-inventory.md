@@ -95,7 +95,6 @@ cross-module consumers are:
 - `src/workers/onboarding.rs`: `service` and `secret` (2).
 - `control-worker::release` owns the typed `release_driver_request_with_key` call; the root release module is only process provenance/configuration composition.
 - `src/workers/routes.rs`: `driver_request_with_key` (1).
-- `src/workers/extraction.rs`: direct `control-paperless-client` composition (1).
 - `src/workers/lifecycle.rs`: `driver_request_with_key` and `payload_uuid`
   (one grouped import).
 
@@ -114,7 +113,7 @@ api/platform.rs 29; api/recovery.rs 1; api/routes.rs 14;
 api/webshop.rs 3; api/workshops.rs 6; auth.rs 1; backup_scheduler.rs 8;
 docker_driver.rs 17; docker_driver/recovery.rs 5; worker.rs 24;
 workers/domains.rs 7; workers/email.rs 3; workers/email_domains.rs 1;
-workers/extraction.rs 4; workers/lifecycle.rs 17; workers/onboarding.rs 2;
+workers/lifecycle.rs 17; workers/onboarding.rs 2;
 workers/release.rs 13;
 workers/release_route_recovery_review_db.rs 1
 ```
@@ -176,7 +175,7 @@ api/routes.rs 13, api/webshop.rs 11, api/workshops.rs 35.
 
 Workers/schedulers: worker.rs 44, backup_scheduler.rs 21,
 workers/domains.rs 10, workers/email.rs 10, workers/email_domains.rs 10,
-workers/extraction.rs 8, workers/lifecycle.rs 51, workers/onboarding.rs 3,
+workers/lifecycle.rs 51, workers/onboarding.rs 3,
 workers/release.rs 39,
 workers/release_route_recovery_review_db.rs 1.
 

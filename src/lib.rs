@@ -24,7 +24,6 @@ pub mod startup_config;
 pub mod telemetry;
 pub mod worker;
 pub mod worker_config;
-pub(crate) mod workers;
 
 pub use api::app;
 pub use config::Config;

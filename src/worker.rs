@@ -480,7 +480,7 @@ impl control_worker::runner::OperationHandlers for RootWorkerRuntime {
         _: Uuid,
         operation: &LeasedOperation,
     ) -> Result<(), OperationExecutionError> {
-        crate::workers::extraction::invoice(
+        control_worker::extraction::invoice(
             &self.store,
             operation,
             tenant_domain(&self.config)?,
@@ -488,6 +488,8 @@ impl control_worker::runner::OperationHandlers for RootWorkerRuntime {
                 .invoice_extraction()
                 .ok_or(IntegrationError::ContractDrift)?,
             extraction_broker(&self.config)?,
+            &self.secrets,
+            std::sync::Arc::new(crate::outbound_http::current_extraction_trace_context),
         )
         .await
         .map_err(Into::into)
@@ -497,13 +499,15 @@ impl control_worker::runner::OperationHandlers for RootWorkerRuntime {
         _: Uuid,
         operation: &LeasedOperation,
     ) -> Result<(), OperationExecutionError> {
-        crate::workers::extraction::inventory_capture(
+        control_worker::extraction::inventory_capture(
             &self.store,
             operation,
             self.config
                 .inventory_extraction()
                 .ok_or(IntegrationError::ContractDrift)?,
             extraction_broker(&self.config)?,
+            &self.secrets,
+            std::sync::Arc::new(crate::outbound_http::current_extraction_trace_context),
         )
         .await
     }

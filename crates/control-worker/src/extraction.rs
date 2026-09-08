@@ -3,18 +3,28 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::Engine as _;
 use control_domain::IntegrationError;
+use control_extraction_client::{ExtractionBrokerClient, TraceContextProvider};
+use control_odoo_client::OdooClient;
+use control_paperless_client::PaperlessClient;
 use control_persistence::worker_extraction::{
     self, ExtractionModule, ExtractionPersistenceError, ExtractionUsage, InventoryAdmission,
 };
-use control_persistence::{CheckpointSaveError, LeasedOperation, PersistenceError, Store};
+use control_persistence::{
+    CheckpointSaveError, LeasedOperation, PersistenceError, Store, service_instances,
+};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::OnceCell;
 use uuid::Uuid;
 
+use crate::config::{InventoryExtractionInputs, InvoiceExtractionInputs};
 use crate::operation_policy::OperationExecutionError;
+use crate::service_secret::WorkerSecretResolver;
 
 /// Invoice source loaded from the workshop's document service.
-pub struct InvoiceSource {
+struct InvoiceSource {
     /// Original filename.
     pub filename: String,
     /// Source media type.
@@ -32,7 +42,7 @@ pub struct InvoiceSource {
 }
 
 /// Inventory image loaded from the workshop application.
-pub struct InventoryAsset {
+struct InventoryAsset {
     /// Stable asset identifier.
     pub id: Uuid,
     /// Media type supplied to extraction providers.
@@ -47,7 +57,7 @@ pub struct InventoryAsset {
 
 /// Estimates invoice pages using the legacy bounded PDF marker probe.
 #[must_use]
-pub fn estimated_pages(source: &[u8], mimetype: &str) -> i64 {
+fn estimated_pages(source: &[u8], mimetype: &str) -> i64 {
     if mimetype == "application/pdf" {
         source
             .windows(11)
@@ -158,7 +168,7 @@ fn first(text: &str, names: &[&str]) -> Option<String> {
 }
 
 /// Startup-validated invoice extraction policy.
-pub struct InvoiceExtractionPolicy<'a> {
+struct InvoiceExtractionPolicy<'a> {
     /// Public tenant-domain suffix.
     pub tenant_domain: &'a str,
     /// Optional Paperless tags added after successful capture.
@@ -170,7 +180,7 @@ pub struct InvoiceExtractionPolicy<'a> {
 }
 
 /// Startup-validated inventory extraction policy.
-pub struct InventoryExtractionPolicy {
+struct InventoryExtractionPolicy {
     /// Maximum Azure OCR images per workshop and month.
     pub azure_monthly_image_limit: i64,
     /// Maximum multimodal images per workshop and month.
@@ -181,7 +191,7 @@ pub struct InventoryExtractionPolicy {
 
 /// External service capability injected by process composition.
 #[async_trait]
-pub trait ExtractionEffects: Sync {
+trait ExtractionEffects: Sync {
     /// Waits before a rate-limited provider submission.
     async fn wait(&self, delay: Duration);
     /// Loads and normalizes one Paperless invoice source.
@@ -232,6 +242,195 @@ pub trait ExtractionEffects: Sync {
         workshop: Uuid,
         callback: &Value,
     ) -> Result<(), IntegrationError>;
+}
+
+struct ProductionExtractionEffects<'a> {
+    store: &'a Store,
+    broker: &'a ExtractionBrokerClient,
+    secrets: &'a WorkerSecretResolver,
+    trace_context: TraceContextProvider,
+    paperless: OnceCell<PaperlessClient>,
+    odoo: OnceCell<OdooClient>,
+}
+
+impl<'a> ProductionExtractionEffects<'a> {
+    fn new(
+        store: &'a Store,
+        broker: &'a ExtractionBrokerClient,
+        secrets: &'a WorkerSecretResolver,
+        trace_context: TraceContextProvider,
+    ) -> Self {
+        Self {
+            store,
+            broker,
+            secrets,
+            trace_context,
+            paperless: OnceCell::new(),
+            odoo: OnceCell::new(),
+        }
+    }
+
+    async fn paperless(&self, workshop: Uuid) -> Result<&PaperlessClient, IntegrationError> {
+        self.paperless
+            .get_or_try_init(|| async {
+                let endpoint = service_instances::find(self.store, workshop, "paperless")
+                    .await
+                    .map_err(|_| IntegrationError::Unavailable)?
+                    .ok_or(IntegrationError::NotFound)?;
+                let secret = self.secrets.resolve(&endpoint.secret_reference)?;
+                let client = PaperlessClient::new(
+                    &endpoint.base_url,
+                    &secret,
+                    Duration::from_secs(30),
+                    self.trace_context.clone(),
+                )
+                .map_err(|_| IntegrationError::ContractDrift)?;
+                drop(secret);
+                Ok(client)
+            })
+            .await
+    }
+
+    async fn odoo(&self, workshop: Uuid) -> Result<&OdooClient, IntegrationError> {
+        self.odoo
+            .get_or_try_init(|| async {
+                let endpoint = service_instances::find(self.store, workshop, "odoo")
+                    .await
+                    .map_err(|_| IntegrationError::Unavailable)?
+                    .ok_or(IntegrationError::NotFound)?;
+                let secret = self.secrets.resolve(&endpoint.secret_reference)?;
+                let client = OdooClient::new(
+                    &endpoint.base_url,
+                    &secret,
+                    endpoint.database_reference.as_deref(),
+                    Duration::from_secs(45),
+                )
+                .map_err(|_| IntegrationError::ContractDrift)?;
+                drop(secret);
+                Ok(client)
+            })
+            .await
+    }
+}
+
+#[async_trait]
+impl ExtractionEffects for ProductionExtractionEffects<'_> {
+    async fn wait(&self, delay: Duration) {
+        tokio::time::sleep(delay).await;
+    }
+
+    async fn invoice_source(
+        &self,
+        workshop: Uuid,
+        document_id: i64,
+    ) -> Result<InvoiceSource, IntegrationError> {
+        let paperless = self.paperless(workshop).await?;
+        let metadata = paperless.document(document_id).await?;
+        let (mimetype, source) = paperless.original(document_id).await?;
+        Ok(InvoiceSource {
+            filename: metadata.filename,
+            mimetype: mimetype.clone(),
+            content_digest: format!("{:x}", Sha256::digest(&source)),
+            source_base64: base64::engine::general_purpose::STANDARD.encode(&source),
+            estimated_pages: estimated_pages(&source, &mimetype),
+            structured_invoice: structured_invoice(&source),
+            tags: metadata.tags,
+        })
+    }
+
+    async fn extract_invoice(&self, source: &InvoiceSource) -> Result<Value, IntegrationError> {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&source.source_base64)
+            .map_err(|_| IntegrationError::ContractDrift)?;
+        self.broker.invoice(&bytes, &source.mimetype).await
+    }
+
+    fn invoice_requires_review(&self, invoice: &Value, confidence: &Value) -> bool {
+        control_domain::invoice::requires_review(invoice, confidence)
+    }
+
+    async fn capture_invoice(
+        &self,
+        workshop: Uuid,
+        payload: &Value,
+    ) -> Result<(), IntegrationError> {
+        self.odoo(workshop).await?.capture_invoice(payload).await?;
+        Ok(())
+    }
+
+    async fn mark_invoice_captured(
+        &self,
+        workshop: Uuid,
+        document_id: i64,
+        tags: &[i64],
+    ) -> Result<(), IntegrationError> {
+        self.paperless(workshop)
+            .await?
+            .mark_capture(document_id, tags)
+            .await
+    }
+
+    async fn inventory_asset(
+        &self,
+        workshop: Uuid,
+        capture_id: Uuid,
+        asset_id: Uuid,
+    ) -> Result<InventoryAsset, IntegrationError> {
+        let asset = self
+            .odoo(workshop)
+            .await?
+            .inventory_asset(capture_id, asset_id)
+            .await?;
+        Ok(InventoryAsset {
+            id: asset_id,
+            computed_digest: format!("{:x}", Sha256::digest(&asset.content)),
+            declared_digest: asset.sha256,
+            mimetype: asset.mimetype,
+            content: asset.content,
+        })
+    }
+
+    async fn extract_inventory_label(
+        &self,
+        asset: &InventoryAsset,
+    ) -> Result<Value, IntegrationError> {
+        self.broker
+            .inventory_label(&asset.content, &asset.mimetype, &asset.id.to_string())
+            .await
+    }
+
+    async fn extract_inventory_vision(
+        &self,
+        assets: &[&InventoryAsset],
+        ocr_tokens: &Value,
+        provider_order: &[String],
+    ) -> Result<Value, IntegrationError> {
+        let assets = assets
+            .iter()
+            .map(|asset| {
+                (
+                    asset.id.to_string(),
+                    asset.mimetype.clone(),
+                    asset.content.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        self.broker
+            .inventory_vision(&assets, ocr_tokens, provider_order)
+            .await
+    }
+
+    async fn capture_inventory_result(
+        &self,
+        workshop: Uuid,
+        callback: &Value,
+    ) -> Result<(), IntegrationError> {
+        self.odoo(workshop)
+            .await?
+            .capture_inventory_result(callback)
+            .await?;
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -396,10 +595,25 @@ impl ExtractionPersistence for DurableExtraction<'_> {
 pub async fn invoice(
     store: &Store,
     operation: &LeasedOperation,
-    policy: InvoiceExtractionPolicy<'_>,
-    effects: &impl ExtractionEffects,
+    tenant_domain: &str,
+    config: &InvoiceExtractionInputs,
+    broker: &ExtractionBrokerClient,
+    secrets: &WorkerSecretResolver,
+    trace_context: TraceContextProvider,
 ) -> Result<(), IntegrationError> {
-    invoice_with(&DurableExtraction(store), operation, policy, effects).await
+    let effects = ProductionExtractionEffects::new(store, broker, secrets, trace_context);
+    invoice_with(
+        &DurableExtraction(store),
+        operation,
+        InvoiceExtractionPolicy {
+            tenant_domain,
+            captured_tag_ids: config.captured_tag_ids.as_deref(),
+            monthly_page_limit: config.monthly_page_limit,
+            azure_min_interval: config.azure_min_interval,
+        },
+        &effects,
+    )
+    .await
 }
 
 async fn invoice_with(
@@ -545,10 +759,23 @@ fn descriptors(
 pub async fn inventory_capture(
     store: &Store,
     operation: &LeasedOperation,
-    policy: &InventoryExtractionPolicy,
-    effects: &impl ExtractionEffects,
+    config: &InventoryExtractionInputs,
+    broker: &ExtractionBrokerClient,
+    secrets: &WorkerSecretResolver,
+    trace_context: TraceContextProvider,
 ) -> Result<(), OperationExecutionError> {
-    inventory_with(&DurableExtraction(store), operation, policy, effects).await
+    let effects = ProductionExtractionEffects::new(store, broker, secrets, trace_context);
+    inventory_with(
+        &DurableExtraction(store),
+        operation,
+        &InventoryExtractionPolicy {
+            azure_monthly_image_limit: config.azure_monthly_image_limit,
+            ai_monthly_image_limit: config.ai_monthly_image_limit,
+            azure_min_interval: config.azure_min_interval,
+        },
+        &effects,
+    )
+    .await
 }
 
 async fn inventory_with(
