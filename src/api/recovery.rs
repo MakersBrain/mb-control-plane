@@ -78,7 +78,7 @@ pub(super) async fn download_backup(
         &driver,
         recovery_scope(&scope),
         recovery,
-        crate::telemetry::current_trace_context(),
+        control_api::trace_context::current_trace_context(),
     )
     .await
     .map(Json)
@@ -99,7 +99,7 @@ pub(super) async fn create_snapshot(
         client_key,
         Uuid::new_v4(),
         Uuid::new_v4(),
-        crate::telemetry::current_trace_context(),
+        control_api::trace_context::current_trace_context(),
     )
     .await
     .map_err(recovery_error)?;
@@ -120,7 +120,7 @@ pub(super) async fn create_backup(
         client_key,
         Uuid::new_v4(),
         Uuid::new_v4(),
-        crate::telemetry::current_trace_context(),
+        control_api::trace_context::current_trace_context(),
     )
     .await
     .map_err(recovery_error)?;
@@ -149,7 +149,7 @@ pub(super) async fn restore_database(
         client_key,
         Uuid::new_v4(),
         Uuid::new_v4(),
-        crate::telemetry::current_trace_context(),
+        control_api::trace_context::current_trace_context(),
     )
     .await
     .map_err(recovery_error)?;
@@ -178,7 +178,7 @@ pub(super) async fn duplicate_database(
         client_key,
         Uuid::new_v4(),
         Uuid::new_v4(),
-        crate::telemetry::current_trace_context(),
+        control_api::trace_context::current_trace_context(),
     )
     .await
     .map_err(recovery_error)?;

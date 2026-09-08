@@ -1,9 +1,24 @@
 //! Validation of inbound W3C trace context headers.
 
+use std::collections::HashMap;
+
 use axum::http::HeaderMap;
 use opentelemetry::propagation::Extractor;
 use opentelemetry::trace::TraceContextExt as _;
 use thiserror::Error;
+use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+
+/// Captures the current request span's validated W3C context for durable work.
+pub fn current_trace_context() -> control_persistence::W3cTraceContext {
+    let mut carrier = HashMap::new();
+    opentelemetry::global::get_text_map_propagator(|propagator| {
+        propagator.inject_context(&tracing::Span::current().context(), &mut carrier);
+    });
+    control_persistence::W3cTraceContext {
+        trace_parent: carrier.remove("traceparent"),
+        trace_state: carrier.remove("tracestate"),
+    }
+}
 
 struct HeaderExtractor<'a>(&'a HeaderMap);
 

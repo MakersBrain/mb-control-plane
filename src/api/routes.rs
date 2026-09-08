@@ -966,17 +966,17 @@ macro_rules! public_routes {
             let mut router = router.merge(email_domains_router(
                 lookup.clone(),
                 email_domains,
-                Arc::new(crate::telemetry::current_trace_context),
+                Arc::new(control_api::trace_context::current_trace_context),
             ));
             router = router.merge(domains_router(
                 lookup.clone(),
                 domains,
-                Arc::new(crate::telemetry::current_trace_context),
+                Arc::new(control_api::trace_context::current_trace_context),
             ));
             router = router.merge(webshop_router(
                 lookup.clone(),
                 webshop,
-                Arc::new(crate::telemetry::current_trace_context),
+                Arc::new(control_api::trace_context::current_trace_context),
             ));
             let mut router = router.merge(privacy_read_router(lookup.clone(), platform_read.clone()));
             router = router.merge(platform_read_router(lookup.clone(), platform_read));

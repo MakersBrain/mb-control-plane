@@ -84,7 +84,7 @@ pub(super) async fn create_workshop(
         who.user_id,
         key,
         body,
-        crate::telemetry::current_trace_context(),
+        control_api::trace_context::current_trace_context(),
     )
     .await
     .map_err(workshop_error)?;
@@ -166,7 +166,7 @@ pub(super) async fn enable_module(
         prepared,
         expected,
         &client_key,
-        crate::telemetry::current_trace_context(),
+        control_api::trace_context::current_trace_context(),
     )
     .await
     .map_err(workshop_error)?;
@@ -226,7 +226,7 @@ pub(super) async fn invite(
         .await?,
         key,
         body,
-        crate::telemetry::current_trace_context(),
+        control_api::trace_context::current_trace_context(),
     )
     .await
     .map_err(workshop_error)?;
@@ -252,7 +252,7 @@ pub(super) async fn resend_invitation(
         who.user_id,
         id,
         key,
-        crate::telemetry::current_trace_context(),
+        control_api::trace_context::current_trace_context(),
     )
     .await
     .map_err(workshop_error)?;
@@ -304,7 +304,7 @@ pub(super) async fn accept_invitation(
         &workshop_state(&state),
         acceptance,
         key,
-        crate::telemetry::current_trace_context(),
+        control_api::trace_context::current_trace_context(),
     )
     .await
     .map_err(workshop_error)?;
@@ -371,7 +371,7 @@ pub(super) async fn update_member(
         expected,
         key,
         body,
-        crate::telemetry::current_trace_context(),
+        control_api::trace_context::current_trace_context(),
     )
     .await
     .map_err(workshop_error)?;
@@ -398,7 +398,7 @@ pub(super) async fn remove_member(
         user_id,
         expected,
         key,
-        crate::telemetry::current_trace_context(),
+        control_api::trace_context::current_trace_context(),
     )
     .await
     .map_err(workshop_error)?;
@@ -467,7 +467,7 @@ pub(super) async fn accept_ownership_transfer(
         prepared,
         expected,
         key,
-        crate::telemetry::current_trace_context(),
+        control_api::trace_context::current_trace_context(),
     )
     .await
     .map_err(workshop_error)?;

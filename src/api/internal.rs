@@ -16,7 +16,7 @@ pub(super) fn application_state(state: &AppState) -> InternalState {
             state.tenant_store.clone(),
         ),
         state.tenant_domain.clone(),
-        Arc::new(crate::telemetry::current_trace_context),
+        Arc::new(control_api::trace_context::current_trace_context),
     )
 }
 
@@ -116,7 +116,7 @@ pub(super) async fn reconcile_tenant(
         &application_state(&state),
         workshop_id,
         &format!("manual:{correlation}"),
-        crate::telemetry::current_trace_context(),
+        control_api::trace_context::current_trace_context(),
     )
     .await
     .map_err(application_error)?;

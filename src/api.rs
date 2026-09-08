@@ -367,7 +367,7 @@ fn platform_mutation_state(state: &AppState) -> Arc<control_api::platform::Platf
         platform_overview_store(&state.store),
         platform_mutation_store(&state.store, &state.tenant_store),
         state.tenant_domain.clone(),
-        Arc::new(crate::telemetry::current_trace_context),
+        Arc::new(control_api::trace_context::current_trace_context),
     ))
 }
 
@@ -377,7 +377,7 @@ fn platform_privacy_mutation_state(
     Arc::new(control_api::platform::PrivacyMutationState::new(
         platform_overview_store(&state.store),
         platform_mutation_store(&state.store, &state.tenant_store),
-        Arc::new(crate::telemetry::current_trace_context),
+        Arc::new(control_api::trace_context::current_trace_context),
     ))
 }
 
@@ -387,7 +387,7 @@ fn platform_release_mutation_state(
     Arc::new(control_api::platform::ReleaseMutationState::new(
         platform_overview_store(&state.store),
         platform_mutation_store(&state.store, &state.tenant_store),
-        Arc::new(crate::telemetry::current_trace_context),
+        Arc::new(control_api::trace_context::current_trace_context),
     ))
 }
 
