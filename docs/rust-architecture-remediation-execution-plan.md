@@ -218,6 +218,11 @@ Current measured state:
   to API package`). `control-api` owns both operation handlers, least-capability
   state, route metadata, validation, and bounded wire errors; the root handler
   module is deleted with authentication and header precedence preserved.
+- The current API platform checkpoint is `b1c47a9` (`refactor: move platform
+  adapters into api package`). Platform workshop deletion/reconciliation route
+  handlers and the production privacy-export artifact adapter now live in
+  `control-api`; the root retains only compatibility route composition. The
+  route-security inventory was regenerated and all route-policy tests pass.
 - The latest dormant-driver cleanup is `77398bb` (`refactor: remove dormant
   route publication coordinator`). The unreachable 4,379-line speculative
   coordinator and its three source scans are deleted; active startup continues
