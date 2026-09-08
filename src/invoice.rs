@@ -597,24 +597,6 @@ fn normalize_fields(
     )
 }
 
-pub fn requires_review(invoice: &Value, confidence: &Value) -> bool {
-    let required = [
-        "supplier_name",
-        "invoice_number",
-        "invoice_date",
-        "currency",
-        "total_amount",
-    ];
-    required
-        .iter()
-        .any(|key| invoice.get(key).is_none_or(Value::is_null))
-        || confidence.as_object().is_some_and(|map| {
-            map.values()
-                .filter_map(Value::as_f64)
-                .any(|score| score < 0.75)
-        })
-}
-
 fn string_field(value: Option<&Value>) -> Option<String> {
     let value = value?;
     for key in ["valueString", "valueDate", "content"] {

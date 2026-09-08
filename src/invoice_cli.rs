@@ -602,7 +602,7 @@ fn structured_record(group: &LogicalGroup, inputs: &[InspectedInput]) -> Option<
     }
     let invoice = crate::invoice::structured(&input.bytes)?;
     let field_confidence = json!({});
-    let requires_review = crate::invoice::requires_review(&invoice, &field_confidence);
+    let requires_review = control_domain::invoice::requires_review(&invoice, &field_confidence);
     Some(InvoiceRecord {
         id: group.id.clone(),
         sources: output_sources(group, inputs),
@@ -1029,7 +1029,9 @@ fn parse_probe_result(
         .get("requires_review")
         .or_else(|| result.pointer("/candidate/requires_review"))
         .and_then(Value::as_bool)
-        .unwrap_or_else(|| crate::invoice::requires_review(&candidate_invoice, &field_confidence));
+        .unwrap_or_else(|| {
+            control_domain::invoice::requires_review(&candidate_invoice, &field_confidence)
+        });
     let provider = result
         .get("provider")
         .or_else(|| result.pointer("/candidate/provider"))
@@ -1199,7 +1201,7 @@ async fn execute_group(
     let requires_review = result
         .get("requires_review")
         .and_then(Value::as_bool)
-        .unwrap_or_else(|| crate::invoice::requires_review(&invoice, &field_confidence));
+        .unwrap_or_else(|| control_domain::invoice::requires_review(&invoice, &field_confidence));
     let provider = result.get("provider").cloned().or_else(|| {
         let id = result
             .get("provider_id")

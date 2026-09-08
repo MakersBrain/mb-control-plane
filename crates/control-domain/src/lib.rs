@@ -7,6 +7,8 @@ use std::str::FromStr;
 use thiserror::Error;
 use uuid::Uuid;
 
+/// Provider-neutral invoice review policy.
+pub mod invoice;
 /// Signed application-release manifest contracts and validation.
 pub mod release;
 

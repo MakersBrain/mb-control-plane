@@ -106,7 +106,7 @@ impl ExtractionEffects for RootExtractionEffects<'_> {
     }
 
     fn invoice_requires_review(&self, invoice: &Value, confidence: &Value) -> bool {
-        crate::invoice::requires_review(invoice, confidence)
+        control_domain::invoice::requires_review(invoice, confidence)
     }
 
     async fn capture_invoice(
