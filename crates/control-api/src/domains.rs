@@ -969,7 +969,7 @@ mod tests {
             header::IF_MATCH,
             HeaderValue::from_static("\"webshop-domain-1-v1\""),
         );
-        let error = http_expected_version(&headers, &format!("webshop-domain-1")).unwrap_err();
+        let error = http_expected_version(&headers, "webshop-domain-1").unwrap_err();
         assert!(matches!(
             error,
             DomainsError::Precondition("Idempotency-Key is required")
