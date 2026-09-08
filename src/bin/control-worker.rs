@@ -5,16 +5,43 @@ use control_worker::config::{
     WorkerApplication, WorkerApplicationFactory, WorkerConfigError, WorkerRuntimeInputs,
     WorkerStartupInputs,
 };
-use mb_control_plane::worker_config::WorkerConfig;
 
 struct RootApplicationFactory {
     service_name: &'static str,
 }
 
+async fn construct_after_preparation<
+    Runtime,
+    Telemetry,
+    Store,
+    Prepare,
+    Initialize,
+    Connect,
+    Future,
+>(
+    prepare: Prepare,
+    initialize_telemetry: Initialize,
+    connect_database: Connect,
+) -> Result<(Store, Runtime, Telemetry), WorkerConfigError>
+where
+    Prepare: FnOnce() -> Result<Runtime, WorkerConfigError>,
+    Initialize: FnOnce() -> Result<Telemetry, WorkerConfigError>,
+    Connect: FnOnce() -> Future,
+    Future: std::future::Future<Output = Result<Store, WorkerConfigError>>,
+{
+    let runtime = prepare()?;
+    let telemetry = initialize_telemetry()?;
+    let store = connect_database().await?;
+    Ok((store, runtime, telemetry))
+}
+
 #[async_trait::async_trait]
 impl WorkerApplicationFactory for RootApplicationFactory {
     type Store = control_persistence::Store;
-    type Runtime = (WorkerConfig, mb_control_plane::telemetry::TelemetryGuard);
+    type Runtime = (
+        mb_control_plane::worker::PreparedWorkerRuntime,
+        mb_control_plane::telemetry::TelemetryGuard,
+    );
 
     async fn construct(
         self,
@@ -22,14 +49,27 @@ impl WorkerApplicationFactory for RootApplicationFactory {
         release_id: String,
         runtime: WorkerRuntimeInputs,
     ) -> Result<(Self::Store, Self::Runtime), WorkerConfigError> {
-        let config = WorkerConfig::from_startup_inputs(runtime, release_id)
-            .map_err(|_| WorkerConfigError::RuntimeAdapter)?;
-        let telemetry = mb_control_plane::telemetry::init(self.service_name)
-            .map_err(|_| WorkerConfigError::Telemetry)?;
-        let store = control_persistence::Store::connect(&database_url.expose_for_construction())
-            .await
-            .map_err(|_| WorkerConfigError::DatabaseAdapter)?;
-        Ok((store, (config, telemetry)))
+        let database_url = database_url.expose_for_construction();
+        let (store, prepared, telemetry) = construct_after_preparation(
+            || {
+                mb_control_plane::worker::prepare_runtime(
+                    runtime,
+                    release_id,
+                    std::sync::Arc::new(mb_control_plane::telemetry::current_trace_context),
+                )
+            },
+            || {
+                mb_control_plane::telemetry::init(self.service_name)
+                    .map_err(|_| WorkerConfigError::Telemetry)
+            },
+            || async {
+                control_persistence::Store::connect(&database_url)
+                    .await
+                    .map_err(|_| WorkerConfigError::DatabaseAdapter)
+            },
+        )
+        .await?;
+        Ok((store, (prepared, telemetry)))
     }
 }
 
@@ -85,8 +125,8 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let (store, (config, _telemetry), validated_queue) = application.into_parts();
-    if let Err(error) = mb_control_plane::worker::run(store, &validated_queue, config).await {
+    let (store, (prepared, _telemetry), validated_queue) = application.into_parts();
+    if let Err(error) = mb_control_plane::worker::run(store, &validated_queue, prepared).await {
         let (error_classes, error_chain_truncated) =
             mb_control_plane::error_reporting::safe_anyhow_chain(&error);
         tracing::error!(
@@ -97,4 +137,33 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn invalid_runtime_prevents_telemetry_and_database_effects() {
+        let telemetry_calls = AtomicUsize::new(0);
+        let database_calls = AtomicUsize::new(0);
+        let result = construct_after_preparation(
+            || Err::<(), _>(WorkerConfigError::RuntimeAdapter),
+            || {
+                telemetry_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            || async {
+                database_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+
+        assert!(matches!(result, Err(WorkerConfigError::RuntimeAdapter)));
+        assert_eq!(telemetry_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(database_calls.load(Ordering::SeqCst), 0);
+    }
 }

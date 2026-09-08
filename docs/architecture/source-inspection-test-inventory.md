@@ -146,12 +146,12 @@ priority.
 
 ### Public root exports
 
-`src/lib.rs` publicly exports 22 modules: `api`, `api_error`, `auth`,
+`src/lib.rs` publicly exports 21 modules: `api`, `api_error`, `auth`,
 `command`, `config`,
 `docker_driver`, `document`, `error_reporting`, `extraction_broker`, `integrations`,
 `inventory_label`, `invoice`, `invoice_cli`, `invoice_input`,
 `invoice_pdf`, `mail_gateway`, `modules`, `openapi`, `startup_config`,
-`telemetry`, `worker`, and `worker_config`.
+`telemetry`, and `worker`.
 It also re-exports `api::app` and `config::Config`, and exports
 `validate_privacy_export_configuration`. Shutdown reason, signal observation,
 and service-drain supervision now belong to `control-process-runtime`; the
@@ -185,7 +185,7 @@ docker_driver/startup_publication.rs 15, and 74 across the dedicated
 `*_db.rs` route/release modules; remaining driver helpers contribute 23.
 
 Other composition/integration files: command.rs 2,
-config.rs 2, integrations/azure.rs 1, mail_gateway.rs 4, worker_config.rs 1.
+config.rs 2, integrations/azure.rs 1, and mail_gateway.rs 4.
 ```
 
 This count includes inline test SQL and query-like helper calls, so it is an

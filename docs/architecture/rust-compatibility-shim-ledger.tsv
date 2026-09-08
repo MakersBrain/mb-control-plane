@@ -7,7 +7,6 @@ mb_control_plane::auth	control_api::auth	control-api composition and tests	inter
 mb_control_plane::app	control_api::app	control-api composition	internal	R4
 mb_control_plane::Config	control_api startup input	control-api composition	internal	R4
 mb_control_plane::worker	control_worker	src/bin/control-worker.rs and API compatibility callers	internal	R4
-mb_control_plane::worker_config	control_worker::config	src/bin/control-worker.rs and worker tests	internal	R4
 mb_control_plane::docker_driver	control_driver	src/bin/control-docker-driver.rs,src/bin/control-container-driver.rs,tests	internal	R4
 bin:control-api	control-api binary composition	deploy/docker-compose.yml and operator invocations	binary	R4
 bin:control-backup-scheduler	control-worker binary composition	deploy/docker-compose.yml and operator invocations	binary	R4

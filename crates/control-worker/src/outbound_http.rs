@@ -1,6 +1,31 @@
 use control_persistence::W3cTraceContext;
 use reqwest::header::HeaderValue;
 use std::collections::HashSet;
+use std::path::Path;
+use std::time::Duration;
+
+pub(crate) fn extraction_broker_service_client() -> Result<reqwest::Client, reqwest::Error> {
+    internal_service_builder("mb-control-plane/extraction-broker").build()
+}
+
+pub(crate) fn deployment_driver_client(
+    timeout: Duration,
+    socket: Option<&Path>,
+) -> Result<reqwest::Client, reqwest::Error> {
+    let builder = internal_service_builder("mb-control-plane/deployment-driver").timeout(timeout);
+    match socket {
+        Some(socket) => builder.unix_socket(socket).build(),
+        None => builder.build(),
+    }
+}
+
+fn internal_service_builder(user_agent: &'static str) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .user_agent(user_agent)
+        .connect_timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+}
 
 pub(crate) struct TraceInjection {
     pub(crate) request: reqwest::RequestBuilder,

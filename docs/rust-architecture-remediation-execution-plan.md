@@ -40,6 +40,12 @@ must not be read as current counts.
 
 Current measured state:
 
+- The current worker-configuration ownership cut moves the concrete
+  `WorkerRuntimeConfig`, queue-minimal authenticated clients, and all 13
+  semantic configuration tests into `control-worker`. Root composition keeps
+  only the explicitly shared privacy-cryptography input split; the former
+  `worker_config` module, export, compatibility-shim row, and import-ledger row
+  are deleted without a forwarding alias.
 - The latest dormant-driver cleanup is `77398bb` (`refactor: remove dormant
   route publication coordinator`). The unreachable 4,379-line speculative
   coordinator and its three source scans are deleted; active startup continues
@@ -444,7 +450,7 @@ Recommended parallel lanes:
 
 | Lane | Exclusive scope | May run alongside |
 |---|---|---|
-| Worker extraction | `src/worker.rs`, `src/worker_config.rs`, `src/workers/**`, worker adapters | Driver-only source-test replacement |
+| Worker extraction | `src/worker.rs`, `src/workers/**`, worker adapters | Driver-only source-test replacement |
 | API extraction | `src/api.rs`, `src/api/**`, API adapters | Driver extraction after shared ownership is settled |
 | Driver extraction | `src/docker_driver.rs`, `src/docker_driver/**` | PostgreSQL/API tests with disjoint files |
 | Persistence | Assigned vertical modules in `control-persistence` | Its single application caller only |

@@ -48,6 +48,8 @@ pub mod release;
 pub mod routes;
 /// Supervised durable-operation worker runtime.
 pub mod runner;
+/// Queue-minimal runtime clients and immutable worker configuration.
+pub mod runtime_config;
 /// Worker-owned service-secret resolution and bounded error classification.
 pub mod service_secret;
 

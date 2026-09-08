@@ -161,18 +161,11 @@ impl BackupScheduler {
         ))
         .map_err(|_| BackupSchedulerStartupError::Authorization)?;
         authorization.set_sensitive(true);
-        let mut builder = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(900))
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .user_agent("mb-control-plane/deployment-driver");
-        if let Some(socket) = config.driver_socket.as_deref() {
-            builder = builder.unix_socket(socket);
-        }
-        let driver_client = builder
-            .build()
-            .map_err(BackupSchedulerStartupError::Transport)?;
+        let driver_client = crate::outbound_http::deployment_driver_client(
+            Duration::from_secs(900),
+            config.driver_socket.as_deref(),
+        )
+        .map_err(BackupSchedulerStartupError::Transport)?;
         Ok(Self {
             persistence: BackupSchedulerPersistence::new(store, Uuid::new_v4()),
             driver_client,

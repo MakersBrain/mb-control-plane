@@ -89,7 +89,6 @@ class WorkerQueueLedgerTests(unittest.TestCase):
             "crates/control-worker/src/lib.rs",
             "crates/control-worker/src/queue_policy.rs",
             "src/worker.rs",
-            "src/worker_config.rs",
             "src/bin/control-worker.rs",
             "deploy/compose.yml",
             "deploy/configuration-spec.json",
@@ -172,7 +171,7 @@ class WorkerQueueLedgerTests(unittest.TestCase):
         consumer.write_text(source, encoding="utf-8")
 
     def test_root_must_not_consume_canonical_policy_in_production(self) -> None:
-        consumer = self.root / "src/worker_config.rs"
+        consumer = self.root / "src/worker.rs"
         consumer.write_text(
             "fn forbidden(queue: &str) -> bool {\n"
             "    control_worker::queue_policy::requires_tenant_domain(queue)\n"
@@ -187,7 +186,7 @@ class WorkerQueueLedgerTests(unittest.TestCase):
             architecture_ledgers.check_worker_queues()
 
     def test_root_must_not_duplicate_canonical_policy(self) -> None:
-        consumer = self.root / "src/worker_config.rs"
+        consumer = self.root / "src/worker.rs"
         consumer.write_text(
             'const QUEUES: [&str; 1] = ["invoice-capture"];\n'
             + consumer.read_text(encoding="utf-8"),

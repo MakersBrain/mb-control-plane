@@ -3,7 +3,6 @@ use std::time::Duration;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::worker_config::{DeploymentDriverConfig, WorkerConfig};
 use control_domain::IntegrationError;
 use control_extraction_client::ExtractionBrokerClient;
 use control_odoo_client::{
@@ -14,11 +13,49 @@ use control_persistence::{LeaseRenewal, LeasedOperation, OperationStoreError, St
 use control_process_runtime::shutdown_signal;
 use control_worker::deployment_driver::{DriverOperationLease, TenantDriverAction, driver_request};
 use control_worker::operation_policy::OperationExecutionError;
+use control_worker::runtime_config::{DeploymentDriverConfig, WorkerRuntimeConfig};
+
+/// Fully validated root composition for one worker process.
+pub struct PreparedWorkerRuntime {
+    config: WorkerRuntimeConfig,
+    privacy_crypto: Option<crate::privacy_crypto::PrivacyCrypto>,
+}
+
+/// Constructs every worker runtime capability before telemetry or database effects.
+///
+/// # Errors
+///
+/// Returns [`control_worker::config::WorkerConfigError::RuntimeAdapter`] when
+/// a queue client or root-owned privacy cryptography capability is invalid.
+pub fn prepare_runtime(
+    inputs: control_worker::config::WorkerRuntimeInputs,
+    release_id: String,
+    trace_context: std::sync::Arc<dyn Fn() -> control_persistence::W3cTraceContext + Send + Sync>,
+) -> Result<PreparedWorkerRuntime, control_worker::config::WorkerConfigError> {
+    let (config, privacy_crypto_inputs) =
+        WorkerRuntimeConfig::from_startup_inputs(inputs, release_id, trace_context)?;
+    let privacy_crypto = prepare_privacy_crypto(privacy_crypto_inputs)?;
+    Ok(PreparedWorkerRuntime {
+        config,
+        privacy_crypto,
+    })
+}
+
+fn prepare_privacy_crypto(
+    inputs: Option<control_worker::config::PrivacyCryptoInputs>,
+) -> Result<Option<crate::privacy_crypto::PrivacyCrypto>, control_worker::config::WorkerConfigError>
+{
+    inputs
+        .map(crate::privacy_crypto::PrivacyCrypto::from_inputs)
+        .transpose()
+        .map_err(|_| control_worker::config::WorkerConfigError::RuntimeAdapter)
+}
 
 struct RootWorkerRuntime {
     store: Store,
     tenant_store: TenantStore,
-    config: WorkerConfig,
+    config: WorkerRuntimeConfig,
+    privacy_crypto: Option<crate::privacy_crypto::PrivacyCrypto>,
     secrets: control_worker::service_secret::WorkerSecretResolver,
 }
 
@@ -336,8 +373,8 @@ impl control_worker::runner::WorkerRuntime for RootWorkerRuntime {
             let deleted = control_worker::privacy::cleanup_export_artifacts(
                 &self.store,
                 worker_id,
-                self.config
-                    .privacy_crypto()
+                self.privacy_crypto
+                    .as_ref()
                     .ok_or(control_worker::runner::PeriodicError)?,
             )
             .await
@@ -538,8 +575,8 @@ impl control_worker::runner::OperationHandlers for RootWorkerRuntime {
             operation,
             deployment_driver(&self.config)?,
             crate::integrations::deployment_driver::traced,
-            self.config
-                .privacy_crypto()
+            self.privacy_crypto
+                .as_ref()
                 .ok_or(IntegrationError::ContractDrift)?,
         )
         .await
@@ -668,8 +705,8 @@ impl control_worker::runner::OperationHandlers for RootWorkerRuntime {
             self.config
                 .privacy_processor()
                 .ok_or(IntegrationError::ContractDrift)?,
-            self.config
-                .privacy_crypto()
+            self.privacy_crypto
+                .as_ref()
                 .ok_or(IntegrationError::ContractDrift)?,
         )
         .await
@@ -698,11 +735,12 @@ fn worker_application_error(
     }
 }
 
-pub async fn run(store: Store, queue: &str, config: WorkerConfig) -> anyhow::Result<()> {
+pub async fn run(store: Store, queue: &str, prepared: PreparedWorkerRuntime) -> anyhow::Result<()> {
     let runtime = RootWorkerRuntime {
         tenant_store: store.worker_tenant_scope(),
         store,
-        config,
+        config: prepared.config,
+        privacy_crypto: prepared.privacy_crypto,
         secrets: control_worker::service_secret::WorkerSecretResolver::new(),
     };
     control_worker::runner::run(&runtime, queue, async {
@@ -712,20 +750,84 @@ pub async fn run(store: Store, queue: &str, config: WorkerConfig) -> anyhow::Res
     .map_err(anyhow::Error::from)
 }
 
-fn tenant_domain(config: &WorkerConfig) -> Result<&str, IntegrationError> {
+fn tenant_domain(config: &WorkerRuntimeConfig) -> Result<&str, IntegrationError> {
     config
         .tenant_domain()
         .ok_or(IntegrationError::ContractDrift)
 }
 
-fn deployment_driver(config: &WorkerConfig) -> Result<&DeploymentDriverConfig, IntegrationError> {
+fn deployment_driver(
+    config: &WorkerRuntimeConfig,
+) -> Result<&DeploymentDriverConfig, IntegrationError> {
     config
         .deployment_driver()
         .ok_or(IntegrationError::ContractDrift)
 }
 
-fn extraction_broker(config: &WorkerConfig) -> Result<&ExtractionBrokerClient, IntegrationError> {
+fn extraction_broker(
+    config: &WorkerRuntimeConfig,
+) -> Result<&ExtractionBrokerClient, IntegrationError> {
     config
         .extraction_broker()
         .ok_or(IntegrationError::ContractDrift)
+}
+
+#[cfg(test)]
+mod preparation_tests {
+    use control_runtime_secrets::SecretString;
+    use control_worker::config::{PrivacyCryptoInputs, WorkerConfigError};
+
+    use super::prepare_privacy_crypto;
+
+    const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    #[test]
+    fn malformed_privacy_key_is_a_bounded_runtime_adapter_failure() {
+        let result = prepare_privacy_crypto(Some(PrivacyCryptoInputs {
+            lookup_key_id: "lookup-v1".into(),
+            lookup_key: SecretString::new("not-a-key".into()),
+            export_key_id: None,
+            export_key: None,
+            export_root: None,
+            retained_export_keys_file: None,
+        }));
+
+        assert!(matches!(result, Err(WorkerConfigError::RuntimeAdapter)));
+    }
+
+    #[test]
+    fn inaccessible_export_root_and_key_ring_are_runtime_adapter_failures() {
+        let root = std::env::temp_dir().join(format!("worker-crypto-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let blocking_file = root.join("not-a-directory");
+        std::fs::write(&blocking_file, b"blocked").unwrap();
+        let missing_ring = root.join("missing-key-ring.json");
+
+        let inaccessible_root = crypto_inputs(Some(blocking_file), None);
+        assert!(matches!(
+            prepare_privacy_crypto(Some(inaccessible_root)),
+            Err(WorkerConfigError::RuntimeAdapter)
+        ));
+        assert!(matches!(
+            prepare_privacy_crypto(Some(crypto_inputs(Some(root.clone()), Some(missing_ring)))),
+            Err(WorkerConfigError::RuntimeAdapter)
+        ));
+
+        std::fs::remove_file(root.join("not-a-directory")).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    fn crypto_inputs(
+        export_root: Option<std::path::PathBuf>,
+        retained_export_keys_file: Option<std::path::PathBuf>,
+    ) -> PrivacyCryptoInputs {
+        PrivacyCryptoInputs {
+            lookup_key_id: "lookup-v1".into(),
+            lookup_key: SecretString::new(KEY.into()),
+            export_key_id: Some("export-v1".into()),
+            export_key: Some(SecretString::new(KEY.into())),
+            export_root,
+            retained_export_keys_file,
+        }
+    }
 }

@@ -6,32 +6,40 @@ use std::time::Duration;
 #[cfg(test)]
 use url::Url;
 
-use control_worker::config::{
-    AuthenticatedEndpointInputs, InventoryExtractionInputs, InvoiceExtractionInputs, RauthyInputs,
-    ReleaseProvenanceInputs, WorkerRuntimeInputs,
+use crate::config::{
+    AuthenticatedEndpointInputs, InventoryExtractionInputs, InvoiceExtractionInputs,
+    PrivacyCryptoInputs, RauthyInputs, ReleaseProvenanceInputs, WorkerConfigError,
+    WorkerRuntimeInputs,
 };
-use control_worker::email_delivery::{EmailDeliveryConfig, EmailDeliveryConfigError};
+use crate::email_delivery::{EmailDeliveryConfig, EmailDeliveryConfigError};
 #[cfg(test)]
-use control_worker::queue_policy::{
+use crate::queue_policy::{
     requires_custom_hostname_provider, requires_deployment_driver, requires_rauthy,
     requires_tenant_domain,
 };
 
-use crate::config::ConfigError;
-use crate::outbound_http::TraceRequestBuilderExt as _;
+use crate::domains::CloudflareCustomHostnameClient;
+use crate::privacy_client::PrivacyProcessorClient;
+use crate::rauthy::RauthyClient;
 use control_extraction_client::ExtractionBrokerClient;
-use control_worker::domains::CloudflareCustomHostnameClient;
-use control_worker::privacy_client::PrivacyProcessorClient;
-use control_worker::rauthy::RauthyClient;
 
-pub use control_worker::deployment_driver::DeploymentDriverConfig;
+pub use crate::deployment_driver::DeploymentDriverConfig;
+
+#[derive(Debug, thiserror::Error)]
+enum ConfigError {
+    #[cfg(test)]
+    #[error("worker startup setting {0} is required")]
+    Missing(&'static str),
+    #[error("worker startup setting {name} is invalid: {reason}")]
+    Invalid { name: &'static str, reason: String },
+}
 
 /// Immutable process configuration shared by the durable worker loop.
 ///
 /// This is intentionally loaded before the database connection is opened. A
 /// worker therefore cannot register itself, lease work, and only then discover
 /// that its release identity or tenant routing suffix is malformed.
-pub struct WorkerConfig {
+pub struct WorkerRuntimeConfig {
     release_id: String,
     tenant_domain: Option<String>,
     invoice_extraction: Option<InvoiceExtractionInputs>,
@@ -43,15 +51,33 @@ pub struct WorkerConfig {
     custom_hostname_provider: Option<CloudflareCustomHostnameClient>,
     rauthy: Option<RauthyClient>,
     release_provenance: Option<ReleaseProvenanceInputs>,
-    privacy_crypto: Option<crate::privacy_crypto::PrivacyCrypto>,
-    email_domain_provider: Option<control_worker::email_domains::ScalewayEmailDomains>,
+    email_domain_provider: Option<crate::email_domains::ScalewayEmailDomains>,
 }
 
-impl WorkerConfig {
+impl WorkerRuntimeConfig {
+    /// Constructs only the authenticated clients owned by the selected queue.
+    ///
+    /// Returns the privacy cryptography inputs separately because the root
+    /// process composes that capability for both API and worker runtimes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkerConfigError::RuntimeAdapter`] when any queue-owned
+    /// client cannot be constructed from its already validated inputs.
     pub fn from_startup_inputs(
         inputs: WorkerRuntimeInputs,
         release_id: String,
-    ) -> Result<Self, ConfigError> {
+        trace_context: Arc<dyn Fn() -> control_persistence::W3cTraceContext + Send + Sync>,
+    ) -> Result<(Self, Option<PrivacyCryptoInputs>), WorkerConfigError> {
+        Self::try_from_startup_inputs(inputs, release_id, trace_context)
+            .map_err(|_| WorkerConfigError::RuntimeAdapter)
+    }
+
+    fn try_from_startup_inputs(
+        inputs: WorkerRuntimeInputs,
+        release_id: String,
+        trace_context: Arc<dyn Fn() -> control_persistence::W3cTraceContext + Send + Sync>,
+    ) -> Result<(Self, Option<PrivacyCryptoInputs>), ConfigError> {
         let (
             tenant_domain,
             invoice_extraction,
@@ -66,18 +92,22 @@ impl WorkerConfig {
             privacy_crypto,
             email_domain_provider,
         ) = inputs.into_components();
-        Ok(Self {
+        let config = Self {
             release_id,
             tenant_domain,
             invoice_extraction,
             inventory_extraction,
-            extraction_broker: extraction_broker.map(build_extraction_broker).transpose()?,
+            extraction_broker: extraction_broker
+                .map(|inputs| build_extraction_broker(inputs, Arc::clone(&trace_context)))
+                .transpose()?,
             email_delivery: email_delivery
                 .map(EmailDeliveryConfig::from_inputs)
                 .transpose()
                 .map_err(map_email_delivery_config)?,
             deployment_driver: deployment_driver.map(build_deployment_driver).transpose()?,
-            privacy_processor: privacy_driver.map(build_privacy_processor).transpose()?,
+            privacy_processor: privacy_driver
+                .map(|inputs| build_privacy_processor(inputs, Arc::clone(&trace_context)))
+                .transpose()?,
             custom_hostname_provider: custom_hostname_provider
                 .map(|input| {
                     CloudflareCustomHostnameClient::new(
@@ -93,21 +123,15 @@ impl WorkerConfig {
                 .transpose()?,
             rauthy: rauthy.map(build_rauthy).transpose()?,
             release_provenance,
-            privacy_crypto: privacy_crypto
-                .map(crate::privacy_crypto::PrivacyCrypto::from_inputs)
-                .transpose()
-                .map_err(|_| ConfigError::Invalid {
-                    name: "privacy crypto",
-                    reason: "privacy cryptography inputs are invalid".into(),
-                })?,
             email_domain_provider: email_domain_provider
-                .map(control_worker::email_domains::ScalewayEmailDomains::from_inputs)
+                .map(crate::email_domains::ScalewayEmailDomains::from_inputs)
                 .transpose()
                 .map_err(|_| ConfigError::Invalid {
                     name: "email domain provider",
                     reason: "provider inputs are invalid".into(),
                 })?,
-        })
+        };
+        Ok((config, privacy_crypto))
     }
 
     #[cfg(test)]
@@ -116,22 +140,17 @@ impl WorkerConfig {
         configuration: &dyn Fn(&'static str) -> Result<Option<String>, ConfigError>,
         secret: &dyn Fn(&'static str) -> Result<Option<String>, ConfigError>,
     ) -> Result<Self, ConfigError> {
-        use control_worker::queue_policy::*;
-        control_worker::queue_policy::validate_queue(queue).map_err(|_| ConfigError::Invalid {
+        use crate::queue_policy::*;
+        crate::queue_policy::validate_queue(queue).map_err(|_| ConfigError::Invalid {
             name: "worker queue",
             reason: "is unsupported".into(),
         })?;
         let database_url = required(secret, "CONTROL_DATABASE_URL")?;
-        crate::config::validate_database_url("CONTROL_DATABASE_URL", &database_url)?;
+        validate_database_url(&database_url)?;
         let release_id = required(configuration, "CONTROL_RELEASE_ID")?;
         validate_release_id(&release_id)?;
         let tenant_domain = requires_tenant_domain(queue)
-            .then(|| {
-                crate::config::parse_tenant_domain(required(
-                    configuration,
-                    "CONTROL_TENANT_DOMAIN",
-                )?)
-            })
+            .then(|| parse_tenant_domain(required(configuration, "CONTROL_TENANT_DOMAIN")?))
             .transpose()?;
         let invoice_extraction = requires_invoice_extraction(queue)
             .then(|| load_invoice_extraction(configuration))
@@ -151,7 +170,7 @@ impl WorkerConfig {
                     &required(configuration, "CONTROL_EXTRACTION_BROKER_URL")?,
                     &required(secret, "CONTROL_EXTRACTION_BROKER_TOKEN")?,
                     Duration::from_secs(120),
-                    Arc::new(crate::outbound_http::current_extraction_trace_context),
+                    Arc::new(|| None),
                 )
                 .map_err(|_| ConfigError::Invalid {
                     name: "CONTROL_EXTRACTION_BROKER_URL",
@@ -215,11 +234,11 @@ impl WorkerConfig {
             custom_hostname_provider,
             rauthy,
             release_provenance: None,
-            privacy_crypto: None,
             email_domain_provider: None,
         })
     }
 
+    /// Returns the immutable release identity advertised by this worker.
     pub fn release_id(&self) -> &str {
         &self.release_id
     }
@@ -230,49 +249,53 @@ impl WorkerConfig {
         self.tenant_domain.as_deref()
     }
 
+    /// Returns invoice-extraction tuning when owned by this queue.
     pub fn invoice_extraction(&self) -> Option<&InvoiceExtractionInputs> {
         self.invoice_extraction.as_ref()
     }
 
+    /// Returns inventory-extraction tuning when owned by this queue.
     pub fn inventory_extraction(&self) -> Option<&InventoryExtractionInputs> {
         self.inventory_extraction.as_ref()
     }
 
+    /// Returns the reusable extraction-broker client when owned by this queue.
     pub fn extraction_broker(&self) -> Option<&ExtractionBrokerClient> {
         self.extraction_broker.as_ref()
     }
 
-    pub(crate) fn email_delivery(&self) -> Option<&EmailDeliveryConfig> {
+    /// Returns the email-delivery capability when owned by this queue.
+    pub fn email_delivery(&self) -> Option<&EmailDeliveryConfig> {
         self.email_delivery.as_ref()
     }
 
+    /// Returns deployment-driver configuration when owned by this queue.
     pub fn deployment_driver(&self) -> Option<&DeploymentDriverConfig> {
         self.deployment_driver.as_ref()
     }
 
-    pub(crate) fn privacy_processor(&self) -> Option<&PrivacyProcessorClient> {
+    /// Returns the privacy-processor client when owned by this queue.
+    pub fn privacy_processor(&self) -> Option<&PrivacyProcessorClient> {
         self.privacy_processor.as_ref()
     }
 
+    /// Returns the custom-hostname provider when owned by this queue.
     pub fn custom_hostname_provider(&self) -> Option<&CloudflareCustomHostnameClient> {
         self.custom_hostname_provider.as_ref()
     }
 
-    pub(crate) fn rauthy(&self) -> Option<&RauthyClient> {
+    /// Returns the Rauthy administration client when owned by this queue.
+    pub fn rauthy(&self) -> Option<&RauthyClient> {
         self.rauthy.as_ref()
     }
 
+    /// Returns release-provenance policy when owned by this queue.
     pub fn release_provenance(&self) -> Option<&ReleaseProvenanceInputs> {
         self.release_provenance.as_ref()
     }
 
-    pub(crate) fn privacy_crypto(&self) -> Option<&crate::privacy_crypto::PrivacyCrypto> {
-        self.privacy_crypto.as_ref()
-    }
-
-    pub(crate) fn email_domain_provider(
-        &self,
-    ) -> Option<&control_worker::email_domains::ScalewayEmailDomains> {
+    /// Returns the email-domain provider when owned by this queue.
+    pub fn email_domain_provider(&self) -> Option<&crate::email_domains::ScalewayEmailDomains> {
         self.email_domain_provider.as_ref()
     }
 }
@@ -345,12 +368,13 @@ fn load_inventory_extraction(
 
 fn build_privacy_processor(
     inputs: AuthenticatedEndpointInputs,
+    trace_context: Arc<dyn Fn() -> control_persistence::W3cTraceContext + Send + Sync>,
 ) -> Result<PrivacyProcessorClient, ConfigError> {
     let authorization = sensitive_bearer(
         "CONTROL_PRIVACY_DRIVER_TOKEN",
         inputs.token.expose_for_construction(),
     )?;
-    let client = crate::integrations::deployment_driver::client(
+    let client = crate::outbound_http::deployment_driver_client(
         Duration::from_secs(300),
         inputs.socket.as_deref(),
     )
@@ -363,7 +387,9 @@ fn build_privacy_processor(
         inputs.url,
         authorization,
         Duration::from_secs(300),
-        Arc::new(|request| request.with_current_trace_context()),
+        Arc::new(move |request| {
+            crate::outbound_http::inject_reported_trace_context(request, &trace_context())
+        }),
     )
     .map_err(|_| ConfigError::Invalid {
         name: "CONTROL_PRIVACY_DRIVER_URL",
@@ -385,14 +411,17 @@ fn privacy_processor_config(
             reason: "must be an absolute path".into(),
         });
     }
-    build_privacy_processor(AuthenticatedEndpointInputs {
-        url,
-        socket,
-        token: control_runtime_secrets::SecretString::new(required(
-            secret,
-            "CONTROL_PRIVACY_DRIVER_TOKEN",
-        )?),
-    })
+    build_privacy_processor(
+        AuthenticatedEndpointInputs {
+            url,
+            socket,
+            token: control_runtime_secrets::SecretString::new(required(
+                secret,
+                "CONTROL_PRIVACY_DRIVER_TOKEN",
+            )?),
+        },
+        Arc::new(control_persistence::W3cTraceContext::default),
+    )
 }
 
 #[cfg(test)]
@@ -416,7 +445,7 @@ fn deployment_driver_config(
         });
     }
     let client =
-        crate::integrations::deployment_driver::client(Duration::from_secs(900), socket.as_deref())
+        crate::outbound_http::deployment_driver_client(Duration::from_secs(900), socket.as_deref())
             .map_err(|error| ConfigError::Invalid {
                 name: "CONTROL_DEPLOYMENT_DRIVER_URL",
                 reason: format!("could not initialize the deployment driver transport: {error}"),
@@ -431,6 +460,7 @@ fn deployment_driver_config(
 
 fn build_extraction_broker(
     inputs: AuthenticatedEndpointInputs,
+    trace_context: Arc<dyn Fn() -> control_persistence::W3cTraceContext + Send + Sync>,
 ) -> Result<ExtractionBrokerClient, ConfigError> {
     ExtractionBrokerClient::try_from_parts(
         crate::outbound_http::extraction_broker_service_client().map_err(|_| {
@@ -442,7 +472,12 @@ fn build_extraction_broker(
         inputs.url.as_str(),
         &inputs.token.expose_for_construction(),
         Duration::from_secs(120),
-        Arc::new(crate::outbound_http::current_extraction_trace_context),
+        Arc::new(move || {
+            let trace = trace_context();
+            let parent = trace.trace_parent.as_deref()?;
+            control_extraction_client::TraceContext::try_new(parent, trace.trace_state.as_deref())
+                .ok()
+        }),
     )
     .map_err(|_| ConfigError::Invalid {
         name: "CONTROL_EXTRACTION_BROKER_URL",
@@ -457,7 +492,7 @@ fn build_deployment_driver(
         "CONTROL_DEPLOYMENT_DRIVER_TOKEN",
         inputs.token.expose_for_construction(),
     )?;
-    let client = crate::integrations::deployment_driver::client(
+    let client = crate::outbound_http::deployment_driver_client(
         Duration::from_secs(900),
         inputs.socket.as_deref(),
     )
@@ -609,6 +644,44 @@ fn validate_release_id(value: &str) -> Result<(), ConfigError> {
 }
 
 #[cfg(test)]
+fn validate_database_url(value: &str) -> Result<(), ConfigError> {
+    let url = Url::parse(value).map_err(|error| ConfigError::Invalid {
+        name: "CONTROL_DATABASE_URL",
+        reason: error.to_string(),
+    })?;
+    if !matches!(url.scheme(), "postgres" | "postgresql") || url.host_str().is_none() {
+        return Err(ConfigError::Invalid {
+            name: "CONTROL_DATABASE_URL",
+            reason: "must be an absolute PostgreSQL URL".into(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn parse_tenant_domain(value: String) -> Result<String, ConfigError> {
+    let value = value.trim().trim_matches('.').to_ascii_lowercase();
+    let valid = !value.is_empty()
+        && value.len() <= 253
+        && value.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        });
+    if !valid {
+        return Err(ConfigError::Invalid {
+            name: "CONTROL_TENANT_DOMAIN",
+            reason: "must be a valid DNS suffix".into(),
+        });
+    }
+    Ok(value)
+}
+
+#[cfg(test)]
 mod tests {
     use std::collections::HashMap;
 
@@ -617,7 +690,10 @@ mod tests {
     use wiremock::matchers::{body_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    fn load(queue: &str, values: &[(&'static str, &str)]) -> Result<WorkerConfig, ConfigError> {
+    fn load(
+        queue: &str,
+        values: &[(&'static str, &str)],
+    ) -> Result<WorkerRuntimeConfig, ConfigError> {
         let mut values = values.iter().copied().collect::<HashMap<_, _>>();
         values
             .entry("CONTROL_DATABASE_URL")
@@ -657,7 +733,7 @@ mod tests {
                 .entry("CONTROL_EXTRACTION_BROKER_TOKEN")
                 .or_insert("private-extraction-token");
         }
-        WorkerConfig::from_lookup(
+        WorkerRuntimeConfig::from_lookup(
             queue,
             &|name| Ok(values.get(name).map(|value| (*value).to_owned())),
             &|name| Ok(values.get(name).map(|value| (*value).to_owned())),
@@ -699,7 +775,7 @@ mod tests {
     fn every_worker_requires_a_valid_postgresql_url() {
         let missing = HashMap::from([("CONTROL_RELEASE_ID", "release-1")]);
         assert!(matches!(
-            WorkerConfig::from_lookup(
+            WorkerRuntimeConfig::from_lookup(
                 "membership-provisioning",
                 &|name| Ok(missing.get(name).map(|value| (*value).to_owned())),
                 &|name| Ok(missing.get(name).map(|value| (*value).to_owned())),
@@ -733,7 +809,7 @@ mod tests {
 
     #[test]
     fn hostname_building_workers_require_a_valid_tenant_domain() {
-        for queue in control_worker::queue_policy::TENANT_DOMAIN_QUEUES {
+        for queue in crate::queue_policy::TENANT_DOMAIN_QUEUES {
             assert!(load(queue, &[("CONTROL_RELEASE_ID", "release-1")]).is_err());
             assert!(
                 load(
@@ -1073,7 +1149,7 @@ mod tests {
     #[test]
     fn tenant_domain_ownership_matches_the_machine_readable_process_contract() {
         let specification: serde_json::Value =
-            serde_json::from_str(include_str!("../deploy/configuration-spec.json")).unwrap();
+            serde_json::from_str(include_str!("../../../deploy/configuration-spec.json")).unwrap();
         let required = specification["required_environment"].as_object().unwrap();
         for (queue, process) in [
             ("tenant-provisioning", "provisioning_worker"),
@@ -1107,7 +1183,7 @@ mod tests {
     #[test]
     fn per_queue_tuning_ownership_matches_the_runtime_contract() {
         let specification: serde_json::Value =
-            serde_json::from_str(include_str!("../deploy/configuration-spec.json")).unwrap();
+            serde_json::from_str(include_str!("../../../deploy/configuration-spec.json")).unwrap();
         let runtime = specification["runtime_environment"].as_object().unwrap();
         for (service, expected) in [
             (

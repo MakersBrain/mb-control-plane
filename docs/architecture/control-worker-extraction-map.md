@@ -35,7 +35,7 @@ without reopening `Store::pool()` to the application crate.
 | Worker vertical | Root modules that must move or be replaced by a port | Direct external crates after concrete-error cleanup |
 |---|---|---|
 | loop/dispatcher | `telemetry`, `error_reporting`; consumes `control-process-runtime::shutdown_signal` | `serde_json`, `tokio`, `tracing`, `uuid` |
-| configuration | `config`, `outbound_http`, `invitation`; consumes `control-runtime-secrets::SecretString` | `base64`, `reqwest`, `serde_json`, `time`, `url`, `uuid` |
+| configuration | **complete:** `control-worker::config` validates startup inputs and `control-worker::runtime_config` constructs the queue-minimal reusable clients; shared privacy cryptography inputs are returned explicitly to root composition | `base64`, `reqwest`, `serde_json`, `time`, `url`, `uuid` |
 | domains | `integrations::cloudflare`, `control-odoo-client`, route application port | `async-trait`, `serde_json`, `sha2`, `tracing`, `uuid` |
 | onboarding | `control-odoo-client` | `serde_json` |
 | email | `outbound_http::TraceRequestBuilderExt`, `invitation` signer | `reqwest`, `serde_json`, `uuid` |
@@ -61,7 +61,9 @@ be rehomed without creating a forbidden application dependency:
 - `control-paperless-client` now owns the shared Paperless transport used by
   worker and driver/privacy code;
 - `extraction` is also consumed by API and the invoice CLI;
-- `outbound_http` is shared by API, driver, mail gateway, and integrations;
+- root `outbound_http` remains shared by API, driver, mail gateway, and
+  integrations; worker-owned clients use a private bounded transport and trace
+  policy inside `control-worker`;
 - `invitation` is shared with API;
 - `privacy_crypto` is shared with API governance and driver privacy.
 

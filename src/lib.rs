@@ -21,7 +21,6 @@ pub(crate) mod privacy_crypto;
 pub mod startup_config;
 pub mod telemetry;
 pub mod worker;
-pub mod worker_config;
 
 pub use api::app;
 pub use config::Config;
