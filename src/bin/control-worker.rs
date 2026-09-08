@@ -1,10 +1,6 @@
 use std::process::ExitCode;
 
-use control_runtime_secrets::SecretString;
-use control_worker::config::{
-    WorkerApplication, WorkerApplicationFactory, WorkerConfigError, WorkerRuntimeInputs,
-    WorkerStartupInputs,
-};
+use control_worker::config::{WorkerConfigError, WorkerStartupInputs};
 
 fn prepare_privacy_crypto(
     inputs: Option<control_privacy_crypto::PrivacyCryptoInputs>,
@@ -13,10 +9,6 @@ fn prepare_privacy_crypto(
         .map(control_privacy_crypto::PrivacyCrypto::from_inputs)
         .transpose()
         .map_err(|_| WorkerConfigError::RuntimeAdapter)
-}
-
-struct RootApplicationFactory {
-    service_name: &'static str,
 }
 
 async fn construct_after_preparation<
@@ -44,58 +36,53 @@ where
     Ok((store, runtime, telemetry))
 }
 
-#[async_trait::async_trait]
-impl WorkerApplicationFactory for RootApplicationFactory {
-    type Store = ();
-    type Runtime = (
+async fn construct_runtime(
+    inputs: WorkerStartupInputs,
+    service_name: &'static str,
+) -> Result<
+    (
         control_worker::runtime::WorkerRuntime<control_privacy_crypto::PrivacyCrypto>,
         mb_control_plane::telemetry::TelemetryGuard,
-    );
-
-    async fn construct(
-        self,
-        database_url: SecretString,
-        release_id: String,
-        runtime: WorkerRuntimeInputs,
-    ) -> Result<(Self::Store, Self::Runtime), WorkerConfigError> {
-        let database_url = database_url.expose_for_construction();
-        let (store, (config, privacy_crypto, trace), telemetry) = construct_after_preparation(
-            || {
-                let trace_context =
-                    std::sync::Arc::new(mb_control_plane::telemetry::current_trace_context);
-                let (config, privacy_inputs) =
-                    control_worker::runtime_config::WorkerRuntimeConfig::from_startup_inputs(
-                        runtime,
-                        release_id,
-                        trace_context.clone(),
-                    )?;
-                let privacy_crypto = prepare_privacy_crypto(privacy_inputs)?;
-                let trace = control_worker::runtime::WorkerTraceHooks::new(
-                    trace_context,
-                    mb_control_plane::telemetry::attach_validated_durable_trace_parent,
-                    mb_control_plane::integrations::deployment_driver::traced,
-                );
-                Ok((config, privacy_crypto, trace))
-            },
-            || {
-                mb_control_plane::telemetry::init(self.service_name)
-                    .map_err(|_| WorkerConfigError::Telemetry)
-            },
-            || async {
-                control_persistence::Store::connect(&database_url)
-                    .await
-                    .map_err(|_| WorkerConfigError::DatabaseAdapter)
-            },
-        )
-        .await?;
-        Ok((
-            (),
-            (
-                control_worker::runtime::WorkerRuntime::new(store, config, privacy_crypto, trace),
-                telemetry,
-            ),
-        ))
-    }
+        Box<str>,
+    ),
+    WorkerConfigError,
+> {
+    let (database_url, release_id, runtime, queue) = inputs.into_parts();
+    let database_url = database_url.expose_for_construction();
+    let (store, (config, privacy_crypto, trace), telemetry) = construct_after_preparation(
+        || {
+            let trace_context =
+                std::sync::Arc::new(mb_control_plane::telemetry::current_trace_context);
+            let (config, privacy_inputs) =
+                control_worker::runtime_config::WorkerRuntimeConfig::from_startup_inputs(
+                    runtime,
+                    release_id.into(),
+                    trace_context.clone(),
+                )?;
+            let privacy_crypto = prepare_privacy_crypto(privacy_inputs)?;
+            let trace = control_worker::runtime::WorkerTraceHooks::new(
+                trace_context,
+                mb_control_plane::telemetry::attach_validated_durable_trace_parent,
+                mb_control_plane::integrations::deployment_driver::traced,
+            );
+            Ok((config, privacy_crypto, trace))
+        },
+        || {
+            mb_control_plane::telemetry::init(service_name)
+                .map_err(|_| WorkerConfigError::Telemetry)
+        },
+        || async {
+            control_persistence::Store::connect(&database_url)
+                .await
+                .map_err(|_| WorkerConfigError::DatabaseAdapter)
+        },
+    )
+    .await?;
+    Ok((
+        control_worker::runtime::WorkerRuntime::new(store, config, privacy_crypto, trace),
+        telemetry,
+        queue,
+    ))
 }
 
 fn startup_failure(service: &'static str, error_class: &'static str) -> ExitCode {
@@ -129,28 +116,23 @@ async fn main() -> ExitCode {
         Ok(inputs) => inputs,
         Err(_) => return startup_failure(service_name, "configuration_invalid"),
     };
-    let application = match WorkerApplication::from_startup_inputs(
-        startup_inputs,
-        RootApplicationFactory { service_name },
-    )
-    .await
-    {
-        Ok(application) => application,
-        Err(WorkerConfigError::RuntimeAdapter) => {
-            return startup_failure(service_name, "configuration_invalid");
-        }
-        Err(WorkerConfigError::Telemetry) => {
-            return startup_failure(service_name, "telemetry_initialization_failed");
-        }
-        Err(error) => {
-            tracing::error!(
-                error_class = mb_control_plane::error_reporting::safe_error_class(&error),
-                "worker database connection failed"
-            );
-            return ExitCode::FAILURE;
-        }
-    };
-    let ((), (runtime, _telemetry), validated_queue) = application.into_parts();
+    let (runtime, _telemetry, validated_queue) =
+        match construct_runtime(startup_inputs, service_name).await {
+            Ok(application) => application,
+            Err(WorkerConfigError::RuntimeAdapter) => {
+                return startup_failure(service_name, "configuration_invalid");
+            }
+            Err(WorkerConfigError::Telemetry) => {
+                return startup_failure(service_name, "telemetry_initialization_failed");
+            }
+            Err(error) => {
+                tracing::error!(
+                    error_class = mb_control_plane::error_reporting::safe_error_class(&error),
+                    "worker database connection failed"
+                );
+                return ExitCode::FAILURE;
+            }
+        };
     if let Err(error) = control_worker::runtime::run(&runtime, &validated_queue).await {
         let error = anyhow::Error::from(error);
         let (error_classes, error_chain_truncated) =

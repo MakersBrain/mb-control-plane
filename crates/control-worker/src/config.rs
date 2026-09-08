@@ -3,7 +3,6 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use control_persistence::PersistenceError;
 use control_privacy_crypto::PrivacyCryptoInputs;
 use control_runtime_secrets::{SecretResolutionError, SecretString};
 use thiserror::Error;
@@ -25,9 +24,6 @@ pub enum WorkerConfigError {
     /// A mounted secret could not be resolved safely.
     #[error("worker startup secret resolution failed")]
     Secret(#[source] SecretResolutionError),
-    /// The worker database could not be connected.
-    #[error("worker database connection failed")]
-    Database(#[source] PersistenceError),
     /// A composition-owned database adapter could not connect.
     #[error("worker database connection failed")]
     DatabaseAdapter,
@@ -43,7 +39,7 @@ pub enum WorkerConfigError {
 ///
 /// Fields are private and this type intentionally has no `Debug`
 /// implementation. Resolved secrets are consumed only by
-/// [`WorkerApplication::from_startup_inputs`].
+/// [`WorkerStartupInputs::into_parts`].
 pub struct WorkerStartupInputs {
     queue: Box<str>,
     release_id: Box<str>,
@@ -78,7 +74,7 @@ pub struct WorkerRuntimeInputs {
     email_domain_provider: Option<EmailDomainProviderInputs>,
 }
 
-/// Consuming projection of opaque runtime inputs for a typed application factory.
+/// Consuming projection of opaque runtime inputs for concrete process composition.
 pub type WorkerRuntimeComponents = (
     Option<String>,
     Option<InvoiceExtractionInputs>,
@@ -207,17 +203,6 @@ pub struct EmailDomainProviderInputs {
     pub topic_arn: String,
 }
 
-/// Runtime worker application resources produced after secrets are consumed.
-///
-/// This type intentionally has no `Debug` implementation so startup resource
-/// diagnostics cannot grow into a secret-bearing output surface.
-pub struct WorkerApplication<S, R> {
-    store: S,
-    runtime: R,
-    queue: Box<str>,
-    release_id: Box<str>,
-}
-
 impl WorkerStartupInputs {
     /// Resolves the minimum queue-owned settings and secrets from process
     /// composition. Queue validation always precedes every environment read.
@@ -263,85 +248,17 @@ impl WorkerStartupInputs {
         })
     }
 
-    /// Returns the already validated queue for composition-owned adapters.
+    /// Consumes the validated startup capabilities for process composition.
     #[must_use]
-    pub fn queue(&self) -> &str {
-        &self.queue
-    }
-
-    /// Returns the validated immutable release identity for runtime state.
-    #[must_use]
-    pub fn release_id(&self) -> &str {
-        &self.release_id
-    }
-}
-
-/// Typed composition boundary for consuming validated startup capabilities.
-#[async_trait::async_trait]
-pub trait WorkerApplicationFactory: Send {
-    /// Root or package-owned store returned on a successful connection.
-    type Store;
-    /// Queue-specific authenticated runtime configuration.
-    type Runtime;
-
-    /// Consumes all redacted and validated inputs inside one narrow factory.
-    async fn construct(
-        self,
-        database_url: SecretString,
-        release_id: String,
-        runtime: WorkerRuntimeInputs,
-    ) -> Result<(Self::Store, Self::Runtime), WorkerConfigError>;
-}
-
-impl<S, R> WorkerApplication<S, R> {
-    /// Consumes the database startup secret, constructs the store, and returns
-    /// only runtime state. Queue-owned authenticated clients are constructed by
-    /// root composition before this call and are never duplicated here.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`WorkerConfigError`] when the database URL is invalid or the
-    /// database connection cannot be constructed.
-    pub async fn from_startup_inputs<F>(
-        inputs: WorkerStartupInputs,
-        factory: F,
-    ) -> Result<Self, WorkerConfigError>
-    where
-        F: WorkerApplicationFactory<Store = S, Runtime = R>,
-    {
+    pub fn into_parts(self) -> (SecretString, Box<str>, WorkerRuntimeInputs, Box<str>) {
         let WorkerStartupInputs {
             database_url,
             queue,
             release_id,
             runtime,
-        } = inputs;
+        } = self;
         tracing::debug!(queue = queue.as_ref(), "worker startup inputs validated");
-        let (store, runtime) = factory
-            .construct(database_url, release_id.to_string(), runtime)
-            .await?;
-        Ok(Self {
-            store,
-            runtime,
-            queue,
-            release_id,
-        })
-    }
-    /// Returns the validated queue name.
-    #[must_use]
-    pub fn queue(&self) -> &str {
-        &self.queue
-    }
-
-    /// Returns the validated immutable release identity.
-    #[must_use]
-    pub fn release_id(&self) -> &str {
-        &self.release_id
-    }
-
-    /// Consumes the startup application and returns its composition-owned store.
-    #[must_use]
-    pub fn into_parts(self) -> (S, R, Box<str>) {
-        (self.store, self.runtime, self.queue)
+        (database_url, release_id, runtime, queue)
     }
 }
 
@@ -894,61 +811,49 @@ mod tests {
         assert_eq!(reads.get(), 0);
     }
 
-    struct RejectingFactory;
-
-    #[async_trait::async_trait]
-    impl WorkerApplicationFactory for RejectingFactory {
-        type Store = ();
-        type Runtime = ();
-
-        async fn construct(
-            self,
-            database_url: SecretString,
-            _: String,
-            runtime: WorkerRuntimeInputs,
-        ) -> Result<(Self::Store, Self::Runtime), WorkerConfigError> {
-            drop(database_url.expose_for_construction());
-            let (
-                _,
-                _,
-                _,
-                extraction,
-                email,
-                deployment,
-                privacy,
-                provider,
-                rauthy,
-                _,
-                crypto,
-                email_domain,
-            ) = runtime.into_components();
-            for endpoint in [extraction, deployment, privacy].into_iter().flatten() {
-                drop(endpoint.token.expose_for_construction());
-            }
-            if let Some(email) = email {
-                drop(email.token.expose_for_construction());
-            }
-            if let Some(provider) = provider {
-                drop(provider.token.expose_for_construction());
-            }
-            if let Some(rauthy) = rauthy {
-                drop(rauthy.key.expose_for_construction());
-            }
-            if let Some(crypto) = crypto {
-                drop(crypto.lookup_key.expose_for_construction());
-                if let Some(key) = crypto.export_key {
-                    drop(key.expose_for_construction());
-                }
-            }
-            if let Some(provider) = email_domain {
-                drop(provider.token.expose_for_construction());
-            }
-            Err(WorkerConfigError::DatabaseAdapter)
+    fn consume_then_reject(inputs: WorkerStartupInputs) -> WorkerConfigError {
+        let (database_url, _, runtime, _) = inputs.into_parts();
+        drop(database_url.expose_for_construction());
+        let (
+            _,
+            _,
+            _,
+            extraction,
+            email,
+            deployment,
+            privacy,
+            provider,
+            rauthy,
+            _,
+            crypto,
+            email_domain,
+        ) = runtime.into_components();
+        for endpoint in [extraction, deployment, privacy].into_iter().flatten() {
+            drop(endpoint.token.expose_for_construction());
         }
+        if let Some(email) = email {
+            drop(email.token.expose_for_construction());
+        }
+        if let Some(provider) = provider {
+            drop(provider.token.expose_for_construction());
+        }
+        if let Some(rauthy) = rauthy {
+            drop(rauthy.key.expose_for_construction());
+        }
+        if let Some(crypto) = crypto {
+            drop(crypto.lookup_key.expose_for_construction());
+            if let Some(key) = crypto.export_key {
+                drop(key.expose_for_construction());
+            }
+        }
+        if let Some(provider) = email_domain {
+            drop(provider.token.expose_for_construction());
+        }
+        WorkerConfigError::DatabaseAdapter
     }
 
-    #[tokio::test]
-    async fn production_startup_seam_never_formats_or_traces_any_queue_secret_class() {
+    #[test]
+    fn production_startup_seam_never_formats_or_traces_any_queue_secret_class() {
         const SENTINEL: &str = "W7-SENTINEL-SECRET-DO-NOT-LOG";
         let configuration = HashMap::from([
             ("CONTROL_RELEASE_ID", "release-1".to_owned()),
@@ -1016,11 +921,7 @@ mod tests {
                 },
             )
             .expect("valid startup inputs");
-            let error = match WorkerApplication::from_startup_inputs(inputs, RejectingFactory).await
-            {
-                Ok(_) => panic!("rejecting factory must fail"),
-                Err(error) => error,
-            };
+            let error = consume_then_reject(inputs);
             assert!(!format!("{error:?} {error}").contains(SENTINEL));
         }
         drop(guard);

@@ -77,6 +77,13 @@ Current measured state:
   and unactivated, without adapter-level PostgreSQL proof or a closed
   application projection, and is not evidence of replacement completeness.
   Migration 0033 and all active recovery orchestration remain unchanged.
+- The zero-consumer 822-line release-route recovery coordinator and its
+  reciprocal request-specific validation seam in the retained DB helper are
+  deleted with their unreachable speculative semantics. This is retirement,
+  not migration: `control_persistence::driver_release_route_recovery` and the
+  root DB/observation helpers remain parked and unactivated, without
+  adapter-level PostgreSQL proof or a closed orchestration projection. Active
+  recovery, migrations, and task kinds remain unchanged.
 - The worker runtime ownership cut is complete at `d621c79` (`refactor: move
   worker runtime to package`).
   `control-worker` owns the concrete generic `WorkerRuntime<P>`, all operation
@@ -231,7 +238,7 @@ Current measured state:
   authorization precedence, locked in-transaction membership revalidation,
   scoped and global restriction holds, typed replay, access requests without
   holds, and late-write atomic rollback.
-- The source-inspection registry contains 22 tests and 37 literal source reads;
+- The source-inspection registry contains 21 tests and 36 literal source reads;
   the baseline was 48 tests and 91 literal reads plus one dynamic scan.
 - The compatibility-artifact checker recognizes 15 tracked artifacts and zero
   unsupported artifacts. The four required independent golden-artifact
@@ -375,6 +382,10 @@ Execute the remaining work in this order:
    speculative semantics, not as a migration; its package sibling remains
    parked without adapter-level PostgreSQL proof or a closed application
    projection. Migration 0033 and active recovery orchestration remain intact.
+   The zero-consumer release-route recovery coordinator and its reciprocal
+   request-validation seam are likewise deleted as unreachable semantics; the
+   persistence package and retained DB/observation helpers remain parked and
+   are not claimed as replacements.
    Release-database
    identity moved to a coherent persistence-owned reader at `6a084fe`, reducing
    root release SQL
@@ -779,9 +790,11 @@ cross only the application startup constructor and are consumed there.
    minimum resolved `SecretString` values required to construct stores/clients.
    Its fields are private, it has no `Debug`, and construction is provided by
    `control-runtime-secrets`-aware APIs.
-3. In `WorkerApplication::from_startup_inputs`, consume those secret values to
-   construct `Store` and authenticated clients, then drop them before producing
-   runtime/handler state. No handler accepts or retains `WorkerStartupInputs`.
+3. Consume `WorkerStartupInputs::into_parts` in the stable binary, construct
+   authenticated clients before telemetry and `Store` immediately afterward,
+   then produce package-owned runtime state. No handler accepts or retains
+   `WorkerStartupInputs`; the removed generic application/factory seam has no
+   compatibility alias.
 4. Keep the nine queue capability decisions in `queue_policy`.
 5. Ensure unsupported queues fail before database connection or registration.
 6. Do not implement `Debug` for types holding authorization headers or tokens.
@@ -800,9 +813,9 @@ not be folded into a queue handler or given a raw pool.
 The root binary should become conceptually:
 
 ```text
-parse CLI/environment → resolve SecretString inputs
-→ WorkerApplication::from_startup_inputs (construct Store/clients and consume secrets)
-→ control_worker::run
+parse CLI/environment → resolve validated SecretString inputs
+→ consume WorkerStartupInputs and construct clients → initialize telemetry
+→ construct Store and package-owned WorkerRuntime → control_worker::runtime::run
 ```
 
 Move the worker-owned integration targets recorded in
