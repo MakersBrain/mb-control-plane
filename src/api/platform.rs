@@ -92,56 +92,6 @@ pub(super) async fn platform_reconcile_workshop(
     ))
 }
 
-pub(super) async fn platform_operations(
-    State(state): State<Arc<AppState>>,
-    Extension(scope): Extension<PlatformScope>,
-    Query(query): Query<control_api::platform::PlatformOperationQuery>,
-) -> ApiResult<Json<Vec<PlatformOperationResponse>>> {
-    let authority = application_authority(&state, &scope).await?;
-    control_api::platform::operations(&platform_overview_store(&state.store), &authority, query)
-        .await
-        .map(Json)
-        .map_err(platform_error)
-}
-
-pub(super) async fn platform_users(
-    State(state): State<Arc<AppState>>,
-    Extension(scope): Extension<PlatformScope>,
-) -> ApiResult<Json<Vec<PlatformUserResponse>>> {
-    let authority = application_authority(&state, &scope).await?;
-    control_api::platform::users(&platform_overview_store(&state.store), &authority)
-        .await
-        .map(Json)
-        .map_err(platform_error)
-}
-
-pub(super) async fn platform_status(
-    State(state): State<Arc<AppState>>,
-    Extension(scope): Extension<PlatformScope>,
-) -> ApiResult<Json<PlatformStatusResponse>> {
-    let authority = application_authority(&state, &scope).await?;
-    control_api::platform::status(
-        &platform_overview_store(&state.store),
-        &authority,
-        env!("CARGO_PKG_VERSION"),
-        control_persistence::EMBEDDED_SCHEMA_RELEASE,
-    )
-    .await
-    .map(Json)
-    .map_err(platform_error)
-}
-
-pub(super) async fn platform_releases(
-    State(state): State<Arc<AppState>>,
-    Extension(scope): Extension<PlatformScope>,
-) -> ApiResult<Json<Vec<ApplicationReleaseResponse>>> {
-    let authority = application_authority(&state, &scope).await?;
-    control_api::platform::releases(&platform_overview_store(&state.store), &authority)
-        .await
-        .map(Json)
-        .map_err(platform_error)
-}
-
 pub(super) async fn publish_release(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -171,32 +121,6 @@ pub(super) async fn publish_release(
         etag(&format!("release-{release_id}"), outcome.version)?,
         Json(outcome.body),
     ))
-}
-
-pub(super) async fn platform_release(
-    State(state): State<Arc<AppState>>,
-    Extension(scope): Extension<PlatformScope>,
-    Path(id): Path<String>,
-) -> ApiResult<(HeaderMap, Json<ApplicationReleaseDetailResponse>)> {
-    let authority = application_authority(&state, &scope).await?;
-    let response =
-        control_api::platform::release(&platform_overview_store(&state.store), &authority, &id)
-            .await
-            .map_err(platform_error)?;
-    let version = response.version;
-    Ok((etag(&format!("release-{id}"), version)?, Json(response)))
-}
-
-pub(super) async fn platform_release_tenants(
-    State(state): State<Arc<AppState>>,
-    Extension(scope): Extension<PlatformScope>,
-    Path(id): Path<String>,
-) -> ApiResult<Json<Vec<TenantReleaseAdoptionResponse>>> {
-    let authority = application_authority(&state, &scope).await?;
-    control_api::platform::release_tenants(&platform_overview_store(&state.store), &authority, &id)
-        .await
-        .map(Json)
-        .map_err(platform_error)
 }
 
 pub(super) async fn platform_release_preflight(
@@ -287,29 +211,6 @@ pub(super) async fn platform_release_retry_failed(
     Err(ApiError::Internal(anyhow::anyhow!(
         "release retry policy returned without a disposition"
     )))
-}
-
-pub(super) async fn platform_email_deliveries(
-    State(state): State<Arc<AppState>>,
-    Extension(scope): Extension<PlatformScope>,
-) -> ApiResult<Json<Vec<EmailDeliveryResponse>>> {
-    let authority = application_authority(&state, &scope).await?;
-    control_api::platform::email_deliveries(&platform_overview_store(&state.store), &authority)
-        .await
-        .map(Json)
-        .map_err(platform_error)
-}
-
-pub(super) async fn platform_audit_events(
-    State(state): State<Arc<AppState>>,
-    Extension(scope): Extension<PlatformScope>,
-    Query(query): Query<control_api::platform::PlatformAuditQuery>,
-) -> ApiResult<Json<Vec<AuditEventResponse>>> {
-    let authority = application_authority(&state, &scope).await?;
-    control_api::platform::audit_events(&platform_overview_store(&state.store), &authority, query)
-        .await
-        .map(Json)
-        .map_err(platform_error)
 }
 
 #[cfg(test)]

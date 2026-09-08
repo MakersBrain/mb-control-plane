@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use axum::extract::{Path, Query};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use axum::routing::{delete, get, post};
@@ -665,6 +666,54 @@ const WORKSHOP_ROUTE: crate::router::PublicRouteSpec = crate::router::PublicRout
     handler: "platform::workshop",
     access: crate::router::RouteAccess::Platform(PlatformPermission::ViewPlatform),
 };
+const OPERATIONS_ROUTE: crate::router::PublicRouteSpec = crate::router::PublicRouteSpec {
+    path: "/v1/platform/operations",
+    method: "get",
+    handler: "platform::operations",
+    access: crate::router::RouteAccess::Platform(PlatformPermission::ViewPlatform),
+};
+const USERS_ROUTE: crate::router::PublicRouteSpec = crate::router::PublicRouteSpec {
+    path: "/v1/platform/users",
+    method: "get",
+    handler: "platform::users",
+    access: crate::router::RouteAccess::Platform(PlatformPermission::ViewPlatform),
+};
+const STATUS_ROUTE: crate::router::PublicRouteSpec = crate::router::PublicRouteSpec {
+    path: "/v1/platform/status",
+    method: "get",
+    handler: "platform::status",
+    access: crate::router::RouteAccess::Platform(PlatformPermission::ViewPlatform),
+};
+const RELEASES_ROUTE: crate::router::PublicRouteSpec = crate::router::PublicRouteSpec {
+    path: "/v1/platform/releases",
+    method: "get",
+    handler: "platform::releases",
+    access: crate::router::RouteAccess::Platform(PlatformPermission::ViewPlatform),
+};
+const RELEASE_ROUTE: crate::router::PublicRouteSpec = crate::router::PublicRouteSpec {
+    path: "/v1/platform/releases/{id}",
+    method: "get",
+    handler: "platform::release",
+    access: crate::router::RouteAccess::Platform(PlatformPermission::ViewPlatform),
+};
+const RELEASE_TENANTS_ROUTE: crate::router::PublicRouteSpec = crate::router::PublicRouteSpec {
+    path: "/v1/platform/releases/{id}/tenants",
+    method: "get",
+    handler: "platform::release_tenants",
+    access: crate::router::RouteAccess::Platform(PlatformPermission::ViewPlatform),
+};
+const EMAIL_DELIVERIES_ROUTE: crate::router::PublicRouteSpec = crate::router::PublicRouteSpec {
+    path: "/v1/platform/email-deliveries",
+    method: "get",
+    handler: "platform::email_deliveries",
+    access: crate::router::RouteAccess::Platform(PlatformPermission::ViewPlatform),
+};
+const AUDIT_EVENTS_ROUTE: crate::router::PublicRouteSpec = crate::router::PublicRouteSpec {
+    path: "/v1/platform/audit-events",
+    method: "get",
+    handler: "platform::audit_events",
+    access: crate::router::RouteAccess::Platform(PlatformPermission::ViewPlatform),
+};
 const PRIVACY_OVERVIEW_ROUTE: crate::router::PublicRouteSpec = crate::router::PublicRouteSpec {
     path: "/v1/platform/privacy",
     method: "get",
@@ -1284,6 +1333,14 @@ where
         .route(OVERVIEW_ROUTE.path, get(overview_handler))
         .route(WORKSHOPS_ROUTE.path, get(workshops_handler))
         .route(WORKSHOP_ROUTE.path, get(workshop_handler))
+        .route(OPERATIONS_ROUTE.path, get(operations_handler))
+        .route(USERS_ROUTE.path, get(users_handler))
+        .route(STATUS_ROUTE.path, get(status_handler))
+        .route(RELEASES_ROUTE.path, get(releases_handler))
+        .route(RELEASE_ROUTE.path, get(release_handler))
+        .route(RELEASE_TENANTS_ROUTE.path, get(release_tenants_handler))
+        .route(EMAIL_DELIVERIES_ROUTE.path, get(email_deliveries_handler))
+        .route(AUDIT_EVENTS_ROUTE.path, get(audit_events_handler))
         .layer(Extension(state))
 }
 
@@ -1291,6 +1348,21 @@ where
 #[must_use]
 pub const fn read_route_specs() -> [crate::router::PublicRouteSpec; 3] {
     [OVERVIEW_ROUTE, WORKSHOPS_ROUTE, WORKSHOP_ROUTE]
+}
+
+/// Returns authoritative metadata for the remaining platform dashboard reads.
+#[must_use]
+pub const fn dashboard_route_specs() -> [crate::router::PublicRouteSpec; 8] {
+    [
+        OPERATIONS_ROUTE,
+        USERS_ROUTE,
+        STATUS_ROUTE,
+        RELEASES_ROUTE,
+        RELEASE_ROUTE,
+        RELEASE_TENANTS_ROUTE,
+        EMAIL_DELIVERIES_ROUTE,
+        AUDIT_EVENTS_ROUTE,
+    ]
 }
 
 /// Returns authoritative metadata for privacy read routes.
@@ -1396,6 +1468,96 @@ async fn workshop_handler(
         .await
         .map(Json)
         .map_err(|error| PlatformHttpError(Box::new(http_error(error))))
+}
+
+async fn operations_handler(
+    Extension(state): Extension<Arc<PlatformReadState>>,
+    Extension(scope): Extension<PlatformAuthority>,
+    Query(query): Query<PlatformOperationQuery>,
+) -> Result<Json<Vec<PlatformOperationResponse>>, PlatformHttpError> {
+    operations(&state.store, &scope, query)
+        .await
+        .map(Json)
+        .map_err(PlatformHttpError::from)
+}
+
+async fn users_handler(
+    Extension(state): Extension<Arc<PlatformReadState>>,
+    Extension(scope): Extension<PlatformAuthority>,
+) -> Result<Json<Vec<PlatformUserResponse>>, PlatformHttpError> {
+    users(&state.store, &scope)
+        .await
+        .map(Json)
+        .map_err(PlatformHttpError::from)
+}
+
+async fn status_handler(
+    Extension(state): Extension<Arc<PlatformReadState>>,
+    Extension(scope): Extension<PlatformAuthority>,
+) -> Result<Json<PlatformStatusResponse>, PlatformHttpError> {
+    status(
+        &state.store,
+        &scope,
+        env!("CARGO_PKG_VERSION"),
+        control_persistence::EMBEDDED_SCHEMA_RELEASE,
+    )
+    .await
+    .map(Json)
+    .map_err(PlatformHttpError::from)
+}
+
+async fn releases_handler(
+    Extension(state): Extension<Arc<PlatformReadState>>,
+    Extension(scope): Extension<PlatformAuthority>,
+) -> Result<Json<Vec<ApplicationReleaseResponse>>, PlatformHttpError> {
+    releases(&state.store, &scope)
+        .await
+        .map(Json)
+        .map_err(PlatformHttpError::from)
+}
+
+async fn release_handler(
+    Extension(state): Extension<Arc<PlatformReadState>>,
+    Extension(scope): Extension<PlatformAuthority>,
+    Path(id): Path<String>,
+) -> Result<(HeaderMap, Json<ApplicationReleaseDetailResponse>), PlatformHttpError> {
+    let response = release(&state.store, &scope, &id).await?;
+    Ok((
+        version_header(&format!("release-{id}"), response.version)?,
+        Json(response),
+    ))
+}
+
+async fn release_tenants_handler(
+    Extension(state): Extension<Arc<PlatformReadState>>,
+    Extension(scope): Extension<PlatformAuthority>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<TenantReleaseAdoptionResponse>>, PlatformHttpError> {
+    release_tenants(&state.store, &scope, &id)
+        .await
+        .map(Json)
+        .map_err(PlatformHttpError::from)
+}
+
+async fn email_deliveries_handler(
+    Extension(state): Extension<Arc<PlatformReadState>>,
+    Extension(scope): Extension<PlatformAuthority>,
+) -> Result<Json<Vec<EmailDeliveryResponse>>, PlatformHttpError> {
+    email_deliveries(&state.store, &scope)
+        .await
+        .map(Json)
+        .map_err(PlatformHttpError::from)
+}
+
+async fn audit_events_handler(
+    Extension(state): Extension<Arc<PlatformReadState>>,
+    Extension(scope): Extension<PlatformAuthority>,
+    Query(query): Query<PlatformAuditQuery>,
+) -> Result<Json<Vec<AuditEventResponse>>, PlatformHttpError> {
+    audit_events(&state.store, &scope, query)
+        .await
+        .map(Json)
+        .map_err(PlatformHttpError::from)
 }
 
 async fn privacy_overview_handler(

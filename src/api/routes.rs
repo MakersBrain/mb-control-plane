@@ -927,6 +927,8 @@ macro_rules! public_routes {
             specs.splice(email_index..email_index, control_api::domains::route_specs());
             let platform_webshop_index = specs.iter().position(|spec| spec.path == "/v1/platform/workshops/{id}/deletion").expect("platform deletion route remains registered");
             specs.insert(platform_webshop_index, control_api::webshop::route_specs()[0]);
+            let platform_dashboard_index = specs.iter().position(|spec| spec.path == "/v1/platform/releases/{id}/preflight").expect("platform preflight route remains registered");
+            specs.splice(platform_dashboard_index..platform_dashboard_index, control_api::platform::dashboard_route_specs());
             let workshop_webshop_index = specs.iter().position(|spec| spec.path == "/v1/workshops/{id}/carrier-secrets").expect("carrier route remains registered");
             specs.splice(workshop_webshop_index..workshop_webshop_index, control_api::webshop::route_specs()[1..].iter().copied());
             specs.extend(control_api::operations::route_specs());
@@ -938,17 +940,9 @@ macro_rules! public_routes {
 public_routes! {
     "/v1/platform/workshops/{id}/deletion" => [post(platform::platform_delete_workshop) => Platform(AdministerPlatform)];
     "/v1/platform/workshops/{id}/reconcile" => [post(platform::platform_reconcile_workshop) => Platform(OperateFleet)];
-    "/v1/platform/operations" => [get(platform::platform_operations) => Platform(ViewPlatform)];
-    "/v1/platform/users" => [get(platform::platform_users) => Platform(ViewPlatform)];
-    "/v1/platform/status" => [get(platform::platform_status) => Platform(ViewPlatform)];
-    "/v1/platform/releases" => [get(platform::platform_releases) => Platform(ViewPlatform)];
-    "/v1/platform/releases/{id}" => [get(platform::platform_release) => Platform(ViewPlatform)];
     "/v1/platform/releases/{id}/preflight" => [post(platform::platform_release_preflight) => Platform(OperateFleet)];
     "/v1/platform/releases/{id}/adopt" => [post(platform::platform_release_adopt) => Platform(OperateFleet)];
     "/v1/platform/releases/{id}/retry-failed-tenants" => [post(platform::platform_release_retry_failed) => Platform(OperateFleet)];
-    "/v1/platform/releases/{id}/tenants" => [get(platform::platform_release_tenants) => Platform(ViewPlatform)];
-    "/v1/platform/email-deliveries" => [get(platform::platform_email_deliveries) => Platform(ViewPlatform)];
-    "/v1/platform/audit-events" => [get(platform::platform_audit_events) => Platform(ViewPlatform)];
     "/v1/privacy/requests" => [post(create_privacy_request) => Authenticated];
     "/v1/privacy/requests/{id}/export" => [post(consume_privacy_export) => Authenticated];
     "/v1/workshops" => [get(workshops::workshops) => Authenticated, post(workshops::create_workshop) => Authenticated];
