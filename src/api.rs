@@ -3,7 +3,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{FromRef, MatchedPath, Path, Query, State};
+use axum::extract::{FromRef, MatchedPath, Path, State};
 use axum::http::Request;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
@@ -24,11 +24,11 @@ use uuid::Uuid;
 
 use crate::api_error::ApiError;
 use crate::auth::{Authenticator, PlatformScope, Principal, VerifiedToken, WorkshopScope};
-use crate::command::CommandError;
 use crate::config::ApiStateConfig;
 use control_api::invitation::InvitationVerifier;
 use control_domain::normalize_email;
 use control_extraction_client::ExtractionBrokerClient;
+use control_persistence::api_commands::CommandError;
 use control_persistence::{Store, TenantStore};
 
 use control_api::request_id::{REQUEST_ID_HEADER, RequestId as HttpRequestId, ensure_request_id};
@@ -300,6 +300,7 @@ fn app_with_route_lookup(
         platform_read_state(&state),
         platform_mutation_state(&state),
         platform_privacy_mutation_state(&state),
+        platform_release_mutation_state(&state),
     )
         .merge(routes::build_internal(
             state.clone(),
@@ -441,6 +442,16 @@ fn platform_privacy_mutation_state(
     state: &AppState,
 ) -> Arc<control_api::platform::PrivacyMutationState> {
     Arc::new(control_api::platform::PrivacyMutationState::new(
+        platform_overview_store(&state.store),
+        platform_mutation_store(&state.store, &state.tenant_store),
+        Arc::new(crate::telemetry::current_trace_context),
+    ))
+}
+
+fn platform_release_mutation_state(
+    state: &AppState,
+) -> Arc<control_api::platform::ReleaseMutationState> {
+    Arc::new(control_api::platform::ReleaseMutationState::new(
         platform_overview_store(&state.store),
         platform_mutation_store(&state.store, &state.tenant_store),
         Arc::new(crate::telemetry::current_trace_context),
