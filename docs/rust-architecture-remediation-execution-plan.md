@@ -1194,6 +1194,9 @@ digest/matcher implementation is now owned by `control-driver` rather than the
 root compatibility crate. The startup-only `DRIVER_DATABASE_URL` is likewise
 now consumed from an `Option` immediately after the ledger pool is created, so
 it is absent from retained driver configuration.
+The PostgreSQL admin URL is also consumed for pool creation and retained only
+with its password removed; target-role observations continue to supply their
+request-local credentials explicitly.
 
 Expose `DriverApplication::from_startup_inputs` with the same consumption rule:
 the constructor creates persistence/runtime clients and drops resolved secrets

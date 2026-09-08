@@ -633,8 +633,8 @@ pub async fn build_application(
     drop(database_url);
     let ledger = ledger_store.pool().clone();
     let tenant_ledger = ledger_store.worker_tenant_scope();
-    let postgres_options = config
-        .postgres_admin_url
+    let postgres_admin_url = std::mem::take(&mut config.postgres_admin_url);
+    let postgres_options = postgres_admin_url
         .parse::<PgConnectOptions>()?
         .application_name(
             &control_driver::executor_quiescence::driver_postgres_application_name(instance_id),
@@ -643,6 +643,12 @@ pub async fn build_application(
         .max_connections(2)
         .connect_with(postgres_options)
         .await?;
+    let mut retained_admin_url = Url::parse(&postgres_admin_url)?;
+    retained_admin_url
+        .set_password(None)
+        .map_err(|_| anyhow::anyhow!("invalid PostgreSQL admin URL password"))?;
+    config.postgres_admin_url = retained_admin_url.to_string();
+    drop(postgres_admin_url);
     let mut runtime_builder =
         control_http_client::internal_service_builder("mb-control-container-driver/runtime")
             .timeout(Duration::from_secs(180));
