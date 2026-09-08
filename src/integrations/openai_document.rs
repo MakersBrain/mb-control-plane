@@ -54,7 +54,7 @@ impl OpenAiDocumentClient {
             reqwest::header::HeaderValue::from_str(project_id.trim())?,
         );
         Ok(Self {
-            http: crate::outbound_http::external_api_builder("mb-document-broker")
+            http: control_http_client::external_api_builder("mb-document-broker")
                 .default_headers(headers)
                 .timeout(Duration::from_secs(120))
                 .build()?,

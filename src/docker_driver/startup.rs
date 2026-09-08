@@ -16,7 +16,7 @@ pub(super) fn odoo_readiness_client() -> Result<reqwest::Client, DriverError> {
         #[cfg(test)]
         ODOO_READINESS_HTTP_BUILDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
-        crate::outbound_http::internal_service_builder("mb-control-container-driver/odoo-readiness")
+        control_http_client::internal_service_builder("mb-control-container-driver/odoo-readiness")
             .build()
             .map_err(|error| error.to_string())
     });

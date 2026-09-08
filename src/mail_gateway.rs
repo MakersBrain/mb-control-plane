@@ -239,11 +239,11 @@ impl MailGatewayState {
         provider_token.set_sensitive(true);
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert("X-Auth-Token", provider_token);
-        let provider_client = crate::outbound_http::external_api_builder("mb-mail-gateway/1")
+        let provider_client = control_http_client::external_api_builder("mb-mail-gateway/1")
             .default_headers(headers)
             .timeout(Duration::from_secs(20))
             .build()?;
-        let public_client = crate::outbound_http::external_api_builder("mb-mail-gateway/1")
+        let public_client = control_http_client::external_api_builder("mb-mail-gateway/1")
             .timeout(Duration::from_secs(10))
             .build()?;
         let control_event_url = Url::parse(&configured("MAIL_GATEWAY_CONTROL_EVENT_URL")?)?;

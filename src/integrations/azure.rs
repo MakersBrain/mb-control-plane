@@ -144,7 +144,7 @@ impl AzureInvoiceClient {
         key_header.set_sensitive(true);
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert("ocp-apim-subscription-key", key_header);
-        let http = crate::outbound_http::external_api_builder("mb-invoice-worker")
+        let http = control_http_client::external_api_builder("mb-invoice-worker")
             .default_headers(headers)
             .timeout(timeout)
             .build()?;

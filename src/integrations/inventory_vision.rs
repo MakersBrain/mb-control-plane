@@ -99,7 +99,7 @@ impl InventoryVisionClient {
             }
         }
         Ok(Self {
-            http: crate::outbound_http::external_api_builder("mb-ai-broker")
+            http: control_http_client::external_api_builder("mb-ai-broker")
                 .default_headers(headers)
                 .timeout(Duration::from_secs(90))
                 .build()?,

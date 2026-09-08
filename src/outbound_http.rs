@@ -1,9 +1,8 @@
 use std::sync::OnceLock;
+#[cfg(test)]
 use std::time::Duration;
 
 use reqwest::header::HeaderValue;
-
-const EXTERNAL_API_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[allow(dead_code)]
 static TENANT_SERVICE_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
@@ -17,13 +16,6 @@ static TENANT_SERVICE_CLIENT_BUILDS: std::sync::atomic::AtomicUsize =
 static EXTRACTION_BROKER_SERVICE_CLIENT_BUILDS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-fn bounded_builder(user_agent: &'static str) -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
-        .connect_timeout(EXTERNAL_API_CONNECT_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(user_agent)
-}
-
 /// Starts a client builder for adapters that call an external HTTP API.
 ///
 /// This profile deliberately rejects redirects so credentials and request
@@ -34,15 +26,16 @@ fn bounded_builder(user_agent: &'static str) -> reqwest::ClientBuilder {
 ///
 /// Authentication, total timeout, response limits, and retries remain with the
 /// adapter because their safety and latency requirements are provider-specific.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn external_api_builder(user_agent: &'static str) -> reqwest::ClientBuilder {
-    bounded_builder(user_agent)
+    control_http_client::external_api_builder(user_agent)
 }
 
 /// Starts a client builder for credential-bearing calls to a platform-owned
 /// service. Environment proxies are disabled so internal bearer credentials
 /// cannot be routed through a process-global proxy configuration.
 pub(crate) fn internal_service_builder(user_agent: &'static str) -> reqwest::ClientBuilder {
-    bounded_builder(user_agent).no_proxy()
+    control_http_client::internal_service_builder(user_agent)
 }
 
 /// Returns the process-scoped transport pool used by workshop-owned Odoo

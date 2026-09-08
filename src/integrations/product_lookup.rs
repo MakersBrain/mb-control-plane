@@ -30,12 +30,10 @@ impl UpcItemDbClient {
             headers.insert("key_type", "3scale".parse()?);
         }
         Ok(Self {
-            http: crate::outbound_http::external_api_builder(
-                "Makersbrain inventory product lookup",
-            )
-            .default_headers(headers)
-            .timeout(Duration::from_secs(10))
-            .build()?,
+            http: control_http_client::external_api_builder("Makersbrain inventory product lookup")
+                .default_headers(headers)
+                .timeout(Duration::from_secs(10))
+                .build()?,
             endpoint,
         })
     }

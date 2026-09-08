@@ -1052,6 +1052,12 @@ and expose a trace-context provider at the API boundary. Only then can client
 construction move into `control-api` without duplicating policy or creating an
 application-to-root dependency cycle.
 
+The first preparatory step is complete at the current checkpoint: the new
+`control-http-client` foundational package owns the bounded external and
+internal Reqwest builder policy, and existing root adapters consume it directly.
+The remaining startup work is the typed `ApiTransportConfig` and construction
+of the three concrete clients behind that boundary.
+
 ## Phase 3: extract `control-driver`
 
 ### Target boundary

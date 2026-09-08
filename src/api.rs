@@ -156,7 +156,7 @@ impl AppState {
         auth: Arc<Authenticator>,
         invitation_verifier: Arc<InvitationVerifier>,
     ) -> anyhow::Result<Self> {
-        let dns_client = crate::outbound_http::external_api_builder("mb-control-api-dns")
+        let dns_client = control_http_client::external_api_builder("mb-control-api-dns")
             .timeout(Duration::from_secs(10))
             .build()?;
         let deployment_driver_client = crate::integrations::deployment_driver::client(

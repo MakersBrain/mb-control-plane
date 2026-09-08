@@ -632,7 +632,7 @@ pub async fn build_application(config: DockerDriverConfig) -> anyhow::Result<Dri
         .connect_with(postgres_options)
         .await?;
     let mut runtime_builder =
-        crate::outbound_http::internal_service_builder("mb-control-container-driver/runtime")
+        control_http_client::internal_service_builder("mb-control-container-driver/runtime")
             .timeout(Duration::from_secs(180));
     if let Some(socket) = &config.runtime_socket {
         runtime_builder = runtime_builder.unix_socket(socket.as_path());
@@ -644,7 +644,7 @@ pub async fn build_application(config: DockerDriverConfig) -> anyhow::Result<Dri
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(reqwest::header::AUTHORIZATION, authorization);
     let rauthy =
-        crate::outbound_http::internal_service_builder("mb-control-container-driver/rauthy")
+        control_http_client::internal_service_builder("mb-control-container-driver/rauthy")
             .default_headers(headers)
             .timeout(Duration::from_secs(30))
             .build()?;

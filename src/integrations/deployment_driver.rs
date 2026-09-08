@@ -28,7 +28,7 @@ pub fn client(
     socket: Option<&Path>,
 ) -> Result<reqwest::Client, DeploymentDriverTransportError> {
     let mut builder =
-        crate::outbound_http::internal_service_builder("mb-control-plane/deployment-driver")
+        control_http_client::internal_service_builder("mb-control-plane/deployment-driver")
             .timeout(timeout);
     if let Some(socket) = socket {
         if !socket.is_absolute() {
