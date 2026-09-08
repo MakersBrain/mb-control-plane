@@ -1,8 +1,7 @@
 use std::process::ExitCode;
 
 use control_process_runtime::shutdown_signal;
-use mb_control_plane::backup_scheduler::BackupScheduler;
-use mb_control_plane::backup_scheduler_config::BackupSchedulerConfig;
+use control_worker::backup_scheduler::{BackupScheduler, BackupSchedulerConfig};
 
 fn startup_failure(error_class: &'static str) -> ExitCode {
     eprintln!(
@@ -16,7 +15,7 @@ async fn main() -> ExitCode {
     if mb_control_plane::startup_config::validate_process("backup_scheduler").is_err() {
         return startup_failure("startup_contract_invalid");
     }
-    let config = match BackupSchedulerConfig::from_env() {
+    let config = match BackupSchedulerConfig::from_environment() {
         Ok(config) => config,
         Err(_) => return startup_failure("configuration_invalid"),
     };
@@ -28,25 +27,24 @@ async fn main() -> ExitCode {
         release_id = config.release_id(),
         "backup scheduler starting"
     );
-    let scheduler = match BackupScheduler::connect(&config).await {
-        Ok(scheduler) => scheduler,
-        Err(error) => {
-            let (error_classes, error_chain_truncated) =
-                mb_control_plane::error_reporting::safe_anyhow_chain(&error);
-            tracing::error!(
-                ?error_classes,
-                error_chain_truncated,
-                "backup scheduler initialization failed"
-            );
-            return ExitCode::FAILURE;
-        }
-    };
-    if control_worker::backup_scheduler::run(
-        &scheduler,
-        config.enabled(),
-        config.interval(),
-        async { shutdown_signal().await.map(|_| ()).map_err(|_| ()) },
-    )
+    let enabled = config.enabled();
+    let interval = config.interval();
+    let scheduler =
+        match BackupScheduler::connect(config, mb_control_plane::telemetry::current_trace_context)
+            .await
+        {
+            Ok(scheduler) => scheduler,
+            Err(_) => {
+                tracing::error!(
+                    error_class = "backup_scheduler_adapter_failed",
+                    "backup scheduler initialization failed"
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+    if control_worker::backup_scheduler::run(&scheduler, enabled, interval, async {
+        shutdown_signal().await.map(|_| ()).map_err(|_| ())
+    })
     .await
     .is_err()
     {

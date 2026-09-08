@@ -1,8 +1,6 @@
 pub mod api;
 pub mod api_error;
 pub mod auth;
-pub mod backup_scheduler;
-pub mod backup_scheduler_config;
 pub mod command;
 pub mod config;
 pub mod docker_driver;

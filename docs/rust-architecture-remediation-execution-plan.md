@@ -295,6 +295,10 @@ Execute the remaining work in this order:
    package tests now cover renewal shutdown, scope validation, terminal
    dispositions, and privacy-safe logging, retiring its stale import-ledger row.
    This removed 321 net lines without changing the live loop.
+   Backup scheduling composition is now package-owned: validated secret-bearing
+   startup inputs, the bounded authenticated driver transport, rehearsal effects,
+   and supervised loop live in `control-worker`; the root scheduler/configuration
+   modules are deleted and the stable binary is composition only.
 4. **Finish driver production cutover.** Release-database identity moved to a
    coherent persistence-owned reader at `6a084fe`, reducing root release SQL
    from 11 to eight. Typed tenant-preparation ownership moved at `fb4b4ec`,

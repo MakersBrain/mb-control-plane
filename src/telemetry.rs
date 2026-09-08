@@ -46,7 +46,8 @@ impl ExporterActivation {
 pub(crate) use control_persistence::W3cTraceContext;
 
 /// Serializes the current span into a W3C carrier for durable storage or HTTP propagation.
-pub(crate) fn current_trace_context() -> W3cTraceContext {
+/// Captures the current validated W3C carrier for binary composition adapters.
+pub fn current_trace_context() -> W3cTraceContext {
     let mut carrier = HashMap::new();
     opentelemetry::global::get_text_map_propagator(|propagator| {
         propagator.inject_context(&tracing::Span::current().context(), &mut carrier);

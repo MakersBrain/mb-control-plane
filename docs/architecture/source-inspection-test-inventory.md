@@ -49,7 +49,7 @@ wave 5 unless its class lists an earlier prerequisite above.
 |---|---|
 | `crates/control-driver/src/release_generation_fs.rs` | `active_cutover_remains_forbidden_until_normal_route_writes_are_copy_on_write` → F/C |
 | `src/api/governance.rs` | `privacy_scope_and_export_effect_boundaries_are_explicit` → E — **complete:** executable recording-boundary tests cover per-workshop authorization, commit/read/decrypt order, and failure short-circuiting |
-| `src/backup_scheduler.rs` | `scheduler_binary_is_thin_and_fleet_access_is_explicit` → B/C — **complete:** fleet reads live behind a private typed capability with only the three bounded discovery operations; the public scheduler facade is compiler-checked as a supervisable capability, and the PostgreSQL concurrency test executes fleet discovery followed by transaction-scoped claiming and atomic audit |
+| `crates/control-worker/src/backup_scheduler.rs` | `scheduler_binary_is_thin_and_fleet_access_is_explicit` → B/C — **complete:** fleet reads live behind a private typed capability with only the three bounded discovery operations; the package-owned scheduler is compiler-checked as a supervisable capability, and the PostgreSQL concurrency test executes fleet discovery followed by transaction-scoped claiming and atomic audit |
 | `src/docker_driver/recovery.rs` | `workshop_owned_recovery_sql_uses_the_tenant_capability` → P/C |
 | `src/docker_driver/release.rs` | `release_persistence_is_package_owned` → P/E; `fleet_snapshot_is_canonical_and_verified_before_external_effects` → E/P; `initial_empty_fleet_precondition_precedes_materialization` → E; `release_effects_checkpoint_the_database_lease_and_publish_fenced_evidence` → E/P |
 | `src/docker_driver/release_route_publication_db.rs` | `registered_without_activation` → D/R |
@@ -100,13 +100,13 @@ crate-graph property.
 ### `Store::pool()` consumers
 
 `Store::pool()` is public at `src/persistence.rs:465`. The targeted lexical
-scan finds 254 calls across 24 `src` files (including inline tests):
+scan finds 246 calls across 23 `src` files (including inline tests):
 
 ```text
 api.rs 18; api/domains.rs 1;
 api/email_domains.rs 1; api/governance.rs 14; api/internal.rs 1;
 api/platform.rs 29; api/recovery.rs 1; api/routes.rs 14;
-api/webshop.rs 3; api/workshops.rs 6; auth.rs 1; backup_scheduler.rs 8;
+api/webshop.rs 3; api/workshops.rs 6; auth.rs 1;
 docker_driver.rs 17; docker_driver/recovery.rs 5; worker.rs 24;
 workers/domains.rs 7; workers/email.rs 3; workers/email_domains.rs 1;
 workers/lifecycle.rs 17; workers/onboarding.rs 2;
@@ -147,8 +147,8 @@ priority.
 
 ### Public root exports
 
-`src/lib.rs` publicly exports 24 modules: `api`, `api_error`, `auth`,
-`backup_scheduler`, `backup_scheduler_config`, `command`, `config`,
+`src/lib.rs` publicly exports 22 modules: `api`, `api_error`, `auth`,
+`command`, `config`,
 `docker_driver`, `document`, `error_reporting`, `extraction_broker`, `integrations`,
 `inventory_label`, `invoice`, `invoice_cli`, `invoice_input`,
 `invoice_pdf`, `mail_gateway`, `modules`, `openapi`, `startup_config`,
@@ -162,7 +162,7 @@ Wave 8.
 ### Application SQL call sites
 
 Excluding `src/persistence.rs` and any future `src/persistence/**`, the lexical
-query-construction scan finds 698 occurrences in 47 files. Concentrations are:
+query-construction scan finds 677 occurrences in 46 files. Concentrations are:
 
 ```text
 API/auth: api.rs 31, auth.rs 2,
@@ -171,7 +171,7 @@ api/platform.rs 30, api/recovery.rs 14,
 api/routes.rs 13, api/webshop.rs 11, api/workshops.rs 35.
 
 Workers/schedulers: worker.rs 0 (its five PostgreSQL fixtures moved to the
-package-owned worker-runtime target), backup_scheduler.rs 21,
+package-owned worker-runtime target),
 workers/domains.rs 10, workers/email.rs 10, workers/email_domains.rs 10,
 workers/lifecycle.rs 51, workers/onboarding.rs 3,
 workers/release.rs 39,
@@ -185,7 +185,7 @@ docker_driver/release.rs 40, docker_driver/recovery.rs 32,
 docker_driver/startup_publication.rs 15, and 74 across the dedicated
 `*_db.rs` route/release modules; remaining driver helpers contribute 23.
 
-Other composition/integration files: backup_scheduler_config.rs 1, command.rs 2,
+Other composition/integration files: command.rs 2,
 config.rs 2, integrations/azure.rs 1, mail_gateway.rs 4, worker_config.rs 1.
 ```
 
