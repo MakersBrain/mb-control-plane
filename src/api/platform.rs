@@ -1,18 +1,5 @@
 use super::*;
 
-async fn application_authority(
-    state: &AppState,
-    scope: &PlatformScope,
-) -> ApiResult<control_api::authentication::PlatformAuthority> {
-    control_api::platform::authorize(
-        &platform_overview_store(&state.store),
-        scope.principal(),
-        scope.permission(),
-    )
-    .await
-    .map_err(platform_error)
-}
-
 pub(super) fn platform_error(error: control_api::platform::PlatformError) -> ApiError {
     match error {
         control_api::platform::PlatformError::Forbidden => ApiError::Forbidden,
@@ -28,68 +15,6 @@ pub(super) fn platform_error(error: control_api::platform::PlatformError) -> Api
         }
         error => ApiError::Internal(error.into()),
     }
-}
-
-pub(crate) use control_api::platform::DeleteWorkshopBody;
-
-pub(super) async fn platform_delete_workshop(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Extension(scope): Extension<PlatformScope>,
-    Path(id): Path<Uuid>,
-    Json(body): Json<DeleteWorkshopBody>,
-) -> ApiResult<(StatusCode, Json<Value>)> {
-    let mutations = platform_mutation_store(&state.store, &state.tenant_store);
-    let confirmed =
-        control_api::platform::confirm_workshop_deletion(&mutations, scope.principal(), id, body)
-            .await
-            .map_err(platform_error)?;
-    let client_key = idempotency(&headers)?.to_owned();
-    let expected = expected_version(&headers, &format!("workshop-{id}"))?;
-    let authority = application_authority(&state, &scope).await?;
-    let outcome = control_api::platform::schedule_workshop_deletion(
-        &mutations,
-        &authority,
-        confirmed,
-        control_api::platform::WorkshopDeletionCommand {
-            idempotency_key: client_key,
-            expected_version: expected,
-            recovery_id: Uuid::new_v4(),
-            correlation_id: Uuid::new_v4(),
-            trace_context: crate::telemetry::current_trace_context(),
-        },
-    )
-    .await
-    .map_err(platform_error)?;
-    Ok((
-        StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::ACCEPTED),
-        Json(outcome.body),
-    ))
-}
-
-pub(super) async fn platform_reconcile_workshop(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Extension(scope): Extension<PlatformScope>,
-    Path(id): Path<Uuid>,
-) -> ApiResult<(StatusCode, Json<Value>)> {
-    let key = idempotency(&headers)?.to_owned();
-    let authority = application_authority(&state, &scope).await?;
-    let outcome = control_api::platform::reconcile_workshop(
-        &platform_mutation_store(&state.store, &state.tenant_store),
-        &authority,
-        id,
-        &key,
-        &state.tenant_domain,
-        Uuid::new_v4(),
-        crate::telemetry::current_trace_context(),
-    )
-    .await
-    .map_err(platform_error)?;
-    Ok((
-        StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::ACCEPTED),
-        Json(outcome.body),
-    ))
 }
 
 pub(super) async fn publish_release(

@@ -56,7 +56,7 @@ pub(super) async fn consume_privacy_export(
         &platform_mutation_store(state.store(), state.tenant_store()),
         &who,
         id,
-        &RootPrivacyExportArtifacts,
+        &control_api::privacy_artifacts::FilePrivacyExportArtifacts,
     )
     .await
     .map_err(super::platform::platform_error)?;
@@ -89,49 +89,4 @@ pub(super) async fn consume_privacy_export(
         HeaderValue::from_static("no-referrer"),
     );
     Ok(response)
-}
-
-struct RootPrivacyExportArtifacts;
-
-impl control_api::platform::PrivacyExportArtifacts for RootPrivacyExportArtifacts {
-    fn read(
-        &self,
-        export_id: Uuid,
-        storage_ref: &str,
-    ) -> Result<Vec<u8>, control_api::platform::PrivacyExportArtifactError> {
-        control_privacy_crypto::read_export_artifact(export_id, storage_ref).map_err(|error| {
-            match error {
-                control_domain::IntegrationError::ContractDrift => {
-                    control_api::platform::PrivacyExportArtifactError::Contract
-                }
-                _ => control_api::platform::PrivacyExportArtifactError::Unavailable,
-            }
-        })
-    }
-
-    fn decrypt(
-        &self,
-        export_id: Uuid,
-        key_id: &str,
-        nonce: &[u8],
-        ciphertext: &[u8],
-    ) -> Result<Vec<u8>, control_api::platform::PrivacyExportArtifactError> {
-        control_privacy_crypto::decrypt_export_with_key_id(export_id, key_id, nonce, ciphertext)
-            .map_err(|_| control_api::platform::PrivacyExportArtifactError::Authentication)
-    }
-
-    fn delete(
-        &self,
-        export_id: Uuid,
-        storage_ref: &str,
-    ) -> Result<(), control_api::platform::PrivacyExportArtifactError> {
-        control_privacy_crypto::delete_export_artifact(export_id, storage_ref).map_err(|error| {
-            match error {
-                control_domain::IntegrationError::ContractDrift => {
-                    control_api::platform::PrivacyExportArtifactError::Contract
-                }
-                _ => control_api::platform::PrivacyExportArtifactError::Unavailable,
-            }
-        })
-    }
 }

@@ -36,6 +36,8 @@ pub mod openapi;
 pub mod operations;
 /// Platform administration application workflows.
 pub mod platform;
+/// Filesystem-backed privacy export artifact capability.
+pub mod privacy_artifacts;
 /// Workshop database-recovery application workflows.
 pub mod recovery;
 /// Fallible API timestamp conversion.

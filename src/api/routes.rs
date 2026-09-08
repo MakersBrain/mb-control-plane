@@ -474,18 +474,44 @@ where
             },
             enforce_route_access,
         ));
-    let mutations = control_api::platform::role_mutation_router::<S>(state)
+    let mutations = control_api::platform::role_mutation_router::<S>(state.clone())
+        .route_layer(axum::middleware::from_fn(
+            bridge_platform_mutation_authority,
+        ))
+        .route_layer(axum::middleware::from_fn_with_state(
+            RouteAuthorization {
+                lookup: lookup.clone(),
+                access: grant.access,
+            },
+            enforce_route_access,
+        ));
+    let [deletion, reconcile] = control_api::platform::workshop_mutation_route_specs();
+    let deletion_router = control_api::platform::workshop_deletion_router::<S>(state.clone())
+        .route_layer(axum::middleware::from_fn(
+            bridge_platform_mutation_authority,
+        ))
+        .route_layer(axum::middleware::from_fn_with_state(
+            RouteAuthorization {
+                lookup: lookup.clone(),
+                access: deletion.access,
+            },
+            enforce_route_access,
+        ));
+    let reconcile_router = control_api::platform::workshop_reconcile_router::<S>(state)
         .route_layer(axum::middleware::from_fn(
             bridge_platform_mutation_authority,
         ))
         .route_layer(axum::middleware::from_fn_with_state(
             RouteAuthorization {
                 lookup,
-                access: grant.access,
+                access: reconcile.access,
             },
             enforce_route_access,
         ));
-    reads.merge(mutations)
+    reads
+        .merge(mutations)
+        .merge(deletion_router)
+        .merge(reconcile_router)
 }
 
 fn platform_read_router<S>(
@@ -980,6 +1006,7 @@ macro_rules! public_routes {
             specs.extend(control_api::platform::read_route_specs());
             specs.extend(control_api::platform::privacy_read_route_specs());
             specs.extend(control_api::platform::mutation_route_specs());
+            specs.extend(control_api::platform::workshop_mutation_route_specs());
             specs.extend(control_api::platform::privacy_mutation_route_specs());
             specs.extend(control_api::platform::release_mutation_route_specs());
             specs.extend([
@@ -1008,8 +1035,6 @@ macro_rules! public_routes {
 }
 
 public_routes! {
-    "/v1/platform/workshops/{id}/deletion" => [post(platform::platform_delete_workshop) => Platform(AdministerPlatform)];
-    "/v1/platform/workshops/{id}/reconcile" => [post(platform::platform_reconcile_workshop) => Platform(OperateFleet)];
     "/v1/privacy/requests" => [post(create_privacy_request) => Authenticated];
     "/v1/privacy/requests/{id}/export" => [post(consume_privacy_export) => Authenticated];
     "/v1/workshops" => [get(workshops::workshops) => Authenticated, post(workshops::create_workshop) => Authenticated];

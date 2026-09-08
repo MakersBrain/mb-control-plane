@@ -752,6 +752,8 @@ pub struct PlatformReadState {
 pub struct PlatformMutationState {
     overview: PlatformOverviewStore,
     mutations: PlatformMutationStore,
+    tenant_domain: String,
+    trace: TraceContextSupplier,
 }
 
 /// Least-capability state for platform privacy command routes.
@@ -823,10 +825,17 @@ impl PrivacyMutationState {
 impl PlatformMutationState {
     /// Constructs the platform-role mutation application state.
     #[must_use]
-    pub fn new(overview: PlatformOverviewStore, mutations: PlatformMutationStore) -> Self {
+    pub fn new(
+        overview: PlatformOverviewStore,
+        mutations: PlatformMutationStore,
+        tenant_domain: String,
+        trace: TraceContextSupplier,
+    ) -> Self {
         Self {
             overview,
             mutations,
+            tenant_domain,
+            trace,
         }
     }
 
@@ -894,6 +903,56 @@ pub const fn mutation_route_specs() -> [crate::router::PublicRouteSpec; 3] {
         PLATFORM_ROLE_GRANT_ROUTE,
         PLATFORM_ROLE_REVOKE_ROUTE,
     ]
+}
+
+const PLATFORM_WORKSHOP_DELETION_ROUTE: crate::router::PublicRouteSpec =
+    crate::router::PublicRouteSpec {
+        path: "/v1/platform/workshops/{id}/deletion",
+        method: "post",
+        handler: "platform::platform_delete_workshop",
+        access: crate::router::RouteAccess::Platform(PlatformPermission::AdministerPlatform),
+    };
+const PLATFORM_WORKSHOP_RECONCILE_ROUTE: crate::router::PublicRouteSpec =
+    crate::router::PublicRouteSpec {
+        path: "/v1/platform/workshops/{id}/reconcile",
+        method: "post",
+        handler: "platform::platform_reconcile_workshop",
+        access: crate::router::RouteAccess::Platform(PlatformPermission::OperateFleet),
+    };
+
+/// Returns authoritative metadata for platform workshop mutation routes.
+#[must_use]
+pub const fn workshop_mutation_route_specs() -> [crate::router::PublicRouteSpec; 2] {
+    [
+        PLATFORM_WORKSHOP_DELETION_ROUTE,
+        PLATFORM_WORKSHOP_RECONCILE_ROUTE,
+    ]
+}
+
+/// Builds the package-owned workshop deletion route.
+pub fn workshop_deletion_router<S>(state: Arc<PlatformMutationState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(
+            PLATFORM_WORKSHOP_DELETION_ROUTE.path,
+            post(platform_delete_workshop_handler),
+        )
+        .layer(Extension(state))
+}
+
+/// Builds the package-owned workshop reconciliation route.
+pub fn workshop_reconcile_router<S>(state: Arc<PlatformMutationState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(
+            PLATFORM_WORKSHOP_RECONCILE_ROUTE.path,
+            post(platform_reconcile_workshop_handler),
+        )
+        .layer(Extension(state))
 }
 
 const PRIVACY_RETENTION_RUN_ROUTE: crate::router::PublicRouteSpec =
@@ -1100,6 +1159,56 @@ async fn platform_role_revoke_handler(
     .await?;
     Ok((
         version_header(&resource, outcome.version)?,
+        Json(outcome.body),
+    ))
+}
+
+async fn platform_delete_workshop_handler(
+    Extension(state): Extension<Arc<PlatformMutationState>>,
+    Extension(scope): Extension<PlatformAuthority>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(body): Json<DeleteWorkshopBody>,
+) -> Result<(StatusCode, Json<Value>), PlatformHttpError> {
+    let confirmed =
+        confirm_workshop_deletion(&state.mutations, scope.principal(), id, body).await?;
+    let outcome = schedule_workshop_deletion(
+        &state.mutations,
+        &scope,
+        confirmed,
+        WorkshopDeletionCommand {
+            idempotency_key: required_idempotency(&headers)?,
+            expected_version: required_version(&headers, &format!("workshop-{id}"))?,
+            recovery_id: Uuid::new_v4(),
+            correlation_id: Uuid::new_v4(),
+            trace_context: (state.trace)(),
+        },
+    )
+    .await?;
+    Ok((
+        StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::ACCEPTED),
+        Json(outcome.body),
+    ))
+}
+
+async fn platform_reconcile_workshop_handler(
+    Extension(state): Extension<Arc<PlatformMutationState>>,
+    Extension(scope): Extension<PlatformAuthority>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<(StatusCode, Json<Value>), PlatformHttpError> {
+    let outcome = reconcile_workshop(
+        &state.mutations,
+        &scope,
+        id,
+        &required_idempotency(&headers)?,
+        &state.tenant_domain,
+        Uuid::new_v4(),
+        (state.trace)(),
+    )
+    .await?;
+    Ok((
+        StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::ACCEPTED),
         Json(outcome.body),
     ))
 }

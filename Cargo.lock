@@ -557,6 +557,7 @@ dependencies = [
  "control-domain",
  "control-extraction-client",
  "control-persistence",
+ "control-privacy-crypto",
  "jsonwebtoken",
  "opentelemetry",
  "opentelemetry_sdk",

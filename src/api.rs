@@ -20,7 +20,7 @@ use tower_http::trace::TraceLayer;
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 use uuid::Uuid;
 
-use crate::api::routes::{PlatformScope, Principal, VerifiedToken, WorkshopScope};
+use crate::api::routes::{Principal, VerifiedToken, WorkshopScope};
 use crate::api_error::ApiError;
 use crate::config::ApiStateConfig;
 use control_api::authentication::Authenticator;
@@ -45,7 +45,8 @@ use internal::valid_gtin14;
 pub(crate) mod platform;
 pub(crate) mod routes;
 pub mod state;
-pub(crate) use platform::{AdoptReleaseBody, DeleteWorkshopBody};
+pub(crate) use control_api::platform::DeleteWorkshopBody;
+pub(crate) use platform::AdoptReleaseBody;
 pub(crate) mod workshops;
 pub(crate) use workshops::{
     CreateWorkshop, InvitationTokenBody, InviteBody, RoleBody, TransferBody,
@@ -389,6 +390,8 @@ fn platform_mutation_state(state: &AppState) -> Arc<control_api::platform::Platf
     Arc::new(control_api::platform::PlatformMutationState::new(
         platform_overview_store(&state.store),
         platform_mutation_store(&state.store, &state.tenant_store),
+        state.tenant_domain.clone(),
+        Arc::new(crate::telemetry::current_trace_context),
     ))
 }
 
