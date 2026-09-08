@@ -38,7 +38,6 @@ pub(crate) mod governance;
 use control_api::contracts::*;
 use governance::*;
 pub(crate) mod carrier_secrets;
-pub(crate) mod domains;
 pub(crate) mod internal;
 pub(crate) mod metrics;
 pub(crate) mod recovery;
@@ -262,6 +261,7 @@ fn app_with_route_lookup(
         identity_link_state(&state),
         operation_state(&state),
         email_domains_state(&state),
+        domains_state(&state),
         webshop_state(&state),
     )
         .merge(routes::build_internal(state.clone()))
@@ -356,6 +356,14 @@ fn email_domains_state(state: &AppState) -> Arc<control_api::email_domains::Emai
     Arc::new(control_api::email_domains::EmailDomainsState::new(
         state.tenant_store.clone(),
         state.tenant_domain.clone(),
+    ))
+}
+
+fn domains_state(state: &AppState) -> Arc<control_api::domains::DomainsState> {
+    Arc::new(control_api::domains::DomainsState::new(
+        control_persistence::api_domains::DomainPersistence::new(state.tenant_store.clone()),
+        state.tenant_domain.clone(),
+        state.dns_client.clone(),
     ))
 }
 

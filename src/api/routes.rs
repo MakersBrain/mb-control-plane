@@ -416,6 +416,57 @@ where
     reads.merge(mutations)
 }
 
+async fn bridge_webshop_domain_scope(
+    mut request: AxumRequest,
+    next: axum::middleware::Next,
+) -> Response {
+    let Some(scope) = request.extensions().get::<WorkshopScope>().cloned() else {
+        return ApiError::Internal(anyhow::anyhow!("domain route authority is missing"))
+            .into_response();
+    };
+    request
+        .extensions_mut()
+        .insert(control_api::domains::DomainsScope {
+            workshop_id: scope.workshop_id,
+            principal_id: scope.principal_id,
+            role: scope.role,
+            authority_epoch: scope.authority_epoch,
+            permission: scope.permission,
+        });
+    next.run(request).await
+}
+
+fn domains_router<S>(
+    lookup: Arc<dyn RouteAuthorizationLookup>,
+    state: Arc<control_api::domains::DomainsState>,
+    trace: control_api::domains::TraceContextSupplier,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let [list, create, _, _, _] = control_api::domains::route_specs();
+    let bridge = axum::middleware::from_fn(bridge_webshop_domain_scope);
+    let reads = control_api::domains::list_router::<S>(state.clone())
+        .route_layer(bridge.clone())
+        .route_layer(axum::middleware::from_fn_with_state(
+            RouteAuthorization {
+                lookup: lookup.clone(),
+                access: list.access,
+            },
+            enforce_route_access,
+        ));
+    let mutations = control_api::domains::mutation_router::<S>(state, trace)
+        .route_layer(bridge)
+        .route_layer(axum::middleware::from_fn_with_state(
+            RouteAuthorization {
+                lookup,
+                access: create.access,
+            },
+            enforce_route_access,
+        ));
+    reads.merge(mutations)
+}
+
 async fn bridge_webshop_workshop_scope(
     mut request: AxumRequest,
     next: axum::middleware::Next,
@@ -594,6 +645,7 @@ macro_rules! public_routes {
             identity_link: Arc<control_api::identity::IdentityLinkState>,
             operations: Arc<control_api::operations::OperationState>,
             email_domains: Arc<control_api::email_domains::EmailDomainsState>,
+            domains: Arc<control_api::domains::DomainsState>,
             webshop: Arc<control_api::webshop::WebshopState>,
         ) -> Router<Arc<AppState>> {
             let router = control_api::router::version_router::<Arc<AppState>>()
@@ -603,6 +655,11 @@ macro_rules! public_routes {
             let mut router = router.merge(email_domains_router(
                 lookup.clone(),
                 email_domains,
+                Arc::new(crate::telemetry::current_trace_context),
+            ));
+            router = router.merge(domains_router(
+                lookup.clone(),
+                domains,
                 Arc::new(crate::telemetry::current_trace_context),
             ));
             router = router.merge(webshop_router(
@@ -642,6 +699,7 @@ macro_rules! public_routes {
             ]);
             let email_index = specs.iter().position(|spec| spec.path == "/v1/workshops/{id}/email/smtp").expect("SMTP route remains registered");
             specs.splice(email_index..email_index, control_api::email_domains::route_specs());
+            specs.splice(email_index..email_index, control_api::domains::route_specs());
             let platform_webshop_index = specs.iter().position(|spec| spec.path == "/v1/platform/workshops/{id}/deletion").expect("platform deletion route remains registered");
             specs.insert(platform_webshop_index, control_api::webshop::route_specs()[0]);
             let workshop_webshop_index = specs.iter().position(|spec| spec.path == "/v1/workshops/{id}/carrier-secrets").expect("carrier route remains registered");
@@ -707,10 +765,6 @@ public_routes! {
     "/v1/workshops/{id}/carrier-secrets" => [get(carrier_secrets::list) => Workshop(ViewWorkshop), post(carrier_secrets::upsert) => Workshop(ManageModules)];
     "/v1/workshops/{id}/carrier-targets" => [get(carrier_secrets::targets) => Workshop(ViewWorkshop)];
     "/v1/workshops/{id}/carrier-secrets/{secret_id}" => [delete(carrier_secrets::delete) => Workshop(ManageModules)];
-    "/v1/workshops/{id}/domains" => [get(domains::list) => Workshop(ViewWorkshop), post(domains::create) => Workshop(ManageModules)];
-    "/v1/workshops/{id}/domains/{domain_id}/verify" => [post(domains::verify) => Workshop(ManageModules)];
-    "/v1/workshops/{id}/domains/{domain_id}/canonical" => [post(domains::make_canonical) => Workshop(ManageModules)];
-    "/v1/workshops/{id}/domains/{domain_id}" => [delete(domains::disconnect) => Workshop(ManageModules)];
     "/v1/workshops/{id}/email/smtp" => [get(smtp::get) => Workshop(ViewWorkshop), post(smtp::configure) => Workshop(ManageModules), delete(smtp::reset) => Workshop(ManageModules)];
     "/v1/workshops/{id}/database" => [get(recovery::database) => Workshop(ViewWorkshop)];
     "/v1/workshops/{id}/database/snapshots" => [post(recovery::create_snapshot) => Workshop(ManageDatabase)];
@@ -1781,9 +1835,17 @@ mod tests {
         let identity_link = crate::api::identity_link_state(&state);
         let operations = crate::api::operation_state(&state);
         let email_domains = crate::api::email_domains_state(&state);
+        let domains = crate::api::domains_state(&state);
         let webshop = crate::api::webshop_state(&state);
-        let app =
-            build(lookup, identity_link, operations, email_domains, webshop).with_state(state);
+        let app = build(
+            lookup,
+            identity_link,
+            operations,
+            email_domains,
+            domains,
+            webshop,
+        )
+        .with_state(state);
         let method = Method::from_bytes(route.method.to_ascii_uppercase().as_bytes())
             .expect("registry method");
         let mut request = Request::builder()
@@ -1938,6 +2000,7 @@ mod tests {
             crate::api::identity_link_state(&state),
             crate::api::operation_state(&state),
             crate::api::email_domains_state(&state),
+            crate::api::domains_state(&state),
             crate::api::webshop_state(&state),
         )
         .with_state(state.clone())
@@ -1957,6 +2020,7 @@ mod tests {
             crate::api::identity_link_state(&state),
             crate::api::operation_state(&state),
             crate::api::email_domains_state(&state),
+            crate::api::domains_state(&state),
             crate::api::webshop_state(&state),
         )
         .with_state(state.clone())

@@ -213,6 +213,7 @@ async fn fixture() -> Fixture {
     let state = DomainsState::new(
         DomainPersistence::new(store.worker_tenant_scope()),
         "platform.invalid".into(),
+        reqwest::Client::new(),
     );
     Fixture {
         store,

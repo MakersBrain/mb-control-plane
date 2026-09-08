@@ -14,7 +14,6 @@ use crate::api::carrier_secrets::{
     CarrierCredentials, CarrierSecretBody, CarrierSecretDeleteResponse, CarrierSecretResponse,
     CarrierTargetResponse,
 };
-use crate::api::domains::{CustomDomainCreateBody, WebshopDomainResponse};
 use crate::api::governance::{
     PlatformRoleGrant, PlatformRoleRevoke, PrivacyDecision, ProcessorTaskAcknowledgement,
 };
@@ -50,6 +49,7 @@ use control_api::contracts::{
     WorkshopDeletionCommandResponse, WorkshopDeletionResponse, WorkshopRoleSchema,
     WorkshopSummaryResponse,
 };
+use control_api::domains::{CustomDomainCreateBody, WebshopDomainResponse};
 use control_api::email_domains::{EmailDomainCreateBody, EmailDomainResponse};
 use control_api::recovery::{DuplicateBody, RecoveryPointBody, RestoreBody};
 use control_api::webshop::{
