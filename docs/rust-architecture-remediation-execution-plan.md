@@ -1188,7 +1188,8 @@ secret-boundary work covers the
 other database, bridge, and bearer values and must move them behind the shared
 runtime-secrets capability. Request and privacy bearer values are now retained
 only as fixed-size SHA-256 digests with constant-time-style byte comparison;
-the raw bearer strings are dropped after startup validation.
+the raw bearer strings are dropped after startup validation. Dedicated tests
+cover exact scheme, whitespace, mismatch, and digest-size behavior.
 
 Expose `DriverApplication::from_startup_inputs` with the same consumption rule:
 the constructor creates persistence/runtime clients and drops resolved secrets

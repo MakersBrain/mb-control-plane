@@ -4844,4 +4844,21 @@ mod tests {
         assert_eq!(stale.0, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(stale.1, "release worker lease is no longer current");
     }
+
+    #[test]
+    fn bearer_digest_authentication_is_exact_and_scheme_sensitive() {
+        let digest = bearer_digest(b"driver-secret");
+        assert!(bearer_matches("Bearer driver-secret", &digest));
+        assert!(!bearer_matches("bearer driver-secret", &digest));
+        assert!(!bearer_matches("Bearer driver-secret ", &digest));
+        assert!(!bearer_matches("Bearer other-secret", &digest));
+        assert!(!bearer_matches("Bearer driver-secret\n", &digest));
+    }
+
+    #[test]
+    fn bearer_digest_has_fixed_size_and_does_not_retain_plaintext() {
+        let digest = bearer_digest(b"driver-secret");
+        assert_eq!(digest.len(), 32);
+        assert_ne!(digest, [0; 32]);
+    }
 }
