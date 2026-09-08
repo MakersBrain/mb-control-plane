@@ -21,14 +21,14 @@ overview/duplication/download/creation/restore workflows, processor-task
 acknowledgement, worker email/domain/route/onboarding provider cutovers, and
 typed driver orchestration tranche are implemented and independently reviewed.
 The root invitation facade and the simple driver host/filesystem projection
-facades are removed. The source-inspection registry is down to 20 tests (39
+facades are removed. The source-inspection registry is down to 19 tests (34
 literal reads, zero dynamic scans), and all four required
 golden-artifact families have independent checked-in evidence. The full local
 workspace test and strict Clippy gates pass. The canonical PostgreSQL 17 wrapper,
 real digest-pinned Odoo bridge suite, and local exact-SHA five-image release
 dry-run also pass. Remaining work includes the
 rest of the platform API, router/binary facade extraction, production cutover of
-the remaining driver implementation, the final 20 semantic scan replacements,
+the remaining driver implementation, the final 19 semantic scan replacements,
 compatibility-root removal, Docker recovery, and the remote exact-SHA release
 workflow status.
 
@@ -245,12 +245,12 @@ Current measured state:
   authorization precedence, locked in-transaction membership revalidation,
   scoped and global restriction holds, typed replay, access requests without
   holds, and late-write atomic rollback.
-- The source-inspection registry contains 21 tests and 36 literal source reads;
+- The source-inspection registry contains 19 tests and 34 literal source reads;
   the baseline was 48 tests and 91 literal reads plus one dynamic scan.
 - The compatibility-artifact checker recognizes 15 tracked artifacts and zero
   unsupported artifacts. The four required independent golden-artifact
   families are complete.
-- The compatibility shim ledger has 20 data rows: eight internal root surfaces
+- The compatibility shim ledger has 19 data rows: eight internal root surfaces
   and all 12 stable executable names. Earlier prose counted 32 before the first
   ten internal rows were retired; the checked TSV is authoritative.
 - Compatibility-source SQL inventory currently contains zero lexical query
@@ -428,14 +428,14 @@ Execute the remaining work in this order:
    and exactly-once fenced finalization, including durable inconclusive
    finalization on invalid observation identity. Its root facade is deleted;
    runtime transport observation remains.
-5. **Retire the 20 source-inspection tests with semantic evidence.** Delete each
+5. **Retire the 19 source-inspection tests with semantic evidence.** Delete each
    allowlist row in the same commit as its executable PostgreSQL, filesystem,
    recording-port, compile-fail, graph, activation, or deletion proof. Never
    broaden a target list or replace a scan with differently spelled source
    inspection. End with `check_rust_source_scans.py --require-zero`.
 6. **Remove compatibility implementation.** Migrate every known consumer,
    create the dedicated worker/API/driver binary composition packages, preserve
-   exact CLI behavior for all 12 executable names, and remove each of the 20
+   exact CLI behavior for all 12 executable names, and remove each of the 19
    shim rows only when repository search proves its consumer set empty. Then
    enforce the final dependency graph and lint policy.
 7. **Run external gates on the exact reviewed SHA.** Re-run PostgreSQL 17, the
@@ -1038,7 +1038,7 @@ python3 tools/check_rust_cli_compatibility.py
 ## Phase 4 / continuous lane S: eliminate Rust-source inspection tests
 
 The original baseline contained 48 tests. The current remaining inventory is
-the exact allowlist count reported in the consolidated status above (20 at this
+the exact allowlist count reported in the consolidated status above (19 at this
 checkpoint).
 
 Outstanding rows at this checkpoint:
@@ -1054,7 +1054,6 @@ Outstanding rows at this checkpoint:
 - src/docker_driver/release_route_recovery_db.rs::tracing_records_only_parsed_outcomes_and_safe_identity
 - src/docker_driver/release_route_recovery_observation.rs::module_is_dormant_opaque_and_observation_only
 - src/docker_driver/release_runtime_observation.rs::verified_recovery_payload_is_exact_and_names_are_closed
-- src/docker_driver/route_set_prior.rs::boot_live_is_classifiable_but_cannot_satisfy_worker_binding
 - src/docker_driver/route_set_prior.rs::module_is_registered_but_has_no_active_callsite
 - src/docker_driver/route_set_publication_db.rs::adapter_is_registered_but_has_no_active_writer_callsite
 - src/docker_driver/route_set_publication_db.rs::tracing_contract_excludes_private_tokens_and_projection_payloads
@@ -1085,7 +1084,6 @@ Owner matrix for the current row set (recommended burn-down order):
   - `src/docker_driver/release.rs::release_effects_checkpoint_the_database_lease_and_publish_fenced_evidence`
   - `src/docker_driver/release.rs::release_persistence_is_package_owned`
 - **D7 (route-set/runtimes + binary handoff):**
-  - `src/docker_driver/route_set_prior.rs::boot_live_is_classifiable_but_cannot_satisfy_worker_binding`
   - `src/docker_driver/route_set_prior.rs::module_is_registered_but_has_no_active_callsite`
   - `src/docker_driver/route_set_publication_db.rs::adapter_is_registered_but_has_no_active_writer_callsite`
   - `src/docker_driver/route_set_publication_db.rs::tracing_contract_excludes_private_tokens_and_projection_payloads`
@@ -1560,7 +1558,7 @@ dry-run. All statuses must refer to that exact SHA.
 - [ ] The compatibility root contains no domain, contract, persistence, worker,
   API, or driver implementation.
 - [ ] All twelve binary names and their CLI/deployment behavior are unchanged.
-- [ ] All 20 currently remaining Rust-source inspection tests (48 at baseline)
+- [ ] All 19 currently remaining Rust-source inspection tests (48 at baseline)
   have semantic replacements.
 - [ ] The source checker passes permanently with `--require-zero`.
 - [x] Extraction v1 and all three generation digest families have independent,

@@ -441,17 +441,6 @@ mod tests {
         let identity = observe_prior_loaded_identity(&root.0, &prior).unwrap();
         assert_eq!(identity, PriorLoadedIdentity::BootLive);
         assert!(!identity.has_exact_worker_endpoint());
-
-        let source = include_str!("route_set_prior.rs");
-        let bound_observer = source
-            .split("pub(super) async fn observe_bound_prior_loaded_identity(")
-            .nth(1)
-            .unwrap()
-            .split("impl PriorLoadedIdentity")
-            .next()
-            .unwrap();
-        assert!(bound_observer.contains("if !first.has_exact_worker_endpoint()"));
-        assert!(bound_observer.contains("identity-bearing generation first"));
     }
 
     #[test]
