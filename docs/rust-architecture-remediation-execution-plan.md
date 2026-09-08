@@ -121,8 +121,10 @@ Current measured state:
   only the tenant-bridge authorization layer and shared application state.
 - Paperless event admission and inventory-capture admission are likewise
   package-owned at `bf35edb`; root retains only authorization composition.
-  Inventory product lookup remains root-owned until its extraction-broker
-  effect adapter is moved behind a named capability.
+- Inventory product lookup is now package-owned at `02719b`, with the
+  extraction-broker call supplied through the explicit `InternalEffects`
+  capability; root retains only the owned transport adapter and authorization
+  composition.
 - The complete five-route webshop HTTP family is owned by `control-api` at
   `de196ff` (`refactor: move webshop routes to API package`):
   platform and workshop dashboards, refresh, completion, and deactivation use
