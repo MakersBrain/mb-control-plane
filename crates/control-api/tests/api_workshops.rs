@@ -2,7 +2,7 @@ use control_api::invitation::{InvitationVerifier, VerifiedInvitation};
 use control_api::workshops::{
     CreateWorkshop, IntegrationOrigins, InviteBody, RoleBody, WorkshopError, WorkshopState,
     accept_invitation, accept_ownership_transfer, create_ownership_transfer, create_workshop,
-    integrations, invite, prepare_ownership_acceptance, remove_member, resend_invitation,
+    integrations, invite, modules, prepare_ownership_acceptance, remove_member, resend_invitation,
     revoke_invitation, update_member,
 };
 use control_domain::{WorkshopPermission, WorkshopRole};
@@ -234,6 +234,109 @@ async fn workshop_reads_are_tenant_scoped_and_exclude_cross_tenant_members() {
     .expect("rotate read authority");
     assert!(matches!(
         control_api::workshops::members(&state, claim).await,
+        Err(WorkshopError::Forbidden)
+    ));
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn module_snapshot_is_tenant_bound_and_revalidates_exact_authority() {
+    let fixture = fixture().await;
+    let actor = user(&fixture.store, "module-reader").await;
+    let owner = user(&fixture.store, "module-owner").await;
+    let workshop_id = workshop(&fixture.store, "module-snapshot").await;
+    let other_workshop = workshop(&fixture.store, "other-module-snapshot").await;
+    membership(&fixture.store, workshop_id, owner, "owner", 1).await;
+    membership(&fixture.store, other_workshop, owner, "owner", 1).await;
+    membership(&fixture.store, workshop_id, actor, "studio_manager", 4).await;
+    membership(&fixture.store, other_workshop, actor, "studio_manager", 4).await;
+    sqlx::query(
+        "insert into control.capability_registry_versions(version,source_digest)
+         values(1,$1)",
+    )
+    .bind(format!("sha256:{}{}", actor.simple(), actor.simple()))
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert module registry version");
+    sqlx::query(
+        "insert into control.capability_registry_entries(
+            registry_version,capability_key,odoo_modules,service,minimum_release,enforcement_adapter
+         ) values
+           (1,'documents','{}','paperless','test','paperless_service'),
+           (1,'webshop',array['website_sale'],null,'test','odoo_modules')",
+    )
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert module registry entries");
+    for (id, capability) in [(workshop_id, "documents"), (other_workshop, "webshop")] {
+        sqlx::query(
+            "insert into control.workshop_modules(
+                workshop_id,module_key,state,requested_by,version,registry_version
+             ) values($1,$2,'requested',$3,2,1)",
+        )
+        .bind(id)
+        .bind(capability)
+        .bind(actor)
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert workshop module");
+    }
+    sqlx::query(
+        "insert into control.entitlements(
+            workshop_id,version,plan,status,limits,signature
+         ) values($1,1,'studio','active',$2,'fixture-signature')",
+    )
+    .bind(workshop_id)
+    .bind(serde_json::json!({"capabilities":["documents"]}))
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert entitlement");
+    let state = state(&fixture);
+    let authority = state
+        .authorize(
+            workshop_id,
+            actor,
+            WorkshopRole::StudioManager,
+            4,
+            WorkshopPermission::ViewWorkshop,
+        )
+        .await
+        .expect("authorize module reader");
+    let projected = modules(&state, authority)
+        .await
+        .expect("project tenant modules");
+    let documents = projected
+        .iter()
+        .find(|module| module.key == "documents")
+        .expect("documents catalogue entry");
+    assert_eq!(documents.state, "requested");
+    assert!(documents.entitled);
+    assert!(!documents.release_available);
+    assert!(!documents.can_manage);
+    assert_eq!(
+        documents.registry_version,
+        control_domain::modules::REGISTRY_VERSION
+    );
+    assert_eq!(documents.application_release_id, None);
+    assert!(projected.iter().all(|module| module.key != "other-only"));
+    let webshop = projected
+        .iter()
+        .find(|module| module.key == "webshop")
+        .expect("webshop catalogue entry");
+    assert_eq!(webshop.state, "unavailable");
+
+    sqlx::query(
+        "update control.memberships set role='viewer',authority_epoch=5
+         where workshop_id=$1 and user_id=$2",
+    )
+    .bind(workshop_id)
+    .bind(actor)
+    .execute(fixture.store.pool())
+    .await
+    .expect("demote module reader");
+    assert!(matches!(
+        modules(&state, authority).await,
         Err(WorkshopError::Forbidden)
     ));
     fixture.cleanup().await;

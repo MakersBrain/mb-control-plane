@@ -9,6 +9,8 @@ use uuid::Uuid;
 
 /// Provider-neutral invoice review policy.
 pub mod invoice;
+/// Immutable workshop capability catalogue.
+pub mod modules;
 /// Signed application-release manifest contracts and validation.
 pub mod release;
 

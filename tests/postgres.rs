@@ -1,4 +1,5 @@
 use control_domain::OperationKind;
+use control_domain::modules::{CATALOG, REGISTRY_VERSION};
 use control_persistence::driver_fleet_reconciliation::{
     InitialReconciliationAdmission, admit_initial,
 };
@@ -6,7 +7,6 @@ use control_persistence::{NewOperation, Store};
 use mb_control_plane::command::{
     CommandAdmission, CommandError, CommandResult, CommandTransaction, NewCommand,
 };
-use mb_control_plane::modules::{CATALOG, REGISTRY_VERSION};
 use opentelemetry::trace::TracerProvider as _;
 use serde_json::{Value, json};
 use sqlx::AssertSqlSafe;

@@ -1,7 +1,7 @@
+use control_domain::modules::CATALOG;
 use control_persistence::{
     InitialReleaseActivationError, MigrationError, Store, activate_initial_release,
 };
-use mb_control_plane::modules::CATALOG;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

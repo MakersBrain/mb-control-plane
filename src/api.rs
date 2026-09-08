@@ -516,122 +516,6 @@ async fn platform_roles(state: &AppState, who: &Principal) -> ApiResult<Vec<Stri
         .map_err(ApiError::from)
 }
 
-async fn modules(
-    State(state): State<Arc<AppState>>,
-    Extension(scope): Extension<WorkshopScope>,
-) -> ApiResult<Json<Vec<ModuleResponse>>> {
-    let id = scope.workshop_id;
-    let role = scope.role;
-    let mut tx = state.tenant_store.begin(id).await?;
-    let entitlement_limits = sqlx::query_scalar::<_, Value>(
-        "select limits from control.entitlements
-         where workshop_id=$1 and status='active'
-           and (expires_at is null or expires_at>now())",
-    )
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let entitled = entitlement_limits
-        .as_ref()
-        .and_then(|limits| limits.get("capabilities"))
-        .and_then(Value::as_array)
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<std::collections::HashSet<_>>()
-        })
-        .unwrap_or_default();
-    let active_release = sqlx::query_as::<_, (String, i32)>(
-        "select release_id,registry_version from control.tenant_release_adoptions
-         where workshop_id=$1 and state='active' order by activated_at desc,id limit 1",
-    )
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let release_capabilities = if let Some((_, registry_version)) = &active_release {
-        sqlx::query_scalar::<_, String>(
-            "select capability_key from control.capability_registry_entries
-             where registry_version=$1",
-        )
-        .bind(registry_version)
-        .fetch_all(&mut *tx)
-        .await?
-        .into_iter()
-        .collect::<std::collections::HashSet<_>>()
-    } else {
-        std::collections::HashSet::new()
-    };
-    let rows = sqlx::query_as::<
-        _,
-        (
-            String,
-            String,
-            Option<Uuid>,
-            Option<String>,
-            Option<String>,
-            i64,
-        ),
-    >(
-        "select wm.module_key,wm.state,wm.operation_id,o.state,o.failure_class,wm.version
-         from control.workshop_modules wm
-         left join control.operations o on o.id=wm.operation_id
-         where wm.workshop_id=$1",
-    )
-    .bind(id)
-    .fetch_all(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    let states = rows
-        .into_iter()
-        .map(|row| (row.0, (row.1, row.2, row.3, row.4, row.5)))
-        .collect::<std::collections::HashMap<_, _>>();
-    Ok(Json(
-        crate::modules::CATALOG
-            .iter()
-            .map(|bundle| {
-                let state = states.get(bundle.key);
-                let operation_state = state.and_then(|value| value.2.as_deref());
-                let version = state.map_or(1, |value| value.4);
-                let is_entitled = entitled.contains("*") || entitled.contains(bundle.key);
-                let release_available = release_capabilities.contains(bundle.key);
-                let visible_state = match operation_state {
-                    Some("dead_letter") => "failed",
-                    _ if !release_available && state.is_none() => "unavailable",
-                    _ if state.is_some_and(|value| value.0 == "enabled") && !is_entitled => {
-                        "restricted"
-                    }
-                    _ => state.map_or("available", |value| value.0.as_str()),
-                };
-                ModuleResponse {
-                    key: bundle.key.to_owned(),
-                    name: bundle.name.to_owned(),
-                    description: bundle.description.to_owned(),
-                    state: visible_state.to_owned(),
-                    operation_id: state.and_then(|value| value.1),
-                    error: state.and_then(|value| value.3.clone()),
-                    version,
-                    etag: format!("\"capability-{id}-{}-v{version}\"", bundle.key),
-                    can_manage: role.can_manage_modules() && is_entitled && release_available,
-                    entitled: is_entitled,
-                    release_available,
-                    application_release_id: active_release.as_ref().map(|value| value.0.clone()),
-                    registry_version: active_release
-                        .as_ref()
-                        .and_then(|value| u32::try_from(value.1).ok())
-                        .unwrap_or(crate::modules::REGISTRY_VERSION),
-                    minimum_release: bundle.minimum_release.to_owned(),
-                    dependencies: bundle
-                        .dependencies
-                        .iter()
-                        .map(|value| (*value).to_owned())
-                        .collect(),
-                }
-            })
-            .collect(),
-    ))
-}
-
 #[derive(Deserialize)]
 struct ModulePath {
     module_key: String,
@@ -648,7 +532,7 @@ async fn enable_module(
     let client_key = idempotency(&headers)?.to_owned();
     let resource = format!("capability-{id}-{module_key}");
     let expected = expected_version(&headers, &resource)?;
-    let bundle = crate::modules::bundle(&module_key).ok_or(ApiError::NotFound)?;
+    let bundle = control_domain::modules::bundle(&module_key).ok_or(ApiError::NotFound)?;
     let activation = sqlx::query_as::<
         _,
         (i64, String, i32, Vec<String>, Vec<String>, Option<String>),

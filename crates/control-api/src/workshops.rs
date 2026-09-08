@@ -1,7 +1,7 @@
 //! Workshop, invitation, membership, and ownership-transfer request contracts.
 
 use crate::contracts::{
-    IntegrationResponse, InvitationResponse, MemberDetailResponse, MemberResponse,
+    IntegrationResponse, InvitationResponse, MemberDetailResponse, MemberResponse, ModuleResponse,
     OwnershipTransferResponse, WorkshopSummaryResponse,
 };
 use axum::http::StatusCode;
@@ -226,6 +226,93 @@ pub async fn integrations(
             error: row.safe_error_class,
         })
         .collect())
+}
+
+/// Projects the immutable capability catalogue against one coherent durable
+/// workshop snapshot.
+pub async fn modules(
+    state: &WorkshopState,
+    authority: WorkshopAuthority,
+) -> Result<Vec<ModuleResponse>, WorkshopError> {
+    let workshop_id = authority.claim.workshop_id();
+    let role = authority.claim.role();
+    let snapshot = state
+        .persistence
+        .modules(authority.claim)
+        .await
+        .map_err(workflow_error)?;
+    Ok(project_modules(workshop_id, role, snapshot))
+}
+
+fn project_modules(
+    workshop_id: Uuid,
+    role: WorkshopRole,
+    snapshot: workshop_db::WorkshopModulesSnapshot,
+) -> Vec<ModuleResponse> {
+    let entitled = snapshot
+        .entitlement_limits
+        .as_ref()
+        .and_then(|limits| limits.get("capabilities"))
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<std::collections::HashSet<_>>()
+        })
+        .unwrap_or_default();
+    let release_capabilities = snapshot
+        .release_capabilities
+        .iter()
+        .map(String::as_str)
+        .collect::<std::collections::HashSet<_>>();
+    let states = snapshot
+        .modules
+        .iter()
+        .map(|row| (row.module_key.as_str(), row))
+        .collect::<std::collections::HashMap<_, _>>();
+    control_domain::modules::CATALOG
+        .iter()
+        .map(|bundle| {
+            let state = states.get(bundle.key).copied();
+            let operation_state = state.and_then(|row| row.operation_state.as_deref());
+            let version = state.map_or(1, |row| row.version);
+            let is_entitled = entitled.contains("*") || entitled.contains(bundle.key);
+            let release_available = release_capabilities.contains(bundle.key);
+            let visible_state = match operation_state {
+                Some("dead_letter") => "failed",
+                _ if !release_available && state.is_none() => "unavailable",
+                _ if state.is_some_and(|row| row.state == "enabled") && !is_entitled => {
+                    "restricted"
+                }
+                _ => state.map_or("available", |row| row.state.as_str()),
+            };
+            ModuleResponse {
+                key: bundle.key.to_owned(),
+                name: bundle.name.to_owned(),
+                description: bundle.description.to_owned(),
+                state: visible_state.to_owned(),
+                operation_id: state.and_then(|row| row.operation_id),
+                error: state.and_then(|row| row.failure_class.clone()),
+                version,
+                etag: format!("\"capability-{workshop_id}-{}-v{version}\"", bundle.key),
+                can_manage: role.can_manage_modules() && is_entitled && release_available,
+                entitled: is_entitled,
+                release_available,
+                application_release_id: snapshot.application_release_id.clone(),
+                registry_version: snapshot
+                    .registry_version
+                    .and_then(|value| u32::try_from(value).ok())
+                    .unwrap_or(control_domain::modules::REGISTRY_VERSION),
+                minimum_release: bundle.minimum_release.to_owned(),
+                dependencies: bundle
+                    .dependencies
+                    .iter()
+                    .map(|value| (*value).to_owned())
+                    .collect(),
+            }
+        })
+        .collect()
 }
 
 fn integration_external_url(
@@ -825,5 +912,99 @@ mod tests {
             integration_external_url(&local, "paperless", "studio", None),
             Some("http://docs-studio.localhost:8080".into())
         );
+    }
+
+    #[test]
+    fn module_projection_preserves_catalogue_order_and_every_visible_state_rule() {
+        let workshop = Uuid::nil();
+        let operation = Uuid::new_v4();
+        let projected = project_modules(
+            workshop,
+            WorkshopRole::StudioManager,
+            workshop_db::WorkshopModulesSnapshot {
+                entitlement_limits: Some(json!({
+                    "capabilities": ["documents", "invoice-capture", "catalogue"]
+                })),
+                application_release_id: Some("release-1".into()),
+                registry_version: Some(7),
+                release_capabilities: vec![
+                    "documents".into(),
+                    "invoice-capture".into(),
+                    "webshop".into(),
+                    "catalogue".into(),
+                ],
+                modules: vec![
+                    workshop_db::WorkshopModuleRow {
+                        module_key: "documents".into(),
+                        state: "enabled".into(),
+                        operation_id: None,
+                        operation_state: None,
+                        failure_class: None,
+                        version: 4,
+                    },
+                    workshop_db::WorkshopModuleRow {
+                        module_key: "invoice-capture".into(),
+                        state: "installing".into(),
+                        operation_id: Some(operation),
+                        operation_state: Some("dead_letter".into()),
+                        failure_class: Some("provider_rejected".into()),
+                        version: 5,
+                    },
+                    workshop_db::WorkshopModuleRow {
+                        module_key: "webshop".into(),
+                        state: "enabled".into(),
+                        operation_id: None,
+                        operation_state: None,
+                        failure_class: None,
+                        version: 6,
+                    },
+                    workshop_db::WorkshopModuleRow {
+                        module_key: "azure-label-extraction".into(),
+                        state: "requested".into(),
+                        operation_id: None,
+                        operation_state: None,
+                        failure_class: None,
+                        version: 2,
+                    },
+                ],
+            },
+        );
+        assert_eq!(
+            projected
+                .iter()
+                .map(|module| module.key.as_str())
+                .collect::<Vec<_>>(),
+            control_domain::modules::CATALOG
+                .iter()
+                .map(|module| module.key)
+                .collect::<Vec<_>>()
+        );
+        let by_key = projected
+            .iter()
+            .map(|module| (module.key.as_str(), module))
+            .collect::<std::collections::HashMap<_, _>>();
+        let documents = by_key["documents"];
+        assert_eq!(documents.state, "enabled");
+        assert!(documents.can_manage);
+        assert_eq!(documents.version, 4);
+        assert_eq!(
+            documents.etag,
+            format!("\"capability-{workshop}-documents-v4\"")
+        );
+        assert_eq!(
+            documents.application_release_id.as_deref(),
+            Some("release-1")
+        );
+        assert_eq!(documents.registry_version, 7);
+        let failed = by_key["invoice-capture"];
+        assert_eq!(failed.state, "failed");
+        assert_eq!(failed.operation_id, Some(operation));
+        assert_eq!(failed.error.as_deref(), Some("provider_rejected"));
+        assert_eq!(by_key["webshop"].state, "restricted");
+        assert!(!by_key["webshop"].can_manage);
+        assert_eq!(by_key["azure-label-extraction"].state, "requested");
+        assert_eq!(by_key["ceramics-production"].state, "unavailable");
+        assert_eq!(by_key["ceramics-production"].version, 1);
+        assert_eq!(by_key["catalogue"].state, "available");
     }
 }

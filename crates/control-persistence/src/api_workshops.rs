@@ -1120,6 +1120,65 @@ impl WorkshopPersistence {
         Ok(row)
     }
 
+    /// Loads a repeatable-read module projection after revalidating the exact
+    /// middleware role and authority epoch inside the tenant transaction.
+    pub async fn modules(
+        &self,
+        claim: AuthorityClaim,
+    ) -> Result<WorkshopModulesSnapshot, WorkshopWorkflowError> {
+        let workshop = claim.workshop_id;
+        let mut tx = self.tenant_store.begin_repeatable_read(workshop).await?;
+        require_claim(&mut tx, claim, WorkshopPermission::ViewWorkshop).await?;
+        let entitlement_limits = sqlx::query_scalar::<_, Value>(
+            "select limits from control.entitlements
+             where workshop_id=$1 and status='active'
+               and (expires_at is null or expires_at>now())",
+        )
+        .bind(workshop)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?;
+        let active_release = sqlx::query_as::<_, (String, i32)>(
+            "select release_id,registry_version from control.tenant_release_adoptions
+             where workshop_id=$1 and state='active' order by activated_at desc,id limit 1",
+        )
+        .bind(workshop)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?;
+        let release_capabilities = if let Some((_, registry_version)) = &active_release {
+            sqlx::query_scalar::<_, String>(
+                "select capability_key from control.capability_registry_entries
+                 where registry_version=$1",
+            )
+            .bind(registry_version)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(PersistenceError::from)?
+        } else {
+            Vec::new()
+        };
+        let modules = sqlx::query_as::<_, WorkshopModuleRow>(
+            "select wm.module_key,wm.state,wm.operation_id,o.state as operation_state,
+                    o.failure_class,wm.version
+             from control.workshop_modules wm
+             left join control.operations o on o.id=wm.operation_id
+             where wm.workshop_id=$1",
+        )
+        .bind(workshop)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?;
+        tx.commit().await?;
+        Ok(WorkshopModulesSnapshot {
+            entitlement_limits,
+            application_release_id: active_release.as_ref().map(|release| release.0.clone()),
+            registry_version: active_release.map(|release| release.1),
+            release_capabilities,
+            modules,
+        })
+    }
+
     /// Loads the tenant-scoped service and public-route projection atomically.
     pub async fn integrations(
         &self,
@@ -1476,6 +1535,37 @@ pub struct WorkshopRow {
     pub plan: String,
     /// Optimistic version.
     pub version: i64,
+}
+
+/// One durable workshop-module state joined to its current operation projection.
+#[derive(sqlx::FromRow)]
+pub struct WorkshopModuleRow {
+    /// Stable capability key.
+    pub module_key: String,
+    /// Durable module lifecycle state.
+    pub state: String,
+    /// Current operation identifier, when one is attached.
+    pub operation_id: Option<Uuid>,
+    /// Current operation state, when one is attached.
+    pub operation_state: Option<String>,
+    /// Safe operation failure class, when present.
+    pub failure_class: Option<String>,
+    /// Optimistic module version.
+    pub version: i64,
+}
+
+/// Coherent tenant-bound inputs used to project the workshop module catalogue.
+pub struct WorkshopModulesSnapshot {
+    /// Active entitlement limits, when an unexpired entitlement exists.
+    pub entitlement_limits: Option<Value>,
+    /// Active application release identifier, when adopted.
+    pub application_release_id: Option<String>,
+    /// Registry version selected by the active release, when adopted.
+    pub registry_version: Option<i32>,
+    /// Capability keys implemented by the active release registry.
+    pub release_capabilities: Vec<String>,
+    /// Durable module states for this workshop.
+    pub modules: Vec<WorkshopModuleRow>,
 }
 
 /// Tenant-scoped service projection and the routing inputs needed to expose it.

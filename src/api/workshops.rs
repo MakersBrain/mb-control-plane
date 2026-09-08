@@ -1,5 +1,5 @@
 use super::*;
-use control_api::contracts::IntegrationResponse;
+use control_api::contracts::{IntegrationResponse, ModuleResponse};
 use control_api::workshops::WorkshopRequestError;
 pub(crate) use control_api::workshops::{
     CreateWorkshop, InvitationTokenBody, InviteBody, RoleBody, TransferBody,
@@ -123,6 +123,22 @@ pub(super) async fn integrations(
         tenant_public_port: state.tenant_public_port,
     };
     control_api::workshops::integrations(&workshop_state(&state), authority, &origins)
+        .await
+        .map(Json)
+        .map_err(workshop_error)
+}
+
+pub(super) async fn modules(
+    State(state): State<Arc<AppState>>,
+    Extension(scope): Extension<WorkshopScope>,
+) -> ApiResult<Json<Vec<ModuleResponse>>> {
+    let authority = workshop_authority(
+        &state,
+        scope,
+        control_domain::WorkshopPermission::ViewWorkshop,
+    )
+    .await?;
+    control_api::workshops::modules(&workshop_state(&state), authority)
         .await
         .map(Json)
         .map_err(workshop_error)
