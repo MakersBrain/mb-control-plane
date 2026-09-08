@@ -30,7 +30,7 @@ async fn main() -> ExitCode {
         Ok(telemetry) => telemetry,
         Err(_) => return startup_failure("telemetry_initialization_failed"),
     };
-    let database_url = bootstrap.database_url.expose_for_construction();
+    let database_url = bootstrap.database_url.into_string();
     let store = match Store::connect(&database_url).await {
         Ok(store) => store,
         Err(error) => {
@@ -46,7 +46,7 @@ async fn main() -> ExitCode {
         }
     };
     drop(database_url);
-    let tenant_database_url = bootstrap.tenant_database_url.expose_for_construction();
+    let tenant_database_url = bootstrap.tenant_database_url.into_string();
     let tenant_store = match TenantStore::connect(&tenant_database_url).await {
         Ok(store) => store,
         Err(error) => {

@@ -63,9 +63,9 @@ pub struct ApiBootstrapParts {
     /// API listen address.
     pub listen: SocketAddr,
     /// Fleet/platform database credential.
-    pub database_url: SecretString,
+    pub database_url: Box<str>,
     /// Tenant database credential.
-    pub tenant_database_url: SecretString,
+    pub tenant_database_url: Box<str>,
     /// API runtime state configuration.
     pub state: ApiStateConfig,
 }

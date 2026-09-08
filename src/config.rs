@@ -77,8 +77,11 @@ impl Config {
     pub fn into_api_bootstrap_parts(self) -> control_api::config::ApiBootstrapParts {
         control_api::config::ApiBootstrapParts {
             listen: self.listen,
-            database_url: self.database_url,
-            tenant_database_url: self.tenant_database_url,
+            database_url: self.database_url.expose_for_construction().into_boxed_str(),
+            tenant_database_url: self
+                .tenant_database_url
+                .expose_for_construction()
+                .into_boxed_str(),
             state: ApiStateConfig {
                 public_origin: self.public_origin,
                 cors_origin: self.cors_origin,
