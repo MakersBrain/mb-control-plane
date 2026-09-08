@@ -716,20 +716,6 @@ const PLATFORM_ROLE_REVOKE_ROUTE: crate::router::PublicRouteSpec = crate::router
     access: crate::router::RouteAccess::Platform(PlatformPermission::AdministerPlatform),
 };
 
-/// Builds package-owned platform-role mutation routes.
-pub fn mutation_router<S>(state: std::sync::Arc<PlatformMutationState>) -> Router<S>
-where
-    S: Clone + Send + Sync + 'static,
-{
-    Router::new()
-        .route(PLATFORM_ROLES_ROUTE.path, post(platform_role_grant_handler))
-        .route(
-            PLATFORM_ROLE_REVOKE_ROUTE.path,
-            delete(platform_role_revoke_handler),
-        )
-        .layer(Extension(state))
-}
-
 /// Builds the read-only platform-role listing route.
 pub fn roles_router<S>(state: std::sync::Arc<PlatformMutationState>) -> Router<S>
 where
@@ -754,16 +740,6 @@ where
             PLATFORM_ROLE_REVOKE_ROUTE.path,
             delete(platform_role_revoke_handler),
         )
-        .layer(Extension(state))
-}
-
-/// Builds the package-owned platform-role listing route.
-pub fn read_roles_router<S>(state: std::sync::Arc<PlatformMutationState>) -> Router<S>
-where
-    S: Clone + Send + Sync + 'static,
-{
-    Router::new()
-        .route(PLATFORM_ROLES_ROUTE.path, get(platform_roles_handler))
         .layer(Extension(state))
 }
 
@@ -3099,7 +3075,35 @@ pub async fn audit_events(
 #[cfg(test)]
 mod tests {
     use crate::authentication::{PlatformPermission, Principal};
+    use crate::router::{PublicRouteSpec, RouteAccess};
     use uuid::Uuid;
+
+    #[test]
+    fn platform_role_routes_preserve_method_specific_authority() {
+        assert_eq!(
+            super::mutation_route_specs(),
+            [
+                PublicRouteSpec {
+                    path: "/v1/platform/roles",
+                    method: "get",
+                    handler: "platform::roles",
+                    access: RouteAccess::Platform(PlatformPermission::ViewPlatform),
+                },
+                PublicRouteSpec {
+                    path: "/v1/platform/roles",
+                    method: "post",
+                    handler: "platform::role_grant",
+                    access: RouteAccess::Platform(PlatformPermission::AdministerPlatform),
+                },
+                PublicRouteSpec {
+                    path: "/v1/platform/roles/{id}",
+                    method: "delete",
+                    handler: "platform::role_revoke",
+                    access: RouteAccess::Platform(PlatformPermission::AdministerPlatform),
+                },
+            ]
+        );
+    }
 
     #[test]
     fn production_privacy_gate_path_policy_preserves_exact_bypass_contract() {

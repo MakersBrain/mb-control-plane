@@ -62,6 +62,11 @@ Current measured state:
   bounded error projection. Root composition retains only the authorization
   bridge and the remaining platform mutation handlers; the checked-in route
   security inventory names the package-owned handlers.
+- Platform-role listing, grant, and revoke routes are now package-owned as well:
+  `control-api` owns their least-capability mutation state, validation,
+  method-specific authorization bridge, replay headers, handlers, and route
+  metadata. The duplicate root governance handlers are deleted; remaining
+  platform governance and release routes are still root-owned.
 - The complete five-route webshop HTTP family is owned by `control-api` at
   `de196ff` (`refactor: move webshop routes to API package`):
   platform and workshop dashboards, refresh, completion, and deactivation use
