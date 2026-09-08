@@ -2851,7 +2851,7 @@ mod tests {
         let store = control_persistence::Store::connect(&database_url)
             .await
             .unwrap();
-        crate::modules::migrate_embedded_registry(&store)
+        control_persistence::migrate_embedded_registry(&store)
             .await
             .unwrap();
         let first = Uuid::new_v4();
@@ -2917,7 +2917,7 @@ mod tests {
         let store = control_persistence::Store::connect(&database_url)
             .await
             .unwrap();
-        crate::modules::migrate_embedded_registry(&store)
+        control_persistence::migrate_embedded_registry(&store)
             .await
             .unwrap();
         let first = Uuid::new_v4();

@@ -43,7 +43,7 @@ async fn store() -> Store {
     .execute(store.pool())
     .await
     .expect("prepare production runtime roles before migrations");
-    mb_control_plane::modules::migrate_embedded_registry(&store)
+    control_persistence::migrate_embedded_registry(&store)
         .await
         .expect("migrate test PostgreSQL");
     store
@@ -6094,7 +6094,7 @@ async fn named_release_operation_preserves_outcomes_receipts_fences_and_quaranti
     let mut test_url = url::Url::parse(&shared_url).unwrap();
     test_url.set_path(&database);
     let store = Store::connect(test_url.as_str()).await.unwrap();
-    mb_control_plane::modules::migrate_embedded_registry(&store)
+    control_persistence::migrate_embedded_registry(&store)
         .await
         .unwrap();
 
@@ -6212,7 +6212,7 @@ async fn release_driver_lease_serializes_replicas_replays_and_quarantines_expiry
     test_url.set_path(&database);
     let database_url = test_url.to_string();
     let store = Store::connect(&database_url).await.unwrap();
-    mb_control_plane::modules::migrate_embedded_registry(&store)
+    control_persistence::migrate_embedded_registry(&store)
         .await
         .unwrap();
     let first_pool = PgPoolOptions::new()

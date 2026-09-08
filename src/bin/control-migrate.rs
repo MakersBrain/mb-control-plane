@@ -41,7 +41,8 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if let Err(error) = mb_control_plane::modules::migrate_embedded_registry(&store).await {
+    if let Err(error) = control_persistence::migrate_embedded_registry(&store).await {
+        let error = anyhow::Error::new(error);
         let (error_classes, error_chain_truncated) =
             mb_control_plane::error_reporting::safe_anyhow_chain(&error);
         tracing::error!(

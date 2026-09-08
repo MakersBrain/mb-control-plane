@@ -6,7 +6,7 @@ use uuid::Uuid;
 async fn store() -> Store {
     let url = std::env::var("CONTROL_TEST_DATABASE_URL").expect("CONTROL_TEST_DATABASE_URL");
     let store = Store::connect(&url).await.expect("connect test PostgreSQL");
-    mb_control_plane::modules::migrate_embedded_registry(&store)
+    control_persistence::migrate_embedded_registry(&store)
         .await
         .expect("migrate test PostgreSQL");
     store

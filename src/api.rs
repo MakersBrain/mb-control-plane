@@ -123,7 +123,7 @@ impl AppState {
     #[cfg(test)]
     async fn for_route_test(database_url: &str) -> anyhow::Result<Self> {
         let store = Store::connect(database_url).await?;
-        crate::modules::migrate_embedded_registry(&store).await?;
+        control_persistence::migrate_embedded_registry(&store).await?;
         let tenant_store = TenantStore::connect(database_url).await?;
         let config = crate::Config::for_api_route_test(database_url.to_owned())
             .into_api_bootstrap_parts()

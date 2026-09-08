@@ -5080,7 +5080,7 @@ async fn runtime_role_cross_tenant_surface_is_characterized() {
     let store = Store::connect(&database_url(&admin_url, &database))
         .await
         .unwrap();
-    mb_control_plane::modules::migrate_embedded_registry(&store)
+    control_persistence::migrate_embedded_registry(&store)
         .await
         .unwrap();
 

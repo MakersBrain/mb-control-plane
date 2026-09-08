@@ -434,7 +434,7 @@ async fn blank_database_migrates_and_second_startup_is_a_no_op() {
         .await
         .expect("connect disposable database");
 
-    mb_control_plane::modules::migrate_embedded_registry(&store)
+    control_persistence::migrate_embedded_registry(&store)
         .await
         .expect("apply fresh baseline");
     let first = sqlx::query_as::<_, (i64, i64, i64)>(
@@ -450,7 +450,7 @@ async fn blank_database_migrates_and_second_startup_is_a_no_op() {
     assert_eq!(first.1, 1);
     assert_eq!(first.2, i64::try_from(CATALOG.len()).unwrap());
 
-    mb_control_plane::modules::migrate_embedded_registry(&store)
+    control_persistence::migrate_embedded_registry(&store)
         .await
         .expect("second migration startup");
     let second: i64 = sqlx::query_scalar("select count(*) from public._sqlx_migrations")
@@ -650,7 +650,7 @@ async fn interrupted_release_runtime_receipt_review_acl_is_role_separated() {
     let store = Store::connect(&database_url(&admin_url, &database))
         .await
         .unwrap();
-    mb_control_plane::modules::migrate_embedded_registry(&store)
+    control_persistence::migrate_embedded_registry(&store)
         .await
         .unwrap();
 
@@ -718,7 +718,7 @@ async fn interrupted_release_runtime_expectation_has_only_the_driver_capability(
     let store = Store::connect(&database_url(&admin_url, &database))
         .await
         .unwrap();
-    mb_control_plane::modules::migrate_embedded_registry(&store)
+    control_persistence::migrate_embedded_registry(&store)
         .await
         .unwrap();
 
@@ -759,7 +759,7 @@ async fn interrupted_release_snapshot_reader_has_only_the_driver_capability() {
     let store = Store::connect(&database_url(&admin_url, &database))
         .await
         .unwrap();
-    mb_control_plane::modules::migrate_embedded_registry(&store)
+    control_persistence::migrate_embedded_registry(&store)
         .await
         .unwrap();
 
@@ -802,7 +802,7 @@ async fn release_generation_retention_schema_is_null_strict_and_function_only() 
     let store = Store::connect(&database_url(&admin_url, &database))
         .await
         .unwrap();
-    mb_control_plane::modules::migrate_embedded_registry(&store)
+    control_persistence::migrate_embedded_registry(&store)
         .await
         .unwrap();
 
@@ -1226,7 +1226,7 @@ async fn route_set_publication_admission_is_dormant_and_function_only() {
     let store = Store::connect(&database_url(&admin_url, &database))
         .await
         .unwrap();
-    mb_control_plane::modules::migrate_embedded_registry(&store)
+    control_persistence::migrate_embedded_registry(&store)
         .await
         .unwrap();
     let gate: (String, bool, bool, bool, bool) = sqlx::query_as(
@@ -4458,7 +4458,7 @@ async fn fleet_release_reconciliation_is_function_only_and_protocol_fenced() {
     let store = Store::connect(&database_url(&admin_url, &database))
         .await
         .unwrap();
-    mb_control_plane::modules::migrate_embedded_registry(&store)
+    control_persistence::migrate_embedded_registry(&store)
         .await
         .unwrap();
 
@@ -4557,7 +4557,7 @@ async fn release_route_snapshot_v2_is_function_only_and_rolling_compatible() {
     let store = Store::connect(&database_url(&admin_url, &database))
         .await
         .unwrap();
-    mb_control_plane::modules::migrate_embedded_registry(&store)
+    control_persistence::migrate_embedded_registry(&store)
         .await
         .unwrap();
 
@@ -4638,7 +4638,7 @@ async fn fleet_release_reconciliation_refuses_legacy_and_finishes_only_exact_for
     let legacy_store = Store::connect(&database_url(&admin_url, &legacy_database))
         .await
         .unwrap();
-    mb_control_plane::modules::migrate_embedded_registry(&legacy_store)
+    control_persistence::migrate_embedded_registry(&legacy_store)
         .await
         .unwrap();
     let legacy = insert_fleet_reconciliation_fixture(&legacy_store, None).await;
@@ -4669,7 +4669,7 @@ async fn fleet_release_reconciliation_refuses_legacy_and_finishes_only_exact_for
     let store = Store::connect(&database_url(&admin_url, &database))
         .await
         .unwrap();
-    mb_control_plane::modules::migrate_embedded_registry(&store)
+    control_persistence::migrate_embedded_registry(&store)
         .await
         .unwrap();
     let fixture = insert_fleet_reconciliation_fixture(&store, Some(1)).await;
@@ -5091,7 +5091,7 @@ async fn old_epoch_ledger_fails_closed_without_modification() {
     pool.close().await;
 
     let store = Store::connect(&url).await.unwrap();
-    let error = mb_control_plane::modules::migrate_embedded_registry(&store)
+    let error = control_persistence::migrate_embedded_registry(&store)
         .await
         .expect_err("old epoch must fail closed");
     assert!(matches!(
@@ -5133,7 +5133,7 @@ async fn flat_writer_guardrails_are_protocol_first_and_runtime_closed() {
     let store = Store::connect(&database_url(&admin_url, &database))
         .await
         .unwrap();
-    mb_control_plane::modules::migrate_embedded_registry(&store)
+    control_persistence::migrate_embedded_registry(&store)
         .await
         .unwrap();
     let dormant_gate: (String, bool, bool, bool, bool, i64, bool) = sqlx::query_as(
@@ -5466,7 +5466,7 @@ async fn recovery_route_set_publication_entry_restore_and_replay_are_exact() {
     let store = Store::connect(&database_url(&admin_url, &database))
         .await
         .unwrap();
-    mb_control_plane::modules::migrate_embedded_registry(&store)
+    control_persistence::migrate_embedded_registry(&store)
         .await
         .unwrap();
     sqlx::query(
@@ -6090,7 +6090,7 @@ async fn startup_route_set_publication_is_exact_replayable_and_terminally_recove
     let store = Store::connect(&database_url(&admin_url, &database))
         .await
         .unwrap();
-    mb_control_plane::modules::migrate_embedded_registry(&store)
+    control_persistence::migrate_embedded_registry(&store)
         .await
         .unwrap();
 
@@ -7575,7 +7575,7 @@ async fn fresh_catalog_matches_the_curated_baseline_manifest() {
     let store = Store::connect(&database_url(&admin_url, &database))
         .await
         .unwrap();
-    mb_control_plane::modules::migrate_embedded_registry(&store)
+    control_persistence::migrate_embedded_registry(&store)
         .await
         .unwrap();
     let server_major: i32 =
@@ -7728,7 +7728,7 @@ async fn empty_fleet_activation_succeeds_replays_and_refuses_invalid_slots() {
     let store = Store::connect(&database_url(&admin_url, &database))
         .await
         .unwrap();
-    mb_control_plane::modules::migrate_embedded_registry(&store)
+    control_persistence::migrate_embedded_registry(&store)
         .await
         .unwrap();
     let (release, image, manifest) = insert_prepared_release(&store, 1).await;
@@ -7806,7 +7806,7 @@ async fn empty_fleet_activation_refuses_nonempty_or_mismatched_state() {
     let store = Store::connect(&database_url(&admin_url, &database))
         .await
         .unwrap();
-    mb_control_plane::modules::migrate_embedded_registry(&store)
+    control_persistence::migrate_embedded_registry(&store)
         .await
         .unwrap();
     let (release, image, manifest) = insert_prepared_release(&store, 1).await;

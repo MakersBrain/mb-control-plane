@@ -12,7 +12,6 @@ pub mod invoice_cli;
 pub mod invoice_input;
 pub mod invoice_pdf;
 pub mod mail_gateway;
-pub mod modules;
 pub mod openapi;
 pub(crate) mod outbound_http;
 pub mod startup_config;
