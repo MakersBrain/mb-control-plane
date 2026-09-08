@@ -13,11 +13,16 @@ fn operation_state(state: &AppState) -> OperationState {
 fn operation_error(error: OperationError) -> ApiError {
     match error {
         OperationError::NotFound => ApiError::NotFound,
+        OperationError::Forbidden => ApiError::Forbidden,
+        OperationError::Conflict => {
+            ApiError::Conflict("only dead-letter operations can be retried")
+        }
         OperationError::ContractDrift => {
             ApiError::Internal(anyhow::anyhow!("operation persistence contract drift"))
         }
         OperationError::Timestamp(error) => ApiError::Internal(error.into()),
         OperationError::Persistence(error) => ApiError::from(error),
+        OperationError::Command(error) => command_error(error),
     }
 }
 
@@ -36,6 +41,27 @@ pub(super) async fn operation(
     .await
     .map(Json)
     .map_err(operation_error)
+}
+
+pub(super) async fn retry_operation(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Extension(principal): Extension<Principal>,
+    Path(operation_id): Path<Uuid>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let idempotency_key = idempotency(&headers)?;
+    let bootstrap_eligible = state.operator_emails.contains(&principal.email);
+    let outcome = control_api::operations::retry_operation(
+        &operation_state(&state),
+        &principal,
+        operation_id,
+        bootstrap_eligible,
+        idempotency_key,
+        Uuid::new_v4(),
+    )
+    .await
+    .map_err(operation_error)?;
+    Ok((StatusCode::ACCEPTED, Json(outcome.body)))
 }
 
 #[cfg(test)]

@@ -3,13 +3,16 @@
 use control_persistence::PersistenceError;
 use control_persistence::api_authentication::CurrentIdentityStore;
 use control_persistence::api_operations::{
-    OperationDetailRow, OperationPersistence, OperationWorkflowError,
+    OperationDetailRow, OperationPersistence, OperationRetryPermission, OperationWorkflowError,
+    RetryOperationCommand, RetryOperationDisposition,
 };
+use serde::Deserialize;
+use serde_json::{Value, json};
 use thiserror::Error;
 use uuid::Uuid;
 
 use crate::authentication::Principal;
-use crate::contracts::OperationResponse;
+use crate::contracts::{OperationResponse, OperationRetryResponse};
 use crate::timestamp::{TimestampError, format_api_timestamp};
 
 /// Least-capability state for authenticated operation-detail reads.
@@ -36,6 +39,12 @@ pub enum OperationError {
     /// The operation is absent or not visible to the authenticated principal.
     #[error("operation was not found")]
     NotFound,
+    /// The current workshop role cannot retry this operation kind.
+    #[error("operation retry is forbidden")]
+    Forbidden,
+    /// The operation is not currently retryable.
+    #[error("only dead-letter operations can be retried")]
+    Conflict,
     /// Durable data violates the operation visibility contract.
     #[error("operation persistence contract drift")]
     ContractDrift,
@@ -45,6 +54,24 @@ pub enum OperationError {
     /// Persistence failed.
     #[error(transparent)]
     Persistence(#[from] PersistenceError),
+    /// Replayable command admission or completion failed.
+    #[error(transparent)]
+    Command(#[from] control_persistence::api_commands::CommandError),
+}
+
+/// Exact HTTP response selected by the operation-retry workflow.
+pub struct OperationRetryOutcome {
+    /// Stored or newly selected status.
+    pub status: u16,
+    /// Canonical retry or in-progress response body.
+    pub body: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetryInProgressResponse {
+    command_id: Uuid,
+    in_progress: bool,
 }
 
 /// Reads one operation after preserving existence-before-bootstrap precedence
@@ -77,6 +104,82 @@ pub async fn operation(
     project_operation(row)
 }
 
+/// Retries one dead-letter operation after exact scope discovery, platform
+/// bootstrap, and locked durable authority revalidation.
+pub async fn retry_operation(
+    state: &OperationState,
+    principal: &Principal,
+    operation_id: Uuid,
+    bootstrap_eligible: bool,
+    idempotency_key: &str,
+    correlation_id: Uuid,
+) -> Result<OperationRetryOutcome, OperationError> {
+    let scope = state
+        .persistence
+        .scope(operation_id)
+        .await
+        .map_err(workflow_error)?;
+    let operator_observed = !state
+        .identities
+        .platform_roles(principal.user_id, bootstrap_eligible)
+        .await?
+        .is_empty();
+    let permission = retry_permission(&scope.kind);
+    let outcome = state
+        .persistence
+        .retry_operation(RetryOperationCommand {
+            operation_id,
+            observed_kind: &scope.kind,
+            observed_workshop_id: scope.workshop_id,
+            principal_id: principal.user_id,
+            operator_observed,
+            permission,
+            idempotency_key,
+            correlation_id,
+        })
+        .await
+        .map_err(workflow_error)?;
+    if outcome.status != 202 {
+        return Err(OperationError::ContractDrift);
+    }
+    let body = match outcome.disposition {
+        RetryOperationDisposition::Completed | RetryOperationDisposition::Replay => {
+            let exact = outcome.body.as_object().is_some_and(|body| {
+                body.len() == 2 && body.contains_key("id") && body.contains_key("state")
+            });
+            if !exact {
+                return Err(OperationError::ContractDrift);
+            }
+            let response: OperationRetryResponse =
+                serde_json::from_value(outcome.body).map_err(|_| OperationError::ContractDrift)?;
+            if response.id != operation_id || response.state != "pending" {
+                return Err(OperationError::ContractDrift);
+            }
+            serde_json::to_value(response).map_err(|_| OperationError::ContractDrift)?
+        }
+        RetryOperationDisposition::InProgress => {
+            let response: RetryInProgressResponse =
+                serde_json::from_value(outcome.body).map_err(|_| OperationError::ContractDrift)?;
+            if !response.in_progress {
+                return Err(OperationError::ContractDrift);
+            }
+            json!({"command_id": response.command_id, "in_progress": true})
+        }
+    };
+    Ok(OperationRetryOutcome {
+        status: outcome.status,
+        body,
+    })
+}
+
+fn retry_permission(kind: &str) -> OperationRetryPermission {
+    if kind == "tenant.lifecycle" {
+        OperationRetryPermission::ManageDatabase
+    } else {
+        OperationRetryPermission::ManageMembers
+    }
+}
+
 fn project_operation(row: OperationDetailRow) -> Result<OperationResponse, OperationError> {
     Ok(OperationResponse {
         id: row.id,
@@ -101,8 +204,11 @@ fn project_operation(row: OperationDetailRow) -> Result<OperationResponse, Opera
 fn workflow_error(error: OperationWorkflowError) -> OperationError {
     match error {
         OperationWorkflowError::NotFound => OperationError::NotFound,
+        OperationWorkflowError::Forbidden => OperationError::Forbidden,
+        OperationWorkflowError::Conflict => OperationError::Conflict,
         OperationWorkflowError::ContractDrift => OperationError::ContractDrift,
         OperationWorkflowError::Persistence(error) => OperationError::Persistence(error),
+        OperationWorkflowError::Command(error) => OperationError::Command(error),
     }
 }
 
@@ -165,5 +271,21 @@ mod tests {
             project_operation(row(extreme)),
             Err(OperationError::Timestamp(_))
         ));
+    }
+
+    #[test]
+    fn retry_permission_preserves_the_operation_kind_policy() {
+        assert_eq!(
+            retry_permission("tenant.lifecycle"),
+            OperationRetryPermission::ManageDatabase
+        );
+        assert_eq!(
+            retry_permission("module.enable"),
+            OperationRetryPermission::ManageMembers
+        );
+        assert_eq!(
+            retry_permission("privacy.retention"),
+            OperationRetryPermission::ManageMembers
+        );
     }
 }

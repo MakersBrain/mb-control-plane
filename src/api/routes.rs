@@ -523,7 +523,7 @@ public_routes! {
     "/v1/workshops/{id}/database/restores" => [post(recovery::restore_database) => Workshop(ManageDatabase)];
     "/v1/workshops/{id}/database/duplicates" => [post(recovery::duplicate_database) => Workshop(ManageDatabase)];
     "/v1/operations/{id}" => [get(operations::operation) => Authenticated];
-    "/v1/operations/{id}/retry" => [post(retry_operation) => Authenticated];
+    "/v1/operations/{id}/retry" => [post(operations::retry_operation) => Authenticated];
 }
 
 macro_rules! internal_routes {

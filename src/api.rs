@@ -689,10 +689,6 @@ async fn platform_roles(state: &AppState, who: &Principal) -> ApiResult<Vec<Stri
         .map_err(ApiError::from)
 }
 
-async fn is_operator(state: &AppState, who: &Principal) -> ApiResult<bool> {
-    Ok(!platform_roles(state, who).await?.is_empty())
-}
-
 async fn link_identity(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1161,115 +1157,6 @@ async fn enable_module(
     ))
 }
 
-async fn retry_operation(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Extension(who): Extension<Principal>,
-    Path(id): Path<Uuid>,
-) -> ApiResult<(StatusCode, Json<Value>)> {
-    let key = idempotency(&headers)?.to_owned();
-    let row = sqlx::query_as::<_, (Option<Uuid>, String)>(
-        "select workshop_id,kind from control.operations where id=$1",
-    )
-    .bind(id)
-    .fetch_optional(state.store.pool())
-    .await?
-    .ok_or(ApiError::NotFound)?;
-    if !is_operator(&state, &who).await? {
-        let role = match row.0 {
-            Some(workshop) => Some(authority(&state, who.user_id, workshop).await?.0),
-            None => None,
-        };
-        if !non_operator_can_retry_operation(role, &row.1) {
-            return Err(if row.0.is_some() {
-                ApiError::Forbidden
-            } else {
-                ApiError::NotFound
-            });
-        }
-    }
-    let semantic = json!({"operation_id":id});
-    let correlation = Uuid::new_v4();
-    let command_scope = row.0.map_or_else(
-        || "platform:operations".to_owned(),
-        |workshop| format!("workshop:{workshop}:operations"),
-    );
-    let mut tx = state.store.begin().await?;
-    let command_id = match tx
-        .admit_command(NewCommand {
-            actor_user_id: who.user_id,
-            scope: &command_scope,
-            command_kind: "operation.retry",
-            idempotency_key: &key,
-            semantic_request: &semantic,
-            expected_version: None,
-        })
-        .await
-        .map_err(command_error)?
-    {
-        CommandAdmission::New { command_id } => command_id,
-        CommandAdmission::Replay {
-            response_status,
-            response_body,
-            ..
-        } => {
-            tx.commit().await?;
-            return Ok((
-                StatusCode::from_u16(response_status).unwrap_or(StatusCode::ACCEPTED),
-                Json(response_body.unwrap_or_else(|| json!({"replayed":true}))),
-            ));
-        }
-        CommandAdmission::InProgress { command_id, .. } => {
-            tx.commit().await?;
-            return Ok((
-                StatusCode::ACCEPTED,
-                Json(json!({"command_id":command_id,"in_progress":true})),
-            ));
-        }
-    };
-    let changed=sqlx::query("update control.operations set state='pending',attempt=0,next_attempt_at=now(),failure_class=null,finished_at=null where id=$1 and state='dead_letter'").bind(id).execute(&mut *tx).await?;
-    if changed.rows_affected() != 1 {
-        return Err(ApiError::Conflict(
-            "only dead-letter operations can be retried",
-        ));
-    }
-    audit_command(
-        &mut tx,
-        (Some(who.user_id), row.0),
-        "operation.retry",
-        "operation",
-        id.to_string(),
-        correlation,
-        command_id,
-    )
-    .await?;
-    let response = json!({"id":id,"state":"pending"});
-    let result_ref = id.to_string();
-    tx.complete_command(
-        command_id,
-        CommandResult {
-            operation_id: Some(id),
-            response_status: StatusCode::ACCEPTED.as_u16(),
-            response_body: Some(&response),
-            result_ref: Some(&result_ref),
-        },
-    )
-    .await
-    .map_err(command_error)?;
-    tx.commit().await?;
-    Ok((StatusCode::ACCEPTED, Json(response)))
-}
-
-fn non_operator_can_retry_operation(role: Option<WorkshopRole>, kind: &str) -> bool {
-    role.is_some_and(|role| {
-        if kind == "tenant.lifecycle" {
-            role.can_manage_database()
-        } else {
-            role.can_manage_members()
-        }
-    })
-}
-
 async fn audit_command(
     tx: &mut sqlx::postgres::PgConnection,
     authority: (Option<Uuid>, Option<Uuid>),
@@ -1312,8 +1199,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        ApiError, WorkshopRole, etag, exact_bearer, expected_version,
-        non_operator_can_retry_operation, valid_gtin14, workshop_scope_is_current,
+        ApiError, WorkshopRole, etag, exact_bearer, expected_version, valid_gtin14,
+        workshop_scope_is_current,
     };
     use crate::auth::WorkshopScope;
     use control_domain::WorkshopPermission;
@@ -1387,30 +1274,5 @@ mod tests {
             HeaderValue::from_static("bearer metrics-only-secret"),
         );
         assert!(!exact_bearer(&headers, "metrics-only-secret"));
-    }
-
-    #[test]
-    fn platform_operations_cannot_be_retried_by_ordinary_members() {
-        assert!(!non_operator_can_retry_operation(None, "privacy.retention"));
-    }
-
-    #[test]
-    fn workshop_operation_retry_permissions_preserve_current_policy() {
-        assert!(non_operator_can_retry_operation(
-            Some(WorkshopRole::StudioManager),
-            "module.enable"
-        ));
-        assert!(!non_operator_can_retry_operation(
-            Some(WorkshopRole::StudioManager),
-            "tenant.lifecycle"
-        ));
-        assert!(non_operator_can_retry_operation(
-            Some(WorkshopRole::Owner),
-            "tenant.lifecycle"
-        ));
-        assert!(!non_operator_can_retry_operation(
-            Some(WorkshopRole::Viewer),
-            "module.enable"
-        ));
     }
 }
