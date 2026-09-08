@@ -1652,6 +1652,10 @@ preconditions before mutation, use disposable named resources, and install the
 matching cleanup trap. Recovery intentionally mutates those disposable
 resources; it must not be described as non-destructive.
 
+Verification note (2026-09-08): `tools/verify-docker-recovery.sh --self-test`
+passes. A live recovery run still requires the configured Docker profile and
+its external image and secret inputs.
+
 ### E3. Odoo bridge
 
 During status migration, the CI `bridge` and `odoo-bridge` aliases run this same
@@ -1693,6 +1697,10 @@ dispatch accepts a branch or tag ref, not an arbitrary unattached commit.
 Until then, the existing release workflow only builds on `main` and depends on a
 successful CI run for the same SHA. Do not claim a branch-level release dry-run
 status merely because the workflow was dispatched and skipped its build job.
+
+Verification note (2026-09-08): `tools/verify-release-dry-run.sh --self-test`
+and the external-wrapper test pass; a publishing-free release environment is
+still required for the live dry-run.
 
 ## Final verification sequence
 
