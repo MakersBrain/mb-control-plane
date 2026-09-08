@@ -243,6 +243,10 @@ Current measured state:
   secrets behind package values`). `ApiStateConfig` now carries package-owned
   one-shot secret values rather than `SecretString` fields; startup consumes
   each value while constructing the narrow credential or transport capability.
+- The worker follow-up checkpoint is `568e194` (`refactor: consume scheduler
+  secrets at startup`). `BackupSchedulerConfig` now retains private boxed
+  values and consumes them while constructing PostgreSQL and driver clients;
+  its runtime state no longer carries `SecretString` fields.
 - The latest dormant-driver cleanup is `77398bb` (`refactor: remove dormant
   route publication coordinator`). The unreachable 4,379-line speculative
   coordinator and its three source scans are deleted; active startup continues
