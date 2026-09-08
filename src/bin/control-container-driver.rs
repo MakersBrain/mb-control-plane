@@ -1,7 +1,8 @@
 use std::process::ExitCode;
 
+use control_driver::application::DriverListen;
 use control_process_runtime::{shutdown_signal, supervise_shutdown};
-use mb_control_plane::docker_driver::{DockerDriverConfig, DriverListen, build_application};
+use mb_control_plane::docker_driver::{DockerDriverConfig, build_application};
 
 fn startup_failure(error_class: &'static str) -> ExitCode {
     eprintln!(

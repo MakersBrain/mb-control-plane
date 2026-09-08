@@ -22,7 +22,7 @@ use url::Url;
 use uuid::Uuid;
 
 use control_domain::IntegrationError;
-pub use control_driver::application::DriverListen;
+use control_driver::application::DriverListen;
 use control_driver::host_guard;
 use control_driver::runtime::RuntimeBackendKind as DriverBackendKind;
 use control_odoo_client::{ErasureReplayCommand, OdooClient, TenantBootstrapCommand};
