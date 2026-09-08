@@ -263,6 +263,11 @@ Current measured state:
   and `EmailDeliveryConfig::from_inputs` consumes it while creating the
   sensitive authorization header; invitation and gateway behavior are
   unchanged.
+- The API database-secret checkpoint is `1a53458` (`refactor: consume api
+  database credentials at startup`). `ApiBootstrapParts` now carries private
+  boxed database values, and the API binary consumes each value directly when
+  opening its fleet and tenant stores. The application state remains free of
+  raw database URLs.
 - The latest dormant-driver cleanup is `77398bb` (`refactor: remove dormant
   route publication coordinator`). The unreachable 4,379-line speculative
   coordinator and its three source scans are deleted; active startup continues
