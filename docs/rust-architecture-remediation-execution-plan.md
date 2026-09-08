@@ -92,6 +92,11 @@ Current measured state:
   publication, gateway reload, and exact route/generation rollback on reload
   failure are expressed through a typed effect port with recording evidence.
   Root code retains only concrete Docker/filesystem transport and lease renewal.
+- Driver listener configuration is now owned by `control-driver`: TCP and
+  Quadlet Unix listener parsing, runtime-directory containment, and typed
+  configuration errors are package-owned and consumed directly by both driver
+  binaries. Root retains only the runtime application construction and listener
+  binding transport.
 - The complete five-route webshop HTTP family is owned by `control-api` at
   `de196ff` (`refactor: move webshop routes to API package`):
   platform and workshop dashboards, refresh, completion, and deactivation use
