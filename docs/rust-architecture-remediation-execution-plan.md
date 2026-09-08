@@ -272,6 +272,14 @@ Current measured state:
   custom hostname secret at startup`). `CustomHostnameInputs` now carries a
   private boxed token, consumed while constructing the Cloudflare capability;
   provider validation and request behavior remain unchanged.
+- The worker email-domain checkpoint is `9d5facf` (`refactor: consume email
+  domain secret at startup`). `EmailDomainProviderInputs` now carries a boxed
+  token consumed by the Scaleway capability constructor; provider request
+  paths and bounded validation are unchanged.
+- The driver backend checkpoint is `3d6fc6f` (`refactor(driver): own runtime
+  backend configuration`). `control-driver::runtime` now owns backend and
+  Quadlet-root resolution with typed missing-path errors; the root retains only
+  adaptation into its concrete transport backend.
 - The latest dormant-driver cleanup is `77398bb` (`refactor: remove dormant
   route publication coordinator`). The unreachable 4,379-line speculative
   coordinator and its three source scans are deleted; active startup continues
