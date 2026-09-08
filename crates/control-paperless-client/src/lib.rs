@@ -1,20 +1,88 @@
+//! Authenticated, bounded client for workshop-owned Paperless services.
+#![forbid(unsafe_code)]
+
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use base64::Engine;
+use control_extraction_client::TraceContextProvider;
+use futures_util::StreamExt as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 use uuid::Uuid;
 
-use crate::outbound_http::TraceRequestBuilderExt as _;
 use control_domain::IntegrationError;
 
-use super::{bounded_body, classify_status};
-
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_METADATA_BYTES: usize = 512 * 1024;
 pub const MAX_DOCUMENT_BYTES: usize = 20 * 1024 * 1024;
 const MAX_PRIVACY_EXPORT_BYTES: usize = 96 * 1024 * 1024;
 const MAX_PRIVACY_DOCUMENTS: usize = 1000;
+static PAPERLESS_SERVICE_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+#[cfg(test)]
+static PAPERLESS_SERVICE_CLIENT_BUILDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn paperless_service_client() -> Result<reqwest::Client, IntegrationError> {
+    PAPERLESS_SERVICE_CLIENT
+        .get_or_init(|| {
+            #[cfg(test)]
+            PAPERLESS_SERVICE_CLIENT_BUILDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            reqwest::Client::builder()
+                .connect_timeout(CONNECT_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .user_agent("mb-invoice-worker")
+                .no_proxy()
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .cloned()
+        .map_err(|_| IntegrationError::Unavailable)
+}
+
+fn classify_status(status: reqwest::StatusCode) -> IntegrationError {
+    match status.as_u16() {
+        400 | 409 | 422 => IntegrationError::Rejected,
+        401 | 403 => IntegrationError::Unauthorized,
+        404 => IntegrationError::NotFound,
+        413 => IntegrationError::TooLarge,
+        429 => IntegrationError::RateLimited {
+            retry_after_seconds: None,
+        },
+        500..=599 => IntegrationError::Unavailable,
+        _ => IntegrationError::ContractDrift,
+    }
+}
+
+async fn bounded_body(
+    response: reqwest::Response,
+    maximum: usize,
+) -> Result<Vec<u8>, IntegrationError> {
+    let announced = response.content_length();
+    if announced.is_some_and(|size| size > maximum as u64) {
+        return Err(IntegrationError::TooLarge);
+    }
+    let capacity = announced
+        .and_then(|size| usize::try_from(size).ok())
+        .unwrap_or(0)
+        .min(maximum);
+    let mut body = Vec::with_capacity(capacity);
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| IntegrationError::Unavailable)?;
+        let next = body
+            .len()
+            .checked_add(chunk.len())
+            .ok_or(IntegrationError::TooLarge)?;
+        if next > maximum {
+            return Err(IntegrationError::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
 
 #[derive(Clone)]
 pub struct PaperlessClient {
@@ -22,6 +90,7 @@ pub struct PaperlessClient {
     base_url: Url,
     authorization: reqwest::header::HeaderValue,
     timeout: Duration,
+    trace_context: TraceContextProvider,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -63,12 +132,18 @@ fn decode_document(body: &[u8], expected_id: i64) -> Result<Document, Integratio
 }
 
 impl PaperlessClient {
-    pub fn new(base_url: &str, token: &str, timeout: Duration) -> anyhow::Result<Self> {
+    pub fn new(
+        base_url: &str,
+        token: &str,
+        timeout: Duration,
+        trace_context: TraceContextProvider,
+    ) -> Result<Self, IntegrationError> {
         Self::with_http(
-            crate::outbound_http::paperless_service_client()?,
+            paperless_service_client()?,
             base_url,
             token,
             timeout,
+            trace_context,
         )
     }
 
@@ -77,13 +152,15 @@ impl PaperlessClient {
         base_url: &str,
         token: &str,
         timeout: Duration,
-    ) -> anyhow::Result<Self> {
-        let base_url = Url::parse(base_url.trim_end_matches('/'))?;
+        trace_context: TraceContextProvider,
+    ) -> Result<Self, IntegrationError> {
+        let base_url = Url::parse(base_url.trim_end_matches('/'))
+            .map_err(|_| IntegrationError::ContractDrift)?;
         if !matches!(base_url.scheme(), "http" | "https") || base_url.host_str().is_none() {
-            anyhow::bail!("Paperless URL must be absolute HTTP(S)");
+            return Err(IntegrationError::ContractDrift);
         }
         if token.trim().is_empty() {
-            anyhow::bail!("Paperless token is empty");
+            return Err(IntegrationError::ContractDrift);
         }
         let authorization_value = if let Some(credentials) = token.strip_prefix("basic:") {
             format!(
@@ -93,21 +170,28 @@ impl PaperlessClient {
         } else {
             format!("Token {token}")
         };
-        let mut authorization = reqwest::header::HeaderValue::from_str(&authorization_value)?;
+        let mut authorization = reqwest::header::HeaderValue::from_str(&authorization_value)
+            .map_err(|_| IntegrationError::ContractDrift)?;
         authorization.set_sensitive(true);
         Ok(Self {
             http,
             base_url,
             authorization,
             timeout,
+            trace_context,
         })
     }
 
     fn request(&self, method: reqwest::Method, url: Url) -> reqwest::RequestBuilder {
-        self.http
+        let request = self
+            .http
             .request(method, url)
             .header(reqwest::header::AUTHORIZATION, self.authorization.clone())
-            .timeout(self.timeout)
+            .timeout(self.timeout);
+        match (self.trace_context)() {
+            Some(context) => context.inject(request),
+            None => request,
+        }
     }
 
     async fn get(&self, path: &str, maximum: usize) -> Result<(String, Vec<u8>), IntegrationError> {
@@ -117,7 +201,6 @@ impl PaperlessClient {
             .map_err(|_| IntegrationError::ContractDrift)?;
         let response = self
             .request(reqwest::Method::GET, url)
-            .with_current_trace_context()
             .send()
             .await
             .map_err(|_| IntegrationError::Unavailable)?;
@@ -174,7 +257,6 @@ impl PaperlessClient {
             .append_pair("username__iexact", username);
         let response = self
             .request(reqwest::Method::GET, users_url)
-            .with_current_trace_context()
             .send()
             .await
             .map_err(|_| IntegrationError::Unavailable)?;
@@ -300,7 +382,6 @@ impl PaperlessClient {
         }
         let response = self
             .request(reqwest::Method::GET, url)
-            .with_current_trace_context()
             .send()
             .await
             .map_err(|_| IntegrationError::Unavailable)?;
@@ -327,7 +408,6 @@ impl PaperlessClient {
             request = request.json(body);
         }
         let response = request
-            .with_current_trace_context()
             .send()
             .await
             .map_err(|_| IntegrationError::Unavailable)?;
@@ -362,7 +442,6 @@ impl PaperlessClient {
             .append_pair("username__iexact", username);
         let response = self
             .request(reqwest::Method::GET, lookup)
-            .with_current_trace_context()
             .send()
             .await
             .map_err(|_| IntegrationError::Unavailable)?;
@@ -428,7 +507,6 @@ impl PaperlessClient {
             .append_pair("username__iexact", username);
         let response = self
             .request(reqwest::Method::GET, lookup)
-            .with_current_trace_context()
             .send()
             .await
             .map_err(|_| IntegrationError::Unavailable)?;
@@ -566,13 +644,89 @@ impl PaperlessClient {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use wiremock::matchers::{body_json, header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
+    fn provider_statuses_have_stable_retry_and_safety_classes() {
+        for (status, expected) in [
+            (400, IntegrationError::Rejected),
+            (401, IntegrationError::Unauthorized),
+            (403, IntegrationError::Unauthorized),
+            (404, IntegrationError::NotFound),
+            (409, IntegrationError::Rejected),
+            (413, IntegrationError::TooLarge),
+            (422, IntegrationError::Rejected),
+            (
+                429,
+                IntegrationError::RateLimited {
+                    retry_after_seconds: None,
+                },
+            ),
+            (500, IntegrationError::Unavailable),
+            (599, IntegrationError::Unavailable),
+            (418, IntegrationError::ContractDrift),
+        ] {
+            assert_eq!(
+                classify_status(reqwest::StatusCode::from_u16(status).unwrap()),
+                expected,
+                "unexpected classification for HTTP {status}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_body_rejects_announced_and_chunked_oversize_payloads() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/announced"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'a'; 65]))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/chunked"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("transfer-encoding", "chunked")
+                    .set_body_bytes(vec![b'b'; 65]),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = reqwest::Client::new();
+        let announced = client
+            .get(format!("{}/announced", server.uri()))
+            .send()
+            .await
+            .unwrap();
+        let chunked = client
+            .get(format!("{}/chunked", server.uri()))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(
+            bounded_body(announced, 64).await.unwrap_err(),
+            IntegrationError::TooLarge
+        );
+        assert_eq!(
+            bounded_body(chunked, 64).await.unwrap_err(),
+            IntegrationError::TooLarge
+        );
+    }
+
+    #[test]
     fn shared_transport_keeps_paperless_credentials_request_scoped() {
-        let shared = crate::outbound_http::internal_service_builder("mb-invoice-worker")
+        const TRACE_PARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let shared = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("mb-invoice-worker")
+            .no_proxy()
             .build()
             .unwrap();
         let token_client = PaperlessClient::with_http(
@@ -580,6 +734,10 @@ mod tests {
             "https://paperless.example.test",
             "tenant-token",
             Duration::from_secs(17),
+            Arc::new(|| {
+                control_extraction_client::TraceContext::try_new(TRACE_PARENT, Some("vendor=value"))
+                    .ok()
+            }),
         )
         .unwrap();
         let basic_client = PaperlessClient::with_http(
@@ -587,6 +745,7 @@ mod tests {
             "https://paperless.example.test",
             "basic:user:password",
             Duration::from_secs(23),
+            Arc::new(|| None),
         )
         .unwrap();
 
@@ -614,6 +773,10 @@ mod tests {
             "Token tenant-token"
         );
         assert_eq!(token_request.timeout(), Some(&Duration::from_secs(17)));
+        assert_eq!(token_request.headers()["traceparent"], TRACE_PARENT);
+        assert_eq!(token_request.headers()["tracestate"], "vendor=value");
+        assert!(token_request.headers()["traceparent"].is_sensitive());
+        assert!(token_request.headers()["tracestate"].is_sensitive());
         assert_eq!(
             basic_request.headers()[reqwest::header::AUTHORIZATION],
             "Basic dXNlcjpwYXNzd29yZA=="
@@ -626,6 +789,23 @@ mod tests {
                 .is_none()
         );
         assert_eq!(bare_transport_request.timeout(), None);
+        assert!(
+            bare_transport_request
+                .headers()
+                .get("traceparent")
+                .is_none()
+        );
+        assert!(basic_request.headers().get("traceparent").is_none());
+    }
+
+    #[test]
+    fn production_transport_pool_is_built_once_per_process() {
+        paperless_service_client().expect("first Paperless process client");
+        paperless_service_client().expect("second Paperless process client");
+        assert_eq!(
+            PAPERLESS_SERVICE_CLIENT_BUILDS.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
     }
 
     #[test]
@@ -674,11 +854,16 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        PaperlessClient::new(&server.uri(), "fixture-token", Duration::from_secs(2))
-            .unwrap()
-            .replay_erasure("rauthy-subject", subject_key)
-            .await
-            .unwrap();
+        PaperlessClient::new(
+            &server.uri(),
+            "fixture-token",
+            Duration::from_secs(2),
+            Arc::new(|| None),
+        )
+        .unwrap()
+        .replay_erasure("rauthy-subject", subject_key)
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -718,11 +903,16 @@ mod tests {
             .await;
         let workshop = Uuid::new_v4();
         let user = Uuid::new_v4();
-        let export = PaperlessClient::new(&server.uri(), "fixture-token", Duration::from_secs(2))
-            .unwrap()
-            .export_personal_data("subject-1", workshop, user)
-            .await
-            .unwrap();
+        let export = PaperlessClient::new(
+            &server.uri(),
+            "fixture-token",
+            Duration::from_secs(2),
+            Arc::new(|| None),
+        )
+        .unwrap()
+        .export_personal_data("subject-1", workshop, user)
+        .await
+        .unwrap();
         assert_eq!(export["workshop_id"], workshop.to_string());
         assert_eq!(export["documents"][0]["metadata"]["content"], "OCR body");
         assert_eq!(

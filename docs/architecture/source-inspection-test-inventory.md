@@ -95,7 +95,7 @@ cross-module consumers are:
 - `src/workers/onboarding.rs`: `service` and `secret` (2).
 - `control-worker::release` owns the typed `release_driver_request_with_key` call; the root release module is only process provenance/configuration composition.
 - `src/workers/routes.rs`: `driver_request_with_key` (1).
-- `src/workers/extraction.rs`: shared Paperless adapter (1).
+- `src/workers/extraction.rs`: direct `control-paperless-client` composition (1).
 - `src/workers/lifecycle.rs`: `driver_request_with_key` and `payload_uuid`
   (one grouped import).
 

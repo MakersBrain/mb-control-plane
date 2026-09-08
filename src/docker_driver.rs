@@ -22,7 +22,6 @@ use tokio::sync::{Mutex, RwLock};
 use url::Url;
 use uuid::Uuid;
 
-use crate::integrations::paperless::PaperlessClient;
 use control_domain::IntegrationError;
 use control_driver::host_guard;
 use control_driver::release_generation_fs;

@@ -658,6 +658,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "control-paperless-client"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "control-domain",
+ "control-extraction-client",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+ "uuid",
+ "wiremock",
+]
+
+[[package]]
 name = "control-persistence"
 version = "0.1.0"
 dependencies = [
@@ -1889,6 +1906,7 @@ dependencies = [
  "control-driver-os",
  "control-extraction-client",
  "control-odoo-client",
+ "control-paperless-client",
  "control-persistence",
  "control-process-runtime",
  "control-runtime-secrets",

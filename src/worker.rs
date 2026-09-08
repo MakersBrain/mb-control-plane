@@ -5,13 +5,13 @@ use serde_json::Value;
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::integrations::paperless::PaperlessClient;
 use crate::worker_config::{DeploymentDriverConfig, WorkerConfig};
 use control_domain::IntegrationError;
 use control_extraction_client::ExtractionBrokerClient;
 use control_odoo_client::{
     EntitlementCommand, MembershipCommand, ModuleEnableCommand, ModuleRestrictCommand, OdooClient,
 };
+use control_paperless_client::PaperlessClient;
 #[cfg(test)]
 use control_persistence::lock_current_operation_lease;
 use control_persistence::{LeaseRenewal, LeasedOperation, OperationStoreError, Store, TenantStore};
@@ -91,6 +91,7 @@ impl control_worker::legacy_application::LegacyWorkerEffects for RootWorkerRunti
             &endpoint.base_url,
             &self.secrets.resolve(&endpoint.secret_reference)?,
             Duration::from_secs(20),
+            std::sync::Arc::new(crate::outbound_http::current_extraction_trace_context),
         )
         .map_err(|_| IntegrationError::ContractDrift)?;
         let groups = client

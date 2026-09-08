@@ -1,4 +1,5 @@
 use super::*;
+use control_paperless_client::PaperlessClient;
 
 #[derive(Clone, Copy)]
 pub(super) struct WorkshopRecoveryLedger<'a> {
@@ -358,8 +359,13 @@ pub(super) async fn apply_restored_erasure(
                 .map_err(|_| DriverError::internal("Odoo erasure replay failed"))?;
         }
         "paperless" => {
-            let client = PaperlessClient::new(&row.0, &token, Duration::from_secs(30))
-                .map_err(DriverError::internal)?;
+            let client = PaperlessClient::new(
+                &row.0,
+                &token,
+                Duration::from_secs(30),
+                std::sync::Arc::new(crate::outbound_http::current_extraction_trace_context),
+            )
+            .map_err(DriverError::internal)?;
             client
                 .replay_erasure(rauthy_subject, subject_key)
                 .await

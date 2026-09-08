@@ -8,8 +8,8 @@ use axum::http::{HeaderMap, StatusCode};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::integrations::paperless::PaperlessClient;
 use control_odoo_client::{OdooClient, PrivacyExportCommand};
+use control_paperless_client::PaperlessClient;
 
 use super::{DriverError, DriverState, payload_uuid};
 
@@ -146,8 +146,13 @@ async fn export_snapshot(
                 );
             }
             "paperless" => {
-                let client = PaperlessClient::new(&base_url, token, Duration::from_secs(120))
-                    .map_err(DriverError::internal)?;
+                let client = PaperlessClient::new(
+                    &base_url,
+                    token,
+                    Duration::from_secs(120),
+                    std::sync::Arc::new(crate::outbound_http::current_extraction_trace_context),
+                )
+                .map_err(DriverError::internal)?;
                 paperless = Some(
                     client
                         .export_personal_data(&subject.1, workshop, subject.0)

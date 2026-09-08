@@ -25,7 +25,6 @@ control-api	telemetry	control-api	R2	production	application-integration-adapter
 control-api	test_tracing	control-api	R2	development-only	test-infrastructure
 control-driver	docker_driver	control-driver	R3	production	process-composition
 control-driver	error_reporting	control-driver	R3	production	application-integration-adapter
-control-driver	integrations	control-driver	R3	production	application-integration-adapter
 control-driver	modules	control-domain	R3	development-only	test-infrastructure
 control-driver	outbound_http	control-driver	R3	production	application-integration-adapter
 control-driver	privacy_crypto	control-driver	R3	production	application-integration-adapter

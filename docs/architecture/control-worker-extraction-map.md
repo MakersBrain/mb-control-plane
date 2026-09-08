@@ -41,7 +41,7 @@ without reopening `Store::pool()` to the application crate.
 | email | `outbound_http::TraceRequestBuilderExt`, `invitation` signer | `reqwest`, `serde_json`, `uuid` |
 | email domains | `integrations::scaleway_tem`; startup must replace handler environment reads | `reqwest`, `serde_json`, `uuid` |
 | routes/lifecycle/release | deployment-driver client is already canonical in `control-worker`; lifecycle also needs a crypto port | `async-trait`, `serde_json`, `sha2`, `tokio`, `tracing`, `uuid` |
-| extraction | `control-extraction-client`, `control-odoo-client`, `integrations::paperless`, and `control-contracts` | `base64`, `serde`, `serde_json`, `sha2`, `tokio`, `tracing`, `url`, `uuid` |
+| extraction | `control-extraction-client`, `control-odoo-client`, `control-paperless-client`, and `control-contracts` | `base64`, `serde`, `serde_json`, `sha2`, `tokio`, `tracing`, `url`, `uuid` |
 | privacy | privacy crypto and bounded HTTP tracing adapters | `aws-lc-rs`, `base64`, `rand`, `reqwest`, `serde_json`, `sha2`, `time`, `tokio`, `tracing`, `uuid` |
 
 The eventual `control-worker/Cargo.toml` dependency set is therefore expected
@@ -57,16 +57,17 @@ concrete errors before moving.
 with their handlers. The following are not worker-exclusive and cannot simply
 be rehomed without creating a forbidden application dependency:
 
-- `paperless` is also consumed by driver/privacy code;
+- `control-paperless-client` now owns the shared Paperless transport used by
+  worker and driver/privacy code;
 - `extraction` is also consumed by API and the invoice CLI;
 - `outbound_http` is shared by API, driver, mail gateway, and integrations;
 - `invitation` is shared with API;
 - `privacy_crypto` is shared with API governance and driver privacy.
 
 These require either a dependency-light capability/contract destination or
-separate application adapters over shared DTOs. A root compatibility re-export
-is acceptable for callers, but making the canonical type worker-owned would
-invert API/driver ownership.
+separate application adapters over shared DTOs. Callers import canonical types
+directly; making a shared canonical type worker-owned would invert API/driver
+ownership.
 
 ## Source-scan retirement gates
 

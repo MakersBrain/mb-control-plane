@@ -7,15 +7,11 @@ const EXTERNAL_API_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[allow(dead_code)]
 static TENANT_SERVICE_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-static PAPERLESS_SERVICE_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
 static EXTRACTION_BROKER_SERVICE_CLIENT: OnceLock<Result<reqwest::Client, String>> =
     OnceLock::new();
 
 #[cfg(test)]
 static TENANT_SERVICE_CLIENT_BUILDS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-#[cfg(test)]
-static PAPERLESS_SERVICE_CLIENT_BUILDS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 #[cfg(test)]
 static EXTRACTION_BROKER_SERVICE_CLIENT_BUILDS: std::sync::atomic::AtomicUsize =
@@ -64,24 +60,6 @@ pub(crate) fn tenant_service_client() -> anyhow::Result<reqwest::Client> {
         TENANT_SERVICE_CLIENT_BUILDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
         internal_service_builder("mb-control-worker")
-            .build()
-            .map_err(|error| error.to_string())
-    });
-    client
-        .as_ref()
-        .cloned()
-        .map_err(|error| anyhow::anyhow!(error.clone()))
-}
-
-/// Returns the Paperless-specific process pool. It has the same credential-safe
-/// transport policy as the Odoo pool, but preserves Paperless's established
-/// caller identity for provider-side diagnostics and policy.
-pub(crate) fn paperless_service_client() -> anyhow::Result<reqwest::Client> {
-    let client = PAPERLESS_SERVICE_CLIENT.get_or_init(|| {
-        #[cfg(test)]
-        PAPERLESS_SERVICE_CLIENT_BUILDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-
-        internal_service_builder("mb-invoice-worker")
             .build()
             .map_err(|error| error.to_string())
     });
@@ -184,16 +162,10 @@ mod tests {
     fn tenant_service_transports_are_built_once_per_process() {
         tenant_service_client().expect("first shared tenant-service client");
         tenant_service_client().expect("second shared tenant-service client");
-        paperless_service_client().expect("first shared Paperless client");
-        paperless_service_client().expect("second shared Paperless client");
         extraction_broker_service_client().expect("first shared extraction-broker client");
         extraction_broker_service_client().expect("second shared extraction-broker client");
         assert_eq!(
             TENANT_SERVICE_CLIENT_BUILDS.load(std::sync::atomic::Ordering::SeqCst),
-            1
-        );
-        assert_eq!(
-            PAPERLESS_SERVICE_CLIENT_BUILDS.load(std::sync::atomic::Ordering::SeqCst),
             1
         );
         assert_eq!(

@@ -494,6 +494,7 @@ def check_package_edges() -> None:
         "control-contracts",
         "control-extraction-client",
         "control-odoo-client",
+        "control-paperless-client",
         "control-persistence",
         "control-process-runtime",
     }

@@ -11,10 +11,10 @@ use sha2::{Digest, Sha256};
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
-use crate::integrations::paperless::PaperlessClient;
 use control_domain::IntegrationError;
 use control_extraction_client::ExtractionBrokerClient;
 use control_odoo_client::OdooClient;
+use control_paperless_client::PaperlessClient;
 use control_persistence::{LeasedOperation, Store, service_instances};
 use control_worker::config::{InventoryExtractionInputs, InvoiceExtractionInputs};
 use control_worker::operation_policy::OperationExecutionError;
@@ -48,6 +48,7 @@ impl<'a> RootExtractionEffects<'a> {
                     &endpoint.base_url,
                     &resolve_service_secret(&endpoint.secret_reference)?,
                     Duration::from_secs(30),
+                    std::sync::Arc::new(crate::outbound_http::current_extraction_trace_context),
                 )
                 .map_err(|_| IntegrationError::ContractDrift)
             })

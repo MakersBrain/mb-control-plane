@@ -72,6 +72,15 @@ impl TraceContext {
             trace_state,
         })
     }
+
+    /// Injects only the validated W3C correlation headers into a request.
+    pub fn inject(self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let mut request = request.header("traceparent", self.trace_parent);
+        if let Some(trace_state) = self.trace_state {
+            request = request.header("tracestate", trace_state);
+        }
+        request
+    }
 }
 
 /// Authenticated, bounded extraction-broker capability.
@@ -174,10 +183,7 @@ impl ExtractionBrokerClient {
             .header(reqwest::header::AUTHORIZATION, self.authorization.clone())
             .timeout(self.timeout);
         if let Some(context) = (self.trace_context)() {
-            request = request.header("traceparent", context.trace_parent);
-            if let Some(trace_state) = context.trace_state {
-                request = request.header("tracestate", trace_state);
-            }
+            request = context.inject(request);
         }
         request
     }
