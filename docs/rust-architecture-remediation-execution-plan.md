@@ -298,6 +298,10 @@ Current measured state:
   generation into API package`). `control-api::openapi` now owns the generated
   TypeScript projection; the root retains schema/document assembly and delegates
   generation, removing the duplicate generator implementation.
+- The worker service-secret checkpoint is `a064f71` (`refactor: consume
+  resolved service secrets immediately`). Durable service-secret resolution now
+  returns an owned `String` directly to Odoo client construction; worker code no
+  longer wraps this short-lived value in `SecretString`.
 - The worker database-secret checkpoint is `37dc17b` (`refactor: consume
   worker database URL at startup`). `WorkerStartupInputs` now stores a private
   boxed URL and the worker binary consumes it only while opening the store;
