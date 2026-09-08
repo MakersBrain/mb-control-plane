@@ -140,7 +140,7 @@ pub struct AuthenticatedEndpointInputs {
     /// Optional absolute Unix socket path.
     pub socket: Option<PathBuf>,
     /// Secret bearer token, deliberately only available by-value.
-    pub token: SecretString,
+    pub token: Box<str>,
 }
 
 /// Validated mail and invitation inputs.
@@ -535,7 +535,11 @@ fn authenticated_endpoint(
     if socket.as_ref().is_some_and(|path| !path.is_absolute()) {
         return Err(WorkerConfigError::Invalid(socket_name.unwrap_or(url_name)));
     }
-    Ok(AuthenticatedEndpointInputs { url, socket, token })
+    Ok(AuthenticatedEndpointInputs {
+        url,
+        socket,
+        token: token.expose_for_construction().into_boxed_str(),
+    })
 }
 
 fn load_email(
@@ -833,7 +837,7 @@ mod tests {
             email_domain,
         ) = runtime.into_components();
         for endpoint in [extraction, deployment, privacy].into_iter().flatten() {
-            drop(endpoint.token.expose_for_construction());
+            drop(endpoint.token);
         }
         if let Some(email) = email {
             drop(email.token.expose_for_construction());

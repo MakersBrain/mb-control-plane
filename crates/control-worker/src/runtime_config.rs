@@ -367,10 +367,8 @@ fn build_privacy_processor(
     inputs: AuthenticatedEndpointInputs,
     trace_context: Arc<dyn Fn() -> control_persistence::W3cTraceContext + Send + Sync>,
 ) -> Result<PrivacyProcessorClient, ConfigError> {
-    let authorization = sensitive_bearer(
-        "CONTROL_PRIVACY_DRIVER_TOKEN",
-        inputs.token.expose_for_construction(),
-    )?;
+    let token = inputs.token.into_string();
+    let authorization = sensitive_bearer("CONTROL_PRIVACY_DRIVER_TOKEN", token)?;
     let client = crate::outbound_http::deployment_driver_client(
         Duration::from_secs(300),
         inputs.socket.as_deref(),
@@ -412,10 +410,7 @@ fn privacy_processor_config(
         AuthenticatedEndpointInputs {
             url,
             socket,
-            token: control_runtime_secrets::SecretString::new(required(
-                secret,
-                "CONTROL_PRIVACY_DRIVER_TOKEN",
-            )?),
+            token: required(secret, "CONTROL_PRIVACY_DRIVER_TOKEN")?.into_boxed_str(),
         },
         Arc::new(control_persistence::W3cTraceContext::default),
     )
@@ -459,6 +454,7 @@ fn build_extraction_broker(
     inputs: AuthenticatedEndpointInputs,
     trace_context: Arc<dyn Fn() -> control_persistence::W3cTraceContext + Send + Sync>,
 ) -> Result<ExtractionBrokerClient, ConfigError> {
+    let token = inputs.token.into_string();
     ExtractionBrokerClient::try_from_parts(
         crate::outbound_http::extraction_broker_service_client().map_err(|_| {
             ConfigError::Invalid {
@@ -467,7 +463,7 @@ fn build_extraction_broker(
             }
         })?,
         inputs.url.as_str(),
-        &inputs.token.expose_for_construction(),
+        &token,
         Duration::from_secs(120),
         Arc::new(move || {
             let trace = trace_context();
@@ -485,10 +481,8 @@ fn build_extraction_broker(
 fn build_deployment_driver(
     inputs: AuthenticatedEndpointInputs,
 ) -> Result<DeploymentDriverConfig, ConfigError> {
-    let authorization = sensitive_bearer(
-        "CONTROL_DEPLOYMENT_DRIVER_TOKEN",
-        inputs.token.expose_for_construction(),
-    )?;
+    let token = inputs.token.into_string();
+    let authorization = sensitive_bearer("CONTROL_DEPLOYMENT_DRIVER_TOKEN", token)?;
     let client = crate::outbound_http::deployment_driver_client(
         Duration::from_secs(900),
         inputs.socket.as_deref(),
