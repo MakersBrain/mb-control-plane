@@ -314,6 +314,10 @@ Current measured state:
   registry migration to persistence`). Registry parsing, digest calculation,
   and migration invocation now live in `control-persistence`; the root module
   is only a compatibility wrapper for existing binaries and integration tests.
+- The follow-up compatibility-removal checkpoint is `f8f6552` (`refactor:
+  remove root migration compatibility facade`). All binaries and integration
+  suites now call `control_persistence::migrate_embedded_registry` directly;
+  `src/modules.rs` and its root export are deleted.
 - The worker database-secret checkpoint is `37dc17b` (`refactor: consume
   worker database URL at startup`). `WorkerStartupInputs` now stores a private
   boxed URL and the worker binary consumes it only while opening the store;
