@@ -238,10 +238,13 @@ pub(super) async fn ensure_odoo_database(
 }
 
 async fn active_odoo_artifacts(state: &DriverState) -> Result<(String, String), DriverError> {
-    let artifacts = control_persistence::driver_services::active_odoo_artifacts(&state.store)
-        .await
-        .map_err(DriverError::internal)?
-        .ok_or_else(|| DriverError::bad("Odoo provisioning requires an active paired release"))?;
+    let artifacts =
+        control_persistence::driver_services::active_odoo_artifacts(&state.persistence.store)
+            .await
+            .map_err(DriverError::internal)?
+            .ok_or_else(|| {
+                DriverError::bad("Odoo provisioning requires an active paired release")
+            })?;
     let manifest: control_domain::release::ApplicationReleaseManifest =
         serde_json::from_value(artifacts.manifest)
             .map_err(|_| DriverError::internal("active application release manifest is invalid"))?;
@@ -519,7 +522,7 @@ async fn persist_paperless_runtime_spec(
     runtime_spec: &Value,
 ) -> Result<(), DriverError> {
     let persisted = control_persistence::driver_services::persist_paperless_runtime_spec(
-        &state.store,
+        &state.persistence.store,
         workshop,
         runtime_spec,
     )

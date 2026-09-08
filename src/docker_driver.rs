@@ -469,13 +469,18 @@ struct DriverTransport {
 }
 
 #[derive(Clone)]
-struct DriverState {
-    instance_id: Uuid,
-    config: DockerDriverConfig,
+struct DriverPersistence {
     store: Store,
     ledger: PgPool,
     tenant_ledger: TenantStore,
     postgres: PgPool,
+}
+
+#[derive(Clone)]
+struct DriverState {
+    instance_id: Uuid,
+    config: DockerDriverConfig,
+    persistence: DriverPersistence,
     transport: DriverTransport,
     backend: RuntimeBackend,
     resource_locks: Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>>,
@@ -662,10 +667,12 @@ pub async fn build_application(config: DockerDriverConfig) -> anyhow::Result<Dri
     let state = Arc::new(DriverState {
         instance_id,
         config,
-        store: ledger_store,
-        ledger,
-        tenant_ledger,
-        postgres,
+        persistence: DriverPersistence {
+            store: ledger_store,
+            ledger,
+            tenant_ledger,
+            postgres,
+        },
         transport: DriverTransport {
             runtime: ContainerRuntime {
                 client: runtime_client,
@@ -717,14 +724,15 @@ fn readiness_status(startup_ready: bool, accepting_tasks: bool) -> StatusCode {
     fields(scope.kind = "bounded_fleet")
 )]
 async fn recover_database_connection_limits(state: &DriverState) -> Result<(), DriverError> {
-    let recoveries =
-        control_persistence::driver_postgres::interrupted_connection_limits(&state.ledger)
-            .await
-            .map_err(DriverError::internal)?;
+    let recoveries = control_persistence::driver_postgres::interrupted_connection_limits(
+        &state.persistence.ledger,
+    )
+    .await
+    .map_err(DriverError::internal)?;
     for recovery in recoveries {
         set_database_connection_limit(state, &recovery.database_ref, recovery.prior_limit).await?;
         control_persistence::driver_postgres::finish_connection_limit_recovery(
-            &state.ledger,
+            &state.persistence.ledger,
             &recovery,
         )
         .await
@@ -872,7 +880,7 @@ async fn reconcile_fleet_release(
                 .to_owned(),
         ),
     );
-    let store = Store::from_existing_pool(state.ledger.clone());
+    let store = Store::from_existing_pool(state.persistence.ledger.clone());
     match control_driver::fleet_reconciliation::reconcile_fleet_release(
         &release_runtime_observation::LiveFleetRuntimeObservation::new(state),
         &store,
@@ -1141,7 +1149,7 @@ async fn admit_recovery_maintenance(
     .bind(execution_token)
     .bind(resource_lease_token)
     .bind(RECOVERY_ROUTE_EFFECT_LEASE_SECONDS)
-    .fetch_one(&state.ledger)
+    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     tracing::Span::current().record("route.admission", row.0.as_str());
@@ -1226,7 +1234,7 @@ async fn begin_recovery_maintenance(
     .bind(lease.execution_token)
     .bind(lease.resource_lease_token)
     .bind(lease.fence_token)
-    .fetch_one(&state.ledger)
+    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     if !begun {
@@ -1253,7 +1261,7 @@ async fn renew_recovery_route_effect(
     .bind(lease.resource_lease_token)
     .bind(lease.fence_token)
     .bind(RECOVERY_ROUTE_EFFECT_LEASE_SECONDS)
-    .fetch_one(&state.ledger)
+    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     if !renewed {
@@ -1282,7 +1290,7 @@ async fn finish_recovery_maintenance_entry(
     .bind(outcome)
     .bind(rendered_digest)
     .bind(evidence)
-    .fetch_one(&state.ledger)
+    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     if !finished {
@@ -1361,7 +1369,7 @@ async fn claim_recovery_maintenance_exit(
     .bind(effect_run_id)
     .bind(workshop)
     .bind(control_operation.id)
-    .fetch_optional(&state.ledger)
+    .fetch_optional(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?
     {
@@ -1401,7 +1409,7 @@ async fn claim_recovery_maintenance_exit(
     .bind(resource_lease_token)
     .bind(RECOVERY_ROUTE_EFFECT_LEASE_SECONDS)
     .bind(workshop)
-    .fetch_one(&state.ledger)
+    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     match row.0.as_str() {
@@ -1461,7 +1469,7 @@ async fn finish_recovery_maintenance_exit(
     .bind(rendered_digest)
     .bind(evidence)
     .bind(Option::<&str>::None)
-    .fetch_one(&state.ledger)
+    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     if !finished {
@@ -1644,7 +1652,7 @@ async fn admit_release_driver_operation(
     let execution_token = Uuid::new_v4();
     let resource_lease_token = Uuid::new_v4();
     let row = control_persistence::driver_release_operation::admit(
-        &state.store,
+        &state.persistence.store,
         &control_persistence::driver_release_operation::AdmissionRequest {
             control_operation_id: operation.id,
             control_operation_attempt: operation.attempt,
@@ -1808,7 +1816,7 @@ async fn admit_fleet_release_reconciliation(
     .bind(request_digest)
     .bind(state.instance_id)
     .bind(execution_token)
-    .fetch_one(&state.ledger)
+    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     tracing::Span::current().record("reconciliation.outcome", row.0.as_str());
@@ -1929,7 +1937,7 @@ async fn admit_initial_release_reconciliation(
     let execution_token = Uuid::new_v4();
     let target_key = target.target_key();
     let row = control_persistence::driver_fleet_reconciliation::admit_initial(
-        &state.ledger,
+        &state.persistence.ledger,
         &control_persistence::driver_fleet_reconciliation::InitialReconciliationAdmission {
             operation_id: operation.id,
             operation_attempt: operation.attempt,
@@ -2018,7 +2026,7 @@ async fn finish_initial_release_reconciliation(
     .bind(reconciliation.execution_token)
     .bind(outcome)
     .bind(response)
-    .fetch_one(&state.ledger)
+    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     tracing::Span::current().record("reconciliation.finished", finished);
@@ -2137,7 +2145,7 @@ async fn renew_release_driver_lease(
     lease: &ReleaseDriverLease,
 ) -> Result<(), DriverError> {
     let renewed = control_persistence::driver_release_operation::renew(
-        &state.store,
+        &state.persistence.store,
         &lease.authority,
         RELEASE_DRIVER_LEASE_SECONDS,
     )
@@ -2229,7 +2237,7 @@ async fn finish_release_driver_operation(
     let finished = match durable.response() {
         Some(response) => {
             control_persistence::driver_release_operation::finish_succeeded(
-                &state.store,
+                &state.persistence.store,
                 &lease.authority,
                 response,
             )
@@ -2237,7 +2245,7 @@ async fn finish_release_driver_operation(
         }
         None => {
             control_persistence::driver_release_operation::finish_dispatch_uncertain(
-                &state.store,
+                &state.persistence.store,
                 &lease.authority,
             )
             .await
@@ -2273,7 +2281,7 @@ async fn admit_route_application(
     projection: &RouteProjectionContract,
 ) -> Result<RouteApplicationAdmission, DriverError> {
     let stored_disposition = control_persistence::driver_route_application::read_disposition(
-        &state.store,
+        &state.persistence.store,
         workshop,
         projection.generation,
         &projection.digest,
@@ -2295,7 +2303,7 @@ async fn admit_route_application(
     let execution_token = Uuid::new_v4();
     let resource_lease_token = Uuid::new_v4();
     let row = control_persistence::driver_route_application::admit(
-        &state.store,
+        &state.persistence.store,
         &control_persistence::driver_route_application::AdmissionRequest {
             control_operation_id: control_operation.id,
             control_operation_attempt: control_operation.attempt,
@@ -2395,7 +2403,7 @@ async fn renew_route_application(
     lease: &RouteApplicationLease,
 ) -> Result<(), DriverError> {
     let renewed = control_persistence::driver_route_application::renew(
-        &state.store,
+        &state.persistence.store,
         &lease.authority,
         ROUTE_APPLICATION_LEASE_SECONDS,
     )
@@ -2427,7 +2435,7 @@ async fn finish_route_application(
     safe_error: Option<&str>,
 ) -> Result<(), DriverError> {
     let finished = control_persistence::driver_route_application::finish(
-        &state.store,
+        &state.persistence.store,
         &lease.authority,
         outcome,
         response,
@@ -2605,7 +2613,7 @@ async fn tenant(
         optional_control_operation(&headers)?
     };
     if let Some(lease) = &tenant_control_operation {
-        validate_control_operation_lease(&state.ledger, workshop, lease).await?;
+        validate_control_operation_lease(&state.persistence.ledger, workshop, lease).await?;
     }
     // This host-wide guard is acquired before release database admission and
     // held through the exact driver receipt transition below. Its async wait
@@ -2689,7 +2697,7 @@ async fn tenant(
             "route-project" | "route-maintenance-enter" | "route-maintenance-exit"
         ) {
             if let DriverOperationAdmission::Replay(response) = admit_driver_operation(
-                &state.ledger,
+                &state.persistence.ledger,
                 operation_workshop,
                 &action,
                 idempotency_key,
@@ -2738,7 +2746,9 @@ async fn tenant(
     if let Some(lease) = &tenant_control_operation {
         // The request may have waited behind another operation after its first
         // admission check. Fence it again immediately before runtime effects.
-        if let Err(error) = validate_control_operation_lease(&state.ledger, workshop, lease).await {
+        if let Err(error) =
+            validate_control_operation_lease(&state.persistence.ledger, workshop, lease).await
+        {
             if let Some(route_lease) = &route_lease {
                 finish_route_application(
                     &state,
@@ -2756,7 +2766,7 @@ async fn tenant(
                     .await?;
             } else if recovery_maintenance_admission.is_none() {
                 finish_driver_operation(
-                    &state.ledger,
+                    &state.persistence.ledger,
                     operation_workshop,
                     &action,
                     idempotency_key,
@@ -2841,7 +2851,7 @@ async fn tenant(
                 .await?;
             } else {
                 finish_driver_operation(
-                    &state.ledger,
+                    &state.persistence.ledger,
                     operation_workshop,
                     &action,
                     idempotency_key,
@@ -2881,7 +2891,7 @@ async fn tenant(
                 .await?;
             } else if error.0.is_client_error() {
                 finish_driver_operation(
-                    &state.ledger,
+                    &state.persistence.ledger,
                     operation_workshop,
                     &action,
                     idempotency_key,
@@ -2895,7 +2905,7 @@ async fn tenant(
                 // Keep the durable operation reconcilable instead of converting
                 // an ambiguous outcome into a blind ordinary retry.
                 finish_driver_operation(
-                    &state.ledger,
+                    &state.persistence.ledger,
                     operation_workshop,
                     &action,
                     idempotency_key,
@@ -3026,7 +3036,7 @@ async fn provision(
     let fleet_fenced = sqlx::query_scalar::<_, bool>(
         "select exists(select 1 from control.release_fleet_runs where state in ('preflighting','preparing','paused','activating'))",
     )
-    .fetch_one(&state.ledger)
+    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     if fleet_fenced {
@@ -3038,7 +3048,7 @@ async fn provision(
     let release_id = active_platform_release(state).await?;
     let database_id = payload_uuid(payload, "database_id")?;
     let database_identity = control_driver::provisioning::resolve_physical_database_identity(
-        &state.store,
+        &state.persistence.store,
         workshop,
         database_id,
     )
@@ -3078,7 +3088,7 @@ async fn provision(
     secure_directory(&odoo_runtime).map_err(DriverError::internal)?;
     let _odoo_admin =
         secret_value(&odoo_runtime.join("admin-password"), 64).map_err(DriverError::internal)?;
-    ensure_database(&state.postgres, database_ref, "odoo", None).await?;
+    ensure_database(&state.persistence.postgres, database_ref, "odoo", None).await?;
     let (odoo_client_id, paperless_oidc) =
         ensure_oidc_clients(state, &compact, odoo_hostname, paperless_hostname).await?;
     ensure_odoo_database(state, database_ref, &compact).await?;
@@ -3196,7 +3206,7 @@ async fn provision(
         )
         .map_err(DriverError::internal)?;
         ensure_database(
-            &state.postgres,
+            &state.persistence.postgres,
             &paperless_database,
             &paperless_role,
             Some(&paperless_db_password),
@@ -3617,7 +3627,7 @@ async fn active_odoo_runtime_url(state: &DriverState) -> Result<String, DriverEr
         "select slot from control.runtime_release_slots
           where runtime_key='shared-odoo' and state='active' order by slot",
     )
-    .fetch_all(&state.ledger)
+    .fetch_all(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     match slots.as_slice() {
@@ -3633,7 +3643,7 @@ async fn active_odoo_runtime_container(state: &DriverState) -> Result<String, Dr
         "select slot from control.runtime_release_slots
           where runtime_key='shared-odoo' and state='active' order by slot",
     )
-    .fetch_all(&state.ledger)
+    .fetch_all(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     match slots.as_slice() {

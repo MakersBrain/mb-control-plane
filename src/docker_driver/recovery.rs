@@ -8,7 +8,7 @@ struct FleetRecoveryLedger<'a> {
 
 impl<'a> FleetRecoveryLedger<'a> {
     const fn new(state: &'a DriverState) -> Self {
-        Self::from_pool(&state.ledger)
+        Self::from_pool(&state.persistence.ledger)
     }
 
     const fn from_pool(store: &'a PgPool) -> Self {
@@ -24,7 +24,7 @@ pub(super) struct WorkshopRecoveryLedger<'a> {
 
 impl<'a> WorkshopRecoveryLedger<'a> {
     pub(super) const fn new(state: &'a DriverState, workshop: Uuid) -> Self {
-        Self::from_store(&state.tenant_ledger, workshop)
+        Self::from_store(&state.persistence.tenant_ledger, workshop)
     }
 
     const fn from_store(store: &'a TenantStore, workshop: Uuid) -> Self {
@@ -60,6 +60,7 @@ pub(super) async fn download_backup(
 ) -> Result<Value, DriverError> {
     let recovery = payload_uuid(payload, "recovery_point_id")?;
     let mut tx = state
+        .persistence
         .tenant_ledger
         .begin(workshop)
         .await
@@ -302,6 +303,7 @@ pub(super) async fn apply_restored_erasure(
         .filter(|value| !value.is_empty() && value.len() <= 255)
         .ok_or_else(|| DriverError::bad("invalid erasure subject lookup"))?;
     let mut tx = state
+        .persistence
         .tenant_ledger
         .begin(workshop)
         .await
@@ -410,10 +412,11 @@ async fn lifecycle_quiesced(
     let previous_limit =
         sqlx::query_scalar::<_, i32>("select datconnlimit from pg_database where datname=$1")
             .bind(&database_ref)
-            .fetch_one(&state.postgres)
+            .fetch_one(&state.persistence.postgres)
             .await
             .map_err(DriverError::internal)?;
     let mut marker_tx = state
+        .persistence
         .tenant_ledger
         .begin(workshop)
         .await
@@ -504,7 +507,7 @@ async fn lifecycle_quiesced(
                     {
                         Ok(()) => {
                             let mut tx = state
-                                .tenant_ledger
+                                .persistence.tenant_ledger
                                 .begin(workshop)
                                 .await
                                 .map_err(DriverError::internal)?;
@@ -585,6 +588,7 @@ async fn lifecycle_quiesced(
     };
     if resume.is_ok() && !retain_quarantine {
         let mut marker_tx = state
+            .persistence
             .tenant_ledger
             .begin(workshop)
             .await
@@ -655,7 +659,7 @@ pub(super) async fn set_database_connection_limit(
     sqlx::query(AssertSqlSafe(format!(
         "alter database \"{database}\" connection limit {limit}"
     )))
-    .execute(&state.postgres)
+    .execute(&state.persistence.postgres)
     .await
     .map_err(DriverError::internal)?;
     Ok(())
@@ -670,7 +674,7 @@ pub(super) async fn drain_database_sessions(
     }
     sqlx::query("select pg_terminate_backend(pid) from pg_stat_activity where datname=$1 and pid<>pg_backend_pid()")
         .bind(database)
-        .execute(&state.postgres)
+        .execute(&state.persistence.postgres)
         .await
         .map_err(DriverError::internal)?;
     Ok(())
@@ -682,6 +686,7 @@ pub(super) async fn drain_workshop_operations(
 ) -> Result<(), DriverError> {
     for _ in 0..60 {
         let mut tx = state
+            .persistence
             .tenant_ledger
             .begin(workshop)
             .await
@@ -1115,6 +1120,7 @@ async fn source_workshop_release(
     database_ref: &str,
 ) -> Result<String, DriverError> {
     let mut tx = state
+        .persistence
         .tenant_ledger
         .begin(workshop)
         .await
@@ -1718,6 +1724,7 @@ async fn update_recovery_progress(
     message: &str,
 ) -> Result<(), DriverError> {
     let mut tx = state
+        .persistence
         .tenant_ledger
         .begin(workshop)
         .await

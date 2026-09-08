@@ -49,7 +49,7 @@ async fn load_export_snapshot(
     )
     .bind(request_id)
     .bind(workshop.to_string())
-    .fetch_optional(&state.ledger)
+    .fetch_optional(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?
     .ok_or_else(|| {
@@ -59,6 +59,7 @@ async fn load_export_snapshot(
         )
     })?;
     let mut tx = state
+        .persistence
         .tenant_ledger
         .begin(workshop)
         .await

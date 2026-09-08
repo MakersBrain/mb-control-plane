@@ -1165,8 +1165,10 @@ is moved.
 Checkpoint: the first capability boundary is now explicit in the root driver.
 `DriverTransport` bundles the Docker runtime client and Rauthy client, and all
 Docker/Rauthy call sites consume that transport capability (2026-09-08). The
-remaining D7 work is to split persistence pools, secret-backed configuration,
-and startup authority into package-owned capabilities before moving
+`DriverPersistence` now similarly bundles the store and driver database
+capabilities; all driver persistence call sites consume that bundle. The
+remaining D7 work is to split secret-backed configuration and startup
+authority into package-owned capabilities before moving
 reconciliation/publication/recovery and deleting the root driver
 implementation.
 
