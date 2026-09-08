@@ -621,6 +621,7 @@ mod tests {
     use axum::Extension;
     use axum::body::Body;
     use axum::http::{Request, StatusCode, header};
+    use control_domain::WorkshopRole;
     use tower::ServiceExt as _;
 
     use super::*;

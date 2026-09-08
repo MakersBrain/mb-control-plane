@@ -1,8 +1,6 @@
 # File-level upper-bound inventory. Each row is exact: the checker detects sqlx query constructors.
 # "mixed" means inline fixtures must be separated from production capability SQL during extraction.
 source	destination	vertical	tranche	scope
-src/api.rs	control-persistence	api-core	R2	mixed
-src/api/recovery.rs	control-persistence	recovery-api	R2	mixed
 src/api/routes.rs	control-persistence	api-route-fixtures	R2	mixed
 src/docker_driver.rs	control-persistence	driver-core	R3	mixed
 src/docker_driver/postgres.rs	control-persistence	tenant-postgres	R3	mixed

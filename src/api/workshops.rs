@@ -477,6 +477,8 @@ pub(super) async fn accept_ownership_transfer(
 
 #[cfg(test)]
 mod tests {
+    use control_domain::WorkshopRole;
+
     use super::*;
 
     fn malformed_email() -> InviteBody {

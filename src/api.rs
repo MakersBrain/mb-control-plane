@@ -1,4 +1,3 @@
-use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -25,14 +24,12 @@ use uuid::Uuid;
 
 use crate::api_error::ApiError;
 use crate::auth::{Authenticator, PlatformScope, Principal, VerifiedToken, WorkshopScope};
-use crate::command::{
-    CommandAdmission, CommandError, CommandResult, CommandTransaction, NewCommand,
-};
+use crate::command::CommandError;
 use crate::config::ApiStateConfig;
 use control_api::invitation::InvitationVerifier;
-use control_domain::{OperationKind, WorkshopRole, normalize_email};
+use control_domain::normalize_email;
 use control_extraction_client::ExtractionBrokerClient;
-use control_persistence::{NewOperation, Store, TenantStore};
+use control_persistence::{Store, TenantStore};
 
 use control_api::request_id::{REQUEST_ID_HEADER, RequestId as HttpRequestId, ensure_request_id};
 use control_api::trace_context::remote_trace_context;
@@ -44,12 +41,11 @@ use contracts::*;
 pub(crate) mod carrier_secrets;
 pub(crate) mod domains;
 pub(crate) mod email_domains;
+pub(crate) mod internal;
+pub(crate) mod metrics;
 pub(crate) mod recovery;
 pub(crate) mod smtp;
 pub(crate) mod webshop;
-use recovery::{ensure_lifecycle_idle, lock_lifecycle};
-pub(crate) mod internal;
-pub(crate) mod metrics;
 #[cfg(test)]
 use internal::valid_gtin14;
 pub(crate) mod operations;
@@ -369,38 +365,6 @@ async fn principal(state: &AppState, headers: &HeaderMap) -> ApiResult<Principal
     state.auth.authenticate(headers, &state.store).await
 }
 
-async fn revalidate_workshop_scope(
-    tx: &mut sqlx::postgres::PgConnection,
-    scope: &WorkshopScope,
-) -> ApiResult<()> {
-    let current = sqlx::query_as::<_, (String, i32)>(
-        "select role,authority_epoch from control.memberships
-         where workshop_id=$1 and user_id=$2 and status='active'
-         for share",
-    )
-    .bind(scope.workshop_id)
-    .bind(scope.principal_id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(ApiError::NotFound)?;
-    let role = WorkshopRole::from_str(&current.0)
-        .map_err(|_| ApiError::Internal(anyhow::anyhow!("invalid stored workshop role")))?;
-    if !workshop_scope_is_current(scope, role, current.1) {
-        return Err(ApiError::Forbidden);
-    }
-    Ok(())
-}
-
-fn workshop_scope_is_current(
-    scope: &WorkshopScope,
-    current_role: WorkshopRole,
-    current_epoch: i32,
-) -> bool {
-    current_epoch == scope.authority_epoch
-        && current_role == scope.role
-        && current_role.allows(scope.permission)
-}
-
 fn idempotency(headers: &HeaderMap) -> ApiResult<&str> {
     headers
         .get("idempotency-key")
@@ -516,75 +480,10 @@ async fn platform_roles(state: &AppState, who: &Principal) -> ApiResult<Vec<Stri
         .map_err(ApiError::from)
 }
 
-async fn audit_command(
-    tx: &mut sqlx::postgres::PgConnection,
-    authority: (Option<Uuid>, Option<Uuid>),
-    action: &str,
-    target_type: &str,
-    target_id: String,
-    correlation: Uuid,
-    command_id: Uuid,
-) -> Result<(), sqlx::Error> {
-    let (actor, workshop) = authority;
-    sqlx::query(
-        "insert into control.audit_events(
-           id,actor_audit_subject_id,workshop_id,action,target_type,target_id,
-           correlation_id,outcome,detail
-         )
-         select $1,(select audit_subject_id from control.users where id=$2),$3,$4,$5,$6,$7,
-                'accepted',jsonb_build_object(
-                    'command_id',$8,
-                    'request_digest',encode(c.request_digest,'hex'),
-                    'result_class','accepted'
-                )
-         from control.commands c where c.id=$8",
-    )
-    .bind(Uuid::new_v4())
-    .bind(actor)
-    .bind(workshop)
-    .bind(action)
-    .bind(target_type)
-    .bind(target_id)
-    .bind(correlation)
-    .bind(command_id)
-    .execute(&mut *tx)
-    .await?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
+    use super::{ApiError, etag, exact_bearer, expected_version, valid_gtin14};
     use axum::http::{HeaderMap, HeaderValue, header};
-    use uuid::Uuid;
-
-    use super::{
-        ApiError, WorkshopRole, etag, exact_bearer, expected_version, valid_gtin14,
-        workshop_scope_is_current,
-    };
-    use crate::auth::WorkshopScope;
-    use control_domain::WorkshopPermission;
-
-    #[test]
-    fn mutation_scope_requires_the_same_role_epoch_and_permission() {
-        let scope = WorkshopScope {
-            workshop_id: Uuid::new_v4(),
-            principal_id: Uuid::new_v4(),
-            role: WorkshopRole::StudioManager,
-            authority_epoch: 7,
-            permission: WorkshopPermission::ManageMembers,
-        };
-        assert!(workshop_scope_is_current(
-            &scope,
-            WorkshopRole::StudioManager,
-            7
-        ));
-        assert!(!workshop_scope_is_current(
-            &scope,
-            WorkshopRole::StudioManager,
-            8
-        ));
-        assert!(!workshop_scope_is_current(&scope, WorkshopRole::Viewer, 7));
-    }
 
     #[test]
     fn product_lookup_accepts_only_checksum_valid_gtin14() {

@@ -1,12 +1,22 @@
 //! Webshop dashboard contracts and deterministic application projection.
 
-use control_persistence::api_webshop::{WebshopCompletionReadiness, WebshopDashboardSnapshot};
-use serde::Serialize;
+use axum::http::StatusCode;
+use control_domain::WorkshopRole;
+use control_persistence::api_commands::CommandError;
+use control_persistence::api_webshop::{
+    WebshopDashboardSnapshot, WebshopMutationInput, WebshopMutationOutcome, WebshopPersistence,
+    WebshopWorkflowError,
+};
+use control_persistence::{PersistenceError, W3cTraceContext};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use thiserror::Error;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::timestamp::{TimestampError, format_api_timestamp};
+
+pub use control_persistence::api_webshop::completion_is_ready;
 
 /// One webshop readiness check.
 #[derive(Debug, Serialize, ToSchema)]
@@ -57,17 +67,311 @@ pub struct WebshopOnboardingCommandResponse {
     version: i64,
 }
 
-fn bool_field(value: &Value, key: &str) -> bool {
-    value.get(key).and_then(Value::as_bool).unwrap_or(false)
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RefreshReplay {
+    operation_id: Uuid,
+    state: String,
+    version: i64,
 }
 
-/// Returns whether locked onboarding evidence permits completion.
-pub fn completion_is_ready(readiness: &WebshopCompletionReadiness) -> bool {
-    readiness.state == "ready"
-        && bool_field(&readiness.observation, "launch_ready")
-        && readiness.odoo_issues.as_array().is_some_and(Vec::is_empty)
-        && readiness.platform_ready
-        && readiness.blocking_count == 0
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CompleteReplay {
+    state: String,
+    version: i64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DeactivateReplay {
+    operation_id: Option<Uuid>,
+    state: String,
+    version: i64,
+}
+
+/// Exact route authority observed for a webshop mutation.
+#[derive(Clone, Copy)]
+pub struct WebshopMutationScope {
+    /// Workshop selected by the route.
+    pub workshop_id: Uuid,
+    /// Authenticated principal.
+    pub principal_id: Uuid,
+    /// Role observed by route authorization.
+    pub role: WorkshopRole,
+    /// Authority epoch observed by route authorization.
+    pub authority_epoch: i32,
+}
+
+/// Exact HTTP projection of a webshop mutation.
+pub struct WebshopMutation {
+    /// HTTP response status.
+    pub status: StatusCode,
+    /// Version used for an ETag, when this endpoint returns one.
+    pub etag_version: Option<i64>,
+    /// JSON response body.
+    pub body: Value,
+}
+
+/// Bounded webshop application failure.
+#[derive(Debug, Error)]
+pub enum WebshopError {
+    /// Durable resource does not exist.
+    #[error("webshop resource was not found")]
+    NotFound,
+    /// Authenticated principal lacks current authority.
+    #[error("webshop action is forbidden")]
+    Forbidden,
+    /// Durable state conflicts with the requested transition.
+    #[error("webshop action conflicts")]
+    Conflict(&'static str),
+    /// Optimistic concurrency precondition is stale.
+    #[error("webshop precondition failed")]
+    PreconditionFailed,
+    /// Persisted command data violates the response contract.
+    #[error("webshop persistence contract drift")]
+    ContractDrift,
+    /// Command identity admission failed.
+    #[error(transparent)]
+    Command(#[from] CommandError),
+    /// PostgreSQL could not complete the workflow.
+    #[error(transparent)]
+    Persistence(#[from] PersistenceError),
+}
+
+/// Starts or replays one webshop-onboarding refresh.
+pub async fn refresh(
+    persistence: &WebshopPersistence,
+    scope: WebshopMutationScope,
+    expected_version: i64,
+    idempotency_key: &str,
+    trace: W3cTraceContext,
+) -> Result<WebshopMutation, WebshopError> {
+    let outcome = persistence
+        .refresh(mutation_input(
+            scope,
+            expected_version,
+            idempotency_key,
+            trace,
+        ))
+        .await
+        .map_err(workflow_error)?;
+    project_refresh(outcome)
+}
+
+/// Completes or replays one ready webshop-onboarding workflow.
+pub async fn complete(
+    persistence: &WebshopPersistence,
+    scope: WebshopMutationScope,
+    expected_version: i64,
+    idempotency_key: &str,
+) -> Result<WebshopMutation, WebshopError> {
+    let outcome = persistence
+        .complete(mutation_input(
+            scope,
+            expected_version,
+            idempotency_key,
+            W3cTraceContext::default(),
+        ))
+        .await
+        .map_err(workflow_error)?;
+    project_complete(outcome)
+}
+
+/// Deactivates or replays the webshop capability restriction workflow.
+pub async fn deactivate(
+    persistence: &WebshopPersistence,
+    scope: WebshopMutationScope,
+    expected_version: i64,
+    idempotency_key: &str,
+    trace: W3cTraceContext,
+) -> Result<WebshopMutation, WebshopError> {
+    let outcome = persistence
+        .deactivate(mutation_input(
+            scope,
+            expected_version,
+            idempotency_key,
+            trace,
+        ))
+        .await
+        .map_err(workflow_error)?;
+    project_deactivate(outcome, expected_version)
+}
+
+fn mutation_input<'a>(
+    scope: WebshopMutationScope,
+    expected_version: i64,
+    idempotency_key: &'a str,
+    trace: W3cTraceContext,
+) -> WebshopMutationInput<'a> {
+    WebshopMutationInput {
+        authority: control_persistence::api_webshop::WebshopAuthority {
+            workshop_id: scope.workshop_id,
+            principal_id: scope.principal_id,
+            role: scope.role,
+            authority_epoch: scope.authority_epoch,
+        },
+        expected_version,
+        idempotency_key,
+        correlation_id: Uuid::new_v4(),
+        trace,
+    }
+}
+
+fn project_refresh(outcome: WebshopMutationOutcome) -> Result<WebshopMutation, WebshopError> {
+    match outcome {
+        WebshopMutationOutcome::Replay { status, body } => {
+            let response: RefreshReplay = decode_replay(status, StatusCode::ACCEPTED, body)?;
+            if response.state != "in_progress" || response.version <= 0 {
+                return Err(WebshopError::ContractDrift);
+            }
+            Ok(WebshopMutation {
+                status: StatusCode::ACCEPTED,
+                etag_version: None,
+                body: serde_json::to_value(response).map_err(|_| WebshopError::ContractDrift)?,
+            })
+        }
+        WebshopMutationOutcome::InProgress {
+            command_id,
+            operation_id,
+        } => Ok(in_progress(command_id, operation_id, None)),
+        WebshopMutationOutcome::RefreshStarted {
+            operation_id,
+            version,
+        } => Ok(WebshopMutation {
+            status: StatusCode::ACCEPTED,
+            etag_version: Some(version),
+            body: json!({"operation_id":operation_id,"state":"in_progress","version":version}),
+        }),
+        _ => Err(WebshopError::ContractDrift),
+    }
+}
+
+fn project_complete(outcome: WebshopMutationOutcome) -> Result<WebshopMutation, WebshopError> {
+    match outcome {
+        WebshopMutationOutcome::Replay { status, body } => {
+            let response: CompleteReplay = decode_replay(status, StatusCode::OK, body)?;
+            if response.state != "completed" || response.version <= 0 {
+                return Err(WebshopError::ContractDrift);
+            }
+            Ok(WebshopMutation {
+                status: StatusCode::OK,
+                etag_version: None,
+                body: serde_json::to_value(response).map_err(|_| WebshopError::ContractDrift)?,
+            })
+        }
+        WebshopMutationOutcome::InProgress {
+            command_id,
+            operation_id,
+        } => Ok(in_progress(command_id, operation_id, None)),
+        WebshopMutationOutcome::Completed { version } => Ok(WebshopMutation {
+            status: StatusCode::OK,
+            etag_version: Some(version),
+            body: json!({"state":"completed","version":version}),
+        }),
+        _ => Err(WebshopError::ContractDrift),
+    }
+}
+
+fn project_deactivate(
+    outcome: WebshopMutationOutcome,
+    expected_version: i64,
+) -> Result<WebshopMutation, WebshopError> {
+    match outcome {
+        WebshopMutationOutcome::Replay { status, body } => {
+            let status = StatusCode::from_u16(status).map_err(|_| WebshopError::ContractDrift)?;
+            if !matches!(status, StatusCode::OK | StatusCode::ACCEPTED) {
+                return Err(WebshopError::ContractDrift);
+            }
+            let response: DeactivateReplay = body
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|_| WebshopError::ContractDrift)?
+                .ok_or(WebshopError::ContractDrift)?;
+            let valid = response.version > 0
+                && matches!(
+                    (status, response.state.as_str(), response.operation_id),
+                    (StatusCode::OK, "restricted", _)
+                        | (StatusCode::ACCEPTED, "restricting", Some(_))
+                );
+            if !valid {
+                return Err(WebshopError::ContractDrift);
+            }
+            let version = response.version;
+            Ok(WebshopMutation {
+                status,
+                etag_version: Some(version),
+                body: serde_json::to_value(response).map_err(|_| WebshopError::ContractDrift)?,
+            })
+        }
+        WebshopMutationOutcome::InProgress {
+            command_id,
+            operation_id,
+        } => Ok(in_progress(
+            command_id,
+            operation_id,
+            Some(expected_version),
+        )),
+        WebshopMutationOutcome::AlreadyRestricted {
+            operation_id,
+            version,
+        } => Ok(WebshopMutation {
+            status: StatusCode::OK,
+            etag_version: Some(version),
+            body: json!({"operation_id":operation_id,"version":version,"state":"restricted"}),
+        }),
+        WebshopMutationOutcome::RestrictionStarted {
+            operation_id,
+            version,
+        } => Ok(WebshopMutation {
+            status: StatusCode::ACCEPTED,
+            etag_version: Some(version),
+            body: json!({"operation_id":operation_id,"version":version,"state":"restricting"}),
+        }),
+        _ => Err(WebshopError::ContractDrift),
+    }
+}
+
+fn decode_replay<T: for<'de> Deserialize<'de>>(
+    status: u16,
+    expected_status: StatusCode,
+    body: Option<Value>,
+) -> Result<T, WebshopError> {
+    if status != expected_status.as_u16() {
+        return Err(WebshopError::ContractDrift);
+    }
+    body.map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| WebshopError::ContractDrift)?
+        .ok_or(WebshopError::ContractDrift)
+}
+
+fn in_progress(
+    command_id: Uuid,
+    operation_id: Option<Uuid>,
+    etag_version: Option<i64>,
+) -> WebshopMutation {
+    WebshopMutation {
+        status: StatusCode::ACCEPTED,
+        etag_version,
+        body: json!({"command_id":command_id,"operation_id":operation_id,"in_progress":true}),
+    }
+}
+
+fn workflow_error(error: WebshopWorkflowError) -> WebshopError {
+    match error {
+        WebshopWorkflowError::NotFound => WebshopError::NotFound,
+        WebshopWorkflowError::Forbidden => WebshopError::Forbidden,
+        WebshopWorkflowError::Conflict(message) => WebshopError::Conflict(message),
+        WebshopWorkflowError::PreconditionFailed => WebshopError::PreconditionFailed,
+        WebshopWorkflowError::ContractDrift => WebshopError::ContractDrift,
+        WebshopWorkflowError::Command(error) => WebshopError::Command(error),
+        WebshopWorkflowError::Persistence(error) => WebshopError::Persistence(error),
+    }
+}
+
+fn bool_field(value: &Value, key: &str) -> bool {
+    value.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
 fn count_field(value: &Value, key: &str) -> Option<i64> {
@@ -382,5 +686,157 @@ mod tests {
         readiness.observation = json!({"launch_ready": true});
         readiness.state = "in_progress".into();
         assert!(!completion_is_ready(&readiness));
+    }
+
+    #[test]
+    fn refresh_projection_preserves_etag_and_replay_shapes() {
+        let operation_id = Uuid::new_v4();
+        let started = project_refresh(WebshopMutationOutcome::RefreshStarted {
+            operation_id,
+            version: 8,
+        })
+        .unwrap();
+        assert_eq!(started.status, StatusCode::ACCEPTED);
+        assert_eq!(started.etag_version, Some(8));
+        assert_eq!(
+            started.body,
+            json!({"operation_id":operation_id,"state":"in_progress","version":8})
+        );
+
+        let replayed = project_refresh(WebshopMutationOutcome::Replay {
+            status: 202,
+            body: Some(started.body.clone()),
+        })
+        .unwrap();
+        assert_eq!(replayed.status, StatusCode::ACCEPTED);
+        assert_eq!(replayed.etag_version, None);
+        assert_eq!(replayed.body, started.body);
+    }
+
+    #[test]
+    fn complete_and_deactivate_projection_preserve_endpoint_specific_etags() {
+        let completed = project_complete(WebshopMutationOutcome::Completed { version: 5 }).unwrap();
+        assert_eq!(completed.status, StatusCode::OK);
+        assert_eq!(completed.etag_version, Some(5));
+        assert_eq!(completed.body, json!({"state":"completed","version":5}));
+
+        let command_id = Uuid::new_v4();
+        let pending = project_deactivate(
+            WebshopMutationOutcome::InProgress {
+                command_id,
+                operation_id: None,
+            },
+            9,
+        )
+        .unwrap();
+        assert_eq!(pending.status, StatusCode::ACCEPTED);
+        assert_eq!(pending.etag_version, Some(9));
+        assert_eq!(
+            pending.body,
+            json!({"command_id":command_id,"operation_id":null,"in_progress":true})
+        );
+
+        let replay = project_deactivate(
+            WebshopMutationOutcome::Replay {
+                status: 200,
+                body: Some(json!({"state":"restricted","version":10,"operation_id":null})),
+            },
+            9,
+        )
+        .unwrap();
+        assert_eq!(replay.status, StatusCode::OK);
+        assert_eq!(replay.etag_version, Some(10));
+    }
+
+    #[test]
+    fn projections_reject_outcomes_from_another_workflow() {
+        assert!(matches!(
+            project_complete(WebshopMutationOutcome::RestrictionStarted {
+                operation_id: Uuid::new_v4(),
+                version: 2,
+            }),
+            Err(WebshopError::ContractDrift)
+        ));
+    }
+
+    #[test]
+    fn replay_projection_rejects_missing_malformed_and_foreign_shapes() {
+        for outcome in [
+            WebshopMutationOutcome::Replay {
+                status: 202,
+                body: None,
+            },
+            WebshopMutationOutcome::Replay {
+                status: 200,
+                body: Some(
+                    json!({"operation_id":Uuid::new_v4(),"state":"in_progress","version":2}),
+                ),
+            },
+            WebshopMutationOutcome::Replay {
+                status: 202,
+                body: Some(
+                    json!({"operation_id":Uuid::new_v4(),"state":"in_progress","version":2,"foreign":true}),
+                ),
+            },
+            WebshopMutationOutcome::Replay {
+                status: 202,
+                body: Some(json!({"operation_id":Uuid::new_v4(),"state":"completed","version":2})),
+            },
+        ] {
+            assert!(matches!(
+                project_refresh(outcome),
+                Err(WebshopError::ContractDrift)
+            ));
+        }
+
+        for outcome in [
+            WebshopMutationOutcome::Replay {
+                status: 200,
+                body: None,
+            },
+            WebshopMutationOutcome::Replay {
+                status: 202,
+                body: Some(json!({"state":"completed","version":2})),
+            },
+            WebshopMutationOutcome::Replay {
+                status: 200,
+                body: Some(json!({"state":"completed","version":0})),
+            },
+            WebshopMutationOutcome::Replay {
+                status: 200,
+                body: Some(json!({"state":"completed","version":2,"operation_id":null})),
+            },
+        ] {
+            assert!(matches!(
+                project_complete(outcome),
+                Err(WebshopError::ContractDrift)
+            ));
+        }
+
+        for outcome in [
+            WebshopMutationOutcome::Replay {
+                status: 202,
+                body: None,
+            },
+            WebshopMutationOutcome::Replay {
+                status: 202,
+                body: Some(json!({"operation_id":null,"state":"restricting","version":2})),
+            },
+            WebshopMutationOutcome::Replay {
+                status: 200,
+                body: Some(json!({"operation_id":null,"state":"restricting","version":2})),
+            },
+            WebshopMutationOutcome::Replay {
+                status: 200,
+                body: Some(
+                    json!({"operation_id":null,"state":"restricted","version":2,"foreign":true}),
+                ),
+            },
+        ] {
+            assert!(matches!(
+                project_deactivate(outcome, 1),
+                Err(WebshopError::ContractDrift)
+            ));
+        }
     }
 }

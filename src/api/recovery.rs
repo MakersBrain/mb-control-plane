@@ -184,30 +184,3 @@ pub(super) async fn duplicate_database(
     .map_err(recovery_error)?;
     Ok((outcome.status, Json(outcome.body)))
 }
-
-pub(super) async fn lock_lifecycle(
-    tx: &mut sqlx::postgres::PgConnection,
-    workshop: Uuid,
-) -> ApiResult<()> {
-    sqlx::query("select pg_advisory_xact_lock(hashtextextended($1,0))")
-        .bind(workshop.to_string())
-        .execute(&mut *tx)
-        .await?;
-    Ok(())
-}
-
-pub(super) async fn ensure_lifecycle_idle(
-    tx: &mut sqlx::postgres::PgConnection,
-    workshop: Uuid,
-) -> ApiResult<()> {
-    let active = sqlx::query_scalar::<_, bool>("select
-        exists(select 1 from control.operations where workshop_id=$1 and kind='tenant.lifecycle' and state in ('pending','in_flight','awaiting_reconciliation'))
-        or exists(select 1 from control.tenant_release_adoptions where workshop_id=$1 and state in ('pending','isolating','backing_up','upgrading','verifying','prepared','failed','restoring'))")
-        .bind(workshop).fetch_one(&mut *tx).await?;
-    if active {
-        return Err(ApiError::Conflict(
-            "another database operation is already running",
-        ));
-    }
-    Ok(())
-}
