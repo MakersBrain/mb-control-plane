@@ -435,7 +435,8 @@ async fn observe_release_runtime_with_fs<F: ReleaseRuntimeObservationFsPort>(
     filesystem: &F,
 ) -> Result<VerifiedReleaseRuntimeObservation, DriverError> {
     let (runtime_platform, extension_platform, pair) =
-        super::release::selected_release_platform(request.manifest)?;
+        control_driver::release_orchestration::selected_release_platform(request.manifest)
+            .map_err(|error| DriverError::bad(error.to_string()))?;
     let target_slot = request.target_slot.as_str();
     let runtime_container = state.config.docker_resource(format!("odoo-{target_slot}"));
     let extension_volume = state.config.docker_resource(format!(

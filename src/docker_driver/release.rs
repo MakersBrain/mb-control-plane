@@ -116,7 +116,8 @@ pub(super) async fn release_fleet(
     renew_release_driver_lease(state, lease).await?;
     let extension_volume = materialize_extension(state, &manifest, &lease.authority).await?;
     let (runtime_platform, extension_platform, pair_qualification) =
-        selected_release_platform(&manifest)?;
+        control_driver::release_orchestration::selected_release_platform(&manifest)
+            .map_err(|error| DriverError::bad(error.to_string()))?;
 
     let active_slot = control_persistence::driver_release_operation::active_runtime_slot(
         &state.store,
@@ -651,7 +652,8 @@ async fn prepare_initial_release(
     )
     .await?;
     let (runtime_platform, extension_platform, pair_qualification) =
-        selected_release_platform(&manifest)?;
+        control_driver::release_orchestration::selected_release_platform(&manifest)
+            .map_err(|error| DriverError::bad(error.to_string()))?;
     if let Some(prepared) = control_persistence::driver_release_operation::prepared_initial_runtime(
         &state.store,
         &lease.authority,
@@ -925,55 +927,15 @@ pub(super) fn odoo_configuration(
     ))
 }
 
-fn deployment_architecture() -> &'static str {
-    match std::env::consts::ARCH {
-        "x86_64" => "amd64",
-        "aarch64" => "arm64",
-        architecture => architecture,
-    }
-}
-
-pub(super) fn selected_release_platform(
-    manifest: &control_domain::release::ApplicationReleaseManifest,
-) -> Result<
-    (
-        &control_domain::release::OdooRuntimePlatform,
-        &control_domain::release::ExtensionPlatform,
-        &control_domain::release::PairQualification,
-    ),
-    DriverError,
-> {
-    let runtime = manifest
-        .odoo_runtime
-        .platforms
-        .iter()
-        .find(|value| {
-            value.platform.os == "linux" && value.platform.architecture == deployment_architecture()
-        })
-        .ok_or_else(|| {
-            DriverError::bad("release has no descriptor for the deployment host platform")
-        })?;
-    let extension = manifest
-        .extension_bundle
-        .platforms
-        .iter()
-        .find(|value| value.platform == runtime.platform)
-        .ok_or_else(|| DriverError::bad("extension platform descriptor is absent"))?;
-    let pair = manifest
-        .pair_qualifications
-        .iter()
-        .find(|value| value.platform == runtime.platform)
-        .ok_or_else(|| DriverError::bad("pair qualification is absent"))?;
-    Ok((runtime, extension, pair))
-}
-
 async fn materialize_extension(
     state: &DriverState,
     manifest: &control_domain::release::ApplicationReleaseManifest,
     authority: &control_persistence::driver_release_operation::Lease,
 ) -> Result<String, DriverError> {
     const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
-    let (runtime, extension, _) = selected_release_platform(manifest)?;
+    let (runtime, extension, _) =
+        control_driver::release_orchestration::selected_release_platform(manifest)
+            .map_err(|error| DriverError::bad(error.to_string()))?;
     docker_pull_image(state, &manifest.odoo_runtime.deployment_ref).await?;
     docker_pull_image(state, &manifest.extension_bundle.oci_ref).await?;
     if state.config.extension_helper_image.contains("@sha256:") {

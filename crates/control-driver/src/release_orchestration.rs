@@ -37,6 +37,61 @@ pub fn validate_target_snapshot(
     }
 }
 
+/// Closed validation failure for deployment-platform release selection.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+pub enum ReleasePlatformError {
+    /// No Linux descriptor matches the architecture of this driver host.
+    #[error("release has no descriptor for the deployment host platform")]
+    RuntimePlatformMissing,
+    /// The release does not contain the matching extension descriptor.
+    #[error("extension platform descriptor is absent")]
+    ExtensionPlatformMissing,
+    /// The release does not contain a qualification for the selected pair.
+    #[error("pair qualification is absent")]
+    PairQualificationMissing,
+}
+
+/// Selects the complete, mutually-qualified release descriptor for this host.
+///
+/// Keeping host architecture selection beside release orchestration makes the
+/// driver package the owner of the release contract. Callers receive borrowed
+/// manifest data and cannot accidentally combine descriptors from different
+/// platforms.
+pub fn selected_release_platform(
+    manifest: &control_domain::release::ApplicationReleaseManifest,
+) -> Result<
+    (
+        &control_domain::release::OdooRuntimePlatform,
+        &control_domain::release::ExtensionPlatform,
+        &control_domain::release::PairQualification,
+    ),
+    ReleasePlatformError,
+> {
+    let architecture = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        architecture => architecture,
+    };
+    let runtime = manifest
+        .odoo_runtime
+        .platforms
+        .iter()
+        .find(|value| value.platform.os == "linux" && value.platform.architecture == architecture)
+        .ok_or(ReleasePlatformError::RuntimePlatformMissing)?;
+    let extension = manifest
+        .extension_bundle
+        .platforms
+        .iter()
+        .find(|value| value.platform == runtime.platform)
+        .ok_or(ReleasePlatformError::ExtensionPlatformMissing)?;
+    let pair = manifest
+        .pair_qualifications
+        .iter()
+        .find(|value| value.platform == runtime.platform)
+        .ok_or(ReleasePlatformError::PairQualificationMissing)?;
+    Ok((runtime, extension, pair))
+}
+
 /// Closed durable disposition for any failed or uncertain release dispatch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AmbiguousDispatchDisposition;
