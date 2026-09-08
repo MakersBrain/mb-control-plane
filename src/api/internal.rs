@@ -3,7 +3,7 @@
 use super::*;
 use control_api::internal::{
     EffectFuture, EntitlementAck, InternalEffectError, InternalEffects, InternalError,
-    InternalState, TransactionalMailBody, VerifyIdTokenCommand,
+    InternalState, VerifyIdTokenCommand,
 };
 use control_persistence::api_internal::InternalPersistence;
 
@@ -16,6 +16,7 @@ pub(super) fn application_state(state: &AppState) -> InternalState {
             state.tenant_store.clone(),
         ),
         state.tenant_domain.clone(),
+        Arc::new(crate::telemetry::current_trace_context),
     )
 }
 
@@ -92,27 +93,6 @@ pub(super) async fn verify_odoo_id_token(
         .await
         .map(Json)
         .map_err(application_error)
-}
-
-pub(super) async fn webshop_transactional_mail(
-    State(state): State<Arc<AppState>>,
-    Extension(authority): Extension<InternalRouteAuthority>,
-    headers: HeaderMap,
-    Path(workshop_id): Path<Uuid>,
-    Json(body): Json<TransactionalMailBody>,
-) -> ApiResult<(StatusCode, Json<Value>)> {
-    authority.require(InternalRouteAccess::TenantBridgePath, Some(workshop_id))?;
-    let key = idempotency(&headers)?;
-    let (status, body) = control_api::internal::enqueue_transactional_mail(
-        &application_state(&state),
-        workshop_id,
-        key,
-        body,
-        crate::telemetry::current_trace_context(),
-    )
-    .await
-    .map_err(application_error)?;
-    Ok((status, Json(body)))
 }
 
 pub(super) async fn paperless_event(

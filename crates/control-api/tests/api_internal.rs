@@ -168,6 +168,7 @@ async fn fixture() -> Fixture {
     let state = InternalState::new(
         InternalPersistence::new(store.clone(), store.worker_tenant_scope()),
         "example.test".into(),
+        std::sync::Arc::new(control_persistence::W3cTraceContext::default),
     );
     Fixture {
         store,

@@ -1062,6 +1062,18 @@ macro_rules! internal_routes {
             )+
             router
                 .merge(
+                    control_api::internal::webshop_transactional_mail_router::<Arc<AppState>>(
+                        internal_state.clone(),
+                    )
+                    .route_layer(axum::middleware::from_fn_with_state(
+                        InternalRouteAuthorization {
+                            lookup: lookup.clone(),
+                            access: InternalRouteAccess::TenantBridgePath,
+                        },
+                        enforce_internal_route_access,
+                    )),
+                )
+                .merge(
                     control_api::internal::mail_event_router::<Arc<AppState>>(internal_state)
                         .route_layer(axum::middleware::from_fn_with_state(
                             InternalRouteAuthorization {
@@ -1084,6 +1096,12 @@ macro_rules! internal_routes {
                     access: InternalRouteAccess::$access,
                 },)+
             ];
+            specs.insert(3, InternalRouteSpec {
+                path: "/internal/v1/workshops/{workshop_id}/webshop-mails",
+                method: "post",
+                handler: "control_api::internal::webshop_transactional_mail_handler",
+                access: InternalRouteAccess::TenantBridgePath,
+            });
             specs.insert(5, InternalRouteSpec {
                 path: "/internal/v1/mail-events",
                 method: "post",
@@ -1105,7 +1123,6 @@ internal_routes! {
     "/internal/v1/paperless/{workshop_id}/events" => [post(internal::paperless_event) => TenantBridgePath];
     "/internal/v1/workshops/{workshop_id}/inventory-captures" => [post(internal::inventory_capture) => TenantBridgePath];
     "/internal/v1/workshops/{workshop_id}/inventory-product-lookups" => [post(internal::inventory_product_lookup) => TenantBridgePath];
-    "/internal/v1/workshops/{workshop_id}/webshop-mails" => [post(internal::webshop_transactional_mail) => TenantBridgePath];
     "/internal/v1/workshops/{workshop_id}/oidc/verify" => [post(internal::verify_odoo_id_token) => TenantBridgePath];
     "/internal/v1/tenants/{workshop_id}/reconcile" => [post(internal::reconcile_tenant) => InternalService];
     "/internal/v1/entitlements/{workshop_id}/ack" => [post(internal::ack_entitlement) => InternalService];

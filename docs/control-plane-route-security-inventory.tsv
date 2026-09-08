@@ -85,7 +85,7 @@ public	POST	/v1/operations/{id}/retry	Authenticated	operations::retry_operation
 internal	POST	/internal/v1/paperless/{workshop_id}/events	TenantBridgePath	internal::paperless_event
 internal	POST	/internal/v1/workshops/{workshop_id}/inventory-captures	TenantBridgePath	internal::inventory_capture
 internal	POST	/internal/v1/workshops/{workshop_id}/inventory-product-lookups	TenantBridgePath	internal::inventory_product_lookup
-internal	POST	/internal/v1/workshops/{workshop_id}/webshop-mails	TenantBridgePath	internal::webshop_transactional_mail
+internal	POST	/internal/v1/workshops/{workshop_id}/webshop-mails	TenantBridgePath	control_api::internal::webshop_transactional_mail_handler
 internal	POST	/internal/v1/workshops/{workshop_id}/oidc/verify	TenantBridgePath	internal::verify_odoo_id_token
 internal	POST	/internal/v1/mail-events	MailEventGateway	control_api::internal::mail_event_handler
 internal	POST	/internal/v1/tenants/{workshop_id}/reconcile	InternalService	internal::reconcile_tenant

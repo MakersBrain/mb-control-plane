@@ -5,6 +5,8 @@ use std::pin::Pin;
 
 use std::sync::Arc;
 
+use axum::extract::Path;
+use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -31,15 +33,21 @@ const PRODUCT_LOOKUP_PROVIDER: &str = "upcitemdb";
 pub struct InternalState {
     persistence: InternalPersistence,
     tenant_domain: String,
+    trace: Arc<dyn Fn() -> W3cTraceContext + Send + Sync>,
 }
 
 impl InternalState {
     /// Constructs internal application state.
     #[must_use]
-    pub fn new(persistence: InternalPersistence, tenant_domain: String) -> Self {
+    pub fn new(
+        persistence: InternalPersistence,
+        tenant_domain: String,
+        trace: Arc<dyn Fn() -> W3cTraceContext + Send + Sync>,
+    ) -> Self {
         Self {
             persistence,
             tenant_domain,
+            trace,
         }
     }
 }
@@ -55,6 +63,41 @@ where
     Router::new()
         .route("/internal/v1/mail-events", post(mail_event_handler))
         .layer(Extension(state))
+}
+
+/// Builds the tenant-scoped transactional-mail route.
+pub fn webshop_transactional_mail_router<S>(state: Arc<InternalState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(
+            "/internal/v1/workshops/{workshop_id}/webshop-mails",
+            post(webshop_transactional_mail_handler),
+        )
+        .layer(Extension(state))
+}
+
+async fn webshop_transactional_mail_handler(
+    Extension(state): Extension<Arc<InternalState>>,
+    headers: HeaderMap,
+    Path(workshop_id): Path<Uuid>,
+    Json(body): Json<TransactionalMailBody>,
+) -> Result<(StatusCode, Json<Value>), InternalError> {
+    let idempotency_key = headers
+        .get("idempotency-key")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| {
+            (1..=255).contains(&value.len())
+                && value.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'/' | b'-')
+                })
+        })
+        .ok_or(InternalError::Precondition("Idempotency-Key is required"))?;
+    enqueue_transactional_mail(&state, workshop_id, idempotency_key, body, (state.trace)())
+        .await
+        .map(|(status, body)| (status, Json(body)))
 }
 
 async fn mail_event_handler(
