@@ -39,7 +39,7 @@ pub(super) async fn release_fleet(
         .filter(|value| !value.is_empty())
         .ok_or_else(|| DriverError::bad("release_id is required"))?;
     let run = control_persistence::driver_release_operation::fleet_run(
-        &state.store,
+        &state.persistence.store,
         &lease.authority,
         fleet_run,
         release_id,
@@ -54,7 +54,7 @@ pub(super) async fn release_fleet(
         return Err(DriverError::bad("fleet run is not adoptable"));
     }
     let fenced = control_persistence::driver_release_operation::fence_fleet_run(
-        &state.store,
+        &state.persistence.store,
         &lease.authority,
         &run,
     )
@@ -66,7 +66,7 @@ pub(super) async fn release_fleet(
         ));
     }
     let release_row = control_persistence::driver_release_operation::application_release(
-        &state.store,
+        &state.persistence.store,
         &lease.authority,
         &run,
     )
@@ -123,7 +123,7 @@ pub(super) async fn release_fleet(
             .map_err(|error| DriverError::bad(error.to_string()))?;
 
     let active_slot = control_persistence::driver_release_operation::active_runtime_slot(
-        &state.store,
+        &state.persistence.store,
         &lease.authority,
     )
     .await
@@ -171,7 +171,7 @@ pub(super) async fn release_fleet(
             };
             renew_release_driver_lease(state, lease).await?;
             match control_persistence::driver_release_operation::fail_release_tenant_preparation(
-                &state.tenant_ledger,
+                &state.persistence.tenant_ledger,
                 &lease.authority,
                 tenant,
                 failure,
@@ -192,7 +192,7 @@ pub(super) async fn release_fleet(
                 }
             }
             control_persistence::driver_release_operation::pause_fleet_run(
-                &state.store,
+                &state.persistence.store,
                 &lease.authority,
                 &run,
             )
@@ -221,7 +221,7 @@ pub(super) async fn release_fleet(
 
     renew_release_driver_lease(state, lease).await?;
     let changed = control_persistence::driver_release_operation::begin_activation(
-        &state.store,
+        &state.persistence.store,
         &lease.authority,
         &run,
         target_slot,
@@ -254,7 +254,7 @@ pub(super) async fn release_fleet(
     }
     let prepared_tenants = release_tenant_evidence(&tenants);
     let existing_intent = control_persistence::driver_release_operation::activation_intent(
-        &state.store,
+        &state.persistence.store,
         &lease.authority,
         &run,
     )
@@ -279,7 +279,7 @@ pub(super) async fn release_fleet(
         let digest = planned_release_route_digest(state, &runtime_container, &tenants)?;
         let action_id = Uuid::new_v4();
         control_persistence::driver_release_operation::create_activation_intent(
-            &state.store,
+            &state.persistence.store,
             &lease.authority,
             &run,
             &control_persistence::driver_release_operation::NewActivationIntent {
@@ -328,7 +328,7 @@ pub(super) async fn release_fleet(
     observe_running_release_gateway_generation(state, &gateway_identity).await?;
     remove_release_route_backups(state, lease, &tenants).await?;
     let changed = control_persistence::driver_release_operation::observe_activation_intent(
-        &state.store,
+        &state.persistence.store,
         &lease.authority,
         &intent,
     )
@@ -450,7 +450,7 @@ impl<'a> ReleaseRollbackEffects for LiveReleaseRollbackEffects<'a> {
     type Applied = control_persistence::driver_release_operation::ReleaseDatabaseRollback;
 
     async fn admit(&self) -> Result<Self::Admitted, DriverError> {
-        let store: &'a Store = &self.state.store;
+        let store: &'a Store = &self.state.persistence.store;
         match control_persistence::driver_release_operation::admit_release_database_rollback(
             store,
             &self.lease.authority,
@@ -486,7 +486,7 @@ impl<'a> ReleaseRollbackEffects for LiveReleaseRollbackEffects<'a> {
 
     async fn apply(&self, admitted: Self::Admitted) -> Result<Self::Applied, DriverError> {
         control_persistence::driver_release_operation::apply_release_database_rollback(
-            &self.state.postgres,
+            &self.state.persistence.postgres,
             admitted,
         )
         .await
@@ -499,8 +499,8 @@ impl<'a> ReleaseRollbackEffects for LiveReleaseRollbackEffects<'a> {
 
     async fn verify(&self, rollback: &Self::Applied) -> Result<bool, DriverError> {
         control_persistence::driver_release_operation::verify_release_database_rollback(
-            &self.state.store,
-            &self.state.postgres,
+            &self.state.persistence.store,
+            &self.state.persistence.postgres,
             &self.lease.authority,
             rollback,
         )
@@ -548,7 +548,7 @@ impl<'a> ReleaseRollbackEffects for LiveReleaseRollbackEffects<'a> {
 
     async fn record(&self, rollback: &Self::Applied) -> Result<bool, DriverError> {
         control_persistence::driver_release_operation::record_release_database_rollback(
-            &self.state.store,
+            &self.state.persistence.store,
             &self.lease.authority,
             rollback,
         )
@@ -601,7 +601,7 @@ async fn prepare_initial_release(
         .and_then(Value::as_str)
         .ok_or_else(|| DriverError::bad("manifest_digest is required"))?;
     let release_row = control_persistence::driver_release_operation::initial_application_release(
-        &state.store,
+        &state.persistence.store,
         &lease.authority,
         release_id,
     )
@@ -640,7 +640,7 @@ async fn prepare_initial_release(
     let extension_volume = require_initial_empty_fleet_before(
         || async {
             control_persistence::driver_release_operation::initial_release_preparable(
-                &state.store,
+                &state.persistence.store,
                 &lease.authority,
                 release_id,
                 registry_version,
@@ -658,7 +658,7 @@ async fn prepare_initial_release(
         control_driver::release_orchestration::selected_release_platform(&manifest)
             .map_err(|error| DriverError::bad(error.to_string()))?;
     if let Some(prepared) = control_persistence::driver_release_operation::prepared_initial_runtime(
-        &state.store,
+        &state.persistence.store,
         &lease.authority,
         release_id,
     )
@@ -682,7 +682,7 @@ async fn prepare_initial_release(
     let (runtime_password, _runtime_role_authority) =
         ensure_release_runtime_role(state, &runtime_role, lease).await?;
     let slot_selection = control_persistence::driver_release_operation::initial_runtime_slot(
-        &state.store,
+        &state.persistence.store,
         &lease.authority,
         release_id,
         registry_version,
@@ -764,7 +764,7 @@ async fn prepare_initial_release(
     let installed_addon_versions =
         serde_json::to_value(&manifest.addons).map_err(DriverError::internal)?;
     let prepared = control_persistence::driver_release_operation::record_prepared_initial_runtime(
-        &state.store,
+        &state.persistence.store,
         &lease.authority,
         &control_persistence::driver_release_operation::NewPreparedInitialRuntime {
             target_slot: &target_slot,
@@ -858,7 +858,7 @@ async fn release_tenants(
     release_id: &str,
 ) -> Result<Vec<ReleaseTenant>, DriverError> {
     control_persistence::driver_release_operation::tenants(
-        &state.store,
+        &state.persistence.store,
         &lease.authority,
         fleet_run,
         release_id,
@@ -963,7 +963,7 @@ async fn materialize_extension(
     ));
     for _ in 0..16 {
         let claim = match control_persistence::driver_release_operation::claim_failed_extension_volume_gc(
-            &state.store,
+            &state.persistence.store,
             authority,
             Uuid::new_v4(),
         )
@@ -980,7 +980,7 @@ async fn materialize_extension(
         // Both a deletion and a definite absence authorize durable completion.
         let _deleted = docker_delete_extension_volume(state, claim.volume_name()).await?;
         match control_persistence::driver_release_operation::complete_extension_volume_gc(
-            &state.store,
+            &state.persistence.store,
             authority,
             &claim,
         )
@@ -998,7 +998,7 @@ async fn materialize_extension(
         }
     }
     let preparation = match control_persistence::driver_release_operation::admit_extension_volume_preparation(
-        &state.store,
+        &state.persistence.store,
         authority,
         &control_persistence::driver_release_operation::ExtensionVolumePreparationRequest {
             volume_name: &volume,
@@ -1034,7 +1034,7 @@ async fn materialize_extension(
             "HostConfig":{"NetworkMode":"none","ReadonlyRootfs":true,"CapDrop":["ALL"],"PidsLimit":64,"Memory":536870912,"Tmpfs":{"/tmp":"rw,noexec,nosuid,size=64m"},"Binds":[format!("{volume}:/target:ro")]}
         })).await?;
         match control_persistence::driver_release_operation::record_verified_extension_volume(
-            &state.store,
+            &state.persistence.store,
             authority,
             &preparation,
         )
@@ -1109,7 +1109,7 @@ async fn materialize_extension(
     extraction?;
     cleanup?;
     match control_persistence::driver_release_operation::record_verified_extension_volume(
-        &state.store,
+        &state.persistence.store,
         authority,
         &preparation,
     )
@@ -1188,8 +1188,8 @@ async fn ensure_release_runtime_role(
     secure_directory(&directory).map_err(DriverError::internal)?;
     let password_path = directory.join(role);
     let role_observation = control_persistence::driver_release_operation::release_runtime_role(
-        &state.store,
-        &state.postgres,
+        &state.persistence.store,
+        &state.persistence.postgres,
         &lease.authority,
         role,
     )
@@ -1226,8 +1226,8 @@ async fn ensure_release_runtime_role(
     .map_err(DriverError::internal)?;
     if !exists {
         let created = control_persistence::driver_release_operation::create_release_runtime_role(
-            &state.store,
-            &state.postgres,
+            &state.persistence.store,
+            &state.persistence.postgres,
             &lease.authority,
             &bound_role,
             &password,
@@ -1284,7 +1284,7 @@ async fn prepare_release_tenant(
     renew_release_driver_lease(state, lease).await?;
     let mut preparation = exact_release_tenant_preparation(
         control_persistence::driver_release_operation::release_tenant_preparation(
-            &state.tenant_ledger,
+            &state.persistence.tenant_ledger,
             &lease.authority,
             tenant,
         )
@@ -1297,7 +1297,7 @@ async fn prepare_release_tenant(
         renew_release_driver_lease(state, lease).await?;
         preparation = exact_release_tenant_preparation(
             control_persistence::driver_release_operation::advance_release_tenant_preparation(
-                &state.tenant_ledger,
+                &state.persistence.tenant_ledger,
                 &lease.authority,
                 tenant,
                 &preparation,
@@ -1317,7 +1317,7 @@ async fn prepare_release_tenant(
         renew_release_driver_lease(state, lease).await?;
         preparation = exact_release_tenant_preparation(
             control_persistence::driver_release_operation::advance_release_tenant_preparation(
-                &state.tenant_ledger,
+                &state.persistence.tenant_ledger,
                 &lease.authority,
                 tenant,
                 &preparation,
@@ -1343,7 +1343,7 @@ async fn prepare_release_tenant(
         renew_release_driver_lease(state, lease).await?;
         preparation = exact_release_tenant_preparation(
             control_persistence::driver_release_operation::advance_release_tenant_preparation(
-                &state.tenant_ledger,
+                &state.persistence.tenant_ledger,
                 &lease.authority,
                 tenant,
                 &preparation,
@@ -1372,7 +1372,7 @@ async fn prepare_release_tenant(
         renew_release_driver_lease(state, lease).await?;
         preparation = exact_release_tenant_preparation(
             control_persistence::driver_release_operation::advance_release_tenant_preparation(
-                &state.tenant_ledger,
+                &state.persistence.tenant_ledger,
                 &lease.authority,
                 tenant,
                 &preparation,
@@ -1390,7 +1390,7 @@ async fn prepare_release_tenant(
         renew_release_driver_lease(state, lease).await?;
         preparation = exact_release_tenant_preparation(
             control_persistence::driver_release_operation::advance_release_tenant_preparation(
-                &state.tenant_ledger,
+                &state.persistence.tenant_ledger,
                 &lease.authority,
                 tenant,
                 &preparation,
@@ -1422,8 +1422,8 @@ async fn isolate_release_database(
     lease: &ReleaseDriverLease,
 ) -> Result<(), DriverError> {
     let isolated = control_persistence::driver_release_operation::isolate_release_database(
-        &state.store,
-        &state.postgres,
+        &state.persistence.store,
+        &state.persistence.postgres,
         &lease.authority,
         tenant,
         runtime_role,
@@ -1447,8 +1447,8 @@ async fn isolate_release_database(
     };
     drain_database_sessions(state, &tenant.database_ref).await?;
     match control_persistence::driver_release_operation::verify_release_database_isolation(
-        &state.store,
-        &state.postgres,
+        &state.persistence.store,
+        &state.persistence.postgres,
         &lease.authority,
         &isolated,
     )

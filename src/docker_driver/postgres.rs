@@ -71,25 +71,25 @@ pub(super) async fn replace_database_owned(
         "select pg_terminate_backend(pid) from pg_stat_activity where datname=$1 and pid<>pg_backend_pid()",
     )
     .bind(database)
-    .execute(&state.postgres)
+    .execute(&state.persistence.postgres)
     .await
     .map_err(DriverError::internal)?;
     let exists: bool =
         sqlx::query_scalar("select exists(select 1 from pg_database where datname=$1)")
             .bind(database)
-            .fetch_one(&state.postgres)
+            .fetch_one(&state.persistence.postgres)
             .await
             .map_err(DriverError::internal)?;
     if exists {
         sqlx::query(AssertSqlSafe(format!("drop database \"{database}\"")))
-            .execute(&state.postgres)
+            .execute(&state.persistence.postgres)
             .await
             .map_err(DriverError::internal)?;
     }
     sqlx::query(AssertSqlSafe(format!(
         "create database \"{database}\" owner \"{owner}\""
     )))
-    .execute(&state.postgres)
+    .execute(&state.persistence.postgres)
     .await
     .map_err(DriverError::internal)?;
     Ok(())
@@ -103,13 +103,13 @@ pub(super) async fn drop_database(state: &DriverState, database: &str) -> Result
         "select pg_terminate_backend(pid) from pg_stat_activity where datname=$1 and pid<>pg_backend_pid()",
     )
     .bind(database)
-    .execute(&state.postgres)
+    .execute(&state.persistence.postgres)
     .await
     .map_err(DriverError::internal)?;
     sqlx::query(AssertSqlSafe(format!(
         "drop database if exists \"{database}\""
     )))
-    .execute(&state.postgres)
+    .execute(&state.persistence.postgres)
     .await
     .map_err(DriverError::internal)?;
     Ok(())

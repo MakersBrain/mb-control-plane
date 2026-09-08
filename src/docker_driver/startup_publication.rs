@@ -373,7 +373,7 @@ pub(super) async fn admit(
     .bind(route_lease_token)
     .bind(request.ttl_seconds)
     .bind(STARTUP_PUBLICATION_PROTOCOL_VERSION)
-    .fetch_all(&state.ledger)
+    .fetch_all(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     let row = exactly_one(
@@ -417,7 +417,7 @@ pub(super) async fn record_prior(
         .bind(pg_file_identity(observation.directory_inode)?)
         .bind(observation.effect_run_id)
         .bind(observation.projection_set_digest.as_deref())
-        .fetch_one(&state.ledger)
+        .fetch_one(&state.persistence.ledger)
         .await
         .map_err(DriverError::internal)?,
         "startup publication prior observation was fenced",
@@ -457,7 +457,7 @@ pub(super) async fn renew(
     .bind(lease.route_lease_token)
     .bind(lease.global_fence_token)
     .bind(ttl_seconds)
-    .fetch_one(&state.ledger)
+    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     transition(renewed, "startup publication lease was lost")
@@ -492,7 +492,7 @@ pub(super) async fn read_batch(
     .bind(lease.global_fence_token)
     .bind(after)
     .bind(limit)
-    .fetch_all(&state.ledger)
+    .fetch_all(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     if rows.len() > limit as usize {
@@ -556,7 +556,7 @@ pub(super) async fn record_candidate(
     .bind(&observation.evidence)
     .bind(rendered_digest)
     .bind(candidate_evidence)
-    .fetch_one(&state.ledger)
+    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     transition(recorded, "startup publication candidate was fenced")
@@ -584,7 +584,7 @@ pub(super) async fn seal(
     .bind(lease.global_fence_token)
     .bind(count)
     .bind(&seal.projection_set_digest)
-    .fetch_one(&state.ledger)
+    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     transition(sealed, "startup publication seal was fenced")
@@ -609,7 +609,7 @@ pub(super) async fn start_publication(
     .bind(lease.route_lease_token)
     .bind(lease.global_fence_token)
     .bind(projection_set_digest)
-    .fetch_one(&state.ledger)
+    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     transition(started, "startup publication start was fenced")
@@ -641,7 +641,7 @@ pub(super) async fn observe(
     .bind(&observation.selector)
     .bind(observation.effect_run_id)
     .bind(observation.projection_set_digest.as_deref())
-    .fetch_one(&state.ledger)
+    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     transition(observed, "startup publication observation was fenced")
@@ -675,7 +675,7 @@ pub(super) async fn finish(
     .bind(lease.route_lease_token)
     .bind(lease.global_fence_token)
     .bind(&response)
-    .fetch_one(&state.ledger)
+    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     transition(finished, "startup publication finalization was fenced")?;
@@ -703,7 +703,7 @@ pub(super) async fn abort(
     .bind(pg_file_identity(observed_prior.directory_inode)?)
     .bind(observed_prior.effect_run_id)
     .bind(observed_prior.projection_set_digest.as_deref())
-    .fetch_one(&state.ledger)
+    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     transition(aborted, "startup publication abort was fenced")
@@ -731,7 +731,7 @@ pub(super) async fn claim_interrupted(
     .bind(state.instance_id)
     .bind(reconciliation_token)
     .bind(ttl_seconds)
-    .fetch_all(&state.ledger)
+    .fetch_all(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     let row = exactly_one(
@@ -782,7 +782,7 @@ pub(super) async fn finish_interrupted(
             .and_then(|value| value.projection_set_digest.as_deref()),
     )
     .bind(response)
-    .fetch_one(&state.ledger)
+    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     transition(
@@ -808,7 +808,7 @@ async fn lease_transition_query(
     .bind(lease.global_lease_token)
     .bind(lease.route_lease_token)
     .bind(lease.global_fence_token)
-    .fetch_one(&state.ledger)
+    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)
 }

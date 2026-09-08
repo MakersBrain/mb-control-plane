@@ -231,7 +231,7 @@ async fn admit_startup_route_rebuild(
     .bind(global_lease_token)
     .bind(route_lease_token)
     .bind(ROUTE_APPLICATION_LEASE_SECONDS)
-    .fetch_one(&state.ledger)
+    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     tracing::Span::current().record("route.outcome", row.0.as_str());
@@ -275,7 +275,7 @@ async fn renew_startup_route_rebuild(
     .bind(lease.route_lease_token)
     .bind(lease.global_fence_token)
     .bind(ROUTE_APPLICATION_LEASE_SECONDS)
-    .fetch_one(&state.ledger)
+    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     if !renewed {
@@ -354,7 +354,7 @@ async fn assert_startup_global_fence(
     .bind(lease.execution_token)
     .bind(lease.global_lease_token)
     .bind(lease.global_fence_token)
-    .fetch_one(&state.ledger)
+    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     if !current {
@@ -386,7 +386,7 @@ async fn assert_startup_workshop_fence(
     .bind(&route.disposition)
     .bind(&route.action)
     .bind(route.route_fence_token)
-    .fetch_one(&state.ledger)
+    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     if !current {
@@ -415,7 +415,7 @@ async fn finish_startup_route_rebuild(
     .bind(outcome)
     .bind(response)
     .bind(Option::<&str>::None)
-    .fetch_one(&state.ledger)
+    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     if !finished {
@@ -445,7 +445,7 @@ async fn read_startup_route_rebuild(
         .bind(lease.global_fence_token)
         .bind(after)
         .bind(500_i32)
-        .fetch_all(&state.ledger)
+        .fetch_all(&state.persistence.ledger)
         .await
         .map_err(DriverError::internal)?;
         if batch.is_empty() {
@@ -479,7 +479,7 @@ async fn startup_projection_source(
     .bind(lease.global_fence_token)
     .bind(workshop)
     .bind(&state.config.tenant_domain)
-    .fetch_one(&state.ledger)
+    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     if source.0 != "read" {
@@ -528,7 +528,7 @@ async fn initialize_startup_route_projections(
         .bind(disposition)
         .bind(projection)
         .bind(digest)
-        .fetch_one(&state.ledger)
+        .fetch_one(&state.persistence.ledger)
         .await
         .map_err(DriverError::internal)?;
         if initialized.0 != "initialized" && initialized.0 != "already_initialized" {
@@ -709,7 +709,7 @@ async fn record_startup_route_candidate(
     .bind(route.projection.route_fence_token)
     .bind(&route.rendered_digest)
     .bind(evidence)
-    .fetch_one(&state.ledger)
+    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     if !recorded {
@@ -742,7 +742,7 @@ async fn apply_startup_route_rebuild(
     .bind(lease.global_lease_token)
     .bind(lease.route_lease_token)
     .bind(lease.global_fence_token)
-    .fetch_one(&state.ledger)
+    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     if !began {
@@ -825,7 +825,7 @@ async fn fail_closed_startup_route_rebuild(
     .bind(lease.global_lease_token)
     .bind(lease.route_lease_token)
     .bind(lease.global_fence_token)
-    .fetch_one(&state.ledger)
+    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     if !began {
@@ -1986,7 +1986,7 @@ async fn reconcile_legacy(state: &DriverState) -> StartupReport {
                 coalesce(evidence->>'runtime_config_digest','')
            from control.runtime_release_slots where runtime_key='shared-odoo' order by slot",
     )
-    .fetch_all(&state.ledger)
+    .fetch_all(&state.persistence.ledger)
     .await
     {
         Ok(value) => value,
@@ -2003,7 +2003,7 @@ async fn reconcile_legacy(state: &DriverState) -> StartupReport {
         "select exists(select 1 from control.release_fleet_runs
           where state in ('preflighting','preparing','paused','activating'))",
     )
-    .fetch_one(&state.ledger)
+    .fetch_one(&state.persistence.ledger)
     .await
     .unwrap_or(true);
     let slot_plan = slot_startup_plan(slots.iter().map(|(_, state, _, _)| state.as_str()));
@@ -2281,7 +2281,7 @@ async fn reconcile_paperless(
               where workshop_id=$1 and service='paperless' and runtime_spec is not null",
         )
         .bind(workshop)
-        .fetch_optional(&state.ledger)
+        .fetch_optional(&state.persistence.ledger)
         .await
         .map_err(DriverError::internal)?
         .ok_or_else(|| DriverError::internal("Paperless runtime specification is missing"))?;
@@ -2521,7 +2521,12 @@ async fn collect_tenant_routes(
 }
 
 async fn load_tenant_routes(state: &DriverState) -> Result<Vec<TenantRoute>, DriverError> {
-    let mut transaction = state.ledger.begin().await.map_err(DriverError::internal)?;
+    let mut transaction = state
+        .persistence
+        .ledger
+        .begin()
+        .await
+        .map_err(DriverError::internal)?;
     sqlx::query("set transaction isolation level repeatable read read only")
         .execute(&mut *transaction)
         .await

@@ -473,7 +473,7 @@ async fn observe_release_runtime_with_fs<F: ReleaseRuntimeObservationFsPort>(
             ReleaseExecutorObservationTarget::new(job, tenant.adoption_id)
         })
         .collect::<Vec<_>>();
-    let postgres = Store::from_existing_pool(state.postgres.clone());
+    let postgres = Store::from_existing_pool(state.persistence.postgres.clone());
     match observe_release_executor_fleet_quiescence(
         &LiveExecutorRuntimeObservation { state },
         &postgres,
@@ -506,7 +506,7 @@ async fn observe_release_runtime_with_fs<F: ReleaseRuntimeObservationFsPort>(
     }
     observe_candidate_policy(state, &runtime_container, &candidate).await?;
 
-    let old_slot = retained_slot(&state.store, target_slot)
+    let old_slot = retained_slot(&state.persistence.store, target_slot)
         .await
         .map_err(|_| DriverError::internal("retained runtime observation failed"))?;
     let old_container = state.config.docker_resource(format!("odoo-{old_slot}"));
@@ -620,7 +620,7 @@ async fn load_verified_tenants(
         DriverError::internal("release runtime reconciliation authority is absent")
     })?;
     tenants(
-        &state.store,
+        &state.persistence.store,
         &TenantRequest {
             reconciliation_id: authority.reconciliation_id,
             instance_owner: authority.instance_owner,
@@ -741,7 +741,7 @@ async fn database_access_matches(
     if !safe_pg_identifier(database) || !safe_pg_identifier(target_role) {
         return Ok(false);
     }
-    let acl_matches = database_acl_matches(&state.postgres, target_role, database)
+    let acl_matches = database_acl_matches(&state.persistence.postgres, target_role, database)
         .await
         .map_err(|_| DriverError::internal("database authority observation failed"))?;
     if !acl_matches {
