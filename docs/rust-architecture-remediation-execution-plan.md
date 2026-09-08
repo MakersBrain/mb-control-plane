@@ -40,7 +40,8 @@ must not be read as current counts.
 
 Current measured state:
 
-- The complete five-route webshop HTTP family is now owned by `control-api`:
+- The complete five-route webshop HTTP family is owned by `control-api` at
+  `de196ff` (`refactor: move webshop routes to API package`):
   platform and workshop dashboards, refresh, completion, and deactivation use
   package handlers, method-specific route metadata, least-capability state,
   strict header/error/ETag projection, and request-time trace injection. The
@@ -77,7 +78,9 @@ Current measured state:
   and unactivated, without adapter-level PostgreSQL proof or a closed
   application projection, and is not evidence of replacement completeness.
   Migration 0033 and all active recovery orchestration remain unchanged.
-- The zero-consumer 822-line release-route recovery coordinator and its
+- The dormant-driver checkpoint `618a424` (`refactor: remove dormant release
+  recovery coordinator`) deletes the zero-consumer 822-line release-route
+  recovery coordinator and its
   reciprocal request-specific validation seam in the retained DB helper are
   deleted with their unreachable speculative semantics. This is retirement,
   not migration: `control_persistence::driver_release_route_recovery` and the
@@ -92,6 +95,10 @@ Current measured state:
   privacy validation before telemetry initialization and database connection.
   Root `src/worker.rs`, its export, compatibility-shim row, and worker import
   ledger rows are deleted without an alias or facade.
+- Worker startup composition is simplified at `df12488` (`refactor: simplify
+  worker startup composition`): the single-consumer generic application/factory
+  layer and unused database error are gone, while the stable binary directly
+  preserves preparation, telemetry, then database ordering.
 - The latest worker boundary checkpoint is `54d72cd` (`refactor: move worker
   runtime configuration to package`). `control-worker` now owns concrete,
   queue-minimal runtime configuration and transport construction; the root
