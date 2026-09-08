@@ -29,9 +29,10 @@ use crate::command::{
     CommandAdmission, CommandError, CommandResult, CommandTransaction, NewCommand,
 };
 use crate::config::ApiStateConfig;
-use crate::integrations::extraction::ExtractionBrokerClient;
+use crate::outbound_http::TraceRequestBuilderExt as _;
 use control_api::invitation::InvitationVerifier;
 use control_domain::{OperationKind, WorkshopRole, normalize_email};
+use control_extraction_client::ExtractionBrokerClient;
 use control_persistence::{NewOperation, Store, TenantStore};
 
 use control_api::request_id::{REQUEST_ID_HEADER, RequestId as HttpRequestId, ensure_request_id};
@@ -190,10 +191,12 @@ impl AppState {
             config.deployment_driver_socket.as_deref(),
         )?;
         let extraction_broker_token = config.extraction_broker_token.expose_for_construction();
-        let extraction_broker = ExtractionBrokerClient::new(
+        let extraction_broker = ExtractionBrokerClient::try_from_parts(
+            crate::outbound_http::extraction_broker_service_client()?,
             config.extraction_broker_url.as_str(),
             &extraction_broker_token,
             Duration::from_secs(12),
+            Arc::new(|request| request.with_current_trace_context()),
         )?;
         let deployment_driver_authorization =
             sensitive_bearer_header(config.deployment_driver_token.expose_for_construction())?;
@@ -349,41 +352,17 @@ async fn enforce_privacy_production_gate(
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    if state.synthetic_data_only {
-        return next.run(request).await;
-    }
-    let path = request.uri().path();
-    let allowed_without_approval = path.starts_with("/health/")
-        || matches!(
-            path,
-            "/openapi.json"
-                | "/v1/version"
-                | "/v1/me"
-                | "/v1/identity/link"
-                | "/internal/metrics"
-                | "/internal/metrics/live"
-                | "/internal/v1/application-releases"
-        )
-        || path.starts_with("/v1/privacy/requests")
-        || path.starts_with("/v1/platform/privacy")
-        || path.starts_with("/v1/platform/roles")
-        || path.starts_with("/v1/platform/releases")
-        || matches!(path, "/v1/platform/status" | "/v1/platform/overview");
-    if allowed_without_approval {
-        return next.run(request).await;
-    }
-    let allowed = sqlx::query_scalar::<_, bool>(
-        "select production_personal_data_allowed from control.privacy_platform_state where singleton",
+    let gate =
+        control_persistence::api_platform::PrivacyProductionGateStore::new(state.store.clone());
+    match control_api::platform::authorize_production_personal_data(
+        &gate,
+        state.synthetic_data_only,
+        request.uri().path(),
     )
-    .fetch_one(state.store.pool())
-    .await;
-    match allowed {
-        Ok(true) => next.run(request).await,
-        Ok(false) => ApiError::PrivacyGate(
-            "personal-data processing is blocked until controller, retention, processing-register and DPIA approvals are recorded",
-        )
-        .into_response(),
-        Err(error) => ApiError::Internal(error.into()).into_response(),
+    .await
+    {
+        Ok(()) => next.run(request).await,
+        Err(error) => ApiError::from(error).into_response(),
     }
 }
 

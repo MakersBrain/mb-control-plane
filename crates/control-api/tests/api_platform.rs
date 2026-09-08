@@ -5,25 +5,26 @@ use control_api::platform::{
     PlatformAuditQuery, PlatformError, PlatformOperationQuery, PlatformRoleGrant,
     PlatformRoleGrantCommand, PlatformRoleRevoke, PlatformRoleRevokeCommand,
     PlatformServiceOrigins, PrivacyDecision, PrivacyDecisionCommand, PrivacyIncidentAssessment,
-    PrivacyIncidentAssessmentCommand, PrivacyIncidentCreationCommand,
+    PrivacyIncidentAssessmentCommand, PrivacyIncidentCreationCommand, PrivacyProductionGateError,
     PrivacyRequestCreationCommand, ProcessorTaskAcknowledgement,
     ProcessorTaskAcknowledgementCommand, ReleaseAdoptionCommand, ReleaseLegalHold,
     ReleasePreflightCommand, ReleasePublicationCommand, RetentionRunCommand,
     WorkshopDeletionCommand, acknowledge_processor_task, adopt_release, assess_privacy_incident,
-    audit_events, authorize, authorize_privacy_request_creation, confirm_release_adoption,
-    confirm_workshop_deletion, create_legal_hold, create_privacy_incident, create_privacy_request,
-    create_retention_run, decide_privacy_request, email_deliveries, grant_platform_role,
-    operations, overview, platform_privacy_requests, platform_roles, preflight_release,
-    privacy_overview, publish_release, reconcile_workshop, release, release_legal_hold,
-    release_tenants, releases, retry_failed_release, revoke_platform_role,
-    schedule_workshop_deletion, status, subject_privacy_request, subject_privacy_requests, users,
-    validate_legal_hold_creation, validate_legal_hold_release, validate_platform_role_grant,
-    validate_platform_role_revoke, validate_privacy_decision, validate_privacy_incident_assessment,
+    audit_events, authorize, authorize_privacy_request_creation,
+    authorize_production_personal_data, confirm_release_adoption, confirm_workshop_deletion,
+    create_legal_hold, create_privacy_incident, create_privacy_request, create_retention_run,
+    decide_privacy_request, email_deliveries, grant_platform_role, operations, overview,
+    platform_privacy_requests, platform_roles, preflight_release, privacy_overview,
+    publish_release, reconcile_workshop, release, release_legal_hold, release_tenants, releases,
+    retry_failed_release, revoke_platform_role, schedule_workshop_deletion, status,
+    subject_privacy_request, subject_privacy_requests, users, validate_legal_hold_creation,
+    validate_legal_hold_release, validate_platform_role_grant, validate_platform_role_revoke,
+    validate_privacy_decision, validate_privacy_incident_assessment,
     validate_privacy_incident_creation, validate_privacy_request_creation,
     validate_processor_task_acknowledgement, validate_retention_run, workshop_detail, workshops,
 };
 use control_persistence::Store;
-use control_persistence::api_platform::PlatformOverviewStore;
+use control_persistence::api_platform::{PlatformOverviewStore, PrivacyProductionGateStore};
 use sha2::{Digest as _, Sha256};
 use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
@@ -33,6 +34,72 @@ struct Fixture {
     tenant_store: control_persistence::TenantStore,
     admin: sqlx::PgPool,
     database_name: String,
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn production_privacy_gate_preserves_bypass_decision_and_missing_singleton_semantics() {
+    let fixture = fixture().await;
+    let gate = PrivacyProductionGateStore::new(fixture.store.clone());
+
+    sqlx::query(
+        "update control.privacy_platform_state set production_personal_data_allowed=false,version=version+1 where singleton",
+    )
+    .execute(fixture.store.pool())
+    .await
+    .expect("disable production personal-data processing");
+    assert!(matches!(
+        authorize_production_personal_data(&gate, false, "/v1/workshops").await,
+        Err(PrivacyProductionGateError::Blocked(
+            "personal-data processing is blocked until controller, retention, processing-register and DPIA approvals are recorded"
+        ))
+    ));
+
+    let approver_id = Uuid::new_v4();
+    sqlx::query("insert into control.users(id,email) values($1,$2)")
+        .bind(approver_id)
+        .bind(format!("privacy-gate-{approver_id}@example.test"))
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert privacy gate approver");
+    sqlx::query("insert into control.retention_policy_versions(version,status,policy,policy_digest,controller_ref,approval_ref,approved_by,approved_at) values(1,'approved','{}',concat('sha256:',repeat('a',64)),'controller:test','retention-approval:test',$1,now())")
+        .bind(approver_id)
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert approved retention policy");
+    sqlx::query("insert into control.processing_register_versions(version,status,activities,register_digest,controller_ref,approval_ref,approved_by,approved_at) values(1,'approved','[]',concat('sha256:',repeat('b',64)),'controller:test','register-approval:test',$1,now())")
+        .bind(approver_id)
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert approved processing register");
+    sqlx::query(
+        "update control.privacy_platform_state set controller_ref='controller:test',approved_retention_policy_version=1,approved_processing_register_version=1,dpia_approval_ref='dpia:test',production_personal_data_allowed=true,version=version+1 where singleton",
+    )
+    .execute(fixture.store.pool())
+    .await
+    .expect("approve production personal-data processing");
+    authorize_production_personal_data(&gate, false, "/v1/workshops")
+        .await
+        .expect("durably approved request");
+
+    sqlx::query("delete from control.privacy_platform_state where singleton")
+        .execute(fixture.store.pool())
+        .await
+        .expect("remove singleton to prove bypass does not query");
+    authorize_production_personal_data(&gate, false, "/health/ready")
+        .await
+        .expect("path bypass without singleton read");
+    authorize_production_personal_data(&gate, true, "/v1/workshops")
+        .await
+        .expect("synthetic-data bypass without singleton read");
+    assert!(matches!(
+        authorize_production_personal_data(&gate, false, "/v1/workshops").await,
+        Err(PrivacyProductionGateError::Persistence(
+            control_persistence::PersistenceError::NotFound
+        ))
+    ));
+
+    fixture.cleanup().await;
 }
 
 #[tokio::test]

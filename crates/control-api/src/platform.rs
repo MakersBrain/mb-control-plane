@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use control_persistence::PersistenceError;
-use control_persistence::api_platform::PlatformOverviewStore;
+use control_persistence::api_platform::{PlatformOverviewStore, PrivacyProductionGateStore};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -62,6 +62,61 @@ pub enum PlatformError {
     /// Optimistic concurrency evidence no longer matches durable state.
     #[error("platform resource precondition failed")]
     PreconditionFailed(&'static str),
+}
+
+/// Failure while enforcing the production personal-data processing gate.
+#[derive(Debug, Error)]
+pub enum PrivacyProductionGateError {
+    /// Formal production-processing approvals are not currently recorded.
+    #[error("production personal-data processing is not approved")]
+    Blocked(&'static str),
+    /// The durable approval decision could not be read.
+    #[error("production personal-data gate persistence failed")]
+    Persistence(#[source] PersistenceError),
+}
+
+/// Authorizes one request against the production personal-data processing gate.
+///
+/// Synthetic-only deployments and the established policy-administration and
+/// health paths bypass the durable decision. Every other path reads the
+/// singleton approval before the request reaches authentication or its handler.
+pub async fn authorize_production_personal_data(
+    store: &PrivacyProductionGateStore,
+    synthetic_data_only: bool,
+    path: &str,
+) -> Result<(), PrivacyProductionGateError> {
+    if synthetic_data_only || production_personal_data_bypass(path) {
+        return Ok(());
+    }
+    if store
+        .production_personal_data_allowed()
+        .await
+        .map_err(PrivacyProductionGateError::Persistence)?
+    {
+        return Ok(());
+    }
+    Err(PrivacyProductionGateError::Blocked(
+        "personal-data processing is blocked until controller, retention, processing-register and DPIA approvals are recorded",
+    ))
+}
+
+fn production_personal_data_bypass(path: &str) -> bool {
+    path.starts_with("/health/")
+        || matches!(
+            path,
+            "/openapi.json"
+                | "/v1/version"
+                | "/v1/me"
+                | "/v1/identity/link"
+                | "/internal/metrics"
+                | "/internal/metrics/live"
+                | "/internal/v1/application-releases"
+        )
+        || path.starts_with("/v1/privacy/requests")
+        || path.starts_with("/v1/platform/privacy")
+        || path.starts_with("/v1/platform/roles")
+        || path.starts_with("/v1/platform/releases")
+        || matches!(path, "/v1/platform/status" | "/v1/platform/overview")
 }
 
 /// Confirmation body for scheduling workshop deletion.
@@ -2699,6 +2754,50 @@ pub async fn audit_events(
 mod tests {
     use crate::authentication::{PlatformPermission, Principal};
     use uuid::Uuid;
+
+    #[test]
+    fn production_privacy_gate_path_policy_preserves_exact_bypass_contract() {
+        for path in [
+            "/health/ready",
+            "/openapi.json",
+            "/v1/version",
+            "/v1/me",
+            "/v1/identity/link",
+            "/internal/metrics",
+            "/internal/metrics/live",
+            "/internal/v1/application-releases",
+            "/v1/privacy/requests",
+            "/v1/privacy/requests/one",
+            "/v1/privacy/requestssuffix",
+            "/v1/platform/privacy",
+            "/v1/platform/privacy/incidents",
+            "/v1/platform/roles",
+            "/v1/platform/roles/one",
+            "/v1/platform/releases",
+            "/v1/platform/releases/one",
+            "/v1/platform/releasessuffix",
+            "/v1/platform/status",
+            "/v1/platform/overview",
+        ] {
+            assert!(
+                super::production_personal_data_bypass(path),
+                "expected bypass for {path}"
+            );
+        }
+        for path in [
+            "/health",
+            "/v1/workshops",
+            "/internal/v1/reconcile",
+            "/v1/platform/status/extra",
+            "/v1/platform/overview/extra",
+            "/V1/platform/privacy",
+        ] {
+            assert!(
+                !super::production_personal_data_bypass(path),
+                "unexpected bypass for {path}"
+            );
+        }
+    }
 
     #[test]
     fn platform_permission_matrix_rejects_substitution() {

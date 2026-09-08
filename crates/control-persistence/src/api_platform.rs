@@ -842,6 +842,12 @@ pub struct PlatformOverviewStore {
     store: Store,
 }
 
+/// Narrow persistence capability for the production personal-data gate.
+#[derive(Clone)]
+pub struct PrivacyProductionGateStore {
+    store: Store,
+}
+
 /// Persistence capability for atomic platform mutation workflows.
 #[derive(Clone)]
 pub struct PlatformMutationStore {
@@ -3879,5 +3885,23 @@ impl PlatformOverviewStore {
             operations,
             deletion,
         }))
+    }
+}
+
+impl PrivacyProductionGateStore {
+    /// Builds the gate capability from the application store.
+    #[must_use]
+    pub fn new(store: Store) -> Self {
+        Self { store }
+    }
+
+    /// Reads the singleton production personal-data approval decision.
+    pub async fn production_personal_data_allowed(&self) -> Result<bool, PersistenceError> {
+        sqlx::query_scalar(
+            "select production_personal_data_allowed from control.privacy_platform_state where singleton",
+        )
+        .fetch_one(self.store.pool())
+        .await
+        .map_err(PersistenceError::from)
     }
 }

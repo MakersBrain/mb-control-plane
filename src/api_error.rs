@@ -74,6 +74,19 @@ impl From<control_api::internal::TenantBridgeAuthorizationError> for ApiError {
     }
 }
 
+impl From<control_api::platform::PrivacyProductionGateError> for ApiError {
+    fn from(error: control_api::platform::PrivacyProductionGateError) -> Self {
+        match error {
+            control_api::platform::PrivacyProductionGateError::Blocked(message) => {
+                Self::PrivacyGate(message)
+            }
+            control_api::platform::PrivacyProductionGateError::Persistence(error) => {
+                Self::Internal(anyhow::Error::new(error))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
@@ -146,5 +159,37 @@ mod tests {
         )
         .into_response();
         assert_eq!(persistence.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn privacy_gate_errors_preserve_exact_service_unavailable_and_internal_taxonomy() {
+        let blocked = ApiError::from(
+            control_api::platform::PrivacyProductionGateError::Blocked(
+                "personal-data processing is blocked until controller, retention, processing-register and DPIA approvals are recorded",
+            ),
+        )
+        .into_response();
+        assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(blocked.into_body(), 1024)
+            .await
+            .expect("bounded privacy gate response body");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).expect("privacy gate JSON"),
+            serde_json::json!({
+                "error":"privacy_production_gate",
+                "message":"personal-data processing is blocked until controller, retention, processing-register and DPIA approvals are recorded"
+            })
+        );
+
+        let missing_singleton = ApiError::from(
+            control_api::platform::PrivacyProductionGateError::Persistence(
+                control_persistence::PersistenceError::NotFound,
+            ),
+        )
+        .into_response();
+        assert_eq!(
+            missing_singleton.status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
     }
 }
