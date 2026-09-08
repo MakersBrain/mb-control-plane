@@ -302,6 +302,10 @@ Current measured state:
   resolved service secrets immediately`). Durable service-secret resolution now
   returns an owned `String` directly to Odoo client construction; worker code no
   longer wraps this short-lived value in `SecretString`.
+- The API trace-context checkpoint is `2a67808` (`refactor: move API trace
+  capture into package`). `control-api::trace_context` now owns current-span
+  W3C context capture, and API handlers/state builders no longer depend on the
+  root telemetry module for request trace propagation.
 - The worker database-secret checkpoint is `37dc17b` (`refactor: consume
   worker database URL at startup`). `WorkerStartupInputs` now stores a private
   boxed URL and the worker binary consumes it only while opening the store;

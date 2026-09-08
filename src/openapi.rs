@@ -1,4 +1,4 @@
-use serde_json::Value;
+use serde_json::{Value, json};
 use utoipa::OpenApi;
 
 use control_api::contracts::{
