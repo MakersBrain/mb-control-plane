@@ -40,7 +40,14 @@ must not be read as current counts.
 
 Current measured state:
 
-- The latest production checkpoint is `4a9393e` (`refactor: activate driver
+- The latest production checkpoint is `f841529` (`refactor: extract Paperless
+  client ownership`). The complete Paperless transport is now owned by the
+  foundational `control-paperless-client` crate, all worker and driver/privacy
+  consumers import it directly, and the root provider module and process pool
+  are deleted without a re-export or facade. Package-local evidence covers the
+  exact status taxonomy, announced and chunked response bounds, request-scoped
+  sensitive authentication and trace headers, and one process-pool build. The
+  preceding checkpoint is `4a9393e` (`refactor: activate driver
   service persistence`). It removes the final two production SQL sites from
   `src/docker_driver/services.rs` by activating its already-owned persistence
   capabilities, with exact active-pair selection and tenant/service-isolated
@@ -209,9 +216,12 @@ Execute the remaining work in this order:
    no Debug path. Paperless is now the sole root service-transport blocker.
    Extraction-policy inputs and PDF page estimation are consolidated at
    `72dfb2b`, deleting the duplicate root config types, normalization mapping,
-   estimator, and test-only forwarding surface. Shared Paperless transport,
-   structured invoice parsing, and broker ownership still gate deletion of the
-   remaining extraction adapter.
+   estimator, and test-only forwarding surface. Shared Paperless transport is
+   complete at `f841529`; `control-paperless-client` now owns the full bounded
+   provider contract shared by worker and driver/privacy consumers, with no
+   root facade. Structured invoice parsing and broker ownership are already
+   canonical, so the remaining extraction adapter can now move as one final
+   process-composition cut.
    The cfg(test)-only root runner shadow is removed at `4abb295`; production-path
    package tests now cover renewal shutdown, scope validation, terminal
    dispositions, and privacy-safe logging, retiring its stale import-ledger row.
