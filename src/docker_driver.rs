@@ -76,7 +76,8 @@ pub struct DockerDriverConfig {
     database_url: Option<String>,
     postgres_admin_url: String,
     postgres_admin_user: String,
-    postgres_admin_password: String,
+    postgres_admin_password: Option<String>,
+    postgres_admin_password_path: PathBuf,
     postgres_host: String,
     postgres_port: u16,
     postgres_ca_source: Option<PathBuf>,
@@ -330,7 +331,8 @@ impl DockerDriverConfig {
             database_url: Some(required_secret("DRIVER_DATABASE_URL")?),
             postgres_admin_url,
             postgres_admin_user,
-            postgres_admin_password,
+            postgres_admin_password: Some(postgres_admin_password),
+            postgres_admin_password_path: secret_root.join("postgres-admin-password"),
             postgres_host: required("DRIVER_POSTGRES_HOST")?,
             postgres_port: required("DRIVER_POSTGRES_PORT")?.parse()?,
             postgres_ca_source,
@@ -581,6 +583,13 @@ pub async fn build_application(
         .ok_or_else(|| anyhow::anyhow!("driver Odoo PostgreSQL password was already consumed"))?;
     write_secret(&config.odoo_postgres_password_path, &odoo_postgres_password)?;
     drop(odoo_postgres_password);
+    let postgres_admin_password = std::mem::take(&mut config.postgres_admin_password)
+        .ok_or_else(|| anyhow::anyhow!("driver PostgreSQL admin password was already consumed"))?;
+    write_secret(
+        &config.postgres_admin_password_path,
+        &postgres_admin_password,
+    )?;
+    drop(postgres_admin_password);
     let expected_odoo_client_root = match config.backend {
         DriverBackendKind::Docker => PathBuf::from("/run/mb-odoo-client-secrets"),
         DriverBackendKind::Quadlet => {
@@ -3567,6 +3576,10 @@ fn odoo_bridge_token(state: &DriverState) -> Result<String, DriverError> {
 
 fn odoo_postgres_password(state: &DriverState) -> Result<String, DriverError> {
     secret_value(&state.config.odoo_postgres_password_path, 65_536).map_err(DriverError::internal)
+}
+
+fn postgres_admin_password(state: &DriverState) -> Result<String, DriverError> {
+    secret_value(&state.config.postgres_admin_password_path, 65_536).map_err(DriverError::internal)
 }
 
 fn write_protected_configuration(path: &Path, value: &str) -> std::io::Result<()> {

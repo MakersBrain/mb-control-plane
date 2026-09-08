@@ -120,11 +120,12 @@ pub(super) async fn run_postgres_job(
     container: &str,
     command: Vec<String>,
 ) -> Result<(), DriverError> {
+    let password = super::postgres_admin_password(state)?;
     run_postgres_job_as(
         state,
         container,
         &state.config.postgres_admin_user,
-        &state.config.postgres_admin_password,
+        &password,
         command,
     )
     .await
@@ -159,12 +160,13 @@ pub(super) async fn run_postgres_job_as(
     .await
 }
 
-pub(super) fn postgres_admin_pgpass(state: &DriverState) -> String {
-    pgpass_line(
+pub(super) fn postgres_admin_pgpass(state: &DriverState) -> Result<String, DriverError> {
+    let password = super::postgres_admin_password(state)?;
+    Ok(pgpass_line(
         state,
         &state.config.postgres_admin_user,
-        &state.config.postgres_admin_password,
-    )
+        &password,
+    ))
 }
 
 fn pgpass_line(state: &DriverState, username: &str, password: &str) -> String {

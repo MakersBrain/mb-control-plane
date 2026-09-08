@@ -1204,6 +1204,9 @@ is removed from retained configuration while preserving the mounted
 The Odoo PostgreSQL password follows the same boundary: it is written to a
 protected startup secret file, read only while generating `odoo.conf`, and no
 longer retained as a raw configuration value.
+The PostgreSQL admin password now follows it as well: job and recovery paths
+read the protected file at their boundary, and the raw startup value is absent
+from retained configuration.
 
 Expose `DriverApplication::from_startup_inputs` with the same consumption rule:
 the constructor creates persistence/runtime clients and drops resolved secrets

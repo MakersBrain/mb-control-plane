@@ -1474,7 +1474,7 @@ async fn create_remote_recovery_set(
         workshop,
         includes_paperless,
     );
-    let pgpass = postgres_admin_pgpass(state);
+    let pgpass = postgres_admin_pgpass(state)?;
     let mut command = format!(
         "set -eu; set -o pipefail; umask 077; export PGPASSFILE=/run/mb-job-secrets/pgpass; AGE_RECIPIENT=$(cat /run/mb-job-secrets/age-recipient); reject_special() {{ test ! -d \"$1\" || test -z \"$(find \"$1\" -mindepth 1 ! -type d ! -type f -print -quit)\"; }}; encrypt_stream() {{ output=$1; checksum=$2; fifo=\"${{checksum}}.fifo\"; mkfifo \"$fifo\"; sha256sum <\"$fifo\" | cut -d' ' -f1 >\"$checksum\" & hash_pid=$!; tee \"$fifo\" | zstd -q -T0 | age -r \"$AGE_RECIPIENT\" -o \"$output\"; wait \"$hash_pid\"; rm -f \"$fifo\"; }}; out=/backups/{}; mkdir -p \"$out/odoo\"; pg_dump --format=custom --no-owner --no-acl --host=\"$PGHOST\" --port=\"$PGPORT\" --username=\"$PGUSER\" \"$ODOO_DATABASE\" | encrypt_stream \"$out/odoo/database.dump.enc\" \"$out/odoo/database.dump.plain.sha256\"; reject_special \"/odoo/filestore/$ODOO_DATABASE\"; if [ -d \"/odoo/filestore/$ODOO_DATABASE\" ]; then tar -C \"/odoo/filestore/$ODOO_DATABASE\" -cf - .; else tar -cf - --files-from /dev/null; fi | encrypt_stream \"$out/odoo/filestore.tar.zst.enc\" \"$out/odoo/filestore.plain.sha256\"",
         relative.to_string_lossy()
@@ -2200,7 +2200,7 @@ async fn restore_remote_recovery_inner(
     if expected_scope.iter().any(|item| item == "paperless") {
         restore.push_str("; age -d -i \"$AGE_IDENTITY\" \"$root/paperless/database.dump.enc\" | zstd -q -d | pg_restore --exit-on-error --no-owner --no-acl --role=\"$PAPERLESS_DATABASE\" --host=\"$PGHOST\" --port=\"$PGPORT\" --username=\"$PGUSER\" --dbname=\"$PAPERLESS_DATABASE\"; for part in data media consume; do find /paperless/$part -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; age -d -i \"$AGE_IDENTITY\" \"$root/paperless/$part.tar.zst.enc\" | zstd -q -d | tar -xf - -C /paperless/$part; done");
     }
-    let pgpass = postgres_admin_pgpass(state);
+    let pgpass = postgres_admin_pgpass(state)?;
     run_docker_job_with_secrets(
         state,
         &state.config.docker_resource(format!(
@@ -2258,7 +2258,7 @@ async fn validate_remote_database_dumps(
     if includes_paperless {
         command.push_str("; age -d -i \"$AGE_IDENTITY\" \"$root/paperless/database.dump.enc\" | zstd -q -d | pg_restore --exit-on-error --no-owner --no-acl --role=\"$PAPERLESS_OWNER\" --host=\"$PGHOST\" --port=\"$PGPORT\" --username=\"$PGUSER\" --dbname=\"$PAPERLESS_TEMPORARY\"");
     }
-    let pgpass = postgres_admin_pgpass(state);
+    let pgpass = postgres_admin_pgpass(state)?;
     let validation = run_docker_job_with_secrets(
         state,
         &state.config.docker_resource(format!(
@@ -2595,13 +2595,14 @@ async fn backup_paperless(
     let paperless_directory = directory.join("paperless");
     secure_directory(&paperless_directory).map_err(DriverError::internal)?;
     let dump_relative = relative.join("paperless/database.dump");
+    let postgres_admin_password = super::postgres_admin_password(state)?;
     run_postgres_job_as(
         state,
         &state
             .config
             .docker_resource(format!("pl-dump-{}", &recovery.simple().to_string()[..12])),
         &state.config.postgres_admin_user,
-        &state.config.postgres_admin_password,
+        &postgres_admin_password,
         vec![
             "pg_dump".into(),
             "--format=custom".into(),
@@ -2645,6 +2646,7 @@ async fn restore_paperless(
     let compact = tenant_key(workshop);
     let database = format!("pl_{compact}");
     replace_database_owned(state, &database, &database).await?;
+    let postgres_admin_password = super::postgres_admin_password(state)?;
     run_postgres_job_as(
         state,
         &state.config.docker_resource(format!(
@@ -2652,7 +2654,7 @@ async fn restore_paperless(
             &Uuid::new_v4().simple().to_string()[..12]
         )),
         &state.config.postgres_admin_user,
-        &state.config.postgres_admin_password,
+        &postgres_admin_password,
         vec![
             "pg_restore".into(),
             "--exit-on-error".into(),
