@@ -1047,6 +1047,7 @@ macro_rules! internal_routes {
         pub(super) fn build_internal(
             lookup: Arc<dyn InternalRouteAuthorizationLookup>,
             metrics: Arc<control_api::metrics::MetricsState>,
+            internal_state: Arc<control_api::internal::InternalState>,
         ) -> Router<Arc<AppState>> {
             let mut router = Router::<Arc<AppState>>::new();
             $(
@@ -1059,7 +1060,18 @@ macro_rules! internal_routes {
                     ),
                 );
             )+
-            router.merge(metrics_router(lookup, metrics))
+            router
+                .merge(
+                    control_api::internal::mail_event_router::<Arc<AppState>>(internal_state)
+                        .route_layer(axum::middleware::from_fn_with_state(
+                            InternalRouteAuthorization {
+                                lookup: lookup.clone(),
+                                access: InternalRouteAccess::MailEventGateway,
+                            },
+                            enforce_internal_route_access,
+                        )),
+                )
+                .merge(metrics_router(lookup, metrics))
         }
 
         #[cfg(test)]
@@ -1072,6 +1084,12 @@ macro_rules! internal_routes {
                     access: InternalRouteAccess::$access,
                 },)+
             ];
+            specs.insert(5, InternalRouteSpec {
+                path: "/internal/v1/mail-events",
+                method: "post",
+                handler: "control_api::internal::mail_event_handler",
+                access: InternalRouteAccess::MailEventGateway,
+            });
             specs.extend(control_api::metrics::route_specs().map(|route| InternalRouteSpec {
                 path: route.path,
                 method: "get",
@@ -1089,7 +1107,6 @@ internal_routes! {
     "/internal/v1/workshops/{workshop_id}/inventory-product-lookups" => [post(internal::inventory_product_lookup) => TenantBridgePath];
     "/internal/v1/workshops/{workshop_id}/webshop-mails" => [post(internal::webshop_transactional_mail) => TenantBridgePath];
     "/internal/v1/workshops/{workshop_id}/oidc/verify" => [post(internal::verify_odoo_id_token) => TenantBridgePath];
-    "/internal/v1/mail-events" => [post(internal::mail_delivery_event) => MailEventGateway];
     "/internal/v1/tenants/{workshop_id}/reconcile" => [post(internal::reconcile_tenant) => InternalService];
     "/internal/v1/entitlements/{workshop_id}/ack" => [post(internal::ack_entitlement) => InternalService];
     "/internal/v1/carrier-secrets/resolve" => [post(carrier_secrets::resolve) => TenantBridgeBody];

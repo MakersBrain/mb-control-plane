@@ -3,7 +3,12 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use std::sync::Arc;
+
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Extension, Json, Router};
 use base64::Engine as _;
 use control_domain::normalize_email;
 use control_persistence::api_internal::{
@@ -37,6 +42,26 @@ impl InternalState {
             tenant_domain,
         }
     }
+}
+
+/// Builds the mail-event route using only the internal persistence capability.
+///
+/// Authentication and route authorization remain executable-root concerns;
+/// this router owns the HTTP decoding and durable workflow dispatch.
+pub fn mail_event_router<S>(state: Arc<InternalState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route("/internal/v1/mail-events", post(mail_event_handler))
+        .layer(Extension(state))
+}
+
+async fn mail_event_handler(
+    Extension(state): Extension<Arc<InternalState>>,
+    Json(body): Json<MailDeliveryEventBody>,
+) -> Result<StatusCode, InternalError> {
+    record_mail_event(&state, body, OffsetDateTime::now_utc()).await
 }
 
 /// External operations intentionally kept behind the binary adapter.
@@ -140,6 +165,28 @@ pub enum InternalError {
     /// External effect failed.
     #[error(transparent)]
     Effect(#[from] InternalEffectError),
+}
+
+impl IntoResponse for InternalError {
+    fn into_response(self) -> Response {
+        let error = match self {
+            Self::Validation(message) => crate::error::ApiErrorKind::Validation(message),
+            Self::Precondition(message) => crate::error::ApiErrorKind::Precondition(message),
+            Self::Forbidden => crate::error::ApiErrorKind::Forbidden,
+            Self::NotFound => crate::error::ApiErrorKind::NotFound,
+            Self::Conflict(message) => crate::error::ApiErrorKind::Conflict(message),
+            Self::Effect(InternalEffectError::Unauthorized) => {
+                crate::error::ApiErrorKind::Unauthenticated
+            }
+            Self::Effect(InternalEffectError::Unavailable)
+            | Self::ContractDrift
+            | Self::UnknownOutcome
+            | Self::Persistence(_) => crate::error::ApiErrorKind::Internal(
+                crate::error::BoundedInternalError::new(["internal"], false),
+            ),
+        };
+        crate::error::into_response(error)
+    }
 }
 
 fn persistence_error(error: PersistenceError) -> InternalError {

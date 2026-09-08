@@ -112,6 +112,9 @@ Current measured state:
   identity resolution use `control_api::authentication::Authenticator`
   directly; route authority scopes are defined beside root route composition,
   and authentication error projection remains explicit in `ApiError`.
+- The internal mail-event route is now package-owned: `control-api::internal`
+  owns request decoding and durable event recording, while root composition
+  supplies only the persistence state and credential authorization middleware.
 - The complete five-route webshop HTTP family is owned by `control-api` at
   `de196ff` (`refactor: move webshop routes to API package`):
   platform and workshop dashboards, refresh, completion, and deactivation use

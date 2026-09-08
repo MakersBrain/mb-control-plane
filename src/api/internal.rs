@@ -3,13 +3,13 @@
 use super::*;
 use control_api::internal::{
     EffectFuture, EntitlementAck, InternalEffectError, InternalEffects, InternalError,
-    InternalState, MailDeliveryEventBody, TransactionalMailBody, VerifyIdTokenCommand,
+    InternalState, TransactionalMailBody, VerifyIdTokenCommand,
 };
 use control_persistence::api_internal::InternalPersistence;
 
 use super::routes::{InternalRouteAccess, InternalRouteAuthority};
 
-fn application_state(state: &AppState) -> InternalState {
+pub(super) fn application_state(state: &AppState) -> InternalState {
     InternalState::new(
         InternalPersistence::new(
             control_persistence::Store::from_existing_pool(state.store.pool().clone()),
@@ -92,21 +92,6 @@ pub(super) async fn verify_odoo_id_token(
         .await
         .map(Json)
         .map_err(application_error)
-}
-
-pub(super) async fn mail_delivery_event(
-    State(state): State<Arc<AppState>>,
-    Extension(authority): Extension<InternalRouteAuthority>,
-    Json(body): Json<MailDeliveryEventBody>,
-) -> ApiResult<StatusCode> {
-    authority.require(InternalRouteAccess::MailEventGateway, None)?;
-    control_api::internal::record_mail_event(
-        &application_state(&state),
-        body,
-        OffsetDateTime::now_utc(),
-    )
-    .await
-    .map_err(application_error)
 }
 
 pub(super) async fn webshop_transactional_mail(

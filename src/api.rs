@@ -12,7 +12,6 @@ use axum::{Extension, Json, Router};
 use opentelemetry::trace::TraceContextExt as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use time::OffsetDateTime;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::cors::CorsLayer;
 use tower_http::limit::RequestBodyLimitLayer;
@@ -309,6 +308,7 @@ fn app_with_route_lookup(
                 control_persistence::api_metrics::MetricsSnapshotStore::new(state.store.clone()),
                 Arc::new(MetricsRuntimeAdapter { auth: state.auth.clone() }),
             )),
+            Arc::new(internal::application_state(&state)),
         ))
         .merge(control_api::router::live_router::<Arc<AppState>>())
         .merge(control_api::router::readiness_router::<Arc<AppState>>(
