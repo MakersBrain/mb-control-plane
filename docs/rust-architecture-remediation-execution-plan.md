@@ -1180,6 +1180,12 @@ only its domain-specific lifecycle implementation. This reduces the root
 application facade without changing either driver binary's listener or drain
 behavior.
 
+The startup constructor now consumes `rauthy_admin_key` with `mem::take` while
+building the authenticated client, so the retained `DriverState.config` no
+longer contains that credential. The remaining secret-boundary work covers the
+other database, bridge, and bearer values and must move them behind the shared
+runtime-secrets capability.
+
 Expose `DriverApplication::from_startup_inputs` with the same consumption rule:
 the constructor creates persistence/runtime clients and drops resolved secrets
 before supervised tasks or server state are constructed.

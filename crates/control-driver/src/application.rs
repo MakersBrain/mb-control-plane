@@ -173,7 +173,6 @@ impl<L> DriverServerApplication<L> {
     }
 
     /// Separates the router from the lifecycle while preserving ownership.
-    #[must_use]
     pub fn into_parts(self) -> (Router, L) {
         (self.router, self.lifecycle)
     }

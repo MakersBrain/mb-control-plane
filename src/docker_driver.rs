@@ -558,7 +558,9 @@ struct StoredRecovery {
     format_version: String,
 }
 
-pub async fn build_application(config: DockerDriverConfig) -> anyhow::Result<DriverApplication> {
+pub async fn build_application(
+    mut config: DockerDriverConfig,
+) -> anyhow::Result<DriverApplication> {
     std::fs::create_dir_all(&config.secret_root)?;
     normalize_secret_permissions(&config.secret_root)?;
     let expected_odoo_client_root = match config.backend {
@@ -640,8 +642,10 @@ pub async fn build_application(config: DockerDriverConfig) -> anyhow::Result<Dri
         runtime_builder = runtime_builder.unix_socket(socket.as_path());
     }
     let runtime_client = runtime_builder.build()?;
+    let rauthy_admin_key = std::mem::take(&mut config.rauthy_admin_key);
     let mut authorization =
-        reqwest::header::HeaderValue::from_str(&format!("API-Key {}", config.rauthy_admin_key))?;
+        reqwest::header::HeaderValue::from_str(&format!("API-Key {rauthy_admin_key}"))?;
+    drop(rauthy_admin_key);
     authorization.set_sensitive(true);
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(reqwest::header::AUTHORIZATION, authorization);
