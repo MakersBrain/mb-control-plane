@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use async_trait::async_trait;
+use axum::Router;
 use control_persistence::{PersistenceError, Store};
 use control_runtime_secrets::SecretString;
 use thiserror::Error;
@@ -156,6 +157,26 @@ pub struct DriverApplication<R> {
     runtime: R,
     listener: DriverListener,
     supervisor: DriverTaskSupervisor,
+}
+
+/// HTTP router and lifecycle owner composed by a driver binary.
+pub struct DriverServerApplication<L> {
+    router: Router,
+    lifecycle: L,
+}
+
+impl<L> DriverServerApplication<L> {
+    /// Creates a server application from its router and lifecycle owner.
+    #[must_use]
+    pub fn new(router: Router, lifecycle: L) -> Self {
+        Self { router, lifecycle }
+    }
+
+    /// Separates the router from the lifecycle while preserving ownership.
+    #[must_use]
+    pub fn into_parts(self) -> (Router, L) {
+        (self.router, self.lifecycle)
+    }
 }
 
 impl<R> DriverApplication<R> {

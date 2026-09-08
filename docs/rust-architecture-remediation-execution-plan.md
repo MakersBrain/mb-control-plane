@@ -1174,6 +1174,12 @@ package-owned capability, and then move
 reconciliation/publication/recovery and deleting the root driver
 implementation.
 
+The HTTP router/lifecycle container is now package-owned as
+`control_driver::application::DriverServerApplication`; the root driver keeps
+only its domain-specific lifecycle implementation. This reduces the root
+application facade without changing either driver binary's listener or drain
+behavior.
+
 Expose `DriverApplication::from_startup_inputs` with the same consumption rule:
 the constructor creates persistence/runtime clients and drops resolved secrets
 before supervised tasks or server state are constructed.

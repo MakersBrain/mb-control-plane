@@ -605,6 +605,7 @@ name = "control-driver"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
  "base64 0.22.1",
  "control-domain",
  "control-driver-os",

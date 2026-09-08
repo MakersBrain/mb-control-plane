@@ -494,20 +494,7 @@ struct DriverState {
 }
 
 /// The HTTP router and the asynchronous work lifecycle that must outlive it.
-///
-/// Keeping these values together prevents production callers from accidentally
-/// dropping database/runtime resources before admitted driver effects and their
-/// safety cleanup have reached a terminal state.
-pub struct DriverApplication {
-    router: Router,
-    lifecycle: DriverLifecycle,
-}
-
-impl DriverApplication {
-    pub fn into_parts(self) -> (Router, DriverLifecycle) {
-        (self.router, self.lifecycle)
-    }
-}
+pub type DriverApplication = control_driver::application::DriverServerApplication<DriverLifecycle>;
 
 #[derive(Clone)]
 pub struct DriverLifecycle {
@@ -702,13 +689,13 @@ pub async fn build_application(config: DockerDriverConfig) -> anyhow::Result<Dri
         .route("/v1/tenants/{workshop}/{action}", post(tenant))
         .route("/v1/privacy/{workshop}/export", post(privacy::export))
         .with_state(state.clone());
-    Ok(DriverApplication {
+    Ok(DriverApplication::new(
         router,
-        lifecycle: DriverLifecycle {
+        DriverLifecycle {
             supervisor: Arc::new(task_lifecycle),
             _state: state.clone(),
         },
-    })
+    ))
 }
 
 async fn ready(State(state): State<Arc<DriverState>>) -> Response {
