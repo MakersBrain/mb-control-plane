@@ -167,7 +167,7 @@ impl AppState {
             Arc::new(crate::telemetry::current_extraction_trace_context),
         )?;
         let deployment_driver_authorization =
-            sensitive_bearer_header(config.deployment_driver_token.expose_for_construction())?;
+            config.deployment_driver_token.into_authorization_header()?;
         Ok(Self {
             store,
             tenant_store,
@@ -177,34 +177,10 @@ impl AppState {
             cors_origin: config.cors_origin,
             tenant_domain: config.tenant_domain,
             tenant_public_port: config.tenant_public_port,
-            internal_credential: control_api::authentication::BearerCredential::from_bytes(
-                config
-                    .internal_token
-                    .expose_for_construction()
-                    .into_bytes()
-                    .into_boxed_slice(),
-            ),
-            metrics_credential: control_api::authentication::BearerCredential::from_bytes(
-                config
-                    .metrics_token
-                    .expose_for_construction()
-                    .into_bytes()
-                    .into_boxed_slice(),
-            ),
-            mail_event_credential: control_api::authentication::BearerCredential::from_bytes(
-                config
-                    .mail_event_token
-                    .expose_for_construction()
-                    .into_bytes()
-                    .into_boxed_slice(),
-            ),
-            release_publish_credential: control_api::authentication::BearerCredential::from_bytes(
-                config
-                    .release_publish_token
-                    .expose_for_construction()
-                    .into_bytes()
-                    .into_boxed_slice(),
-            ),
+            internal_credential: config.internal_token.into_bearer_credential(),
+            metrics_credential: config.metrics_token.into_bearer_credential(),
+            mail_event_credential: config.mail_event_token.into_bearer_credential(),
+            release_publish_credential: config.release_publish_token.into_bearer_credential(),
             operator_emails: config.operator_emails,
             allow_self_signup: config.allow_self_signup,
             request_timeout: config.request_timeout,
@@ -219,12 +195,6 @@ impl AppState {
             ),
         })
     }
-}
-
-fn sensitive_bearer_header(secret: String) -> anyhow::Result<HeaderValue> {
-    let mut value = HeaderValue::from_str(&format!("Bearer {secret}"))?;
-    value.set_sensitive(true);
-    Ok(value)
 }
 
 pub fn app(state: AppState) -> Router {

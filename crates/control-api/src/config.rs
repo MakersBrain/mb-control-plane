@@ -3,8 +3,11 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use axum::http::HeaderValue;
 use control_runtime_secrets::SecretString;
 use url::Url;
+
+use crate::authentication::BearerCredential;
 
 /// Startup-validated configuration required to construct the API application.
 ///
@@ -84,5 +87,25 @@ impl ApiSecret {
     #[must_use]
     pub fn expose_for_construction(self) -> String {
         self.0.into_string()
+    }
+
+    /// Consumes this startup secret into an opaque internal-route credential.
+    #[must_use]
+    pub fn into_bearer_credential(self) -> BearerCredential {
+        BearerCredential::from_bytes(
+            self.expose_for_construction()
+                .into_bytes()
+                .into_boxed_slice(),
+        )
+    }
+
+    /// Consumes this startup secret into a sensitive `Authorization` header.
+    pub fn into_authorization_header(
+        self,
+    ) -> Result<HeaderValue, axum::http::header::InvalidHeaderValue> {
+        let mut value =
+            HeaderValue::from_str(&format!("Bearer {}", self.expose_for_construction()))?;
+        value.set_sensitive(true);
+        Ok(value)
     }
 }
