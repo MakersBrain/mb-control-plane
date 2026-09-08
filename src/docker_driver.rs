@@ -31,7 +31,6 @@ use control_persistence::{Store, TenantStore};
 
 mod docker_client;
 mod gateway;
-mod generation_retention_scheduler;
 mod postgres;
 mod privacy;
 mod recovery;

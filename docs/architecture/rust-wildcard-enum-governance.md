@@ -7,7 +7,6 @@ expanded exhaustively, but a complete all-target, all-feature audit on
 are:
 
 - `src/api/routes.rs:292`; `src/api_error.rs:90`;
-- `src/docker_driver/generation_retention_scheduler.rs:793`;
 - `crates/control-driver/src/release_generation_fs.rs:1854`,
   `release_route_recovery_db.rs:2042`, and
   `release_runtime_observation.rs:713,729`;

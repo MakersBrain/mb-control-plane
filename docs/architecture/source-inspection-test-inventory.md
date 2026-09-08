@@ -50,7 +50,6 @@ wave 5 unless its class lists an earlier prerequisite above.
 | `crates/control-driver/src/release_generation_fs.rs` | `active_cutover_remains_forbidden_until_normal_route_writes_are_copy_on_write` → F/C |
 | `src/api/governance.rs` | `privacy_scope_and_export_effect_boundaries_are_explicit` → E — **complete:** executable recording-boundary tests cover per-workshop authorization, commit/read/decrypt order, and failure short-circuiting |
 | `src/backup_scheduler.rs` | `scheduler_binary_is_thin_and_fleet_access_is_explicit` → B/C — **complete:** fleet reads live behind a private typed capability with only the three bounded discovery operations; the public scheduler facade is compiler-checked as a supervisable capability, and the PostgreSQL concurrency test executes fleet discovery followed by transaction-scoped claiming and atomic audit |
-| `src/docker_driver/generation_retention_scheduler.rs` | `module_has_no_spawn_or_active_registration_surface` → D/R |
 | `src/docker_driver/recovery.rs` | `workshop_owned_recovery_sql_uses_the_tenant_capability` → P/C |
 | `src/docker_driver/release.rs` | `release_persistence_is_package_owned` → P/E; `fleet_snapshot_is_canonical_and_verified_before_external_effects` → E/P; `initial_empty_fleet_precondition_precedes_materialization` → E; `release_effects_checkpoint_the_database_lease_and_publish_fenced_evidence` → E/P |
 | `src/docker_driver/release_route_publication_db.rs` | `registered_without_activation` → D/R |
