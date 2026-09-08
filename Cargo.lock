@@ -647,6 +647,7 @@ name = "control-http-client"
 version = "0.1.0"
 dependencies = [
  "reqwest",
+ "thiserror 2.0.19",
 ]
 
 [[package]]

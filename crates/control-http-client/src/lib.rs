@@ -2,7 +2,10 @@
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
+use std::path::Path;
 use std::time::Duration;
+
+use thiserror::Error;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -21,4 +24,31 @@ pub fn external_api_builder(user_agent: &'static str) -> reqwest::ClientBuilder 
 /// Starts a client builder for an internal credential-bearing service.
 pub fn internal_service_builder(user_agent: &'static str) -> reqwest::ClientBuilder {
     bounded_builder(user_agent).no_proxy()
+}
+
+/// Failure while constructing a deployment-driver transport.
+#[derive(Debug, Error)]
+pub enum DeploymentDriverClientError {
+    /// The configured Unix socket path is not absolute.
+    #[error("deployment-driver Unix socket must be absolute")]
+    InvalidSocket,
+    /// Reqwest rejected the transport configuration.
+    #[error("deployment-driver HTTP transport could not be constructed")]
+    Client(#[source] reqwest::Error),
+}
+
+/// Constructs the bounded deployment-driver transport, optionally over a Unix socket.
+pub fn deployment_driver_client(
+    timeout: Duration,
+    socket: Option<&Path>,
+) -> Result<reqwest::Client, DeploymentDriverClientError> {
+    let mut builder =
+        internal_service_builder("mb-control-plane/deployment-driver").timeout(timeout);
+    if let Some(socket) = socket {
+        if !socket.is_absolute() {
+            return Err(DeploymentDriverClientError::InvalidSocket);
+        }
+        builder = builder.unix_socket(socket);
+    }
+    builder.build().map_err(DeploymentDriverClientError::Client)
 }

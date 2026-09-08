@@ -1057,8 +1057,10 @@ The first preparatory step is complete at the current checkpoint: the new
 internal Reqwest builder policy, and existing root adapters consume it directly.
 The typed `ApiTransportConfig` is now implemented at `bb73cc1`: API state
 consumes one package-owned bundle for the validated DNS, deployment-driver,
-and extraction-broker capabilities. The remaining startup work is moving the
-three concrete client constructors and trace provider behind that boundary.
+and extraction-broker capabilities. The deployment-driver constructor is now
+package-neutral: Unix-socket validation and bounded client construction live
+in `control-http-client`. The remaining startup work is moving DNS and
+extraction-broker construction, plus the trace provider, behind that boundary.
 
 ## Phase 3: extract `control-driver`
 

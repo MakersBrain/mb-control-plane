@@ -155,7 +155,7 @@ impl AppState {
         let dns_client = control_http_client::external_api_builder("mb-control-api-dns")
             .timeout(Duration::from_secs(10))
             .build()?;
-        let deployment_driver_client = crate::integrations::deployment_driver::client(
+        let deployment_driver_client = control_http_client::deployment_driver_client(
             config.request_timeout,
             config.deployment_driver_socket.as_deref(),
         )?;

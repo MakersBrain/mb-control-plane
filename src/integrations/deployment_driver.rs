@@ -27,18 +27,14 @@ pub fn client(
     timeout: Duration,
     socket: Option<&Path>,
 ) -> Result<reqwest::Client, DeploymentDriverTransportError> {
-    let mut builder =
-        control_http_client::internal_service_builder("mb-control-plane/deployment-driver")
-            .timeout(timeout);
-    if let Some(socket) = socket {
-        if !socket.is_absolute() {
-            return Err(DeploymentDriverTransportError::InvalidSocket);
+    control_http_client::deployment_driver_client(timeout, socket).map_err(|error| match error {
+        control_http_client::DeploymentDriverClientError::InvalidSocket => {
+            DeploymentDriverTransportError::InvalidSocket
         }
-        builder = builder.unix_socket(socket);
-    }
-    builder
-        .build()
-        .map_err(DeploymentDriverTransportError::Client)
+        control_http_client::DeploymentDriverClientError::Client(error) => {
+            DeploymentDriverTransportError::Client(error)
+        }
+    })
 }
 
 pub fn configured_socket() -> Result<Option<std::path::PathBuf>, DeploymentDriverTransportError> {
