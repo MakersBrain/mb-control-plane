@@ -1,0 +1,58 @@
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use control_runtime_secrets::SecretString;
+use url::Url;
+
+/// Startup-validated configuration required to construct the API application.
+///
+/// Environment loading and process-level configuration remain outside this
+/// crate. This type is the package-owned boundary between startup and the API
+/// application itself.
+pub struct ApiStateConfig {
+    /// Public origin used in generated links and responses.
+    pub public_origin: Url,
+    /// CORS origin accepted by the API.
+    pub cors_origin: Url,
+    /// OIDC issuer URL.
+    pub oidc_issuer: Url,
+    /// OIDC audience expected in identity tokens.
+    pub oidc_audience: String,
+    /// OIDC discovery document URL.
+    pub oidc_discovery_url: Url,
+    /// Tenant domain used for public workshop URLs.
+    pub tenant_domain: String,
+    /// Optional public port used when constructing tenant URLs.
+    pub tenant_public_port: Option<u16>,
+    /// Internal service bearer credential.
+    pub internal_token: SecretString,
+    /// Metrics endpoint bearer credential.
+    pub metrics_token: SecretString,
+    /// Mail-event endpoint bearer credential.
+    pub mail_event_token: SecretString,
+    /// Release-publication endpoint bearer credential.
+    pub release_publish_token: SecretString,
+    /// PEM file containing invitation verification keys.
+    pub invitation_verification_keys_file: PathBuf,
+    /// Identifier of the invitation signing key.
+    pub invitation_signing_key_id: String,
+    /// Deployment-driver service URL.
+    pub deployment_driver_url: Url,
+    /// Optional deployment-driver Unix socket.
+    pub deployment_driver_socket: Option<PathBuf>,
+    /// Deployment-driver bearer credential.
+    pub deployment_driver_token: SecretString,
+    /// Extraction-broker service URL.
+    pub extraction_broker_url: Url,
+    /// Extraction-broker bearer credential.
+    pub extraction_broker_token: SecretString,
+    /// Whether self-signup is enabled.
+    pub allow_self_signup: bool,
+    /// Normalized operator email addresses.
+    pub operator_emails: HashSet<String>,
+    /// Maximum request processing duration.
+    pub request_timeout: Duration,
+    /// Whether synthetic data mode is enabled.
+    pub synthetic_data_only: bool,
+}

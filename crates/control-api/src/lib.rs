@@ -11,6 +11,8 @@ pub mod command {
 pub mod authentication;
 /// Carrier credential route contracts and durable orchestration.
 pub mod carrier_secrets;
+/// Startup-validated API application configuration.
+pub mod config;
 
 /// Stable HTTP request and response wire contracts.
 pub mod contracts;

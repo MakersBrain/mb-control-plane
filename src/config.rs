@@ -8,6 +8,8 @@ use url::Url;
 
 use control_runtime_secrets::{SecretResolutionError, SecretString};
 
+use control_api::config::ApiStateConfig;
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("{0} is required")]
@@ -53,31 +55,6 @@ pub struct ApiBootstrapParts {
     pub database_url: SecretString,
     pub tenant_database_url: SecretString,
     pub state: ApiStateConfig,
-}
-
-pub struct ApiStateConfig {
-    pub public_origin: Url,
-    pub cors_origin: Url,
-    pub oidc_issuer: Url,
-    pub oidc_audience: String,
-    pub oidc_discovery_url: Url,
-    pub tenant_domain: String,
-    pub tenant_public_port: Option<u16>,
-    pub internal_token: SecretString,
-    pub metrics_token: SecretString,
-    pub mail_event_token: SecretString,
-    pub release_publish_token: SecretString,
-    pub invitation_verification_keys_file: PathBuf,
-    pub invitation_signing_key_id: String,
-    pub deployment_driver_url: Url,
-    pub deployment_driver_socket: Option<PathBuf>,
-    pub deployment_driver_token: SecretString,
-    pub extraction_broker_url: Url,
-    pub extraction_broker_token: SecretString,
-    pub allow_self_signup: bool,
-    pub operator_emails: HashSet<String>,
-    pub request_timeout: Duration,
-    pub synthetic_data_only: bool,
 }
 
 /// Immutable configuration for the one-shot schema migration process.
