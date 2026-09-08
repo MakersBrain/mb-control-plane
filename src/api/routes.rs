@@ -349,6 +349,22 @@ where
     )
 }
 
+fn operation_router<S>(
+    lookup: Arc<dyn RouteAuthorizationLookup>,
+    state: Arc<control_api::operations::OperationState>,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    control_api::operations::router::<S>(state).route_layer(axum::middleware::from_fn_with_state(
+        RouteAuthorization {
+            lookup,
+            access: RouteAccess::Authenticated,
+        },
+        enforce_route_access,
+    ))
+}
+
 #[derive(Clone)]
 struct InternalRouteAuthorization {
     lookup: Arc<dyn InternalRouteAuthorizationLookup>,
@@ -447,10 +463,12 @@ macro_rules! public_routes {
         pub(super) fn build(
             lookup: Arc<dyn RouteAuthorizationLookup>,
             identity_link: Arc<control_api::identity::IdentityLinkState>,
+            operations: Arc<control_api::operations::OperationState>,
         ) -> Router<Arc<AppState>> {
             let mut router = control_api::router::version_router::<Arc<AppState>>()
                 .merge(current_identity_router(lookup.clone()))
-                .merge(identity_link_router(lookup.clone(), identity_link));
+                .merge(identity_link_router(lookup.clone(), identity_link))
+                .merge(operation_router(lookup.clone(), operations));
             $(
                 let mut methods = MethodRouter::<Arc<AppState>>::new();
                 $(
@@ -481,6 +499,7 @@ macro_rules! public_routes {
                     },
                 )+)+
             ]);
+            specs.extend(control_api::operations::route_specs());
             specs
         }
     };
@@ -560,8 +579,6 @@ public_routes! {
     "/v1/workshops/{id}/database/backups/{recovery_id}/download" => [post(recovery::download_backup) => Workshop(ManageDatabase)];
     "/v1/workshops/{id}/database/restores" => [post(recovery::restore_database) => Workshop(ManageDatabase)];
     "/v1/workshops/{id}/database/duplicates" => [post(recovery::duplicate_database) => Workshop(ManageDatabase)];
-    "/v1/operations/{id}" => [get(operations::operation) => Authenticated];
-    "/v1/operations/{id}/retry" => [post(operations::retry_operation) => Authenticated];
 }
 
 macro_rules! internal_routes {
@@ -990,6 +1007,48 @@ mod tests {
             })
         );
         assert_eq!(success_lookups.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn operation_retry_authentication_precedes_header_validation() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql://unused:unused@127.0.0.1:1/unused")
+            .expect("syntactically valid lazy test pool");
+        let store = control_persistence::Store::from_existing_pool(pool);
+        let state = Arc::new(control_api::operations::OperationState::new(
+            control_persistence::api_operations::OperationPersistence::new(store.clone()),
+            control_persistence::api_authentication::CurrentIdentityStore::new(store),
+            HashSet::new(),
+        ));
+        let (lookup, _) = fake_lookup(Uuid::new_v4(), None);
+        let route = format!("/v1/operations/{}/retry", Uuid::new_v4());
+        let app = operation_router::<()>(lookup, state);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(&route)
+                    .body(Body::empty())
+                    .expect("unauthenticated retry request"),
+            )
+            .await
+            .expect("unauthenticated retry response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(route)
+                    .header(header::AUTHORIZATION, "Bearer operation-test")
+                    .body(Body::empty())
+                    .expect("authenticated retry without idempotency key"),
+            )
+            .await
+            .expect("authenticated retry response");
+        assert_eq!(response.status(), StatusCode::PRECONDITION_REQUIRED);
     }
 
     #[test]
@@ -1437,7 +1496,8 @@ mod tests {
         authenticated: bool,
     ) -> StatusCode {
         let identity_link = crate::api::identity_link_state(&state);
-        let app = build(lookup, identity_link).with_state(state);
+        let operations = crate::api::operation_state(&state);
+        let app = build(lookup, identity_link, operations).with_state(state);
         let method = Method::from_bytes(route.method.to_ascii_uppercase().as_bytes())
             .expect("registry method");
         let mut request = Request::builder()
@@ -1587,37 +1647,45 @@ mod tests {
             .expect("command count before cross-workshop requests");
         let (lookup, _) = fake_lookup(workshop, Some(WorkshopRole::StudioManager));
         let member_path = format!("/v1/workshops/{workshop}/members/{other_member}");
-        let response = build(lookup.clone(), crate::api::identity_link_state(&state))
-            .with_state(state.clone())
-            .oneshot(
-                Request::builder()
-                    .uri(&member_path)
-                    .header(header::AUTHORIZATION, "Bearer route-matrix-test")
-                    .body(Body::empty())
-                    .expect("cross-workshop member read"),
-            )
-            .await
-            .expect("cross-workshop member read response");
+        let response = build(
+            lookup.clone(),
+            crate::api::identity_link_state(&state),
+            crate::api::operation_state(&state),
+        )
+        .with_state(state.clone())
+        .oneshot(
+            Request::builder()
+                .uri(&member_path)
+                .header(header::AUTHORIZATION, "Bearer route-matrix-test")
+                .body(Body::empty())
+                .expect("cross-workshop member read"),
+        )
+        .await
+        .expect("cross-workshop member read response");
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
-        let response = build(lookup, crate::api::identity_link_state(&state))
-            .with_state(state.clone())
-            .oneshot(
-                Request::builder()
-                    .method(Method::PATCH)
-                    .uri(&member_path)
-                    .header(header::AUTHORIZATION, "Bearer route-matrix-test")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header("idempotency-key", Uuid::new_v4().to_string())
-                    .header(
-                        header::IF_MATCH,
-                        format!("\"member-{workshop}-{other_member}-v1\""),
-                    )
-                    .body(Body::from(r#"{"role":"viewer"}"#))
-                    .expect("cross-workshop member mutation"),
-            )
-            .await
-            .expect("cross-workshop member mutation response");
+        let response = build(
+            lookup,
+            crate::api::identity_link_state(&state),
+            crate::api::operation_state(&state),
+        )
+        .with_state(state.clone())
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(&member_path)
+                .header(header::AUTHORIZATION, "Bearer route-matrix-test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("idempotency-key", Uuid::new_v4().to_string())
+                .header(
+                    header::IF_MATCH,
+                    format!("\"member-{workshop}-{other_member}-v1\""),
+                )
+                .body(Body::from(r#"{"role":"viewer"}"#))
+                .expect("cross-workshop member mutation"),
+        )
+        .await
+        .expect("cross-workshop member mutation response");
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         let other_role: String = sqlx::query_scalar(
             "select role from control.memberships where workshop_id=$1 and user_id=$2",

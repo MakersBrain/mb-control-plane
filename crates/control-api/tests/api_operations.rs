@@ -90,6 +90,7 @@ fn state(store: &Store) -> OperationState {
     OperationState::new(
         OperationPersistence::new(store.clone()),
         CurrentIdentityStore::new(store.clone()),
+        std::collections::HashSet::new(),
     )
 }
 

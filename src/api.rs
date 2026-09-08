@@ -47,7 +47,6 @@ pub(crate) mod smtp;
 pub(crate) mod webshop;
 #[cfg(test)]
 use internal::valid_gtin14;
-pub(crate) mod operations;
 pub(crate) mod platform;
 pub(crate) mod routes;
 pub mod state;
@@ -260,7 +259,11 @@ fn app_with_route_lookup(
         .trim_end_matches('/')
         .parse()
         .expect("validated CORS origin is a header value");
-    routes::build(route_lookup, identity_link_state(&state))
+    routes::build(
+        route_lookup,
+        identity_link_state(&state),
+        operation_state(&state),
+    )
         .merge(routes::build_internal(state.clone()))
         .merge(control_api::router::live_router::<Arc<AppState>>())
         .merge(control_api::router::readiness_router::<Arc<AppState>>(
@@ -339,6 +342,14 @@ fn app_with_route_lookup(
         ]))
         .layer(axum::middleware::from_fn(ensure_request_id))
         .with_state(state)
+}
+
+fn operation_state(state: &AppState) -> Arc<control_api::operations::OperationState> {
+    Arc::new(control_api::operations::OperationState::new(
+        control_persistence::api_operations::OperationPersistence::new(state.store.clone()),
+        control_persistence::api_authentication::CurrentIdentityStore::new(state.store.clone()),
+        state.operator_emails.clone(),
+    ))
 }
 
 async fn enforce_privacy_production_gate(

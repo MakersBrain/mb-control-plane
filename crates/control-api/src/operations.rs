@@ -1,5 +1,13 @@
 //! Authenticated operation-detail application workflow.
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use axum::extract::Path;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Extension, Json, Router};
 use control_persistence::PersistenceError;
 use control_persistence::api_authentication::CurrentIdentityStore;
 use control_persistence::api_operations::{
@@ -13,29 +21,71 @@ use uuid::Uuid;
 
 use crate::authentication::Principal;
 use crate::contracts::{OperationResponse, OperationRetryResponse};
+use crate::error::{ApiErrorKind, BoundedInternalError};
+use crate::router::{PublicRouteSpec, RouteAccess};
 use crate::timestamp::{TimestampError, format_api_timestamp};
+
+const OPERATION_ROUTE: PublicRouteSpec = PublicRouteSpec {
+    path: "/v1/operations/{id}",
+    method: "get",
+    handler: "operations::operation",
+    access: RouteAccess::Authenticated,
+};
+
+const RETRY_OPERATION_ROUTE: PublicRouteSpec = PublicRouteSpec {
+    path: "/v1/operations/{id}/retry",
+    method: "post",
+    handler: "operations::retry_operation",
+    access: RouteAccess::Authenticated,
+};
 
 /// Least-capability state for authenticated operation-detail reads.
 #[derive(Clone)]
 pub struct OperationState {
     persistence: OperationPersistence,
     identities: CurrentIdentityStore,
+    bootstrap_operator_emails: HashSet<String>,
 }
 
 impl OperationState {
     /// Constructs operation-detail application state.
     #[must_use]
-    pub fn new(persistence: OperationPersistence, identities: CurrentIdentityStore) -> Self {
+    pub fn new(
+        persistence: OperationPersistence,
+        identities: CurrentIdentityStore,
+        bootstrap_operator_emails: HashSet<String>,
+    ) -> Self {
         Self {
             persistence,
             identities,
+            bootstrap_operator_emails,
         }
     }
+}
+
+/// Builds the package-owned authenticated operation routes.
+pub fn router<S>(state: Arc<OperationState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(OPERATION_ROUTE.path, get(operation_handler))
+        .route(RETRY_OPERATION_ROUTE.path, post(retry_operation_handler))
+        .layer(Extension(state))
+}
+
+/// Returns authoritative route and authorization metadata for operation routes.
+#[must_use]
+pub const fn route_specs() -> [PublicRouteSpec; 2] {
+    [OPERATION_ROUTE, RETRY_OPERATION_ROUTE]
 }
 
 /// Bounded operation-detail application failure.
 #[derive(Debug, Error)]
 pub enum OperationError {
+    /// The retry request omitted or malformed its required HTTP idempotency key.
+    #[error("operation retry idempotency precondition failed")]
+    Precondition,
     /// The operation is absent or not visible to the authenticated principal.
     #[error("operation was not found")]
     NotFound,
@@ -59,12 +109,104 @@ pub enum OperationError {
     Command(#[from] control_persistence::api_commands::CommandError),
 }
 
+impl IntoResponse for OperationError {
+    fn into_response(self) -> Response {
+        let kind = match self {
+            Self::Precondition => ApiErrorKind::Precondition("Idempotency-Key is required"),
+            Self::NotFound => ApiErrorKind::NotFound,
+            Self::Forbidden => ApiErrorKind::Forbidden,
+            Self::Conflict => ApiErrorKind::Conflict("only dead-letter operations can be retried"),
+            Self::ContractDrift => internal_error("contract_drift"),
+            Self::Timestamp(_) => internal_error("timestamp"),
+            Self::Persistence(PersistenceError::NotFound) => ApiErrorKind::NotFound,
+            Self::Persistence(error) => internal_error(persistence_error_class(error)),
+            Self::Command(
+                control_persistence::api_commands::CommandError::InvalidIdempotencyKey,
+            ) => ApiErrorKind::Validation("Idempotency-Key contains invalid characters"),
+            Self::Command(control_persistence::api_commands::CommandError::PayloadMismatch) => {
+                ApiErrorKind::Conflict("Idempotency-Key was already used for another request")
+            }
+            Self::Command(control_persistence::api_commands::CommandError::Canonicalization) => {
+                internal_error("canonicalization")
+            }
+            Self::Command(control_persistence::api_commands::CommandError::Persistence(error)) => {
+                match error {
+                    PersistenceError::NotFound => ApiErrorKind::NotFound,
+                    error => internal_error(persistence_error_class(error)),
+                }
+            }
+        };
+        crate::error::into_response(kind)
+    }
+}
+
+fn internal_error(class: &'static str) -> ApiErrorKind {
+    ApiErrorKind::Internal(BoundedInternalError::new([class], false))
+}
+
+fn persistence_error_class(error: PersistenceError) -> &'static str {
+    match error {
+        PersistenceError::Authorization => "unauthorized",
+        PersistenceError::NotFound => "not_found",
+        PersistenceError::Unavailable
+        | PersistenceError::Constraint
+        | PersistenceError::Serialization
+        | PersistenceError::AmbiguousCommit => "database",
+    }
+}
+
 /// Exact HTTP response selected by the operation-retry workflow.
 pub struct OperationRetryOutcome {
     /// Stored or newly selected status.
     pub status: u16,
     /// Canonical retry or in-progress response body.
     pub body: Value,
+}
+
+async fn operation_handler(
+    Extension(state): Extension<Arc<OperationState>>,
+    Extension(principal): Extension<Principal>,
+    Path(operation_id): Path<Uuid>,
+) -> Result<Json<OperationResponse>, OperationError> {
+    let bootstrap_eligible = state.bootstrap_operator_emails.contains(&principal.email);
+    operation(&state, &principal, operation_id, bootstrap_eligible)
+        .await
+        .map(Json)
+}
+
+async fn retry_operation_handler(
+    Extension(state): Extension<Arc<OperationState>>,
+    headers: HeaderMap,
+    Extension(principal): Extension<Principal>,
+    Path(operation_id): Path<Uuid>,
+) -> Result<(StatusCode, Json<Value>), OperationError> {
+    let idempotency_key = http_idempotency_key(&headers)?;
+    let bootstrap_eligible = state.bootstrap_operator_emails.contains(&principal.email);
+    let outcome = retry_operation(
+        &state,
+        &principal,
+        operation_id,
+        bootstrap_eligible,
+        idempotency_key,
+        Uuid::new_v4(),
+    )
+    .await?;
+    let status = StatusCode::from_u16(outcome.status).map_err(|_| OperationError::ContractDrift)?;
+    Ok((status, Json(outcome.body)))
+}
+
+fn http_idempotency_key(headers: &HeaderMap) -> Result<&str, OperationError> {
+    headers
+        .get("idempotency-key")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| {
+            (1..=255).contains(&value.len())
+                && value.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'/' | b'-')
+                })
+        })
+        .ok_or(OperationError::Precondition)
 }
 
 #[derive(Deserialize)]
@@ -262,6 +404,66 @@ mod tests {
             response.progress_updated_at.as_deref(),
             Some("1970-01-01T00:00:00Z")
         );
+    }
+
+    #[test]
+    fn route_metadata_preserves_paths_handlers_and_authenticated_access() {
+        let [detail, retry] = route_specs();
+        assert_eq!(
+            (detail.path, detail.method, detail.handler, detail.access),
+            (
+                "/v1/operations/{id}",
+                "get",
+                "operations::operation",
+                RouteAccess::Authenticated,
+            )
+        );
+        assert_eq!(
+            (retry.path, retry.method, retry.handler, retry.access),
+            (
+                "/v1/operations/{id}/retry",
+                "post",
+                "operations::retry_operation",
+                RouteAccess::Authenticated,
+            )
+        );
+    }
+
+    #[test]
+    fn retry_http_key_validation_preserves_precondition_precedence() {
+        let mut headers = HeaderMap::new();
+        assert!(matches!(
+            http_idempotency_key(&headers),
+            Err(OperationError::Precondition)
+        ));
+        headers.insert("idempotency-key", " invalid key ".parse().unwrap());
+        assert!(matches!(
+            http_idempotency_key(&headers),
+            Err(OperationError::Precondition)
+        ));
+        headers.insert("idempotency-key", " valid:key-1 ".parse().unwrap());
+        assert_eq!(http_idempotency_key(&headers).unwrap(), "valid:key-1");
+    }
+
+    #[test]
+    fn operation_errors_preserve_wire_status_taxonomy() {
+        for (error, expected) in [
+            (
+                OperationError::Precondition,
+                StatusCode::PRECONDITION_REQUIRED,
+            ),
+            (OperationError::NotFound, StatusCode::NOT_FOUND),
+            (OperationError::Forbidden, StatusCode::FORBIDDEN),
+            (OperationError::Conflict, StatusCode::CONFLICT),
+            (
+                OperationError::Command(
+                    control_persistence::api_commands::CommandError::InvalidIdempotencyKey,
+                ),
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            assert_eq!(error.into_response().status(), expected);
+        }
     }
 
     #[test]
