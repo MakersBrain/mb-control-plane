@@ -285,6 +285,10 @@ Current measured state:
   lookup/export keys and `PrivacyCrypto::from_inputs` consumes them while
   building AEAD keys. Encryption, retained-key loading, and artifact behavior
   are unchanged.
+- The API composition checkpoint is `56d1c77` (`refactor: centralize API
+  credential capability construction`). `control-api::ApiSecret` now owns
+  conversion into bearer credentials and authorization headers; root API
+  composition no longer duplicates those sensitive conversions.
 - The latest dormant-driver cleanup is `77398bb` (`refactor: remove dormant
   route publication coordinator`). The unreachable 4,379-line speculative
   coordinator and its three source scans are deleted; active startup continues
