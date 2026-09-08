@@ -110,6 +110,7 @@ pub(super) async fn ensure_oidc_clients(
     )
     .await?;
     let response = state
+        .transport
         .rauthy
         .post(format!(
             "{}/clients/{paperless_id}/secret",
@@ -147,6 +148,7 @@ pub(super) async fn ensure_rauthy_client(
 ) -> Result<(), DriverError> {
     let endpoint = format!("{}/clients/{id}", state.config.rauthy_admin_url);
     let response = state
+        .transport
         .rauthy
         .get(&endpoint)
         .with_current_trace_context()
@@ -155,7 +157,7 @@ pub(super) async fn ensure_rauthy_client(
         .map_err(DriverError::internal)?;
     if response.status() == StatusCode::NOT_FOUND {
         let response = state
-            .rauthy
+            .transport.rauthy
             .post(format!("{}/clients", state.config.rauthy_admin_url))
             .json(&json!({"id":id,"name":name,"confidential":confidential,"redirect_uris":[redirect],"post_logout_redirect_uris":[logout]}))
             .with_current_trace_context()
@@ -176,7 +178,7 @@ pub(super) async fn ensure_rauthy_client(
         .map_err(DriverError::internal)?
         .origin()
         .ascii_serialization();
-    let response = state.rauthy.put(endpoint).json(&json!({
+    let response = state.transport.rauthy.put(endpoint).json(&json!({
         "name":name,"confidential":confidential,"redirect_uris":[redirect],
         "post_logout_redirect_uris":[logout],"allowed_origins":[origin],"enabled":true,
         "flows_enabled":["authorization_code","refresh_token"],"access_token_alg":"RS256",

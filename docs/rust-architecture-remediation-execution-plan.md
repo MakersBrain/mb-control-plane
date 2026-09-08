@@ -1162,6 +1162,14 @@ preparatory slice is a deliberate capability split of that state (runtime,
 persistence, secrets, and startup authority) before another orchestration path
 is moved.
 
+Checkpoint: the first capability boundary is now explicit in the root driver.
+`DriverTransport` bundles the Docker runtime client and Rauthy client, and all
+Docker/Rauthy call sites consume that transport capability (2026-09-08). The
+remaining D7 work is to split persistence pools, secret-backed configuration,
+and startup authority into package-owned capabilities before moving
+reconciliation/publication/recovery and deleting the root driver
+implementation.
+
 Expose `DriverApplication::from_startup_inputs` with the same consumption rule:
 the constructor creates persistence/runtime clients and drops resolved secrets
 before supervised tasks or server state are constructed.

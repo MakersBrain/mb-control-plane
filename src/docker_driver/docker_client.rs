@@ -44,10 +44,12 @@ pub(super) async fn docker_exec(
     command: &[&str],
 ) -> Result<(), DriverError> {
     let response = state
+        .transport
         .runtime
         .client
         .post(
             state
+                .transport
                 .runtime
                 .endpoint(&format!("/containers/{container}/exec")),
         )
@@ -70,9 +72,15 @@ pub(super) async fn docker_exec(
         .ok_or_else(|| DriverError::internal("Docker exec id missing"))?
         .to_owned();
     let response = state
+        .transport
         .runtime
         .client
-        .post(state.runtime.endpoint(&format!("/exec/{id}/start")))
+        .post(
+            state
+                .transport
+                .runtime
+                .endpoint(&format!("/exec/{id}/start")),
+        )
         .json(&json!({"Detach":true,"Tty":false}))
         .send()
         .await
@@ -85,9 +93,15 @@ pub(super) async fn docker_exec(
     }
     for _ in 0..50 {
         let value = state
+            .transport
             .runtime
             .client
-            .get(state.runtime.endpoint(&format!("/exec/{id}/json")))
+            .get(
+                state
+                    .transport
+                    .runtime
+                    .endpoint(&format!("/exec/{id}/json")),
+            )
             .send()
             .await
             .map_err(DriverError::internal)?
@@ -120,10 +134,12 @@ pub(super) async fn docker_exec_capture(
     maximum_output: usize,
 ) -> Result<Vec<u8>, DriverError> {
     let response = state
+        .transport
         .runtime
         .client
         .post(
             state
+                .transport
                 .runtime
                 .endpoint(&format!("/containers/{container}/exec")),
         )
@@ -151,9 +167,15 @@ pub(super) async fn docker_exec_capture(
         .ok_or_else(|| DriverError::internal("Docker observation exec id missing"))?
         .to_owned();
     let response = state
+        .transport
         .runtime
         .client
-        .post(state.runtime.endpoint(&format!("/exec/{id}/start")))
+        .post(
+            state
+                .transport
+                .runtime
+                .endpoint(&format!("/exec/{id}/start")),
+        )
         .json(&json!({"Detach":false,"Tty":true}))
         .send()
         .await
@@ -177,9 +199,15 @@ pub(super) async fn docker_exec_capture(
     }
     for _ in 0..50 {
         let value = state
+            .transport
             .runtime
             .client
-            .get(state.runtime.endpoint(&format!("/exec/{id}/json")))
+            .get(
+                state
+                    .transport
+                    .runtime
+                    .endpoint(&format!("/exec/{id}/json")),
+            )
             .send()
             .await
             .map_err(DriverError::internal)?
@@ -210,9 +238,15 @@ pub(super) async fn docker_container_exists(
         return backend.container_exists(name).await;
     }
     let response = state
+        .transport
         .runtime
         .client
-        .get(state.runtime.endpoint(&format!("/containers/{name}/json")))
+        .get(
+            state
+                .transport
+                .runtime
+                .endpoint(&format!("/containers/{name}/json")),
+        )
         .send()
         .await
         .map_err(DriverError::internal)?;
@@ -236,9 +270,15 @@ pub(super) async fn docker_pull_image(
         .append_pair("fromImage", reference)
         .finish();
     let response = state
+        .transport
         .runtime
         .client
-        .post(state.runtime.endpoint(&format!("/images/create?{query}")))
+        .post(
+            state
+                .transport
+                .runtime
+                .endpoint(&format!("/images/create?{query}")),
+        )
         .send()
         .await
         .map_err(DriverError::internal)?;
@@ -268,9 +308,15 @@ pub(super) async fn docker_inspect_image(
     }
     let encoded: String = url::form_urlencoded::byte_serialize(reference.as_bytes()).collect();
     let response = state
+        .transport
         .runtime
         .client
-        .get(state.runtime.endpoint(&format!("/images/{encoded}/json")))
+        .get(
+            state
+                .transport
+                .runtime
+                .endpoint(&format!("/images/{encoded}/json")),
+        )
         .send()
         .await
         .map_err(DriverError::internal)?;
@@ -291,9 +337,15 @@ pub(super) async fn docker_inspect_container(
         return backend.inspect_container(name).await;
     }
     let response = state
+        .transport
         .runtime
         .client
-        .get(state.runtime.endpoint(&format!("/containers/{name}/json")))
+        .get(
+            state
+                .transport
+                .runtime
+                .endpoint(&format!("/containers/{name}/json")),
+        )
         .send()
         .await
         .map_err(DriverError::internal)?;
@@ -330,9 +382,15 @@ pub(super) async fn docker_inspect_optional_container(
     name: &str,
 ) -> Result<Option<Value>, DriverError> {
     let response = state
+        .transport
         .runtime
         .client
-        .get(state.runtime.endpoint(&format!("/containers/{name}/json")))
+        .get(
+            state
+                .transport
+                .runtime
+                .endpoint(&format!("/containers/{name}/json")),
+        )
         .send()
         .await
         .map_err(DriverError::internal)?;
@@ -440,9 +498,15 @@ pub(super) async fn docker_workspace_container_page(
         query.finish()
     };
     let response = state
+        .transport
         .runtime
         .client
-        .get(state.runtime.endpoint(&format!("/containers/json?{query}")))
+        .get(
+            state
+                .transport
+                .runtime
+                .endpoint(&format!("/containers/json?{query}")),
+        )
         .send()
         .await
         .map_err(DriverError::internal)?;
@@ -520,10 +584,12 @@ pub(super) async fn docker_create_container(
             json!(state.config.workspace_namespace),
         );
     let response = state
+        .transport
         .runtime
         .client
         .post(
             state
+                .transport
                 .runtime
                 .endpoint(&format!("/containers/create?name={name}")),
         )
@@ -547,10 +613,12 @@ pub(super) async fn docker_update_restart_policy(
     restart_policy: DockerRestartPolicy,
 ) -> Result<(), DriverError> {
     let response = state
+        .transport
         .runtime
         .client
         .post(
             state
+                .transport
                 .runtime
                 .endpoint(&format!("/containers/{name}/update")),
         )
@@ -605,9 +673,15 @@ pub(super) async fn docker_start_container(
         return backend.start_container(name).await;
     }
     let response = state
+        .transport
         .runtime
         .client
-        .post(state.runtime.endpoint(&format!("/containers/{name}/start")))
+        .post(
+            state
+                .transport
+                .runtime
+                .endpoint(&format!("/containers/{name}/start")),
+        )
         .send()
         .await
         .map_err(DriverError::internal)?;
@@ -628,10 +702,12 @@ pub(super) async fn docker_stop_container(
         return backend.stop_container(name).await;
     }
     let response = state
+        .transport
         .runtime
         .client
         .post(
             state
+                .transport
                 .runtime
                 .endpoint(&format!("/containers/{name}/stop?t=30")),
         )
@@ -653,10 +729,12 @@ pub(super) async fn docker_signal_container(
     signal: &str,
 ) -> Result<(), DriverError> {
     let response = state
+        .transport
         .runtime
         .client
         .post(
             state
+                .transport
                 .runtime
                 .endpoint(&format!("/containers/{name}/kill?signal={signal}")),
         )
@@ -677,10 +755,12 @@ pub(super) async fn docker_wait_container(
     name: &str,
 ) -> Result<i64, DriverError> {
     let response = state
+        .transport
         .runtime
         .client
         .post(
             state
+                .transport
                 .runtime
                 .endpoint(&format!("/containers/{name}/wait?condition=not-running")),
         )
@@ -702,10 +782,12 @@ pub(super) async fn docker_delete_container(
         return backend.delete_container(name).await;
     }
     let response = state
+        .transport
         .runtime
         .client
         .delete(
             state
+                .transport
                 .runtime
                 .endpoint(&format!("/containers/{name}?force=true")),
         )
@@ -729,9 +811,9 @@ pub(super) async fn docker_create_volume(
         return backend.ensure_volume(name).await;
     }
     let response = state
-        .runtime
+        .transport.runtime
         .client
-        .post(state.runtime.endpoint("/volumes/create"))
+        .post(state.transport.runtime.endpoint("/volumes/create"))
         .json(&json!({"Name":name,"Labels":{"mb.kind":"paperless-volume","mb.workspace":state.config.workspace_namespace}}))
         .send()
         .await
@@ -753,9 +835,15 @@ pub(super) async fn docker_volume_exists(
         return backend.volume_exists(name).await;
     }
     let response = state
+        .transport
         .runtime
         .client
-        .get(state.runtime.endpoint(&format!("/volumes/{name}")))
+        .get(
+            state
+                .transport
+                .runtime
+                .endpoint(&format!("/volumes/{name}")),
+        )
         .send()
         .await
         .map_err(DriverError::internal)?;
@@ -779,7 +867,7 @@ pub(super) async fn docker_create_extension_volume(
             .create_extension_volume(name, manifest_digest, payload_digest)
             .await;
     }
-    let response = state.runtime.client.post(state.runtime.endpoint("/volumes/create"))
+    let response = state.transport.runtime.client.post(state.transport.runtime.endpoint("/volumes/create"))
         .json(&json!({"Name":name,"Labels":{"mb.kind":"odoo-extension","mb.workspace":state.config.workspace_namespace,"mb.extension-manifest":manifest_digest,"mb.payload":payload_digest}}))
         .send().await.map_err(DriverError::internal)?;
     if !response.status().is_success() {
@@ -799,9 +887,15 @@ pub(super) async fn docker_delete_extension_volume(
         return backend.delete_volume(name).await;
     }
     let response = state
+        .transport
         .runtime
         .client
-        .delete(state.runtime.endpoint(&format!("/volumes/{name}")))
+        .delete(
+            state
+                .transport
+                .runtime
+                .endpoint(&format!("/volumes/{name}")),
+        )
         .send()
         .await
         .map_err(DriverError::internal)?;
@@ -834,10 +928,12 @@ pub(super) async fn docker_get_archive_bounded(
         return backend.get_archive(container, path, maximum).await;
     }
     let response = state
+        .transport
         .runtime
         .client
         .get(
             state
+                .transport
                 .runtime
                 .endpoint(&format!("/containers/{container}/archive?path={path}")),
         )
@@ -888,9 +984,10 @@ pub(super) async fn docker_put_archive(
         return backend.put_archive(container, path, archive).await;
     }
     let response = state
+        .transport
         .runtime
         .client
-        .put(state.runtime.endpoint(&format!(
+        .put(state.transport.runtime.endpoint(&format!(
             "/containers/{container}/archive?path={path}&noOverwriteDirNonDir=true"
         )))
         .header(reqwest::header::CONTENT_TYPE, "application/x-tar")

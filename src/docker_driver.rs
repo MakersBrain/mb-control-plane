@@ -463,6 +463,12 @@ fn driver_tenant_domain() -> anyhow::Result<String> {
 }
 
 #[derive(Clone)]
+struct DriverTransport {
+    runtime: ContainerRuntime,
+    rauthy: reqwest::Client,
+}
+
+#[derive(Clone)]
 struct DriverState {
     instance_id: Uuid,
     config: DockerDriverConfig,
@@ -470,9 +476,8 @@ struct DriverState {
     ledger: PgPool,
     tenant_ledger: TenantStore,
     postgres: PgPool,
-    runtime: ContainerRuntime,
+    transport: DriverTransport,
     backend: RuntimeBackend,
-    rauthy: reqwest::Client,
     resource_locks: Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     startup: Arc<RwLock<StartupReport>>,
     task_supervisor: task_supervisor::DriverTaskSupervisorHandle,
@@ -661,11 +666,13 @@ pub async fn build_application(config: DockerDriverConfig) -> anyhow::Result<Dri
         ledger,
         tenant_ledger,
         postgres,
-        runtime: ContainerRuntime {
-            client: runtime_client,
+        transport: DriverTransport {
+            runtime: ContainerRuntime {
+                client: runtime_client,
+            },
+            rauthy,
         },
         backend,
-        rauthy,
         resource_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
         startup: Arc::new(RwLock::new(StartupReport::default())),
         task_supervisor,
