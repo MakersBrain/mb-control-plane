@@ -40,6 +40,15 @@ must not be read as current counts.
 
 Current measured state:
 
+- The latest worker composition checkpoint is `2b67e23` (`refactor: move backup
+  scheduler composition to worker`). `control-worker` owns validated
+  secret-bearing startup, the bounded authenticated Unix-socket-capable driver
+  transport, rehearsal effects, and supervised scheduling; both root scheduler
+  modules are deleted while the stable binary and deployment contract remain.
+- The latest API facade cleanup is `6e8143c` (`refactor: remove API contract
+  facade`). Root and OpenAPI consumers now import the canonical
+  `control-api` contracts directly; the crate-private forwarding module is
+  deleted with byte-identical generated OpenAPI/TypeScript artifacts.
 - The latest API ownership checkpoint is `1a7878f` (`refactor: extract webshop
   mutation transactions`). Persistence owns refresh, completion, and
   deactivation as lifecycle-fenced atomic workflows; `control-api` owns strict
