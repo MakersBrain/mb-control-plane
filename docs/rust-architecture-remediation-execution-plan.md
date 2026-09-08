@@ -280,6 +280,11 @@ Current measured state:
   backend configuration`). `control-driver::runtime` now owns backend and
   Quadlet-root resolution with typed missing-path errors; the root retains only
   adaptation into its concrete transport backend.
+- The shared privacy-crypto checkpoint is `17e2c04` (`refactor: consume
+  privacy crypto secrets at startup`). `PrivacyCryptoInputs` now carries boxed
+  lookup/export keys and `PrivacyCrypto::from_inputs` consumes them while
+  building AEAD keys. Encryption, retained-key loading, and artifact behavior
+  are unchanged.
 - The latest dormant-driver cleanup is `77398bb` (`refactor: remove dormant
   route publication coordinator`). The unreachable 4,379-line speculative
   coordinator and its three source scans are deleted; active startup continues
