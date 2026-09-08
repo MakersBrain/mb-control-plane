@@ -76,23 +76,21 @@ pub(super) struct QuadletBackend {
 
 impl RuntimeBackend {
     pub(super) fn from_config(config: &DockerDriverConfig) -> anyhow::Result<Self> {
-        match config.backend {
-            DriverBackendKind::Docker => Ok(Self::Docker),
-            DriverBackendKind::Quadlet => Ok(Self::Quadlet(QuadletBackend {
-                root: config
-                    .quadlet_root
-                    .clone()
-                    .ok_or_else(|| anyhow::anyhow!("DRIVER_QUADLET_ROOT is required"))?,
-                runtime_dir: config
-                    .systemd_runtime_dir
-                    .clone()
-                    .ok_or_else(|| anyhow::anyhow!("DRIVER_SYSTEMD_RUNTIME_DIR is required"))?,
-                grant_root: config
-                    .image_grant_root
-                    .clone()
-                    .ok_or_else(|| anyhow::anyhow!("DRIVER_IMAGE_GRANT_ROOT is required"))?,
-                allow_raw_migration: config.allow_raw_podman_migration,
-            })),
+        match config.backend.resolve(
+            config.quadlet_root.clone(),
+            config.systemd_runtime_dir.clone(),
+            config.image_grant_root.clone(),
+            config.allow_raw_podman_migration,
+        )? {
+            control_driver::runtime::RuntimeBackendConfig::Docker => Ok(Self::Docker),
+            control_driver::runtime::RuntimeBackendConfig::Quadlet(quadlet) => {
+                Ok(Self::Quadlet(QuadletBackend {
+                    root: quadlet.root,
+                    runtime_dir: quadlet.runtime_dir,
+                    grant_root: quadlet.grant_root,
+                    allow_raw_migration: quadlet.allow_raw_podman_migration,
+                }))
+            }
         }
     }
 }

@@ -1,5 +1,7 @@
 //! Runtime backend selection and bounded Docker Engine protocol client.
 
+use std::path::PathBuf;
+
 use async_trait::async_trait;
 use thiserror::Error;
 
@@ -27,6 +29,68 @@ impl RuntimeBackendKind {
             _ => Err(RuntimeError::InvalidBackend),
         }
     }
+
+    /// Resolves the backend-specific startup configuration without depending
+    /// on the compatibility root's process configuration type.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when Quadlet is selected without one of its required
+    /// filesystem roots.
+    pub fn resolve(
+        self,
+        quadlet_root: Option<PathBuf>,
+        systemd_runtime_dir: Option<PathBuf>,
+        image_grant_root: Option<PathBuf>,
+        allow_raw_podman_migration: bool,
+    ) -> Result<RuntimeBackendConfig, RuntimeBackendConfigError> {
+        match self {
+            Self::Docker => Ok(RuntimeBackendConfig::Docker),
+            Self::Quadlet => Ok(RuntimeBackendConfig::Quadlet(QuadletRuntimeConfig {
+                root: required_path(quadlet_root, "DRIVER_QUADLET_ROOT")?,
+                runtime_dir: required_path(systemd_runtime_dir, "DRIVER_SYSTEMD_RUNTIME_DIR")?,
+                grant_root: required_path(image_grant_root, "DRIVER_IMAGE_GRANT_ROOT")?,
+                allow_raw_podman_migration,
+            })),
+        }
+    }
+}
+
+fn required_path(
+    value: Option<PathBuf>,
+    name: &'static str,
+) -> Result<PathBuf, RuntimeBackendConfigError> {
+    value.ok_or(RuntimeBackendConfigError::MissingPath(name))
+}
+
+/// Backend configuration resolved at the driver application boundary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuntimeBackendConfig {
+    /// Docker Engine transport is selected.
+    Docker,
+    /// Quadlet transport and its bounded filesystem roots are selected.
+    Quadlet(QuadletRuntimeConfig),
+}
+
+/// Validated Quadlet filesystem roots and migration policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuadletRuntimeConfig {
+    /// Root containing generated Quadlet units.
+    pub root: PathBuf,
+    /// Systemd runtime directory used for transient state.
+    pub runtime_dir: PathBuf,
+    /// Root containing admitted image grants.
+    pub grant_root: PathBuf,
+    /// Whether raw Podman migration is explicitly permitted.
+    pub allow_raw_podman_migration: bool,
+}
+
+/// Failure while resolving backend-specific startup configuration.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+pub enum RuntimeBackendConfigError {
+    /// A required filesystem path was not configured.
+    #[error("{0} is required")]
+    MissingPath(&'static str),
 }
 
 /// A bounded Docker Engine request independent of HTTP implementation details.
@@ -114,6 +178,55 @@ pub enum RuntimeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backend_resolution_keeps_docker_free_of_quadlet_roots() {
+        assert_eq!(
+            RuntimeBackendKind::Docker
+                .resolve(None, None, None, false)
+                .unwrap(),
+            RuntimeBackendConfig::Docker
+        );
+    }
+
+    #[test]
+    fn quadlet_resolution_requires_each_root_and_preserves_policy() {
+        assert_eq!(
+            RuntimeBackendKind::Quadlet
+                .resolve(None, None, None, true)
+                .unwrap_err(),
+            RuntimeBackendConfigError::MissingPath("DRIVER_QUADLET_ROOT")
+        );
+        assert_eq!(
+            RuntimeBackendKind::Quadlet
+                .resolve(Some("/quadlet".into()), None, None, true)
+                .unwrap_err(),
+            RuntimeBackendConfigError::MissingPath("DRIVER_SYSTEMD_RUNTIME_DIR")
+        );
+        assert_eq!(
+            RuntimeBackendKind::Quadlet
+                .resolve(Some("/quadlet".into()), Some("/runtime".into()), None, true)
+                .unwrap_err(),
+            RuntimeBackendConfigError::MissingPath("DRIVER_IMAGE_GRANT_ROOT")
+        );
+        assert_eq!(
+            RuntimeBackendKind::Quadlet
+                .resolve(
+                    Some("/quadlet".into()),
+                    Some("/runtime".into()),
+                    Some("/grants".into()),
+                    true,
+                )
+                .unwrap(),
+            RuntimeBackendConfig::Quadlet(QuadletRuntimeConfig {
+                root: "/quadlet".into(),
+                runtime_dir: "/runtime".into(),
+                grant_root: "/grants".into(),
+                allow_raw_podman_migration: true,
+            })
+        );
+    }
+
     struct Transport(Vec<u8>);
     #[async_trait]
     impl DockerTransport for Transport {
