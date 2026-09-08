@@ -571,8 +571,7 @@ impl OdooDomainProjection for OdooProjection {
             Sha256::digest(format!("{hostname}\0{provider_ref}").as_bytes())
         );
         let secret =
-            crate::service_secret::resolve_service_secret_value(&service.secret_reference)?
-                .expose_for_construction();
+            crate::service_secret::resolve_service_secret_value(&service.secret_reference)?;
         let client = control_odoo_client::OdooClient::new(
             &service.base_url,
             &secret,

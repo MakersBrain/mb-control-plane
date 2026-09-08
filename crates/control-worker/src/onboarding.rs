@@ -31,8 +31,7 @@ pub async fn run(store: &Store, operation: &LeasedOperation) -> Result<(), Integ
         .await
         .map_err(map_persistence_error)?
         .ok_or(IntegrationError::NotFound)?;
-    let resolved_secret =
-        resolve_service_secret_value(&endpoint.secret_reference)?.expose_for_construction();
+    let resolved_secret = resolve_service_secret_value(&endpoint.secret_reference)?;
     let client = OdooClient::new(
         &endpoint.base_url,
         &resolved_secret,
