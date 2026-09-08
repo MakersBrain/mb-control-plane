@@ -1167,8 +1167,10 @@ Checkpoint: the first capability boundary is now explicit in the root driver.
 Docker/Rauthy call sites consume that transport capability (2026-09-08). The
 `DriverPersistence` now similarly bundles the store and driver database
 capabilities; all driver persistence call sites consume that bundle. The
-remaining D7 work is to split secret-backed configuration and startup
-authority into package-owned capabilities before moving
+`DriverStartupAuthority` bundle now owns readiness reporting and task admission
+as one startup capability. The remaining D7 work is to move these capability
+bundles into `control-driver`, split secret-backed configuration into a
+package-owned capability, and then move
 reconciliation/publication/recovery and deleting the root driver
 implementation.
 

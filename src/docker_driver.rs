@@ -477,6 +477,12 @@ struct DriverPersistence {
 }
 
 #[derive(Clone)]
+struct DriverStartupAuthority {
+    report: Arc<RwLock<StartupReport>>,
+    supervisor: task_supervisor::DriverTaskSupervisorHandle,
+}
+
+#[derive(Clone)]
 struct DriverState {
     instance_id: Uuid,
     config: DockerDriverConfig,
@@ -484,8 +490,7 @@ struct DriverState {
     transport: DriverTransport,
     backend: RuntimeBackend,
     resource_locks: Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>>,
-    startup: Arc<RwLock<StartupReport>>,
-    task_supervisor: task_supervisor::DriverTaskSupervisorHandle,
+    startup: DriverStartupAuthority,
 }
 
 /// The HTTP router and the asynchronous work lifecycle that must outlive it.
@@ -681,14 +686,16 @@ pub async fn build_application(config: DockerDriverConfig) -> anyhow::Result<Dri
         },
         backend,
         resource_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
-        startup: Arc::new(RwLock::new(StartupReport::default())),
-        task_supervisor,
+        startup: DriverStartupAuthority {
+            report: Arc::new(RwLock::new(StartupReport::default())),
+            supervisor: task_supervisor,
+        },
     });
     recover_database_connection_limits(&state)
         .await
         .map_err(|error| anyhow::anyhow!(error.1))?;
     let startup_report = startup::reconcile(&state).await;
-    *state.startup.write().await = startup_report;
+    *state.startup.report.write().await = startup_report;
     let router = Router::new()
         .route("/health/live", get(|| async { "live" }))
         .route("/health/ready", get(ready))
@@ -705,8 +712,11 @@ pub async fn build_application(config: DockerDriverConfig) -> anyhow::Result<Dri
 }
 
 async fn ready(State(state): State<Arc<DriverState>>) -> Response {
-    let report = state.startup.read().await.clone();
-    let status = readiness_status(report.command_ready(), state.task_supervisor.is_accepting());
+    let report = state.startup.report.read().await.clone();
+    let status = readiness_status(
+        report.command_ready(),
+        state.startup.supervisor.is_accepting(),
+    );
     (status, Json(report)).into_response()
 }
 
