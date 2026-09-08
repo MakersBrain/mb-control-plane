@@ -40,6 +40,14 @@ must not be read as current counts.
 
 Current measured state:
 
+- The latest API checkpoint is `87a2242` (`refactor: extract module enable
+  transaction`). The canonical persistence transaction now owns module-enable
+  admission and writes under a workshop advisory lock with locked authority,
+  activation, registry, and dependency observations. Controlled PostgreSQL 17
+  evidence proves the lifecycle interleaving fence, exact replay and durable
+  payloads, no-op behavior, stale authority/CAS rejection, and late-write
+  rollback. The root handler is a thin canonical call and its four exclusive
+  SQL constructors are gone.
 - The latest checkpoint is `6919c12` (`test: move worker PostgreSQL evidence
   to persistence`). All five lease/checkpoint/re-admission tests and their 17
   SQL fixtures now live in a package-owned integration target; the 412-line
