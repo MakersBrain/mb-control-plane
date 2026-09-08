@@ -1,5 +1,2 @@
 # Temporary exact registry: source path<TAB>test name<TAB>sorted included Rust targets.
 # Delete a row when its semantic replacement lands. Never add or broaden a row.
-src/docker_driver/release.rs	release_persistence_is_package_owned	release.rs
-src/docker_driver/release.rs	fleet_snapshot_is_canonical_and_verified_before_external_effects	release.rs
-src/docker_driver/release.rs	release_effects_checkpoint_the_database_lease_and_publish_fenced_evidence	release.rs

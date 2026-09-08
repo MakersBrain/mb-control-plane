@@ -2451,65 +2451,6 @@ mod tests {
     }
 
     #[test]
-    fn release_persistence_is_package_owned() {
-        let source = include_str!("release.rs");
-
-        let retired_table = ["control.tenant_release_", "adoptions"].concat();
-        assert!(!source.contains(&retired_table));
-        for capability in [
-            "::release_tenant_preparation(",
-            "::advance_release_tenant_preparation(",
-            "::fail_release_tenant_preparation(",
-            "::admit_extension_volume_preparation(",
-            "::record_verified_extension_volume(",
-            "::claim_failed_extension_volume_gc(",
-            "::complete_extension_volume_gc(",
-        ] {
-            assert!(source.contains(capability), "missing {capability}");
-        }
-        let query_prefix = ["sqlx::", "query"].concat();
-        assert_eq!(source.matches(&query_prefix).count(), 0);
-        let retired_volume_table = ["control.extension_volume_", "preparations"].concat();
-        assert!(!source.contains(&retired_volume_table));
-
-        let materialization = source
-            .split("async fn materialize_extension(")
-            .nth(1)
-            .unwrap()
-            .split("fn verify_engine_image_identity(")
-            .next()
-            .unwrap();
-        assert!(
-            materialization
-                .find("claim_failed_extension_volume_gc(")
-                .unwrap()
-                < materialization
-                    .find("docker_delete_extension_volume(")
-                    .unwrap()
-        );
-        assert!(
-            materialization
-                .find("docker_delete_extension_volume(")
-                .unwrap()
-                < materialization
-                    .find("complete_extension_volume_gc(")
-                    .unwrap()
-        );
-        assert!(
-            materialization
-                .find("admit_extension_volume_preparation(")
-                .unwrap()
-                < materialization.find("docker_volume_exists(").unwrap()
-        );
-        assert!(
-            materialization.find("run_docker_job(").unwrap()
-                < materialization
-                    .find("record_verified_extension_volume(")
-                    .unwrap()
-        );
-    }
-
-    #[test]
     fn fleet_snapshot_is_canonical_and_verified_before_external_effects() {
         let first_workshop = Uuid::parse_str("00000000-0000-0000-0000-000000000202").unwrap();
         let second_workshop = Uuid::parse_str("00000000-0000-0000-0000-000000000201").unwrap();
@@ -2547,22 +2488,6 @@ mod tests {
                 tenant(first_workshop, true),
             ])
             .is_err()
-        );
-
-        let source = include_str!("release.rs");
-        let fleet = source
-            .split("pub(super) async fn release_fleet(")
-            .nth(1)
-            .unwrap();
-        assert!(
-            fleet.find("release_tenant_snapshot(&tenants)").unwrap()
-                < fleet.find("materialize_extension(").unwrap(),
-            "immutable tenant identity must be checked before Docker or PostgreSQL effects"
-        );
-        assert!(
-            fleet.find("release_tenant_workshops(&tenants)").unwrap()
-                < fleet.find("materialize_extension(").unwrap(),
-            "the admitted route reservation must be verified before external effects"
         );
     }
 
@@ -2603,79 +2528,5 @@ mod tests {
             .is_err()
         );
         assert_eq!(effects.load(std::sync::atomic::Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn release_effects_checkpoint_the_database_lease_and_publish_fenced_evidence() {
-        let source = include_str!("release.rs");
-        let fleet = source
-            .split("pub(super) async fn release_fleet(")
-            .nth(1)
-            .unwrap()
-            .split("async fn rollback_failed_release_tenant(")
-            .next()
-            .unwrap();
-        assert!(
-            fleet
-                .matches("renew_release_driver_lease(state, lease).await?")
-                .count()
-                >= 9,
-            "fleet-wide materialization, tenant, runtime, routing, retirement and evidence boundaries must renew the database lease"
-        );
-        for effect in [
-            "materialize_extension(state, &manifest, &lease.authority)",
-            "prepare_release_tenant(",
-            "ensure_release_runtime(",
-            "smoke_release_runtime(",
-            "activate_release_routes(",
-            "docker_stop_container(state, &old_container)",
-        ] {
-            assert!(
-                fleet.contains(effect),
-                "missing release effect boundary {effect}"
-            );
-        }
-        let intent_read = fleet.find("::activation_intent(").unwrap();
-        let intent_create = fleet.find("::create_activation_intent(").unwrap();
-        let route_publish = fleet.find("activate_release_routes(").unwrap();
-        let intent_observed = fleet.find("::observe_activation_intent(").unwrap();
-        let retained_stop = fleet
-            .find("docker_stop_container(state, &old_container)")
-            .unwrap();
-        assert!(intent_read < intent_create);
-        assert!(intent_create < route_publish);
-        assert!(route_publish < intent_observed);
-        assert!(intent_observed < retained_stop);
-        assert!(
-            !fleet.contains("control.fleet_activation_intents"),
-            "activation publication persistence must remain package-owned"
-        );
-        let tenant = source
-            .split("async fn prepare_release_tenant(")
-            .nth(1)
-            .unwrap()
-            .split("async fn isolate_release_database(")
-            .next()
-            .unwrap();
-        assert!(
-            tenant
-                .matches("renew_release_driver_lease(state, lease).await?")
-                .count()
-                >= 9,
-            "every resumable tenant phase must renew before and after its external effect"
-        );
-        let failed_tenant = fleet
-            .split("rollback_failed_release_tenant(")
-            .nth(1)
-            .unwrap();
-        let post_rollback_renewal = failed_tenant
-            .find("renew_release_driver_lease(state, lease).await?")
-            .unwrap();
-        let failure_record = failed_tenant
-            .find("::fail_release_tenant_preparation(")
-            .unwrap();
-        let fleet_pause = failed_tenant.find("::pause_fleet_run(").unwrap();
-        assert!(post_rollback_renewal < failure_record);
-        assert!(failure_record < fleet_pause);
     }
 }

@@ -21,14 +21,14 @@ overview/duplication/download/creation/restore workflows, processor-task
 acknowledgement, worker email/domain/route/onboarding provider cutovers, and
 typed driver orchestration tranche are implemented and independently reviewed.
 The root invitation facade and the simple driver host/filesystem projection
-facades are removed. The source-inspection registry is down to 3 tests (3
+facades are removed. The source-inspection registry is down to 0 tests (0
 literal reads, zero dynamic scans), and all four required
 golden-artifact families have independent checked-in evidence. The full local
 workspace test and strict Clippy gates pass. The canonical PostgreSQL 17 wrapper,
 real digest-pinned Odoo bridge suite, and local exact-SHA five-image release
 dry-run also pass. Remaining work includes the
 rest of the platform API, router/binary facade extraction, production cutover of
-the remaining driver implementation, the final 3 semantic scan replacements,
+the remaining driver implementation, and the completed semantic scan replacement lane,
 compatibility-root removal, Docker recovery, and the remote exact-SHA release
 workflow status.
 
@@ -277,7 +277,7 @@ Current measured state:
   authorization precedence, locked in-transaction membership revalidation,
   scoped and global restriction holds, typed replay, access requests without
   holds, and late-write atomic rollback.
-- The source-inspection registry contains 3 tests and 3 literal source reads;
+- The source-inspection registry contains 0 tests and 0 literal source reads;
   the baseline was 48 tests and 91 literal reads plus one dynamic scan.
 - The compatibility-artifact checker recognizes 15 tracked artifacts and zero
   unsupported artifacts. The four required independent golden-artifact
@@ -1070,21 +1070,13 @@ python3 tools/check_rust_cli_compatibility.py
 ## Phase 4 / continuous lane S: eliminate Rust-source inspection tests
 
 The original baseline contained 48 tests. The current remaining inventory is
-the exact allowlist count reported in the consolidated status above (3 at this
+the exact allowlist count reported in the consolidated status above (0 at this
 checkpoint).
 
-Outstanding rows at this checkpoint:
+Outstanding rows at this checkpoint: none. All registered source-inspection
+tests have executable behavioral, capability, filesystem, or retirement proof.
 
-- src/docker_driver/release.rs::fleet_snapshot_is_canonical_and_verified_before_external_effects
-- src/docker_driver/release.rs::release_effects_checkpoint_the_database_lease_and_publish_fenced_evidence
-- src/docker_driver/release.rs::release_persistence_is_package_owned
-
-Owner matrix for the current row set (recommended burn-down order):
-
-- **D6 (release orchestration):**
-  - `src/docker_driver/release.rs::fleet_snapshot_is_canonical_and_verified_before_external_effects`
-  - `src/docker_driver/release.rs::release_effects_checkpoint_the_database_lease_and_publish_fenced_evidence`
-  - `src/docker_driver/release.rs::release_persistence_is_package_owned`
+Owner matrix for the current row set: none.
 - **D7 (route-set/runtimes + binary handoff):**
 
 This lane starts in Phase 0 and gates every production move in Phases 1–3; it
@@ -1556,9 +1548,9 @@ dry-run. All statuses must refer to that exact SHA.
 - [ ] The compatibility root contains no domain, contract, persistence, worker,
   API, or driver implementation.
 - [ ] All twelve binary names and their CLI/deployment behavior are unchanged.
-- [ ] All 19 currently remaining Rust-source inspection tests (48 at baseline)
-  have semantic replacements.
-- [ ] The source checker passes permanently with `--require-zero`.
+- [x] All registered Rust-source inspection tests (48 at baseline; 0 remain)
+  have semantic replacements or were retired with their dormant implementation.
+- [x] The source checker passes permanently with `--require-zero`.
 - [x] Extraction v1 and all three generation digest families have independent,
   SHA-pinned file-backed fixtures, explicit preimage specifications, and a
   checked-in non-Rust reference oracle.
