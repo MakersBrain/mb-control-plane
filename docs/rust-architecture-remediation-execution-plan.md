@@ -21,14 +21,14 @@ overview/duplication/download/creation/restore workflows, processor-task
 acknowledgement, worker email/domain/route/onboarding provider cutovers, and
 typed driver orchestration tranche are implemented and independently reviewed.
 The root invitation facade and the simple driver host/filesystem projection
-facades are removed. The source-inspection registry is down to 23 tests (39
+facades are removed. The source-inspection registry is down to 21 tests (39
 literal reads, zero dynamic scans), and all four required
 golden-artifact families have independent checked-in evidence. The full local
 workspace test and strict Clippy gates pass. The canonical PostgreSQL 17 wrapper,
 real digest-pinned Odoo bridge suite, and local exact-SHA five-image release
 dry-run also pass. Remaining work includes the
 rest of the platform API, router/binary facade extraction, production cutover of
-the remaining driver implementation, the final 28 semantic scan replacements,
+the remaining driver implementation, the final 20 semantic scan replacements,
 compatibility-root removal, Docker recovery, and the remote exact-SHA release
 workflow status.
 
@@ -428,7 +428,7 @@ Execute the remaining work in this order:
    and exactly-once fenced finalization, including durable inconclusive
    finalization on invalid observation identity. Its root facade is deleted;
    runtime transport observation remains.
-5. **Retire the 28 source-inspection tests with semantic evidence.** Delete each
+5. **Retire the 20 source-inspection tests with semantic evidence.** Delete each
    allowlist row in the same commit as its executable PostgreSQL, filesystem,
    recording-port, compile-fail, graph, activation, or deletion proof. Never
    broaden a target list or replace a scan with differently spelled source
@@ -1038,8 +1038,32 @@ python3 tools/check_rust_cli_compatibility.py
 ## Phase 4 / continuous lane S: eliminate Rust-source inspection tests
 
 The original baseline contained 48 tests. The current remaining inventory is
-the exact allowlist count reported in the consolidated status above (33 at this
+the exact allowlist count reported in the consolidated status above (20 at this
 checkpoint).
+
+Outstanding rows at this checkpoint:
+
+- crates/control-driver/src/release_generation_fs.rs::active_cutover_remains_forbidden_until_normal_route_writes_are_copy_on_write
+- src/docker_driver/recovery.rs::workshop_owned_recovery_sql_uses_the_tenant_capability
+- src/docker_driver/release.rs::fleet_snapshot_is_canonical_and_verified_before_external_effects
+- src/docker_driver/release.rs::initial_empty_fleet_precondition_precedes_materialization
+- src/docker_driver/release.rs::release_effects_checkpoint_the_database_lease_and_publish_fenced_evidence
+- src/docker_driver/release.rs::release_persistence_is_package_owned
+- src/docker_driver/release_route_publication_db.rs::registered_without_activation
+- src/docker_driver/release_route_recovery_db.rs::adapter_binds_every_0037_through_0041_runtime_function
+- src/docker_driver/release_route_recovery_db.rs::module_is_private_and_has_no_active_callsite
+- src/docker_driver/release_route_recovery_db.rs::tracing_records_only_parsed_outcomes_and_safe_identity
+- src/docker_driver/release_route_recovery_observation.rs::module_is_dormant_opaque_and_observation_only
+- src/docker_driver/release_runtime_observation.rs::verified_recovery_payload_is_exact_and_names_are_closed
+- src/docker_driver/route_set_prior.rs::boot_live_is_classifiable_but_cannot_satisfy_worker_binding
+- src/docker_driver/route_set_prior.rs::module_is_registered_but_has_no_active_callsite
+- src/docker_driver/route_set_publication_db.rs::adapter_is_registered_but_has_no_active_writer_callsite
+- src/docker_driver/route_set_publication_db.rs::tracing_contract_excludes_private_tokens_and_projection_payloads
+- src/docker_driver/route_set_staging.rs::adapter_is_registered_but_has_no_active_writer_callsite
+- src/docker_driver/startup.rs::interrupted_publication_crash_matrix_preserves_selector_evidence_order
+- src/docker_driver/startup.rs::interrupted_publication_reconciliation_precedes_new_admission_and_is_bounded
+- src/docker_driver/startup.rs::staged_route_loop_uses_the_protocol_batch_bound
+- src/docker_driver/startup.rs::startup_tenant_discovery_is_keyset_batched_from_one_coherent_snapshot
 
 This lane starts in Phase 0 and gates every production move in Phases 1–3; it
 is not deferred until after driver extraction. The registry stores current file
@@ -1510,7 +1534,7 @@ dry-run. All statuses must refer to that exact SHA.
 - [ ] The compatibility root contains no domain, contract, persistence, worker,
   API, or driver implementation.
 - [ ] All twelve binary names and their CLI/deployment behavior are unchanged.
-- [ ] All 32 currently remaining Rust-source inspection tests (48 at baseline)
+- [ ] All 20 currently remaining Rust-source inspection tests (48 at baseline)
   have semantic replacements.
 - [ ] The source checker passes permanently with `--require-zero`.
 - [x] Extraction v1 and all three generation digest families have independent,
