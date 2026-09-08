@@ -258,6 +258,11 @@ Current measured state:
   clients. No wire protocol or runtime behavior changes. Remaining worker
   secret families (mail delivery, custom-hostname, email-domain, and privacy
   cryptography inputs) still require the same boundary treatment.
+- The worker mail-secret checkpoint is `d29b435` (`refactor: consume mail
+  secret at worker startup`). `EmailDeliveryInputs` now retains a boxed token
+  and `EmailDeliveryConfig::from_inputs` consumes it while creating the
+  sensitive authorization header; invitation and gateway behavior are
+  unchanged.
 - The latest dormant-driver cleanup is `77398bb` (`refactor: remove dormant
   route publication coordinator`). The unreachable 4,379-line speculative
   coordinator and its three source scans are deleted; active startup continues
