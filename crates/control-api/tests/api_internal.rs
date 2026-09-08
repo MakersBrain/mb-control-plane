@@ -3,10 +3,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use control_api::internal::{
     EffectFuture, EntitlementAck, InternalEffectError, InternalEffects, InternalError,
     InternalState, MailDeliveryEventBody, TransactionalMailBody, acknowledge_entitlement,
-    dispatch_product_lookup, enqueue_inventory_capture, enqueue_paperless,
+    authorize_tenant_bridge, dispatch_product_lookup, enqueue_inventory_capture, enqueue_paperless,
     enqueue_transactional_mail, reconcile_tenant, record_mail_event,
 };
-use control_persistence::api_internal::InternalPersistence;
+use control_persistence::api_internal::{InternalPersistence, TenantBridgeCredentialStore};
 use control_persistence::{Store, W3cTraceContext};
 use serde_json::{Value, json};
 use sqlx::postgres::PgPoolOptions;
@@ -190,6 +190,126 @@ async fn create_workshop(store: &Store, label: &str) -> Uuid {
         .await
         .unwrap();
     workshop
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn tenant_bridge_authorization_preserves_precedence_scope_and_exact_bearer() {
+    let fixture = fixture().await;
+    let credentials = TenantBridgeCredentialStore::new(fixture.store.clone());
+    let resolver_calls = AtomicUsize::new(0);
+    let missing_header = authorize_tenant_bridge(&credentials, fixture.workshop, None, |_| {
+        resolver_calls.fetch_add(1, Ordering::SeqCst);
+        Some("bridge-secret".into())
+    })
+    .await;
+    assert!(matches!(
+        missing_header,
+        Err(control_api::internal::TenantBridgeAuthorizationError::Unauthenticated)
+    ));
+    assert_eq!(resolver_calls.load(Ordering::SeqCst), 0);
+
+    let missing_service = authorize_tenant_bridge(
+        &credentials,
+        fixture.workshop,
+        Some("Bearer bridge-secret"),
+        |_| {
+            resolver_calls.fetch_add(1, Ordering::SeqCst);
+            Some("bridge-secret".into())
+        },
+    )
+    .await;
+    assert!(matches!(
+        missing_service,
+        Err(control_api::internal::TenantBridgeAuthorizationError::Unauthenticated)
+    ));
+    assert_eq!(resolver_calls.load(Ordering::SeqCst), 0);
+
+    sqlx::query(
+        "insert into control.service_instances(
+           id,workshop_id,service,base_url,secret_ref,desired_epoch,applied_epoch)
+         values($1,$2,'odoo','http://odoo.internal','docker/test/tenant-bridge',1,1)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(fixture.workshop)
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert tenant bridge service");
+    let other = create_workshop(&fixture.store, "other-tenant-bridge").await;
+    sqlx::query(
+        "insert into control.service_instances(
+           id,workshop_id,service,base_url,secret_ref,desired_epoch,applied_epoch)
+         values($1,$2,'odoo','http://other-odoo.internal','docker/test/other-bridge',1,1)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(other)
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert other tenant bridge service");
+
+    for authorization in [
+        "bearer bridge-secret",
+        "Bearer bridge-secret-extra",
+        "Bearer Bridge-secret",
+    ] {
+        let result = authorize_tenant_bridge(
+            &credentials,
+            fixture.workshop,
+            Some(authorization),
+            |reference| {
+                resolver_calls.fetch_add(1, Ordering::SeqCst);
+                (reference == "docker/test/tenant-bridge").then(|| "bridge-secret".into())
+            },
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(control_api::internal::TenantBridgeAuthorizationError::Unauthenticated)
+        ));
+    }
+    let wrong_workshop = authorize_tenant_bridge(
+        &credentials,
+        other,
+        Some("Bearer bridge-secret"),
+        |reference| {
+            resolver_calls.fetch_add(1, Ordering::SeqCst);
+            (reference == "docker/test/tenant-bridge").then(|| "bridge-secret".into())
+        },
+    )
+    .await;
+    assert!(matches!(
+        wrong_workshop,
+        Err(control_api::internal::TenantBridgeAuthorizationError::Unauthenticated)
+    ));
+    let unresolved = authorize_tenant_bridge(
+        &credentials,
+        fixture.workshop,
+        Some("Bearer bridge-secret"),
+        |_| {
+            resolver_calls.fetch_add(1, Ordering::SeqCst);
+            None
+        },
+    )
+    .await;
+    assert!(matches!(
+        unresolved,
+        Err(control_api::internal::TenantBridgeAuthorizationError::Unauthenticated)
+    ));
+    authorize_tenant_bridge(
+        &credentials,
+        fixture.workshop,
+        Some("Bearer bridge-secret"),
+        |reference| {
+            resolver_calls.fetch_add(1, Ordering::SeqCst);
+            (reference == "docker/test/tenant-bridge").then(|| "bridge-secret".into())
+        },
+    )
+    .await
+    .expect("authorize exact tenant bridge");
+    assert_eq!(resolver_calls.load(Ordering::SeqCst), 5);
+
+    drop(credentials);
+    fixture.cleanup().await;
 }
 
 async fn enable(store: &Store, workshop: Uuid, actor: Uuid, version: i32, module: &str) {

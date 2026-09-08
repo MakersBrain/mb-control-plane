@@ -497,7 +497,20 @@ pub(super) async fn resolve(
     headers: HeaderMap,
     Json(body): Json<ResolveCarrierSecretBody>,
 ) -> ApiResult<(HeaderMap, Json<Value>)> {
-    tenant_bridge(&state, &headers, body.workshop_id).await?;
+    control_api::internal::authorize_tenant_bridge(
+        &control_persistence::api_internal::TenantBridgeCredentialStore::new(state.store.clone()),
+        body.workshop_id,
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok()),
+        |reference| {
+            control_runtime_secrets::SecretReferenceResolver
+                .resolve(reference)
+                .ok()
+        },
+    )
+    .await
+    .map_err(ApiError::from)?;
     let query = ResolveReference::new(
         body.workshop_id,
         body.company_id,

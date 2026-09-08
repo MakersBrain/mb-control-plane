@@ -61,6 +61,19 @@ impl From<control_persistence::PersistenceError> for ApiError {
     }
 }
 
+impl From<control_api::internal::TenantBridgeAuthorizationError> for ApiError {
+    fn from(error: control_api::internal::TenantBridgeAuthorizationError) -> Self {
+        match error {
+            control_api::internal::TenantBridgeAuthorizationError::Unauthenticated => {
+                Self::Unauthenticated
+            }
+            control_api::internal::TenantBridgeAuthorizationError::Persistence(error) => {
+                error.into()
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
@@ -118,5 +131,20 @@ mod tests {
                 "captured log leaked {sensitive}"
             );
         }
+    }
+
+    #[test]
+    fn tenant_bridge_errors_preserve_unauthenticated_and_internal_taxonomy() {
+        let unauthenticated =
+            ApiError::from(control_api::internal::TenantBridgeAuthorizationError::Unauthenticated)
+                .into_response();
+        assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+        let persistence = ApiError::from(
+            control_api::internal::TenantBridgeAuthorizationError::Persistence(
+                control_persistence::PersistenceError::Unavailable,
+            ),
+        )
+        .into_response();
+        assert_eq!(persistence.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

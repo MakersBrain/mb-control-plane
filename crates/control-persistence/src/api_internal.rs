@@ -7,6 +7,32 @@ use uuid::Uuid;
 
 use crate::{NewOperation, PersistenceError, Store, TenantStore, W3cTraceContext};
 
+/// Exact durable credential-reference lookup for a tenant bridge.
+#[derive(Clone)]
+pub struct TenantBridgeCredentialStore {
+    store: Store,
+}
+
+impl TenantBridgeCredentialStore {
+    /// Constructs the tenant-bridge credential capability.
+    #[must_use]
+    pub fn new(store: Store) -> Self {
+        Self { store }
+    }
+
+    /// Reads the unique Odoo service credential reference for one workshop.
+    pub async fn reference(&self, workshop_id: Uuid) -> Result<Option<String>, PersistenceError> {
+        sqlx::query_scalar(
+            "select secret_ref from control.service_instances
+             where workshop_id=$1 and service='odoo'",
+        )
+        .bind(workshop_id)
+        .fetch_optional(self.store.pool())
+        .await
+        .map_err(Into::into)
+    }
+}
+
 /// Failure while finalizing an exact product-lookup lease.
 #[derive(Debug, thiserror::Error)]
 pub enum ProductLookupFinalizeError {

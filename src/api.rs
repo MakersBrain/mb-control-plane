@@ -545,38 +545,6 @@ fn release_publisher(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
     Ok(())
 }
 
-async fn tenant_bridge(state: &AppState, headers: &HeaderMap, workshop: Uuid) -> ApiResult<()> {
-    let supplied = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .ok_or(ApiError::Unauthenticated)?;
-    let reference = sqlx::query_scalar::<_, String>(
-        "select secret_ref from control.service_instances
-         where workshop_id=$1 and service='odoo'",
-    )
-    .bind(workshop)
-    .fetch_optional(state.store.pool())
-    .await?
-    .ok_or(ApiError::Unauthenticated)?;
-    let expected = control_runtime_secrets::SecretReferenceResolver
-        .resolve(&reference)
-        .map_err(|_| ApiError::Unauthenticated)?;
-    let supplied = supplied.as_bytes();
-    let expected = expected.as_bytes();
-    let mut difference = supplied.len() ^ expected.len();
-    for index in 0..supplied.len().max(expected.len()) {
-        difference |= usize::from(
-            supplied.get(index).copied().unwrap_or_default()
-                ^ expected.get(index).copied().unwrap_or_default(),
-        );
-    }
-    if difference != 0 {
-        return Err(ApiError::Unauthenticated);
-    }
-    Ok(())
-}
-
 async fn platform_roles(state: &AppState, who: &Principal) -> ApiResult<Vec<String>> {
     // CONTROL_OPERATOR_EMAILS is only a one-time bootstrap input. Once the
     // initial technical administrator is recorded, authorization is entirely

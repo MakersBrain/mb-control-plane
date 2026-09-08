@@ -81,7 +81,22 @@ impl InternalRouteAuthorizationLookup for AppState {
                         "path-scoped tenant bridge route has no workshop id"
                     ))
                 })?;
-                super::tenant_bridge(self, headers, workshop_id).await
+                control_api::internal::authorize_tenant_bridge(
+                    &control_persistence::api_internal::TenantBridgeCredentialStore::new(
+                        self.store.clone(),
+                    ),
+                    workshop_id,
+                    headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok()),
+                    |reference| {
+                        control_runtime_secrets::SecretReferenceResolver
+                            .resolve(reference)
+                            .ok()
+                    },
+                )
+                .await
+                .map_err(Into::into)
             }
             InternalRouteAccess::TenantBridgeBody => Err(ApiError::Internal(anyhow::anyhow!(
                 "body-scoped tenant bridge route was passed to authorization middleware"

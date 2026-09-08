@@ -8,7 +8,7 @@ use base64::Engine as _;
 use control_domain::normalize_email;
 use control_persistence::api_internal::{
     InternalPersistence, MailEvent, ProductLookupFinalizeError, ProductLookupPreparation,
-    ReconciliationError, TransactionalMailAdmission,
+    ReconciliationError, TenantBridgeCredentialStore, TransactionalMailAdmission,
 };
 use control_persistence::{PersistenceError, W3cTraceContext};
 use serde::{Deserialize, Serialize};
@@ -61,6 +61,53 @@ pub enum InternalEffectError {
     /// The internal provider is unavailable or rejected its contract.
     #[error("internal provider is unavailable")]
     Unavailable,
+}
+
+/// Bounded tenant-bridge authorization failure.
+#[derive(Debug, Error)]
+pub enum TenantBridgeAuthorizationError {
+    /// The bearer, workshop service, or resolved credential did not authenticate.
+    #[error("tenant bridge is unauthenticated")]
+    Unauthenticated,
+    /// PostgreSQL failed while reading the credential reference.
+    #[error(transparent)]
+    Persistence(#[from] PersistenceError),
+}
+
+/// Authenticates a tenant bridge using its exact durable Odoo credential.
+///
+/// The resolver is invoked at most once and only after the bearer grammar and
+/// durable workshop service have both been validated.
+pub async fn authorize_tenant_bridge(
+    credentials: &TenantBridgeCredentialStore,
+    workshop_id: Uuid,
+    authorization: Option<&str>,
+    resolve: impl FnOnce(&str) -> Option<String>,
+) -> Result<(), TenantBridgeAuthorizationError> {
+    let supplied = authorization
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .ok_or(TenantBridgeAuthorizationError::Unauthenticated)?;
+    let reference = credentials
+        .reference(workshop_id)
+        .await?
+        .ok_or(TenantBridgeAuthorizationError::Unauthenticated)?;
+    let expected = resolve(&reference).ok_or(TenantBridgeAuthorizationError::Unauthenticated)?;
+    if exact_tenant_bridge_bearer(supplied.as_bytes(), expected.as_bytes()) {
+        Ok(())
+    } else {
+        Err(TenantBridgeAuthorizationError::Unauthenticated)
+    }
+}
+
+fn exact_tenant_bridge_bearer(supplied: &[u8], expected: &[u8]) -> bool {
+    let mut difference = supplied.len() ^ expected.len();
+    for index in 0..supplied.len().max(expected.len()) {
+        difference |= usize::from(
+            supplied.get(index).copied().unwrap_or_default()
+                ^ expected.get(index).copied().unwrap_or_default(),
+        );
+    }
+    difference == 0
 }
 
 /// Bounded internal-application failure.
@@ -736,6 +783,22 @@ mod tests {
         assert!(matches!(
             persistence_error(PersistenceError::Serialization),
             InternalError::Persistence(PersistenceError::Serialization)
+        ));
+    }
+
+    #[test]
+    fn tenant_bridge_comparison_is_exact_and_length_safe() {
+        assert!(exact_tenant_bridge_bearer(
+            b"bridge-secret",
+            b"bridge-secret"
+        ));
+        assert!(!exact_tenant_bridge_bearer(
+            b"bridge-secret",
+            b"bridge-secret-extra"
+        ));
+        assert!(!exact_tenant_bridge_bearer(
+            b"Bridge-secret",
+            b"bridge-secret"
         ));
     }
 }
