@@ -379,6 +379,53 @@ async fn bridge_platform_read_authority(
     next.run(request).await
 }
 
+async fn bridge_platform_mutation_authority(
+    Extension(state): Extension<Arc<control_api::platform::PlatformMutationState>>,
+    Extension(scope): Extension<PlatformScope>,
+    mut request: AxumRequest,
+    next: axum::middleware::Next,
+) -> Response {
+    let authority = match state.authorize(scope.principal(), scope.permission()).await {
+        Ok(authority) => authority,
+        Err(error) => return super::platform::platform_error(error).into_response(),
+    };
+    request.extensions_mut().insert(authority);
+    next.run(request).await
+}
+
+fn platform_mutation_router<S>(
+    lookup: Arc<dyn RouteAuthorizationLookup>,
+    state: Arc<control_api::platform::PlatformMutationState>,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let [list, grant, _revoke] = control_api::platform::mutation_route_specs();
+    let reads = control_api::platform::roles_router::<S>(state.clone())
+        .route_layer(axum::middleware::from_fn(
+            bridge_platform_mutation_authority,
+        ))
+        .route_layer(axum::middleware::from_fn_with_state(
+            RouteAuthorization {
+                lookup: lookup.clone(),
+                access: list.access,
+            },
+            enforce_route_access,
+        ));
+    let mutations = control_api::platform::role_mutation_router::<S>(state)
+        .route_layer(axum::middleware::from_fn(
+            bridge_platform_mutation_authority,
+        ))
+        .route_layer(axum::middleware::from_fn_with_state(
+            RouteAuthorization {
+                lookup,
+                access: grant.access,
+            },
+            enforce_route_access,
+        ));
+    reads.merge(mutations)
+}
+
 fn platform_read_router<S>(
     lookup: Arc<dyn RouteAuthorizationLookup>,
     state: Arc<control_api::platform::PlatformReadState>,
@@ -710,6 +757,7 @@ macro_rules! route_access {
 
 macro_rules! public_routes {
     ($($path:literal => [$($method:ident($handler:path) => $access:ident $(($permission:ident))?),+ $(,)?];)+) => {
+        #[expect(clippy::too_many_arguments, reason = "route composition receives one reviewed state per package-owned route family")]
         pub(super) fn build(
             lookup: Arc<dyn RouteAuthorizationLookup>,
             identity_link: Arc<control_api::identity::IdentityLinkState>,
@@ -718,6 +766,7 @@ macro_rules! public_routes {
             domains: Arc<control_api::domains::DomainsState>,
             webshop: Arc<control_api::webshop::WebshopState>,
             platform_read: Arc<control_api::platform::PlatformReadState>,
+            platform_mutation: Arc<control_api::platform::PlatformMutationState>,
         ) -> Router<Arc<AppState>> {
             let router = control_api::router::version_router::<Arc<AppState>>()
                 .merge(current_identity_router(lookup.clone()))
@@ -739,6 +788,7 @@ macro_rules! public_routes {
                 Arc::new(crate::telemetry::current_trace_context),
             ));
             let mut router = router.merge(platform_read_router(lookup.clone(), platform_read));
+            router = router.merge(platform_mutation_router(lookup.clone(), platform_mutation));
             $(
                 let mut methods = MethodRouter::<Arc<AppState>>::new();
                 $(
@@ -760,6 +810,7 @@ macro_rules! public_routes {
                 control_api::identity::link_route_spec(),
             ];
             specs.extend(control_api::platform::read_route_specs());
+            specs.extend(control_api::platform::mutation_route_specs());
             specs.extend([
                 $($(
                     PublicRouteSpec {
@@ -797,11 +848,6 @@ public_routes! {
     "/v1/platform/releases/{id}/tenants" => [get(platform::platform_release_tenants) => Platform(ViewPlatform)];
     "/v1/platform/email-deliveries" => [get(platform::platform_email_deliveries) => Platform(ViewPlatform)];
     "/v1/platform/audit-events" => [get(platform::platform_audit_events) => Platform(ViewPlatform)];
-    "/v1/platform/roles" => [
-        get(platform_roles_list) => Platform(ViewPlatform),
-        post(platform_role_grant) => Platform(AdministerPlatform)
-    ];
-    "/v1/platform/roles/{id}" => [delete(platform_role_revoke) => Platform(AdministerPlatform)];
     "/v1/platform/privacy" => [get(platform_privacy_overview) => Platform(ViewPlatform)];
     "/v1/platform/privacy/retention-runs" => [post(platform_privacy_retention_run) => Platform(RunRetention)];
     "/v1/platform/privacy/requests" => [get(platform_privacy_requests) => Platform(ViewPlatform)];
@@ -1906,6 +1952,7 @@ mod tests {
         let domains = crate::api::domains_state(&state);
         let webshop = crate::api::webshop_state(&state);
         let platform_read = crate::api::platform_read_state(&state);
+        let platform_mutation = crate::api::platform_mutation_state(&state);
         let app = build(
             lookup,
             identity_link,
@@ -1914,6 +1961,7 @@ mod tests {
             domains,
             webshop,
             platform_read,
+            platform_mutation,
         )
         .with_state(state);
         let method = Method::from_bytes(route.method.to_ascii_uppercase().as_bytes())
@@ -2073,6 +2121,7 @@ mod tests {
             crate::api::domains_state(&state),
             crate::api::webshop_state(&state),
             crate::api::platform_read_state(&state),
+            crate::api::platform_mutation_state(&state),
         )
         .with_state(state.clone())
         .oneshot(
@@ -2094,6 +2143,7 @@ mod tests {
             crate::api::domains_state(&state),
             crate::api::webshop_state(&state),
             crate::api::platform_read_state(&state),
+            crate::api::platform_mutation_state(&state),
         )
         .with_state(state.clone())
         .oneshot(

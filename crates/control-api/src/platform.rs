@@ -3,12 +3,15 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
-use axum::routing::get;
+use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 
 use control_persistence::PersistenceError;
-use control_persistence::api_platform::{PlatformOverviewStore, PrivacyProductionGateStore};
+use control_persistence::api_platform::{
+    PlatformMutationStore, PlatformOverviewStore, PrivacyProductionGateStore,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -667,6 +670,214 @@ pub struct PlatformReadState {
     origins: PlatformServiceOrigins,
 }
 
+/// Least-capability state for platform-role mutation routes.
+#[derive(Clone)]
+pub struct PlatformMutationState {
+    overview: PlatformOverviewStore,
+    mutations: PlatformMutationStore,
+}
+
+impl PlatformMutationState {
+    /// Constructs the platform-role mutation application state.
+    #[must_use]
+    pub fn new(overview: PlatformOverviewStore, mutations: PlatformMutationStore) -> Self {
+        Self {
+            overview,
+            mutations,
+        }
+    }
+
+    /// Revalidates current durable roles for the exact mutation permission.
+    pub async fn authorize(
+        &self,
+        principal: &Principal,
+        permission: PlatformPermission,
+    ) -> Result<PlatformAuthority, PlatformError> {
+        authorize(&self.overview, principal, permission).await
+    }
+}
+
+const PLATFORM_ROLES_ROUTE: crate::router::PublicRouteSpec = crate::router::PublicRouteSpec {
+    path: "/v1/platform/roles",
+    method: "get",
+    handler: "platform::roles",
+    access: crate::router::RouteAccess::Platform(PlatformPermission::ViewPlatform),
+};
+const PLATFORM_ROLE_GRANT_ROUTE: crate::router::PublicRouteSpec = crate::router::PublicRouteSpec {
+    path: "/v1/platform/roles",
+    method: "post",
+    handler: "platform::role_grant",
+    access: crate::router::RouteAccess::Platform(PlatformPermission::AdministerPlatform),
+};
+const PLATFORM_ROLE_REVOKE_ROUTE: crate::router::PublicRouteSpec = crate::router::PublicRouteSpec {
+    path: "/v1/platform/roles/{id}",
+    method: "delete",
+    handler: "platform::role_revoke",
+    access: crate::router::RouteAccess::Platform(PlatformPermission::AdministerPlatform),
+};
+
+/// Builds package-owned platform-role mutation routes.
+pub fn mutation_router<S>(state: std::sync::Arc<PlatformMutationState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(PLATFORM_ROLES_ROUTE.path, post(platform_role_grant_handler))
+        .route(
+            PLATFORM_ROLE_REVOKE_ROUTE.path,
+            delete(platform_role_revoke_handler),
+        )
+        .layer(Extension(state))
+}
+
+/// Builds the read-only platform-role listing route.
+pub fn roles_router<S>(state: std::sync::Arc<PlatformMutationState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(PLATFORM_ROLES_ROUTE.path, get(platform_roles_handler))
+        .layer(Extension(state))
+}
+
+/// Builds the platform-role grant and revoke mutation routes.
+pub fn role_mutation_router<S>(state: std::sync::Arc<PlatformMutationState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(
+            PLATFORM_ROLE_GRANT_ROUTE.path,
+            post(platform_role_grant_handler),
+        )
+        .route(
+            PLATFORM_ROLE_REVOKE_ROUTE.path,
+            delete(platform_role_revoke_handler),
+        )
+        .layer(Extension(state))
+}
+
+/// Builds the package-owned platform-role listing route.
+pub fn read_roles_router<S>(state: std::sync::Arc<PlatformMutationState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(PLATFORM_ROLES_ROUTE.path, get(platform_roles_handler))
+        .layer(Extension(state))
+}
+
+/// Returns authoritative metadata for platform-role mutation routes.
+#[must_use]
+pub const fn mutation_route_specs() -> [crate::router::PublicRouteSpec; 3] {
+    [
+        PLATFORM_ROLES_ROUTE,
+        PLATFORM_ROLE_GRANT_ROUTE,
+        PLATFORM_ROLE_REVOKE_ROUTE,
+    ]
+}
+
+fn required_idempotency(headers: &HeaderMap) -> Result<String, PlatformError> {
+    headers
+        .get("idempotency-key")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| {
+            (1..=255).contains(&value.len())
+                && value.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'/' | b'-')
+                })
+        })
+        .map(ToOwned::to_owned)
+        .ok_or(PlatformError::Precondition("Idempotency-Key is required"))
+}
+
+fn required_version(headers: &HeaderMap, resource: &str) -> Result<i64, PlatformError> {
+    let value = headers
+        .get(header::IF_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .ok_or(PlatformError::Precondition("If-Match is required"))?;
+    let prefix = format!("\"{resource}-v");
+    value
+        .strip_prefix(&prefix)
+        .and_then(|value| value.strip_suffix('"'))
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|version| *version > 0)
+        .ok_or(PlatformError::PreconditionFailed(
+            "If-Match does not match this resource",
+        ))
+}
+
+fn version_header(resource: &str, version: i64) -> Result<HeaderMap, PlatformError> {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::ETAG,
+        HeaderValue::from_str(&format!("\"{resource}-v{version}\""))
+            .map_err(|_| PlatformError::StoredContract)?,
+    );
+    Ok(headers)
+}
+
+async fn platform_roles_handler(
+    Extension(state): Extension<std::sync::Arc<PlatformMutationState>>,
+    Extension(scope): Extension<PlatformAuthority>,
+) -> Result<Json<Vec<PlatformRoleResponse>>, PlatformHttpError> {
+    platform_roles(&state.overview, &scope)
+        .await
+        .map(Json)
+        .map_err(|error| PlatformHttpError(Box::new(http_error(error))))
+}
+
+async fn platform_role_grant_handler(
+    Extension(state): Extension<std::sync::Arc<PlatformMutationState>>,
+    Extension(scope): Extension<PlatformAuthority>,
+    headers: HeaderMap,
+    Json(body): Json<PlatformRoleGrant>,
+) -> Result<(StatusCode, Json<Value>), PlatformHttpError> {
+    let grant = validate_platform_role_grant(scope.principal(), body)?;
+    let outcome = grant_platform_role(
+        &state.mutations,
+        &scope,
+        grant,
+        PlatformRoleGrantCommand {
+            idempotency_key: required_idempotency(&headers)?,
+            assignment_id: Uuid::new_v4(),
+            correlation_id: Uuid::new_v4(),
+        },
+    )
+    .await?;
+    Ok((
+        StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::CREATED),
+        Json(outcome.body),
+    ))
+}
+
+async fn platform_role_revoke_handler(
+    Extension(state): Extension<std::sync::Arc<PlatformMutationState>>,
+    Extension(scope): Extension<PlatformAuthority>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<Uuid>,
+    Json(body): Json<PlatformRoleRevoke>,
+) -> Result<(HeaderMap, Json<Value>), PlatformHttpError> {
+    let revoke = validate_platform_role_revoke(scope.principal(), id, body)?;
+    let resource = format!("platform-role-{id}");
+    let outcome = revoke_platform_role(
+        &state.mutations,
+        &scope,
+        revoke,
+        PlatformRoleRevokeCommand {
+            idempotency_key: required_idempotency(&headers)?,
+            expected_version: required_version(&headers, &resource)?,
+            correlation_id: Uuid::new_v4(),
+        },
+    )
+    .await?;
+    Ok((
+        version_header(&resource, outcome.version)?,
+        Json(outcome.body),
+    ))
+}
+
 impl PlatformReadState {
     /// Constructs the platform read application state.
     #[must_use]
@@ -727,6 +938,12 @@ fn http_error(error: PlatformError) -> Response {
 }
 
 struct PlatformHttpError(Box<Response>);
+
+impl From<PlatformError> for PlatformHttpError {
+    fn from(error: PlatformError) -> Self {
+        Self(Box::new(http_error(error)))
+    }
+}
 
 impl axum::response::IntoResponse for PlatformHttpError {
     fn into_response(self) -> Response {

@@ -298,6 +298,7 @@ fn app_with_route_lookup(
         domains_state(&state),
         webshop_state(&state),
         platform_read_state(&state),
+        platform_mutation_state(&state),
     )
         .merge(routes::build_internal(
             state.clone(),
@@ -425,6 +426,13 @@ fn platform_read_state(state: &AppState) -> Arc<control_api::platform::PlatformR
             tenant_domain: state.tenant_domain.clone(),
             tenant_public_port: state.tenant_public_port,
         },
+    ))
+}
+
+fn platform_mutation_state(state: &AppState) -> Arc<control_api::platform::PlatformMutationState> {
+    Arc::new(control_api::platform::PlatformMutationState::new(
+        platform_overview_store(&state.store),
+        platform_mutation_store(&state.store, &state.tenant_store),
     ))
 }
 
