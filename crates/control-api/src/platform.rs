@@ -928,7 +928,7 @@ pub async fn publish_release(
     manifest_value: Value,
     command: ReleasePublicationCommand,
 ) -> Result<control_persistence::api_platform::VersionedPlatformMutationOutcome, PlatformError> {
-    let manifest: crate::release::ApplicationReleaseManifest =
+    let manifest: control_domain::release::ApplicationReleaseManifest =
         serde_json::from_value(manifest_value)
             .map_err(|_| PlatformError::Validation("application release manifest is invalid"))?;
     manifest
@@ -962,9 +962,9 @@ pub async fn publish_release(
     let published_at = OffsetDateTime::parse(&manifest.built_at, &Rfc3339)
         .map_err(|_| PlatformError::Validation("built_at must be an RFC 3339 timestamp"))?;
     let change_class = match manifest.change_class {
-        crate::release::ChangeClass::A => "A",
-        crate::release::ChangeClass::B => "B",
-        crate::release::ChangeClass::C => "C",
+        control_domain::release::ChangeClass::A => "A",
+        control_domain::release::ChangeClass::B => "B",
+        control_domain::release::ChangeClass::C => "C",
     };
     let compatibility = json!({"upgradeable_from":&manifest.upgradeable_from,"database_runtime_compatibility":&manifest.database_runtime_compatibility});
     let postconditions = serde_json::to_value(&manifest.required_postconditions)
@@ -2127,7 +2127,7 @@ pub async fn adopt_release(
             confirmation: &confirmed.confirmation,
             idempotency_key: &command.idempotency_key,
             expected_version: command.expected_version,
-            max_fleet_tenants: crate::release::MAX_FLEET_TENANTS,
+            max_fleet_tenants: control_domain::release::MAX_FLEET_TENANTS,
             operation_id: command.operation_id,
             fleet_run_id: command.fleet_run_id,
             correlation_id: command.correlation_id,

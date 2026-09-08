@@ -247,7 +247,7 @@ async fn active_odoo_artifacts(state: &DriverState) -> Result<(String, String), 
         .await
         .map_err(DriverError::internal)?
         .ok_or_else(|| DriverError::bad("Odoo provisioning requires an active paired release"))?;
-    let manifest: crate::release::ApplicationReleaseManifest =
+    let manifest: control_domain::release::ApplicationReleaseManifest =
         serde_json::from_value(manifest_value)
             .map_err(|_| DriverError::internal("active application release manifest is invalid"))?;
     manifest

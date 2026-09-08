@@ -301,7 +301,7 @@ pub(super) struct ReleaseRecoveryRuntimeExpectation {
     pub original_instance_owner: Uuid,
     pub original_global_fence_token: i64,
     pub target_slot: ReleaseTargetSlot,
-    pub release_manifest: crate::release::ApplicationReleaseManifest,
+    pub release_manifest: control_domain::release::ApplicationReleaseManifest,
     pub release_manifest_digest: String,
     pub odoo_subject_digest: String,
     pub extension_subject_digest: String,
@@ -1874,7 +1874,7 @@ fn validate_runtime_expectation(
         || expectation.extension_subject_digest
             != expectation.release_manifest.extension_bundle.subject_digest
         || expectation.prepared_tenants.is_empty()
-        || expectation.prepared_tenants.len() > crate::release::MAX_FLEET_TENANTS
+        || expectation.prepared_tenants.len() > control_domain::release::MAX_FLEET_TENANTS
         || expectation.prepared_tenants.len() != expectation.tenant_snapshot.len()
     {
         return Err(invalid(

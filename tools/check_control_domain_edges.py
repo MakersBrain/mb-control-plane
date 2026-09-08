@@ -79,7 +79,15 @@ if actual_binaries != expected_binaries:
     )
 
 domain_dependencies = dependency_names(domain)
-expected = {"serde", "thiserror", "uuid"}
+expected = {
+    "serde",
+    "serde_jcs",
+    "serde_json",
+    "sha2",
+    "thiserror",
+    "time",
+    "uuid",
+}
 if domain_dependencies != expected:
     sys.exit(
         "control-domain dependencies must remain dependency-light: "

@@ -25,8 +25,9 @@ async fn release_odoo_ref(state: &DriverState, release_id: &str) -> Result<Strin
     .await
     .map_err(DriverError::internal)?
     .ok_or_else(|| DriverError::internal("recovery source release is absent"))?;
-    let manifest: crate::release::ApplicationReleaseManifest = serde_json::from_value(manifest)
-        .map_err(|_| DriverError::internal("recovery source release manifest is invalid"))?;
+    let manifest: control_domain::release::ApplicationReleaseManifest =
+        serde_json::from_value(manifest)
+            .map_err(|_| DriverError::internal("recovery source release manifest is invalid"))?;
     manifest
         .validate()
         .map_err(|_| DriverError::internal("recovery source release manifest is invalid"))?;

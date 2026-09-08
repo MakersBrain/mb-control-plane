@@ -60,7 +60,7 @@ impl FleetRuntimeObservationPort for LiveFleetRuntimeObservation<'_> {
         &self,
         request: &FleetRuntimeObservation<'_>,
     ) -> Result<Value, FleetObservationError> {
-        let manifest: crate::release::ApplicationReleaseManifest =
+        let manifest: control_domain::release::ApplicationReleaseManifest =
             serde_json::from_value(request.manifest().clone()).map_err(|_| {
                 FleetObservationError::Inconclusive(
                     "fleet reconciliation release manifest is invalid",
@@ -128,7 +128,7 @@ pub(super) struct ReleaseRuntimeObservationRequest<'a> {
     pub original_instance_owner: Uuid,
     pub original_global_fence_token: i64,
     pub target_slot: ReleaseTargetSlot,
-    pub manifest: &'a crate::release::ApplicationReleaseManifest,
+    pub manifest: &'a control_domain::release::ApplicationReleaseManifest,
     pub expected_tenant_snapshot: &'a Value,
     pub gateway_identity: &'a ReleaseGatewayGenerationIdentity,
 }
@@ -352,7 +352,7 @@ impl VerifiedReleaseRuntimeObservation {
     pub(super) fn completion_evidence(
         &self,
         release_id: &str,
-        manifest: &crate::release::ApplicationReleaseManifest,
+        manifest: &control_domain::release::ApplicationReleaseManifest,
         fleet_generation: i64,
         gateway_identity: &ReleaseGatewayGenerationIdentity,
         driver_operation_id: Uuid,
@@ -737,7 +737,7 @@ async fn load_verified_tenants(
     .fetch_all(&state.ledger)
     .await
     .map_err(DriverError::internal)?;
-    if tenants.is_empty() || tenants.len() > crate::release::MAX_FLEET_TENANTS {
+    if tenants.is_empty() || tenants.len() > control_domain::release::MAX_FLEET_TENANTS {
         return Err(DriverError::internal(
             "release runtime prepared tenant set is incomplete",
         ));

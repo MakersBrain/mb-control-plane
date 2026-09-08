@@ -2177,7 +2177,7 @@ async fn release_publication_is_atomic_replayable_and_rejects_substitution() {
     assert_eq!(first.status, 201);
     assert_eq!(first.body["id"], release_id);
     assert_eq!(first.body["replayed"], false);
-    let parsed: control_api::release::ApplicationReleaseManifest =
+    let parsed: control_domain::release::ApplicationReleaseManifest =
         serde_json::from_value(manifest.clone()).expect("valid publication fixture");
     let semantic = serde_json::to_value(&parsed).expect("serialize publication fixture");
     let expected_manifest_digest = format!(

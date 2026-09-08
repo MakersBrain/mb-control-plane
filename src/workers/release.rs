@@ -24,14 +24,14 @@ impl ReleaseVerifier for ProcessReleaseVerifier<'_> {
     }
 
     async fn verify_provenance(&self, value: &Value) -> Result<(), IntegrationError> {
-        let manifest: crate::release::ApplicationReleaseManifest =
+        let manifest: control_domain::release::ApplicationReleaseManifest =
             serde_json::from_value(value.clone()).map_err(|_| IntegrationError::ContractDrift)?;
         verify_release_provenance(&manifest, self.0).await
     }
 }
 
 fn validate_manifest(value: &Value) -> Result<Value, IntegrationError> {
-    let manifest: crate::release::ApplicationReleaseManifest =
+    let manifest: control_domain::release::ApplicationReleaseManifest =
         serde_json::from_value(value.clone()).map_err(|_| IntegrationError::ContractDrift)?;
     manifest
         .validate()
@@ -76,7 +76,7 @@ pub(crate) async fn failed(
 }
 
 async fn verify_release_provenance(
-    manifest: &crate::release::ApplicationReleaseManifest,
+    manifest: &control_domain::release::ApplicationReleaseManifest,
     provenance: &control_worker::config::ReleaseProvenanceInputs,
 ) -> Result<(), IntegrationError> {
     run_cosign(
@@ -159,7 +159,7 @@ fn temporary_verification_root(kind: &str) -> Result<PathBuf, IntegrationError> 
 
 async fn fetch_evidence(
     oras: &str,
-    evidence: &crate::release::EvidenceObject,
+    evidence: &control_domain::release::EvidenceObject,
 ) -> Result<Vec<u8>, IntegrationError> {
     const MAX_EVIDENCE_BYTES: u64 = 128 * 1024 * 1024;
     let root = temporary_verification_root("evidence")?;

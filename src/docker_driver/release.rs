@@ -78,7 +78,7 @@ pub(super) async fn release_fleet(
     if release_row.status != "prepared" {
         return Err(DriverError::bad("application release is not prepared"));
     }
-    let manifest: crate::release::ApplicationReleaseManifest =
+    let manifest: control_domain::release::ApplicationReleaseManifest =
         serde_json::from_value(release_row.manifest)
             .map_err(|_| DriverError::bad("stored release manifest is invalid"))?;
     manifest
@@ -95,7 +95,7 @@ pub(super) async fn release_fleet(
     if tenants.is_empty() {
         return Err(DriverError::bad("fleet run contains no tenants"));
     }
-    if tenants.len() > crate::release::MAX_FLEET_TENANTS {
+    if tenants.len() > control_domain::release::MAX_FLEET_TENANTS {
         return Err(DriverError::bad(
             "fleet release exceeds the bounded tenant limit",
         ));
@@ -597,7 +597,7 @@ async fn prepare_initial_release(
             "initial runtime preparation requires the verified preflight release",
         ));
     }
-    let manifest: crate::release::ApplicationReleaseManifest =
+    let manifest: control_domain::release::ApplicationReleaseManifest =
         serde_json::from_value(release_row.manifest)
             .map_err(|_| DriverError::bad("stored release manifest is invalid"))?;
     manifest
@@ -894,12 +894,12 @@ fn deployment_architecture() -> &'static str {
 }
 
 pub(super) fn selected_release_platform(
-    manifest: &crate::release::ApplicationReleaseManifest,
+    manifest: &control_domain::release::ApplicationReleaseManifest,
 ) -> Result<
     (
-        &crate::release::OdooRuntimePlatform,
-        &crate::release::ExtensionPlatform,
-        &crate::release::PairQualification,
+        &control_domain::release::OdooRuntimePlatform,
+        &control_domain::release::ExtensionPlatform,
+        &control_domain::release::PairQualification,
     ),
     DriverError,
 > {
@@ -929,7 +929,7 @@ pub(super) fn selected_release_platform(
 
 async fn materialize_extension(
     state: &DriverState,
-    manifest: &crate::release::ApplicationReleaseManifest,
+    manifest: &control_domain::release::ApplicationReleaseManifest,
 ) -> Result<String, DriverError> {
     const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
     let (runtime, extension, _) = selected_release_platform(manifest)?;
@@ -1315,7 +1315,7 @@ async fn transition_release_tenant(
 async fn prepare_release_tenant(
     state: &DriverState,
     tenant: &ReleaseTenant,
-    manifest: &crate::release::ApplicationReleaseManifest,
+    manifest: &control_domain::release::ApplicationReleaseManifest,
     extension_volume: &str,
     runtime_role_authority: &control_persistence::driver_release_operation::ReleaseRuntimeRole,
     runtime_password: &str,
@@ -1671,7 +1671,7 @@ async fn run_odoo_release_upgrade(
 async fn verify_release_database(
     state: &DriverState,
     tenant: &ReleaseTenant,
-    manifest: &crate::release::ApplicationReleaseManifest,
+    manifest: &control_domain::release::ApplicationReleaseManifest,
 ) -> Result<(), DriverError> {
     verify_release_database_identity(state, &tenant.database_ref, tenant.workshop_id, manifest)
         .await
@@ -1681,7 +1681,7 @@ pub(super) async fn verify_release_database_identity(
     state: &DriverState,
     database_ref: &str,
     workshop_id: Uuid,
-    manifest: &crate::release::ApplicationReleaseManifest,
+    manifest: &control_domain::release::ApplicationReleaseManifest,
 ) -> Result<(), DriverError> {
     let pool = database_pool(state, database_ref).await?;
     let registry = sqlx::query_scalar::<_, bool>(

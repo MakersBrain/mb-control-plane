@@ -8,7 +8,6 @@ control-worker	invoice	control-domain	R1	production	foundational-policy
 control-worker	modules	control-domain	R1	development-only	test-infrastructure
 control-worker	outbound_http	control-worker	R1	production	application-integration-adapter
 control-worker	privacy_crypto	control-worker	R1	production	application-integration-adapter
-control-worker	release	control-domain	R1	production	foundational-policy
 control-worker	telemetry	control-worker	R1	production	application-integration-adapter
 control-worker	worker_config	control-worker	R1	production	startup-validation
 control-worker	workers	control-worker	R1	production	process-composition
@@ -32,5 +31,4 @@ control-driver	integrations	control-driver	R3	production	application-integration
 control-driver	modules	control-domain	R3	development-only	test-infrastructure
 control-driver	outbound_http	control-driver	R3	production	application-integration-adapter
 control-driver	privacy_crypto	control-driver	R3	production	application-integration-adapter
-control-driver	release	control-domain	R3	production	foundational-policy
 control-driver	test_tracing	control-driver	R3	development-only	test-infrastructure

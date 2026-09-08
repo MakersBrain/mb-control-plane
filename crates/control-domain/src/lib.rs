@@ -7,6 +7,9 @@ use std::str::FromStr;
 use thiserror::Error;
 use uuid::Uuid;
 
+/// Signed application-release manifest contracts and validation.
+pub mod release;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 /// A workshop member's stable authorization role.

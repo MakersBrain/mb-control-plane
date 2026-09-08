@@ -152,11 +152,11 @@ priority.
 
 ### Public root exports
 
-`src/lib.rs` publicly exports 26 modules: `api`, `api_error`, `auth`,
+`src/lib.rs` publicly exports 24 modules: `api`, `api_error`, `auth`,
 `backup_scheduler`, `backup_scheduler_config`, `command`, `config`,
 `docker_driver`, `document`, `error_reporting`, `extraction_broker`, `integrations`,
-`inventory_label`, `invitation`, `invoice`, `invoice_cli`, `invoice_input`,
-`invoice_pdf`, `mail_gateway`, `modules`, `openapi`, `release`, `startup_config`,
+`inventory_label`, `invoice`, `invoice_cli`, `invoice_input`,
+`invoice_pdf`, `mail_gateway`, `modules`, `openapi`, `startup_config`,
 `telemetry`, `worker`, and `worker_config`.
 It also re-exports `api::app` and `config::Config`, and exports
 `validate_privacy_export_configuration`. Shutdown reason, signal observation,
