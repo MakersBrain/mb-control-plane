@@ -19,10 +19,6 @@ use crate::api::governance::{
     PlatformRoleGrant, PlatformRoleRevoke, PrivacyDecision, ProcessorTaskAcknowledgement,
 };
 use crate::api::smtp::{WebshopSmtpBody, WebshopSmtpResponse};
-use crate::api::webshop::{
-    WebshopCheckResponse, WebshopDashboardResponse, WebshopIssueResponse,
-    WebshopOnboardingCommandResponse,
-};
 use crate::api::{
     AdoptReleaseBody, CreateWorkshop, DeleteWorkshopBody, InvitationTokenBody, InviteBody,
     RoleBody, TransferBody,
@@ -56,6 +52,10 @@ use control_api::contracts::{
 };
 use control_api::email_domains::{EmailDomainCreateBody, EmailDomainResponse};
 use control_api::recovery::{DuplicateBody, RecoveryPointBody, RestoreBody};
+use control_api::webshop::{
+    WebshopCheckResponse, WebshopDashboardResponse, WebshopIssueResponse,
+    WebshopOnboardingCommandResponse,
+};
 
 #[derive(OpenApi)]
 #[openapi(components(schemas(

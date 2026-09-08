@@ -86,13 +86,13 @@ runtime error, and all operation handlers without a root compatibility facade.
 ### `Store::pool()` consumers
 
 `Store::pool()` is public at `src/persistence.rs:465`. The targeted lexical
-scan finds 245 calls across 22 `src` files (including inline tests):
+scan finds 242 calls across 21 `src` files (including inline tests):
 
 ```text
 api.rs 18; api/domains.rs 1;
 api/governance.rs 14; api/internal.rs 1;
 api/platform.rs 29; api/recovery.rs 1; api/routes.rs 14;
-api/webshop.rs 3; api/workshops.rs 6; auth.rs 1;
+api/workshops.rs 6; auth.rs 1;
 docker_driver.rs 17; docker_driver/recovery.rs 5; worker.rs 24;
 workers/domains.rs 7; workers/email.rs 3; workers/email_domains.rs 1;
 workers/lifecycle.rs 17; workers/onboarding.rs 2;
@@ -147,13 +147,13 @@ Wave 8.
 ### Application SQL call sites
 
 Excluding `src/persistence.rs` and any future `src/persistence/**`, the lexical
-query-construction scan finds 652 occurrences in 44 files. Concentrations are:
+query-construction scan finds 641 occurrences in 43 files. Concentrations are:
 
 ```text
 API/auth: api.rs 31, auth.rs 2,
 api/domains.rs 16, api/governance.rs 26,
 api/platform.rs 30, api/recovery.rs 14,
-api/routes.rs 13, api/webshop.rs 11, api/workshops.rs 35.
+api/routes.rs 13, api/workshops.rs 35.
 
 Workers/schedulers: the root worker runtime is deleted (its five PostgreSQL
 fixtures live in the package-owned worker-runtime target),

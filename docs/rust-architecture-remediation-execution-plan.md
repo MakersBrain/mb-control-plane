@@ -40,6 +40,13 @@ must not be read as current counts.
 
 Current measured state:
 
+- The complete five-route webshop HTTP family is now owned by `control-api`:
+  platform and workshop dashboards, refresh, completion, and deactivation use
+  package handlers, method-specific route metadata, least-capability state,
+  strict header/error/ETag projection, and request-time trace injection. The
+  root handler module and its sole adapter state are deleted; root composition
+  retains only canonical platform/workshop guards and scope bridges. The
+  persistence-owned PostgreSQL workflow evidence remains canonical.
 - The email-domain API family is package-owned end to end at `1ca20e0`
   (`refactor: move email domain routes to API package`): four Axum handlers,
   method-specific route metadata, least-capability state, request-time trace

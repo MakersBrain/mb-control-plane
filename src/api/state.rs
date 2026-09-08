@@ -59,15 +59,6 @@ impl FromRef<Arc<AppState>> for PlatformState {
     }
 }
 
-/// Capabilities required by webshop dashboard and onboarding routes.
-#[derive(Clone)]
-pub struct WebshopState {
-    tenant_store: TenantStore,
-    public_scheme: String,
-    tenant_is_local: bool,
-    tenant_public_port: Option<u16>,
-}
-
 /// Capabilities required by custom-domain routes.
 #[derive(Clone)]
 pub struct DomainsState {
@@ -101,34 +92,6 @@ impl FromRef<Arc<AppState>> for DomainsState {
             ),
             tenant_domain: state.tenant_domain.clone(),
             dns_client: state.dns_client.clone(),
-        }
-    }
-}
-
-impl WebshopState {
-    pub(crate) fn tenant_store(&self) -> &TenantStore {
-        &self.tenant_store
-    }
-
-    pub(crate) fn odoo_external_url(&self, primary_hostname: Option<&str>) -> Option<String> {
-        let hostname = primary_hostname?;
-        let mut origin = format!("{}://{hostname}", self.public_scheme);
-        if self.tenant_is_local
-            && let Some(port) = self.tenant_public_port
-        {
-            origin.push_str(&format!(":{port}"));
-        }
-        Some(origin)
-    }
-}
-
-impl FromRef<Arc<AppState>> for WebshopState {
-    fn from_ref(state: &Arc<AppState>) -> Self {
-        Self {
-            tenant_store: state.tenant_store.clone(),
-            public_scheme: state.public_origin.scheme().to_owned(),
-            tenant_is_local: state.tenant_domain == "localhost",
-            tenant_public_port: state.tenant_public_port,
         }
     }
 }

@@ -43,7 +43,6 @@ pub(crate) mod internal;
 pub(crate) mod metrics;
 pub(crate) mod recovery;
 pub(crate) mod smtp;
-pub(crate) mod webshop;
 #[cfg(test)]
 use internal::valid_gtin14;
 pub(crate) mod platform;
@@ -263,6 +262,7 @@ fn app_with_route_lookup(
         identity_link_state(&state),
         operation_state(&state),
         email_domains_state(&state),
+        webshop_state(&state),
     )
         .merge(routes::build_internal(state.clone()))
         .merge(control_api::router::live_router::<Arc<AppState>>())
@@ -356,6 +356,15 @@ fn email_domains_state(state: &AppState) -> Arc<control_api::email_domains::Emai
     Arc::new(control_api::email_domains::EmailDomainsState::new(
         state.tenant_store.clone(),
         state.tenant_domain.clone(),
+    ))
+}
+
+fn webshop_state(state: &AppState) -> Arc<control_api::webshop::WebshopState> {
+    Arc::new(control_api::webshop::WebshopState::new(
+        control_persistence::api_webshop::WebshopPersistence::new(state.tenant_store.clone()),
+        state.public_origin.scheme().to_owned(),
+        state.tenant_domain == "localhost",
+        state.tenant_public_port,
     ))
 }
 

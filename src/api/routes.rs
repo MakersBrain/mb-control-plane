@@ -416,6 +416,84 @@ where
     reads.merge(mutations)
 }
 
+async fn bridge_webshop_workshop_scope(
+    mut request: AxumRequest,
+    next: axum::middleware::Next,
+) -> Response {
+    let Some(scope) = request.extensions().get::<WorkshopScope>().cloned() else {
+        return ApiError::Internal(anyhow::anyhow!("webshop route authority is missing"))
+            .into_response();
+    };
+    request
+        .extensions_mut()
+        .insert(control_api::webshop::WebshopReadScope {
+            workshop_id: scope.workshop_id,
+            can_manage: scope.role.can_manage_modules(),
+        });
+    request
+        .extensions_mut()
+        .insert(control_api::webshop::WebshopMutationScope {
+            workshop_id: scope.workshop_id,
+            principal_id: scope.principal_id,
+            role: scope.role,
+            authority_epoch: scope.authority_epoch,
+        });
+    next.run(request).await
+}
+
+async fn bridge_webshop_platform_scope(
+    mut request: AxumRequest,
+    next: axum::middleware::Next,
+) -> Response {
+    if request.extensions().get::<PlatformScope>().is_none() {
+        return ApiError::Internal(anyhow::anyhow!("webshop platform authority is missing"))
+            .into_response();
+    }
+    request
+        .extensions_mut()
+        .insert(control_api::webshop::PlatformWebshopScope);
+    next.run(request).await
+}
+
+fn webshop_router<S>(
+    lookup: Arc<dyn RouteAuthorizationLookup>,
+    state: Arc<control_api::webshop::WebshopState>,
+    trace: control_api::webshop::TraceContextSupplier,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let [platform, read, refresh, _, _] = control_api::webshop::route_specs();
+    let platform_routes = control_api::webshop::platform_router::<S>(state.clone())
+        .route_layer(axum::middleware::from_fn(bridge_webshop_platform_scope))
+        .route_layer(axum::middleware::from_fn_with_state(
+            RouteAuthorization {
+                lookup: lookup.clone(),
+                access: platform.access,
+            },
+            enforce_route_access,
+        ));
+    let read_routes = control_api::webshop::workshop_read_router::<S>(state.clone())
+        .route_layer(axum::middleware::from_fn(bridge_webshop_workshop_scope))
+        .route_layer(axum::middleware::from_fn_with_state(
+            RouteAuthorization {
+                lookup: lookup.clone(),
+                access: read.access,
+            },
+            enforce_route_access,
+        ));
+    let mutations = control_api::webshop::mutation_router::<S>(state, trace)
+        .route_layer(axum::middleware::from_fn(bridge_webshop_workshop_scope))
+        .route_layer(axum::middleware::from_fn_with_state(
+            RouteAuthorization {
+                lookup,
+                access: refresh.access,
+            },
+            enforce_route_access,
+        ));
+    platform_routes.merge(read_routes).merge(mutations)
+}
+
 #[derive(Clone)]
 struct InternalRouteAuthorization {
     lookup: Arc<dyn InternalRouteAuthorizationLookup>,
@@ -516,6 +594,7 @@ macro_rules! public_routes {
             identity_link: Arc<control_api::identity::IdentityLinkState>,
             operations: Arc<control_api::operations::OperationState>,
             email_domains: Arc<control_api::email_domains::EmailDomainsState>,
+            webshop: Arc<control_api::webshop::WebshopState>,
         ) -> Router<Arc<AppState>> {
             let router = control_api::router::version_router::<Arc<AppState>>()
                 .merge(current_identity_router(lookup.clone()))
@@ -524,6 +603,11 @@ macro_rules! public_routes {
             let mut router = router.merge(email_domains_router(
                 lookup.clone(),
                 email_domains,
+                Arc::new(crate::telemetry::current_trace_context),
+            ));
+            router = router.merge(webshop_router(
+                lookup.clone(),
+                webshop,
                 Arc::new(crate::telemetry::current_trace_context),
             ));
             $(
@@ -558,6 +642,10 @@ macro_rules! public_routes {
             ]);
             let email_index = specs.iter().position(|spec| spec.path == "/v1/workshops/{id}/email/smtp").expect("SMTP route remains registered");
             specs.splice(email_index..email_index, control_api::email_domains::route_specs());
+            let platform_webshop_index = specs.iter().position(|spec| spec.path == "/v1/platform/workshops/{id}/deletion").expect("platform deletion route remains registered");
+            specs.insert(platform_webshop_index, control_api::webshop::route_specs()[0]);
+            let workshop_webshop_index = specs.iter().position(|spec| spec.path == "/v1/workshops/{id}/carrier-secrets").expect("carrier route remains registered");
+            specs.splice(workshop_webshop_index..workshop_webshop_index, control_api::webshop::route_specs()[1..].iter().copied());
             specs.extend(control_api::operations::route_specs());
             specs
         }
@@ -568,7 +656,6 @@ public_routes! {
     "/v1/platform/overview" => [get(platform::platform_overview) => Platform(ViewPlatform)];
     "/v1/platform/workshops" => [get(platform::platform_workshops) => Platform(ViewPlatform)];
     "/v1/platform/workshops/{id}" => [get(platform::platform_workshop) => Platform(ViewPlatform)];
-    "/v1/platform/workshops/{id}/webshop" => [get(webshop::platform_get) => Platform(ViewPlatform)];
     "/v1/platform/workshops/{id}/deletion" => [post(platform::platform_delete_workshop) => Platform(AdministerPlatform)];
     "/v1/platform/workshops/{id}/reconcile" => [post(platform::platform_reconcile_workshop) => Platform(OperateFleet)];
     "/v1/platform/operations" => [get(platform::platform_operations) => Platform(ViewPlatform)];
@@ -617,10 +704,6 @@ public_routes! {
     "/v1/workshops/{id}/integrations" => [get(workshops::integrations) => Workshop(ViewWorkshop)];
     "/v1/workshops/{id}/modules" => [get(workshops::modules) => Workshop(ViewWorkshop)];
     "/v1/workshops/{id}/modules/{module_key}/enable" => [post(workshops::enable_module) => Workshop(ManageModules)];
-    "/v1/workshops/{id}/webshop" => [get(webshop::get) => Workshop(ViewWorkshop)];
-    "/v1/workshops/{id}/webshop/onboarding/refresh" => [post(webshop::refresh) => Workshop(ManageModules)];
-    "/v1/workshops/{id}/webshop/onboarding/complete" => [post(webshop::complete) => Workshop(ManageModules)];
-    "/v1/workshops/{id}/webshop/deactivate" => [post(webshop::deactivate) => Workshop(ManageModules)];
     "/v1/workshops/{id}/carrier-secrets" => [get(carrier_secrets::list) => Workshop(ViewWorkshop), post(carrier_secrets::upsert) => Workshop(ManageModules)];
     "/v1/workshops/{id}/carrier-targets" => [get(carrier_secrets::targets) => Workshop(ViewWorkshop)];
     "/v1/workshops/{id}/carrier-secrets/{secret_id}" => [delete(carrier_secrets::delete) => Workshop(ManageModules)];
@@ -1181,6 +1264,76 @@ mod tests {
         assert_eq!(trace_calls.load(Ordering::SeqCst), 1);
     }
 
+    #[tokio::test]
+    async fn webshop_authority_and_idempotency_precede_if_match_and_trace() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql://unused:unused@127.0.0.1:1/unused")
+            .unwrap();
+        let store = control_persistence::Store::from_existing_pool(pool);
+        let state = Arc::new(control_api::webshop::WebshopState::new(
+            control_persistence::api_webshop::WebshopPersistence::new(store.worker_tenant_scope()),
+            "https".into(),
+            false,
+            None,
+        ));
+        let workshop = Uuid::new_v4();
+        let (lookup, _) = fake_lookup(workshop, Some(WorkshopRole::StudioManager));
+        let trace_calls = Arc::new(AtomicUsize::new(0));
+        let counted = trace_calls.clone();
+        let app = webshop_router::<()>(
+            lookup,
+            state,
+            Arc::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                control_persistence::W3cTraceContext::default()
+            }),
+        );
+        let route = format!("/v1/workshops/{workshop}/webshop/onboarding/refresh");
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(&route)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(trace_calls.load(Ordering::SeqCst), 0);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(&route)
+                    .header(header::AUTHORIZATION, "Bearer webshop-test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PRECONDITION_REQUIRED);
+        assert_eq!(trace_calls.load(Ordering::SeqCst), 0);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(route)
+                    .header(header::AUTHORIZATION, "Bearer webshop-test")
+                    .header("idempotency-key", "request-1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PRECONDITION_REQUIRED);
+        assert_eq!(trace_calls.load(Ordering::SeqCst), 0);
+    }
+
     #[test]
     fn platform_paths_declare_method_specific_platform_access() {
         let routes = specs()
@@ -1628,7 +1781,9 @@ mod tests {
         let identity_link = crate::api::identity_link_state(&state);
         let operations = crate::api::operation_state(&state);
         let email_domains = crate::api::email_domains_state(&state);
-        let app = build(lookup, identity_link, operations, email_domains).with_state(state);
+        let webshop = crate::api::webshop_state(&state);
+        let app =
+            build(lookup, identity_link, operations, email_domains, webshop).with_state(state);
         let method = Method::from_bytes(route.method.to_ascii_uppercase().as_bytes())
             .expect("registry method");
         let mut request = Request::builder()
@@ -1783,6 +1938,7 @@ mod tests {
             crate::api::identity_link_state(&state),
             crate::api::operation_state(&state),
             crate::api::email_domains_state(&state),
+            crate::api::webshop_state(&state),
         )
         .with_state(state.clone())
         .oneshot(
@@ -1801,6 +1957,7 @@ mod tests {
             crate::api::identity_link_state(&state),
             crate::api::operation_state(&state),
             crate::api::email_domains_state(&state),
+            crate::api::webshop_state(&state),
         )
         .with_state(state.clone())
         .oneshot(

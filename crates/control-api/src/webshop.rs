@@ -1,7 +1,13 @@
 //! Webshop dashboard contracts and deterministic application projection.
 
-use axum::http::StatusCode;
-use control_domain::WorkshopRole;
+use std::sync::Arc;
+
+use axum::extract::Path;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Extension, Json, Router};
+use control_domain::{WorkshopPermission, WorkshopRole};
 use control_persistence::api_commands::CommandError;
 use control_persistence::api_webshop::{
     WebshopDashboardSnapshot, WebshopMutationInput, WebshopMutationOutcome, WebshopPersistence,
@@ -14,7 +20,140 @@ use thiserror::Error;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::authentication::PlatformPermission;
+use crate::error::{ApiErrorKind, BoundedInternalError};
+use crate::router::{PublicRouteSpec, RouteAccess};
 use crate::timestamp::{TimestampError, format_api_timestamp};
+
+const PLATFORM_GET_ROUTE: PublicRouteSpec = PublicRouteSpec {
+    path: "/v1/platform/workshops/{id}/webshop",
+    method: "get",
+    handler: "webshop::platform_get",
+    access: RouteAccess::Platform(PlatformPermission::ViewPlatform),
+};
+const GET_ROUTE: PublicRouteSpec = PublicRouteSpec {
+    path: "/v1/workshops/{id}/webshop",
+    method: "get",
+    handler: "webshop::get",
+    access: RouteAccess::Workshop(WorkshopPermission::ViewWorkshop),
+};
+const REFRESH_ROUTE: PublicRouteSpec = PublicRouteSpec {
+    path: "/v1/workshops/{id}/webshop/onboarding/refresh",
+    method: "post",
+    handler: "webshop::refresh",
+    access: RouteAccess::Workshop(WorkshopPermission::ManageModules),
+};
+const COMPLETE_ROUTE: PublicRouteSpec = PublicRouteSpec {
+    path: "/v1/workshops/{id}/webshop/onboarding/complete",
+    method: "post",
+    handler: "webshop::complete",
+    access: RouteAccess::Workshop(WorkshopPermission::ManageModules),
+};
+const DEACTIVATE_ROUTE: PublicRouteSpec = PublicRouteSpec {
+    path: "/v1/workshops/{id}/webshop/deactivate",
+    method: "post",
+    handler: "webshop::deactivate",
+    access: RouteAccess::Workshop(WorkshopPermission::ManageModules),
+};
+
+/// Least-capability state for webshop HTTP handlers.
+#[derive(Clone)]
+pub struct WebshopState {
+    persistence: WebshopPersistence,
+    public_scheme: String,
+    tenant_is_local: bool,
+    tenant_public_port: Option<u16>,
+}
+
+impl WebshopState {
+    /// Constructs webshop handler state from reviewed application capabilities.
+    #[must_use]
+    pub fn new(
+        persistence: WebshopPersistence,
+        public_scheme: String,
+        tenant_is_local: bool,
+        tenant_public_port: Option<u16>,
+    ) -> Self {
+        Self {
+            persistence,
+            public_scheme,
+            tenant_is_local,
+            tenant_public_port,
+        }
+    }
+
+    fn odoo_external_url(&self, primary_hostname: Option<&str>) -> Option<String> {
+        let hostname = primary_hostname?;
+        let mut origin = format!("{}://{hostname}", self.public_scheme);
+        if self.tenant_is_local
+            && let Some(port) = self.tenant_public_port
+        {
+            origin.push_str(&format!(":{port}"));
+        }
+        Some(origin)
+    }
+}
+
+/// Authorized dashboard projection supplied by root route guards.
+#[derive(Clone, Copy)]
+pub struct WebshopReadScope {
+    /// Workshop selected by the route.
+    pub workshop_id: Uuid,
+    /// Whether mutation links are visible.
+    pub can_manage: bool,
+}
+
+/// Opaque evidence that the platform dashboard route was authorized.
+#[derive(Clone, Copy)]
+pub struct PlatformWebshopScope;
+
+/// Request-time trace supplier for mutations that enqueue work.
+pub type TraceContextSupplier = Arc<dyn Fn() -> W3cTraceContext + Send + Sync>;
+
+/// Builds the package-owned platform dashboard route.
+pub fn platform_router<S>(state: Arc<WebshopState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(PLATFORM_GET_ROUTE.path, get(platform_dashboard_handler))
+        .layer(Extension(state))
+}
+
+/// Builds the package-owned workshop dashboard route.
+pub fn workshop_read_router<S>(state: Arc<WebshopState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(GET_ROUTE.path, get(dashboard_handler))
+        .layer(Extension(state))
+}
+
+/// Builds the package-owned workshop mutation routes.
+pub fn mutation_router<S>(state: Arc<WebshopState>, trace: TraceContextSupplier) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(REFRESH_ROUTE.path, post(refresh_handler))
+        .route(COMPLETE_ROUTE.path, post(complete_handler))
+        .route(DEACTIVATE_ROUTE.path, post(deactivate_handler))
+        .layer(Extension(trace))
+        .layer(Extension(state))
+}
+
+/// Returns exact method-specific route metadata.
+#[must_use]
+pub const fn route_specs() -> [PublicRouteSpec; 5] {
+    [
+        PLATFORM_GET_ROUTE,
+        GET_ROUTE,
+        REFRESH_ROUTE,
+        COMPLETE_ROUTE,
+        DEACTIVATE_ROUTE,
+    ]
+}
 
 pub use control_persistence::api_webshop::completion_is_ready;
 
@@ -137,6 +276,198 @@ pub enum WebshopError {
     /// PostgreSQL could not complete the workflow.
     #[error(transparent)]
     Persistence(#[from] PersistenceError),
+}
+
+impl IntoResponse for WebshopError {
+    fn into_response(self) -> Response {
+        let kind = match self {
+            Self::NotFound | Self::Persistence(PersistenceError::NotFound) => {
+                ApiErrorKind::NotFound
+            }
+            Self::Forbidden => ApiErrorKind::Forbidden,
+            Self::Conflict(message) => ApiErrorKind::Conflict(message),
+            Self::PreconditionFailed => ApiErrorKind::PreconditionFailed("If-Match is stale"),
+            Self::Command(CommandError::InvalidIdempotencyKey) => {
+                ApiErrorKind::Validation("Idempotency-Key contains invalid characters")
+            }
+            Self::Command(CommandError::PayloadMismatch) => {
+                ApiErrorKind::Conflict("Idempotency-Key was already used for another request")
+            }
+            Self::Command(CommandError::Persistence(PersistenceError::NotFound)) => {
+                ApiErrorKind::NotFound
+            }
+            Self::Command(CommandError::Persistence(_)) | Self::Persistence(_) => {
+                internal("database")
+            }
+            Self::Command(CommandError::Canonicalization) => internal("canonicalization"),
+            Self::ContractDrift => internal("contract_drift"),
+        };
+        crate::error::into_response(kind)
+    }
+}
+
+fn internal(class: &'static str) -> ApiErrorKind {
+    ApiErrorKind::Internal(BoundedInternalError::new([class], false))
+}
+
+enum WebshopHttpError {
+    Http(ApiErrorKind),
+    Application(WebshopError),
+}
+
+impl From<ApiErrorKind> for WebshopHttpError {
+    fn from(value: ApiErrorKind) -> Self {
+        Self::Http(value)
+    }
+}
+
+impl From<WebshopError> for WebshopHttpError {
+    fn from(value: WebshopError) -> Self {
+        Self::Application(value)
+    }
+}
+
+impl IntoResponse for WebshopHttpError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Http(error) => crate::error::into_response(error),
+            Self::Application(error) => error.into_response(),
+        }
+    }
+}
+
+fn idempotency(headers: &HeaderMap) -> Result<&str, ApiErrorKind> {
+    headers
+        .get("idempotency-key")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| {
+            (1..=255).contains(&value.len())
+                && value.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'/' | b'-')
+                })
+        })
+        .ok_or(ApiErrorKind::Precondition("Idempotency-Key is required"))
+}
+
+fn expected_version(headers: &HeaderMap, resource: &str) -> Result<i64, ApiErrorKind> {
+    let value = headers
+        .get(header::IF_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .ok_or(ApiErrorKind::Precondition("If-Match is required"))?;
+    let prefix = format!("\"{resource}-v");
+    value
+        .strip_prefix(&prefix)
+        .and_then(|value| value.strip_suffix('"'))
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|version| *version > 0)
+        .ok_or(ApiErrorKind::PreconditionFailed(
+            "If-Match does not match this resource",
+        ))
+}
+
+fn mutation_response(
+    mutation: WebshopMutation,
+    resource: &str,
+) -> Result<(StatusCode, HeaderMap, Json<Value>), ApiErrorKind> {
+    let mut headers = HeaderMap::new();
+    if let Some(version) = mutation.etag_version {
+        headers.insert(
+            header::ETAG,
+            HeaderValue::from_str(&format!("\"{resource}-v{version}\""))
+                .map_err(|_| internal("etag"))?,
+        );
+    }
+    Ok((mutation.status, headers, Json(mutation.body)))
+}
+
+async fn dashboard_handler(
+    Extension(state): Extension<Arc<WebshopState>>,
+    Extension(scope): Extension<WebshopReadScope>,
+) -> Result<Json<WebshopDashboardResponse>, WebshopHttpError> {
+    dashboard(&state, scope).await.map_err(Into::into)
+}
+
+async fn platform_dashboard_handler(
+    Extension(state): Extension<Arc<WebshopState>>,
+    Extension(_scope): Extension<PlatformWebshopScope>,
+    Path(workshop_id): Path<Uuid>,
+) -> Result<Json<WebshopDashboardResponse>, WebshopHttpError> {
+    dashboard(
+        &state,
+        WebshopReadScope {
+            workshop_id,
+            can_manage: true,
+        },
+    )
+    .await
+    .map_err(Into::into)
+}
+
+async fn dashboard(
+    state: &WebshopState,
+    scope: WebshopReadScope,
+) -> Result<Json<WebshopDashboardResponse>, ApiErrorKind> {
+    let snapshot = state
+        .persistence
+        .dashboard(scope.workshop_id)
+        .await
+        .map_err(|error| match error {
+            PersistenceError::NotFound => ApiErrorKind::NotFound,
+            _ => internal("database"),
+        })?
+        .ok_or(ApiErrorKind::NotFound)?;
+    let odoo_url = state.odoo_external_url(snapshot.route.public_hostname.as_deref());
+    render_dashboard(snapshot, scope.workshop_id, scope.can_manage, odoo_url)
+        .map(Json)
+        .map_err(|_| internal("timestamp"))
+}
+
+async fn refresh_handler(
+    Extension(state): Extension<Arc<WebshopState>>,
+    Extension(trace): Extension<TraceContextSupplier>,
+    Extension(scope): Extension<WebshopMutationScope>,
+    headers: HeaderMap,
+) -> Result<(StatusCode, HeaderMap, Json<Value>), WebshopHttpError> {
+    if !scope.role.can_manage_modules() {
+        return Err(ApiErrorKind::Forbidden.into());
+    }
+    let key = idempotency(&headers)?;
+    let resource = format!("webshop-onboarding-{}", scope.workshop_id);
+    let expected = expected_version(&headers, &resource)?;
+    let mutation = refresh(&state.persistence, scope, expected, key, trace()).await?;
+    mutation_response(mutation, &resource).map_err(Into::into)
+}
+
+async fn complete_handler(
+    Extension(state): Extension<Arc<WebshopState>>,
+    Extension(scope): Extension<WebshopMutationScope>,
+    headers: HeaderMap,
+) -> Result<(StatusCode, HeaderMap, Json<Value>), WebshopHttpError> {
+    if !scope.role.can_manage_modules() {
+        return Err(ApiErrorKind::Forbidden.into());
+    }
+    let key = idempotency(&headers)?;
+    let resource = format!("webshop-onboarding-{}", scope.workshop_id);
+    let expected = expected_version(&headers, &resource)?;
+    let mutation = complete(&state.persistence, scope, expected, key).await?;
+    mutation_response(mutation, &resource).map_err(Into::into)
+}
+
+async fn deactivate_handler(
+    Extension(state): Extension<Arc<WebshopState>>,
+    Extension(trace): Extension<TraceContextSupplier>,
+    Extension(scope): Extension<WebshopMutationScope>,
+    headers: HeaderMap,
+) -> Result<(StatusCode, HeaderMap, Json<Value>), WebshopHttpError> {
+    if !scope.role.can_manage_modules() {
+        return Err(ApiErrorKind::Forbidden.into());
+    }
+    let key = idempotency(&headers)?;
+    let resource = format!("capability-{}-webshop", scope.workshop_id);
+    let expected = expected_version(&headers, &resource)?;
+    let mutation = deactivate(&state.persistence, scope, expected, key, trace()).await?;
+    mutation_response(mutation, &resource).map_err(Into::into)
 }
 
 /// Starts or replays one webshop-onboarding refresh.
@@ -613,11 +944,93 @@ pub fn render_dashboard(
 
 #[cfg(test)]
 mod tests {
+    use axum::http::header;
     use control_persistence::api_webshop::{
         WebshopAttentionSummary, WebshopCompletionReadiness, WebshopRouteSnapshot,
     };
 
     use super::*;
+
+    #[test]
+    fn route_metadata_preserves_all_five_method_specific_authorities() {
+        assert_eq!(
+            route_specs(),
+            [
+                PublicRouteSpec {
+                    path: "/v1/platform/workshops/{id}/webshop",
+                    method: "get",
+                    handler: "webshop::platform_get",
+                    access: RouteAccess::Platform(PlatformPermission::ViewPlatform)
+                },
+                PublicRouteSpec {
+                    path: "/v1/workshops/{id}/webshop",
+                    method: "get",
+                    handler: "webshop::get",
+                    access: RouteAccess::Workshop(WorkshopPermission::ViewWorkshop)
+                },
+                PublicRouteSpec {
+                    path: "/v1/workshops/{id}/webshop/onboarding/refresh",
+                    method: "post",
+                    handler: "webshop::refresh",
+                    access: RouteAccess::Workshop(WorkshopPermission::ManageModules)
+                },
+                PublicRouteSpec {
+                    path: "/v1/workshops/{id}/webshop/onboarding/complete",
+                    method: "post",
+                    handler: "webshop::complete",
+                    access: RouteAccess::Workshop(WorkshopPermission::ManageModules)
+                },
+                PublicRouteSpec {
+                    path: "/v1/workshops/{id}/webshop/deactivate",
+                    method: "post",
+                    handler: "webshop::deactivate",
+                    access: RouteAccess::Workshop(WorkshopPermission::ManageModules)
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn mutation_headers_preserve_idempotency_before_if_match_and_exact_resources() {
+        let mut headers = HeaderMap::new();
+        assert!(matches!(
+            idempotency(&headers),
+            Err(ApiErrorKind::Precondition("Idempotency-Key is required"))
+        ));
+        headers.insert("idempotency-key", HeaderValue::from_static("request-1"));
+        assert!(matches!(
+            expected_version(&headers, "webshop-onboarding-test"),
+            Err(ApiErrorKind::Precondition("If-Match is required"))
+        ));
+        headers.insert(
+            header::IF_MATCH,
+            HeaderValue::from_static("\"webshop-onboarding-test-v7\""),
+        );
+        assert_eq!(
+            expected_version(&headers, "webshop-onboarding-test").unwrap(),
+            7
+        );
+        assert!(matches!(
+            expected_version(&headers, "capability-test-webshop"),
+            Err(ApiErrorKind::PreconditionFailed(
+                "If-Match does not match this resource"
+            ))
+        ));
+
+        let (_, projected, _) = mutation_response(
+            WebshopMutation {
+                status: StatusCode::OK,
+                etag_version: Some(8),
+                body: json!({"state":"completed","version":8}),
+            },
+            "webshop-onboarding-test",
+        )
+        .unwrap();
+        assert_eq!(
+            projected.get(header::ETAG).unwrap(),
+            "\"webshop-onboarding-test-v8\""
+        );
+    }
 
     #[test]
     fn missing_observations_are_never_treated_as_ready() {

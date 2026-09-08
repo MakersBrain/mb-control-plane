@@ -124,6 +124,14 @@ impl WebshopPersistence {
         Self { tenant_store }
     }
 
+    /// Loads the coherent dashboard snapshot for one tenant.
+    pub async fn dashboard(
+        &self,
+        workshop_id: Uuid,
+    ) -> Result<Option<WebshopDashboardSnapshot>, PersistenceError> {
+        load_dashboard(&self.tenant_store, workshop_id).await
+    }
+
     /// Atomically admits or replays an onboarding refresh.
     pub async fn refresh(
         &self,
