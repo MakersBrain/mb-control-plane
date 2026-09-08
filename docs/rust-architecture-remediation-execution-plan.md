@@ -53,7 +53,8 @@ Current measured state:
   artifact/decryptor ports, and six semantic tests moved together; API,
   driver, and worker composition import it directly, and the root module and
   validation facade are deleted.
-- The current dormant-driver cleanup deletes the zero-consumer 1,695-line
+- The dormant-driver checkpoint `08d16d7` (`refactor: remove dormant startup
+  route adapter`) deletes the zero-consumer 1,695-line
   startup route-set persistence helper, its 18 SQL constructors, and its
   unreachable speculative semantics rather than migrating them. The separate
   `control_persistence::driver_route_set_startup_publication` module remains
@@ -61,14 +62,16 @@ Current measured state:
   application projection, so it is not evidence of replacement completeness.
   The passing route-publication PostgreSQL scenario supports the active sibling
   path only. The active startup publication path itself is unchanged.
-- The zero-consumer 1,285-line recovery route-set publication DB helper is
-  deleted with its six root SQL constructors and unreachable parsing and
+- The dormant-driver checkpoint `080da72` (`refactor: remove dormant route
+  recovery publication adapter`) deletes the zero-consumer 1,285-line recovery
+  route-set publication DB helper with its six root SQL constructors and unreachable parsing and
   projection semantics. This is retirement, not migration:
   `control_persistence::driver_route_set_recovery_publication` remains parked
   and unactivated, without adapter-level PostgreSQL proof or a closed
   application projection, and is not evidence of replacement completeness.
   Migration 0033 and all active recovery orchestration remain unchanged.
-- The worker runtime ownership cut is complete in the current working tree.
+- The worker runtime ownership cut is complete at `d621c79` (`refactor: move
+  worker runtime to package`).
   `control-worker` owns the concrete generic `WorkerRuntime<P>`, all operation
   handlers, shutdown observation, and its concrete run error. The stable root
   binary supplies only validated privacy and trace capabilities, preserving
