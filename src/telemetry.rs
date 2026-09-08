@@ -58,14 +58,6 @@ pub fn current_trace_context() -> W3cTraceContext {
     }
 }
 
-/// Converts the active span into the validated extraction-client carrier.
-pub(crate) fn current_extraction_trace_context() -> Option<control_extraction_client::TraceContext>
-{
-    let context = current_trace_context();
-    let parent = context.trace_parent.as_deref()?;
-    control_extraction_client::TraceContext::try_new(parent, context.trace_state.as_deref()).ok()
-}
-
 /// Attaches a persisted W3C context as the parent of a newly-created worker span.
 ///
 /// A missing trace parent is normal for internally admitted operations. A malformed

@@ -164,7 +164,7 @@ impl AppState {
             config.extraction_broker_url.as_str(),
             &extraction_broker_token,
             Duration::from_secs(12),
-            Arc::new(crate::telemetry::current_extraction_trace_context),
+            Arc::new(control_api::trace_context::current_extraction_trace_context),
         )?;
         let deployment_driver_authorization =
             config.deployment_driver_token.into_authorization_header()?;
