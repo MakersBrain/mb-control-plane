@@ -114,7 +114,6 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use control_privacy_crypto::PrivacyCryptoInputs;
-    use control_runtime_secrets::SecretString;
 
     use super::*;
 
@@ -124,7 +123,7 @@ mod tests {
     fn malformed_privacy_key_is_a_bounded_runtime_adapter_failure() {
         let result = prepare_privacy_crypto(Some(PrivacyCryptoInputs {
             lookup_key_id: "lookup-v1".into(),
-            lookup_key: SecretString::new("not-a-key".into()),
+            lookup_key: "not-a-key".into(),
             export_key_id: None,
             export_key: None,
             export_root: None,
@@ -161,9 +160,9 @@ mod tests {
     ) -> PrivacyCryptoInputs {
         PrivacyCryptoInputs {
             lookup_key_id: "lookup-v1".into(),
-            lookup_key: SecretString::new(KEY.into()),
+            lookup_key: KEY.into(),
             export_key_id: Some("export-v1".into()),
-            export_key: Some(SecretString::new(KEY.into())),
+            export_key: Some(KEY.into()),
             export_root,
             retained_export_keys_file,
         }

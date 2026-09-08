@@ -469,9 +469,9 @@ fn load_privacy_crypto(
     }
     Ok(PrivacyCryptoInputs {
         lookup_key_id,
-        lookup_key,
+        lookup_key: lookup_key.expose_for_construction().into_boxed_str(),
         export_key_id,
-        export_key,
+        export_key: export_key.map(|key| key.expose_for_construction().into_boxed_str()),
         export_root,
         retained_export_keys_file,
     })
@@ -849,9 +849,9 @@ mod tests {
             drop(rauthy.key);
         }
         if let Some(crypto) = crypto {
-            drop(crypto.lookup_key.expose_for_construction());
+            drop(crypto.lookup_key);
             if let Some(key) = crypto.export_key {
-                drop(key.expose_for_construction());
+                drop(key);
             }
         }
         if let Some(provider) = email_domain {

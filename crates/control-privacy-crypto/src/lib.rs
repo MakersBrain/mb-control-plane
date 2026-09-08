@@ -11,7 +11,6 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 use control_domain::IntegrationError;
-use control_runtime_secrets::SecretString;
 
 /// Filesystem and cryptographic capability used by privacy workflows.
 pub trait PrivacyArtifacts: Sync {
@@ -64,11 +63,11 @@ pub struct PrivacyCryptoInputs {
     /// Current lookup-key identifier.
     pub lookup_key_id: String,
     /// Current lookup encryption key.
-    pub lookup_key: SecretString,
+    pub lookup_key: Box<str>,
     /// Current export-key identifier, when exports are published.
     pub export_key_id: Option<String>,
     /// Current export encryption key.
-    pub export_key: Option<SecretString>,
+    pub export_key: Option<Box<str>>,
     /// Absolute export artifact root.
     pub export_root: Option<PathBuf>,
     /// Optional absolute retained decryption key-ring file.
@@ -98,7 +97,7 @@ impl PrivacyCrypto {
     /// Constructs and validates the configured keys and artifact root.
     pub fn from_inputs(inputs: PrivacyCryptoInputs) -> Result<Self, IntegrationError> {
         let lookup_key_id = validate_key_id(inputs.lookup_key_id)?;
-        let lookup_key = decode_key(&inputs.lookup_key.expose_for_construction())?;
+        let lookup_key = decode_key(&inputs.lookup_key)?;
         let export = match (inputs.export_key_id, inputs.export_key, inputs.export_root) {
             (Some(key_id), Some(key), Some(root)) => {
                 let key_id = validate_key_id(key_id)?;
@@ -117,7 +116,7 @@ impl PrivacyCrypto {
                     .unwrap_or_default();
                 Some(ExportCrypto {
                     key_id,
-                    key: decode_key(&key.expose_for_construction())?,
+                    key: decode_key(&key)?,
                     root,
                     retained,
                 })
@@ -746,13 +745,15 @@ mod tests {
         let root = std::env::temp_dir().join(format!("mb-direct-artifacts-{}", Uuid::new_v4()));
         let crypto = PrivacyCrypto::from_inputs(PrivacyCryptoInputs {
             lookup_key_id: "lookup-key-1".into(),
-            lookup_key: control_runtime_secrets::SecretString::new(
-                base64::engine::general_purpose::STANDARD.encode([7_u8; 32]),
-            ),
+            lookup_key: base64::engine::general_purpose::STANDARD
+                .encode([7_u8; 32])
+                .into_boxed_str(),
             export_key_id: Some("export-key-1".into()),
-            export_key: Some(control_runtime_secrets::SecretString::new(
-                base64::engine::general_purpose::STANDARD.encode([9_u8; 32]),
-            )),
+            export_key: Some(
+                base64::engine::general_purpose::STANDARD
+                    .encode([9_u8; 32])
+                    .into_boxed_str(),
+            ),
             export_root: Some(root.clone()),
             retained_export_keys_file: None,
         })
