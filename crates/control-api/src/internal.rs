@@ -178,11 +178,17 @@ impl IntoResponse for InternalError {
             Self::Effect(InternalEffectError::Unauthorized) => {
                 crate::error::ApiErrorKind::Unauthenticated
             }
-            Self::Effect(InternalEffectError::Unavailable)
-            | Self::ContractDrift
-            | Self::UnknownOutcome
-            | Self::Persistence(_) => crate::error::ApiErrorKind::Internal(
-                crate::error::BoundedInternalError::new(["internal"], false),
+            Self::Effect(InternalEffectError::Unavailable) => crate::error::ApiErrorKind::Internal(
+                crate::error::BoundedInternalError::new(["upstream_unavailable"], false),
+            ),
+            Self::ContractDrift => crate::error::ApiErrorKind::Internal(
+                crate::error::BoundedInternalError::new(["contract_drift"], false),
+            ),
+            Self::UnknownOutcome => crate::error::ApiErrorKind::Internal(
+                crate::error::BoundedInternalError::new(["unknown_outcome"], false),
+            ),
+            Self::Persistence(_) => crate::error::ApiErrorKind::Internal(
+                crate::error::BoundedInternalError::new(["database"], false),
             ),
         };
         crate::error::into_response(error)
