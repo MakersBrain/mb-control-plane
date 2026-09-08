@@ -12,7 +12,6 @@ are:
   `release_runtime_observation.rs:713,729`;
 - `crates/control-driver/src/route_generation_fs.rs:188`,
   `crates/control-driver/src/route_set_generation_fs.rs:2363`;
-- `src/docker_driver/route_set_publication.rs:1387,1847,1969,1999,2006,2026,2036,2447,2454,2461,2470,2479`;
 - `src/docker_driver/startup.rs:1026`,
   `startup_publication.rs:1104,1414`, and `task_supervisor.rs:68`;
 - `src/docker_driver.rs:842`, `src/extraction_broker.rs:1286,1678`,

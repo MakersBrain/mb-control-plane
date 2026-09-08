@@ -21,7 +21,7 @@ overview/duplication/download/creation/restore workflows, processor-task
 acknowledgement, worker email/domain/route/onboarding provider cutovers, and
 typed driver orchestration tranche are implemented and independently reviewed.
 The root invitation facade and the simple driver host/filesystem projection
-facades are removed. The source-inspection registry is down to 28 tests (51
+facades are removed. The source-inspection registry is down to 25 tests (42
 literal reads, zero dynamic scans), and all four required
 golden-artifact families have independent checked-in evidence. The full local
 workspace test and strict Clippy gates pass. The canonical PostgreSQL 17 wrapper,
@@ -171,7 +171,7 @@ Current measured state:
   authorization precedence, locked in-transaction membership revalidation,
   scoped and global restriction holds, typed replay, access requests without
   holds, and late-write atomic rollback.
-- The source-inspection registry contains 28 tests and 51 literal source reads;
+- The source-inspection registry contains 25 tests and 42 literal source reads;
   the baseline was 48 tests and 91 literal reads plus one dynamic scan.
 - The compatibility-artifact checker recognizes 15 tracked artifacts and zero
   unsupported artifacts. The four required independent golden-artifact
@@ -308,8 +308,11 @@ Execute the remaining work in this order:
    startup inputs, the bounded authenticated driver transport, rehearsal effects,
    and supervised loop live in `control-worker`; the root scheduler/configuration
    modules are deleted and the stable binary is composition only.
-4. **Finish driver production cutover.** Release-database identity moved to a
-   coherent persistence-owned reader at `6a084fe`, reducing root release SQL
+4. **Finish driver production cutover.** The zero-consumer speculative route-set
+   coordinator is deleted without activating or wrapping its parked helpers;
+   the active startup post-seal path remains package-owned. Release-database
+   identity moved to a coherent persistence-owned reader at `6a084fe`, reducing
+   root release SQL
    from 11 to eight. Typed tenant-preparation ownership moved at `fb4b4ec`,
    reducing it from eight to five; exact authority, phase, replay, recovery,
    and failure semantics have disposable PostgreSQL evidence. Extension-volume

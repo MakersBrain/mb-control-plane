@@ -58,7 +58,6 @@ wave 5 unless its class lists an earlier prerequisite above.
 | `src/docker_driver/release_route_recovery_observation.rs` | `module_is_dormant_opaque_and_observation_only` → C/R |
 | `src/docker_driver/release_runtime_observation.rs` | `verified_recovery_payload_is_exact_and_names_are_closed` → B/C |
 | `src/docker_driver/route_set_prior.rs` | `boot_live_is_classifiable_but_cannot_satisfy_worker_binding` → F/C; `module_is_registered_but_has_no_active_callsite` → D/R |
-| `src/docker_driver/route_set_publication.rs` | `recovery_kind_entrypoint_is_supervised_dormant_and_privacy_safe` → E/T/R; `startup_entrypoint_is_supervised_full_fleet_and_dormant` → E/R; `coordinator_is_registered_once_dormant_and_privacy_safe` → D/T/R |
 | `src/docker_driver/route_set_publication_db.rs` | `sql_signatures_and_binding_order_match_migration_0027` → P — **complete:** the extracted persistence adapter executes admission, renewal, and a bounded immutable snapshot read against PostgreSQL, including exact authority, replay, stale-fence, and cross-tenant rollback cases; `finalization_and_result_reader_signatures_are_exact_and_dormant` → P/R — **complete:** the same PostgreSQL flow finalizes exact evidence, reads it back through the shared result contract, and rejects a terminal quarantine; `transition_sql_signatures_and_bind_counts_match_migration_0028` → P — **complete:** the PostgreSQL flow executes prior and entry recording, sealing, publication start, exact selector observation, quarantine refusal, and completion through the extracted adapter; `adapter_is_registered_but_has_no_active_writer_callsite` → D/R; `tracing_contract_excludes_private_tokens_and_projection_payloads` → T |
 | `src/docker_driver/route_set_recovery_publication_db.rs` | `sql_bindings_are_exact_dormant_and_privacy_safe` → P/T/R |
 | `src/docker_driver/route_set_staging.rs` | `adapter_is_registered_but_has_no_active_writer_callsite` → D/R |
@@ -124,7 +123,7 @@ method public.
 
 ### `state.config` consumers
 
-There are 273 field/method occurrences across 22 files:
+There are 265 field/method occurrences across 21 files:
 
 ```text
 api.rs 8; api/carrier_secrets.rs 3; api/domains.rs 2;
@@ -135,7 +134,7 @@ docker_driver/gateway.rs 15; docker_driver/postgres.rs 9;
 docker_driver/privacy.rs 3; docker_driver/recovery.rs 86;
 docker_driver/release.rs 38; docker_driver/release_generation_fs.rs 1;
 docker_driver/release_runtime_observation.rs 6;
-docker_driver/route_set_prior.rs 5; docker_driver/route_set_publication.rs 8;
+docker_driver/route_set_prior.rs 5;
 docker_driver/route_set_recovery.rs 4; docker_driver/services.rs 28;
 docker_driver/startup.rs 20
 ```
