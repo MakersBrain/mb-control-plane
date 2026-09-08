@@ -3,7 +3,6 @@ pub mod deployment_driver;
 pub mod inventory_vision;
 pub mod openai_document;
 pub mod product_lookup;
-pub mod rauthy;
 
 use futures_util::StreamExt as _;
 use reqwest::StatusCode;

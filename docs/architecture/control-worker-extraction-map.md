@@ -53,8 +53,9 @@ concrete errors before moving.
 
 ## Shared-adapter blockers
 
-`cloudflare`, `rauthy`, and `scaleway_tem` are worker-only today and may move
-with their handlers. The following are not worker-exclusive and cannot simply
+`rauthy` is now worker-owned with membership identity reconciliation.
+`cloudflare` and `scaleway_tem` are worker-only today and may move with their
+handlers. The following are not worker-exclusive and cannot simply
 be rehomed without creating a forbidden application dependency:
 
 - `control-paperless-client` now owns the shared Paperless transport used by

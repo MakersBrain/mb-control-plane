@@ -176,6 +176,12 @@ pub struct RauthyInputs {
     pub key: SecretString,
 }
 
+impl RauthyInputs {
+    pub(crate) fn into_parts(self) -> (url::Url, SecretString) {
+        (self.url, self.key)
+    }
+}
+
 /// Validated release-provenance command inputs.
 pub struct ReleaseProvenanceInputs {
     /// Cosign executable path or command.

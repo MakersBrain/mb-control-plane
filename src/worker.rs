@@ -24,23 +24,6 @@ struct RootWorkerRuntime {
 
 #[async_trait::async_trait]
 impl control_worker::legacy_application::LegacyWorkerEffects for RootWorkerRuntime {
-    async fn reconcile_identity(
-        &self,
-        snapshot: &control_persistence::worker_application::MembershipSnapshot,
-    ) -> Result<(), IntegrationError> {
-        let rauthy = self
-            .config
-            .rauthy()
-            .ok_or(IntegrationError::ContractDrift)?;
-        rauthy
-            .observe_user(&snapshot.subject, &snapshot.email)
-            .await?;
-        if !snapshot.active {
-            rauthy.revoke_sessions(&snapshot.subject).await?;
-        }
-        Ok(())
-    }
-
     async fn reconcile_odoo_membership(
         &self,
         workshop: Uuid,
@@ -452,10 +435,15 @@ impl control_worker::runner::OperationHandlers for RootWorkerRuntime {
         workshop: Uuid,
         operation: &LeasedOperation,
     ) -> Result<(), OperationExecutionError> {
+        let trace = crate::telemetry::current_trace_context();
         control_worker::legacy_application::reconcile_membership(
             &self.tenant_store,
             workshop,
             operation,
+            self.config
+                .rauthy()
+                .ok_or(IntegrationError::ContractDrift)?,
+            &trace,
             self,
         )
         .await

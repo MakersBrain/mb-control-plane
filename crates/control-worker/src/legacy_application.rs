@@ -11,14 +11,11 @@ use control_persistence::worker_application::{
 };
 use uuid::Uuid;
 
+use crate::rauthy::RauthyClient;
+
 /// External effects required by membership and entitlement reconciliation.
 #[async_trait]
 pub trait LegacyWorkerEffects: Sync {
-    /// Observes identity state and revokes sessions for inactive users.
-    async fn reconcile_identity(
-        &self,
-        snapshot: &MembershipSnapshot,
-    ) -> Result<(), IntegrationError>;
     /// Reconciles membership into Odoo.
     async fn reconcile_odoo_membership(
         &self,
@@ -78,6 +75,8 @@ pub async fn reconcile_membership<E: LegacyWorkerEffects>(
     tenant_store: &TenantStore,
     workshop: Uuid,
     operation: &LeasedOperation,
+    rauthy: &RauthyClient,
+    trace: &control_persistence::W3cTraceContext,
     effects: &E,
 ) -> Result<(), IntegrationError> {
     let user = operation
@@ -94,7 +93,9 @@ pub async fn reconcile_membership<E: LegacyWorkerEffects>(
         return Ok(());
     };
 
-    let identity = effects.reconcile_identity(&snapshot).await;
+    let identity = rauthy
+        .reconcile_identity(&snapshot.subject, &snapshot.email, snapshot.active, trace)
+        .await;
     record_membership_target(
         tenant_store,
         workshop,

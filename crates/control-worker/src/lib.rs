@@ -40,6 +40,8 @@ pub mod privacy;
 pub mod privacy_client;
 /// Queue-owned worker capability policy.
 pub mod queue_policy;
+/// Worker-owned Rauthy identity administration capability.
+pub mod rauthy;
 /// Durable release-adoption orchestration.
 pub mod release;
 /// Committed route-projection application and evidence validation.

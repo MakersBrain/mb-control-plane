@@ -18,11 +18,11 @@ use control_worker::queue_policy::{
 };
 
 use crate::config::ConfigError;
-use crate::integrations::rauthy::RauthyClient;
 use crate::outbound_http::TraceRequestBuilderExt as _;
 use control_extraction_client::ExtractionBrokerClient;
 use control_worker::domains::CloudflareCustomHostnameClient;
 use control_worker::privacy_client::PrivacyProcessorClient;
+use control_worker::rauthy::RauthyClient;
 
 pub use control_worker::deployment_driver::DeploymentDriverConfig;
 
@@ -184,9 +184,17 @@ impl WorkerConfig {
             .transpose()?;
         let rauthy = requires_rauthy(queue)
             .then(|| {
-                RauthyClient::new(
-                    &required(configuration, "CONTROL_RAUTHY_ADMIN_URL")?,
-                    &required(secret, "CONTROL_RAUTHY_ADMIN_KEY")?,
+                RauthyClient::from_inputs(
+                    RauthyInputs {
+                        url: absolute_http_url(
+                            "CONTROL_RAUTHY_ADMIN_URL",
+                            &required(configuration, "CONTROL_RAUTHY_ADMIN_URL")?,
+                        )?,
+                        key: control_runtime_secrets::SecretString::new(required(
+                            secret,
+                            "CONTROL_RAUTHY_ADMIN_KEY",
+                        )?),
+                    },
                     Duration::from_secs(10),
                 )
                 .map_err(|_| ConfigError::Invalid {
@@ -250,7 +258,7 @@ impl WorkerConfig {
         self.custom_hostname_provider.as_ref()
     }
 
-    pub fn rauthy(&self) -> Option<&RauthyClient> {
+    pub(crate) fn rauthy(&self) -> Option<&RauthyClient> {
         self.rauthy.as_ref()
     }
 
@@ -270,12 +278,7 @@ impl WorkerConfig {
 }
 
 fn build_rauthy(inputs: RauthyInputs) -> Result<RauthyClient, ConfigError> {
-    RauthyClient::new(
-        inputs.url.as_str(),
-        &inputs.key.expose_for_construction(),
-        Duration::from_secs(10),
-    )
-    .map_err(|_| ConfigError::Invalid {
+    RauthyClient::from_inputs(inputs, Duration::from_secs(10)).map_err(|_| ConfigError::Invalid {
         name: "CONTROL_RAUTHY_ADMIN_URL",
         reason: "could not initialize the Rauthy capability".into(),
     })
