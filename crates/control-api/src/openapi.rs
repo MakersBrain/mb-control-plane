@@ -266,7 +266,7 @@ pub fn document(
                 command("ReleasedCommandResponse")
             }
             ("/v1/privacy/requests", "post") => command("PrivacyRequestCommandResponse"),
-            ("/v1/identity/link", "post") => command("IdentityLinkResponse"),
+            ("/v1/identity/link", "post") => typed("IdentityLinkResponse"),
             ("/v1/workshops", "post") => command("WorkshopCreateCommandResponse"),
             ("/v1/workshops/{id}/invitations", "post") => command("InvitationCreateResponse"),
             ("/v1/invitations/{id}/resend", "post") => command("InvitationResendResponse"),
@@ -362,6 +362,9 @@ pub fn document(
                     "post",
                 ) => {
                     json!({"description":"Successful binary response","content":{"application/octet-stream":{"schema":{"type":"string","format":"binary"}}}})
+                }
+                ("202", "/v1/identity/link", "post") => {
+                    json!({"description":"Identity link is in progress","content":{"application/json":{"schema":{"$ref":"#/components/schemas/CommandInProgressResponse"}}}})
                 }
                 ("201", _, _) => {
                     json!({"description":"Resource created","content":{"application/json":{"schema":success_schema.clone()}}})

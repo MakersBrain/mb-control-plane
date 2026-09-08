@@ -2,7 +2,7 @@ use serde_json::{Map, Value, json};
 use utoipa::OpenApi;
 
 use control_api::contracts::{
-    OperationResponse, OperationRetryResponse, RetentionRunCommandResponse,
+    IdentityLinkResponse, OperationResponse, OperationRetryResponse, RetentionRunCommandResponse,
 };
 use control_api::platform::{
     CreateLegalHold, CreatePrivacyIncident, CreatePrivacyRequest, CreateRetentionRun,
@@ -18,7 +18,7 @@ use crate::api::contracts::{
     AuditEventResponse, BackupStatusResponse, CommandInProgressResponse, CountDisabledResponse,
     CountHealthResponse, CountOperationsResponse, DataSubjectExportStatusResponse,
     DatabaseResponse, DuplicateCommandResponse, DuplicateDatabaseResponse, EmailDeliveryResponse,
-    EntitlementResponse, ErasureRestoreReplayResponse, IdentityLinkResponse, IntegrationResponse,
+    EntitlementResponse, ErasureRestoreReplayResponse, IntegrationResponse,
     InvitationAcceptanceResponse, InvitationCreateResponse, InvitationResendResponse,
     InvitationResponse, InvitationValidationResponse, LegalHoldCreateResponse, LegalHoldResponse,
     LegalHoldScopeResponse, MeResponse, MemberDetailResponse, MemberResponse,
@@ -445,14 +445,17 @@ mod tests {
             identity_command_key["required"], false,
             "persistent identity linking must use centralized command admission"
         );
+        for status in ["200", "201"] {
+            assert_eq!(
+                identity_link["responses"][status]["content"]["application/json"]["schema"]["$ref"],
+                "#/components/schemas/IdentityLinkResponse"
+            );
+        }
         assert_eq!(
-            identity_link["responses"]["200"]["content"]["application/json"]["schema"]["oneOf"]
-                .as_array()
-                .unwrap()
-                .len(),
-            3,
-            "identity linking must expose new, in-progress and replay response shapes"
+            identity_link["responses"]["202"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/CommandInProgressResponse"
         );
+        assert!(!identity_link.to_string().contains("ReplayResponse"));
 
         let member_read = &contract["paths"]["/v1/workshops/{id}/members/{user_id}"]["get"];
         assert!(

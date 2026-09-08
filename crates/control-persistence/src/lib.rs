@@ -15,7 +15,7 @@ use uuid::Uuid;
 use control_domain::{IntegrationError, OperationKind};
 use serde::Deserialize;
 
-/// Durable identity lookup for API bearer authentication.
+/// Durable authentication lookup and verified identity-link workflows.
 pub mod api_authentication;
 /// Tenant-scoped carrier credential persistence workflows.
 pub mod api_carrier_secrets;

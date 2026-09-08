@@ -140,6 +140,13 @@ fn platform_mutation_store(
     )
 }
 
+fn identity_link_state(state: &AppState) -> Arc<control_api::identity::IdentityLinkState> {
+    Arc::new(control_api::identity::IdentityLinkState::new(
+        control_persistence::api_authentication::IdentityLinkStore::new(state.store.clone()),
+        state.allow_self_signup,
+    ))
+}
+
 impl AppState {
     #[cfg(test)]
     async fn for_route_test(database_url: &str) -> anyhow::Result<Self> {
@@ -255,7 +262,7 @@ fn app_with_route_lookup(
         .trim_end_matches('/')
         .parse()
         .expect("validated CORS origin is a header value");
-    routes::build(route_lookup)
+    routes::build(route_lookup, identity_link_state(&state))
         .merge(routes::build_internal(state.clone()))
         .merge(control_api::router::live_router::<Arc<AppState>>())
         .merge(control_api::router::readiness_router::<Arc<AppState>>(
@@ -687,130 +694,6 @@ async fn platform_roles(state: &AppState, who: &Principal) -> ApiResult<Vec<Stri
         .platform_roles(who.user_id, state.operator_emails.contains(&who.email))
         .await
         .map_err(ApiError::from)
-}
-
-async fn link_identity(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Extension(verified): Extension<VerifiedToken>,
-) -> ApiResult<(StatusCode, Json<Value>)> {
-    let client_key = if headers.contains_key("idempotency-key") {
-        idempotency(&headers)?.to_owned()
-    } else {
-        "identity-link".to_owned()
-    };
-    let mut tx = state.store.begin().await?;
-    let existing_user_id = sqlx::query_scalar::<_, Uuid>(
-        "select user_id from control.external_identities where issuer=$1 and subject=$2 and disabled_at is null",
-    )
-    .bind(&verified.issuer)
-    .bind(&verified.subject)
-    .fetch_optional(&mut *tx)
-    .await?
-    ;
-    let user_id = if let Some(user_id) = existing_user_id {
-        user_id
-    } else {
-        match sqlx::query_scalar::<_, Uuid>(
-            "select u.id from control.users u where u.email=$1 and u.disabled_at is null and not exists(select 1 from control.external_identities i where i.user_id=u.id)",
-        )
-        .bind(&verified.email)
-        .fetch_optional(&mut *tx)
-        .await?
-        {
-            Some(user_id) => user_id,
-            None if state.allow_self_signup => {
-                let user_id = Uuid::new_v4();
-                sqlx::query("insert into control.users(id,email) values($1,$2)")
-                    .bind(user_id)
-                    .bind(&verified.email)
-                    .execute(&mut *tx)
-                    .await?;
-                user_id
-            }
-            None => return Err(ApiError::Unauthenticated),
-        }
-    };
-    let semantic = json!({
-        "issuer": verified.issuer,
-        "subject": verified.subject,
-        "email": verified.email,
-    });
-    let scope = format!("user:{user_id}");
-    let command_id = match tx
-        .admit_command(NewCommand {
-            actor_user_id: user_id,
-            scope: &scope,
-            command_kind: "identity.link",
-            idempotency_key: &client_key,
-            semantic_request: &semantic,
-            expected_version: None,
-        })
-        .await
-        .map_err(command_error)?
-    {
-        CommandAdmission::New { command_id } => command_id,
-        CommandAdmission::Replay {
-            response_status,
-            response_body,
-            ..
-        } => {
-            tx.commit().await?;
-            return Ok((
-                StatusCode::from_u16(response_status).unwrap_or(StatusCode::OK),
-                Json(response_body.unwrap_or_else(|| json!({"replayed":true}))),
-            ));
-        }
-        CommandAdmission::InProgress {
-            command_id,
-            operation_id,
-        } => {
-            tx.commit().await?;
-            return Ok((
-                StatusCode::ACCEPTED,
-                Json(json!({
-                    "command_id": command_id,
-                    "operation_id": operation_id,
-                    "in_progress": true
-                })),
-            ));
-        }
-    };
-    let linked = existing_user_id.is_none();
-    if linked {
-        sqlx::query("insert into control.external_identities(id,user_id,issuer,subject,email_at_link) values($1,$2,$3,$4,$5)")
-            .bind(Uuid::new_v4()).bind(user_id).bind(&verified.issuer).bind(&verified.subject).bind(&verified.email).execute(&mut *tx).await?;
-    }
-    let correlation = Uuid::new_v4();
-    audit_command(
-        &mut tx,
-        (Some(user_id), None),
-        "identity.link",
-        "user",
-        user_id.to_string(),
-        correlation,
-        command_id,
-    )
-    .await?;
-    let response = json!({"user_id":user_id,"linked":linked});
-    let status = if linked {
-        StatusCode::CREATED
-    } else {
-        StatusCode::OK
-    };
-    tx.complete_command(
-        command_id,
-        CommandResult {
-            operation_id: None,
-            response_status: status.as_u16(),
-            response_body: Some(&response),
-            result_ref: None,
-        },
-    )
-    .await
-    .map_err(command_error)?;
-    tx.commit().await?;
-    Ok((status, Json(response)))
 }
 
 async fn modules(

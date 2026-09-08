@@ -1,6 +1,7 @@
 family	method	path	access	handler
 public	GET	/v1/version	Public	version
 public	GET	/v1/me	Authenticated	me
+public	POST	/v1/identity/link	VerifiedBearer	identity::link_identity
 public	GET	/v1/platform/overview	Platform(ViewPlatform)	platform::platform_overview
 public	GET	/v1/platform/workshops	Platform(ViewPlatform)	platform::platform_workshops
 public	GET	/v1/platform/workshops/{id}	Platform(ViewPlatform)	platform::platform_workshop
@@ -34,7 +35,6 @@ public	GET	/v1/privacy/requests	Authenticated	privacy_requests
 public	POST	/v1/privacy/requests	Authenticated	create_privacy_request
 public	GET	/v1/privacy/requests/{id}	Authenticated	privacy_request
 public	POST	/v1/privacy/requests/{id}/export	Authenticated	consume_privacy_export
-public	POST	/v1/identity/link	VerifiedBearer	link_identity
 public	GET	/v1/workshops	Authenticated	workshops::workshops
 public	POST	/v1/workshops	Authenticated	workshops::create_workshop
 public	GET	/v1/workshops/{id}	Workshop(ViewWorkshop)	workshops::workshop

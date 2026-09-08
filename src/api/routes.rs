@@ -315,6 +315,25 @@ where
     ))
 }
 
+fn identity_link_router<S>(
+    lookup: Arc<dyn RouteAuthorizationLookup>,
+    state: Arc<control_api::identity::IdentityLinkState>,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let spec = control_api::identity::link_route_spec();
+    control_api::identity::link_router::<S>(state).route_layer(
+        axum::middleware::from_fn_with_state(
+            RouteAuthorization {
+                lookup,
+                access: spec.access,
+            },
+            enforce_route_access,
+        ),
+    )
+}
+
 #[derive(Clone)]
 struct InternalRouteAuthorization {
     lookup: Arc<dyn InternalRouteAuthorizationLookup>,
@@ -410,9 +429,13 @@ macro_rules! route_access {
 
 macro_rules! public_routes {
     ($($path:literal => [$($method:ident($handler:path) => $access:ident $(($permission:ident))?),+ $(,)?];)+) => {
-        pub(super) fn build(lookup: Arc<dyn RouteAuthorizationLookup>) -> Router<Arc<AppState>> {
+        pub(super) fn build(
+            lookup: Arc<dyn RouteAuthorizationLookup>,
+            identity_link: Arc<control_api::identity::IdentityLinkState>,
+        ) -> Router<Arc<AppState>> {
             let mut router = control_api::router::version_router::<Arc<AppState>>()
-                .merge(current_identity_router(lookup.clone()));
+                .merge(current_identity_router(lookup.clone()))
+                .merge(identity_link_router(lookup.clone(), identity_link));
             $(
                 let mut methods = MethodRouter::<Arc<AppState>>::new();
                 $(
@@ -431,6 +454,7 @@ macro_rules! public_routes {
             let mut specs = vec![
                 control_api::router::version_route_spec(),
                 control_api::identity::me_route_spec(),
+                control_api::identity::link_route_spec(),
             ];
             specs.extend([
                 $($(
@@ -482,7 +506,6 @@ public_routes! {
     "/v1/privacy/requests" => [get(privacy_requests) => Authenticated, post(create_privacy_request) => Authenticated];
     "/v1/privacy/requests/{id}" => [get(privacy_request) => Authenticated];
     "/v1/privacy/requests/{id}/export" => [post(consume_privacy_export) => Authenticated];
-    "/v1/identity/link" => [post(link_identity) => VerifiedBearer];
     "/v1/workshops" => [get(workshops::workshops) => Authenticated, post(workshops::create_workshop) => Authenticated];
     "/v1/workshops/{id}" => [get(workshops::workshop) => Workshop(ViewWorkshop)];
     "/v1/workshops/{id}/members" => [get(workshops::members) => Workshop(ViewWorkshop)];
@@ -1005,7 +1028,7 @@ mod tests {
     }
 
     #[test]
-    fn route_registry_has_one_policy_per_method_and_builds_without_overlap() {
+    fn route_registry_has_one_policy_per_method() {
         let mut operations = HashSet::new();
         for route in specs() {
             assert!(
@@ -1015,9 +1038,6 @@ mod tests {
                 route.path
             );
         }
-        let workshop = Uuid::new_v4();
-        let (lookup, _) = fake_lookup(workshop, Some(WorkshopRole::Owner));
-        let _router = build(lookup);
     }
 
     #[test]
@@ -1041,6 +1061,16 @@ mod tests {
             .expect("operation detail route");
         assert_eq!(route.handler, "operations::operation");
         assert_eq!(route.access, RouteAccess::Authenticated);
+    }
+
+    #[test]
+    fn identity_link_route_uses_canonical_handler_and_verified_bearer_access() {
+        let route = specs()
+            .into_iter()
+            .find(|route| route.path == "/v1/identity/link" && route.method == "post")
+            .expect("identity-link route");
+        assert_eq!(route.handler, "identity::link_identity");
+        assert_eq!(route.access, RouteAccess::VerifiedBearer);
     }
 
     #[test]
@@ -1366,7 +1396,8 @@ mod tests {
         workshop: Uuid,
         authenticated: bool,
     ) -> StatusCode {
-        let app = build(lookup).with_state(state);
+        let identity_link = crate::api::identity_link_state(&state);
+        let app = build(lookup, identity_link).with_state(state);
         let method = Method::from_bytes(route.method.to_ascii_uppercase().as_bytes())
             .expect("registry method");
         let mut request = Request::builder()
@@ -1516,7 +1547,7 @@ mod tests {
             .expect("command count before cross-workshop requests");
         let (lookup, _) = fake_lookup(workshop, Some(WorkshopRole::StudioManager));
         let member_path = format!("/v1/workshops/{workshop}/members/{other_member}");
-        let response = build(lookup.clone())
+        let response = build(lookup.clone(), crate::api::identity_link_state(&state))
             .with_state(state.clone())
             .oneshot(
                 Request::builder()
@@ -1529,7 +1560,7 @@ mod tests {
             .expect("cross-workshop member read response");
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
-        let response = build(lookup)
+        let response = build(lookup, crate::api::identity_link_state(&state))
             .with_state(state.clone())
             .oneshot(
                 Request::builder()
