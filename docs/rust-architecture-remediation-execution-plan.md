@@ -21,7 +21,7 @@ overview/duplication/download/creation/restore workflows, processor-task
 acknowledgement, worker email/domain/route/onboarding provider cutovers, and
 typed driver orchestration tranche are implemented and independently reviewed.
 The root invitation facade and the simple driver host/filesystem projection
-facades are removed. The source-inspection registry is down to 25 tests (42
+facades are removed. The source-inspection registry is down to 23 tests (39
 literal reads, zero dynamic scans), and all four required
 golden-artifact families have independent checked-in evidence. The full local
 workspace test and strict Clippy gates pass. The canonical PostgreSQL 17 wrapper,
@@ -40,6 +40,14 @@ must not be read as current counts.
 
 Current measured state:
 
+- The current dormant-driver cleanup deletes the zero-consumer 1,695-line
+  startup route-set persistence helper, its 18 SQL constructors, and its
+  unreachable speculative semantics rather than migrating them. The separate
+  `control_persistence::driver_route_set_startup_publication` module remains
+  parked and unactivated; it lacks adapter-level PostgreSQL proof and a closed
+  application projection, so it is not evidence of replacement completeness.
+  The passing route-publication PostgreSQL scenario supports the active sibling
+  path only. The active startup publication path itself is unchanged.
 - The latest worker boundary checkpoint is `54d72cd` (`refactor: move worker
   runtime configuration to package`). `control-worker` now owns concrete,
   queue-minimal runtime configuration and transport construction; the root
@@ -186,7 +194,7 @@ Current measured state:
   authorization precedence, locked in-transaction membership revalidation,
   scoped and global restriction holds, typed replay, access requests without
   holds, and late-write atomic rollback.
-- The source-inspection registry contains 25 tests and 42 literal source reads;
+- The source-inspection registry contains 23 tests and 39 literal source reads;
   the baseline was 48 tests and 91 literal reads plus one dynamic scan.
 - The compatibility-artifact checker recognizes 15 tracked artifacts and zero
   unsupported artifacts. The four required independent golden-artifact
@@ -199,7 +207,7 @@ Current measured state:
   the package-owned `control-persistence` worker-runtime PostgreSQL target. The
   remaining inventory contains 12 inline-test constructors across `src/api.rs`
   and `src/api/**`, and
-  160 across `src/docker_driver.rs` and `src/docker_driver/**`. These are mixed
+  142 across `src/docker_driver.rs` and `src/docker_driver/**`. These are mixed
   production and inline-test counts, not a claim that every occurrence is a
   production query. Root `src/api.rs` retains zero production SQL constructors;
   root `src/docker_driver/release.rs` now retains zero.

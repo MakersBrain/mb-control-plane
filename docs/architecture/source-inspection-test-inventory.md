@@ -61,7 +61,6 @@ wave 5 unless its class lists an earlier prerequisite above.
 | `src/docker_driver/route_set_publication_db.rs` | `sql_signatures_and_binding_order_match_migration_0027` → P — **complete:** the extracted persistence adapter executes admission, renewal, and a bounded immutable snapshot read against PostgreSQL, including exact authority, replay, stale-fence, and cross-tenant rollback cases; `finalization_and_result_reader_signatures_are_exact_and_dormant` → P/R — **complete:** the same PostgreSQL flow finalizes exact evidence, reads it back through the shared result contract, and rejects a terminal quarantine; `transition_sql_signatures_and_bind_counts_match_migration_0028` → P — **complete:** the PostgreSQL flow executes prior and entry recording, sealing, publication start, exact selector observation, quarantine refusal, and completion through the extracted adapter; `adapter_is_registered_but_has_no_active_writer_callsite` → D/R; `tracing_contract_excludes_private_tokens_and_projection_payloads` → T |
 | `src/docker_driver/route_set_recovery_publication_db.rs` | `sql_bindings_are_exact_dormant_and_privacy_safe` → P/T/R |
 | `src/docker_driver/route_set_staging.rs` | `adapter_is_registered_but_has_no_active_writer_callsite` → D/R |
-| `src/docker_driver/route_set_startup_publication_db.rs` | `request_and_fleet_lease_are_exact_without_a_fake_target` → P/C; `sql_surfaces_are_exact_and_dormant` → P/R |
 | `src/docker_driver/startup.rs` | `interrupted_publication_reconciliation_precedes_new_admission_and_is_bounded` → E/P; `interrupted_publication_crash_matrix_preserves_selector_evidence_order` → F; `staged_route_loop_uses_the_protocol_batch_bound` → B/P; `startup_tenant_discovery_is_keyset_batched_from_one_coherent_snapshot` → B/P |
 | `src/telemetry.rs` | `exporter_is_opt_in_and_never_defaults_to_localhost` → B — **complete:** a typed activation decision has no default-endpoint state, deterministic tests prove missing or blank endpoint configuration disables export, and either explicit OTLP endpoint enables it |
 | `src/worker.rs` | `worker_driver_call_sites_cannot_bypass_the_leased_operation_transport` → C/B — **complete:** worker composition calls the package-owned leased transport directly, with typed dispatcher policy tests and a captured-request test proving the exact worker lease tuple; `periodic_fleet_admission_stays_behind_bounded_database_capabilities` → C/P — **complete:** the worker receives only a typed periodic-admission capability, recording tests prove each workflow selects its bounded page operation, and `crates/control-persistence/tests/worker_runtime_postgres.rs` proves durable lease/checkpoint fencing plus terminal domain re-admission without root worker SQL |
@@ -161,7 +160,7 @@ Wave 8.
 ### Application SQL call sites
 
 Excluding `src/persistence.rs` and any future `src/persistence/**`, the lexical
-query-construction scan finds 677 occurrences in 46 files. Concentrations are:
+query-construction scan finds 659 occurrences in 45 files. Concentrations are:
 
 ```text
 API/auth: api.rs 31, auth.rs 2,
@@ -181,7 +180,7 @@ workflows are executable capabilities in `control-persistence::worker_privacy`.
 
 Driver: docker_driver.rs 26, docker_driver/startup.rs 12,
 docker_driver/release.rs 40, docker_driver/recovery.rs 32,
-docker_driver/startup_publication.rs 15, and 74 across the dedicated
+docker_driver/startup_publication.rs 15, and 56 across the dedicated
 `*_db.rs` route/release modules; remaining driver helpers contribute 23.
 
 Other composition/integration files: command.rs 2,

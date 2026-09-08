@@ -19,8 +19,7 @@ are:
   `src/integrations/inventory_vision.rs:81`, and
   `src/invoice_cli.rs:1601,1623`.
 
-The three test-only occurrences are `src/api/routes.rs:970,1104` and
-`src/docker_driver/route_set_startup_publication_db.rs:1510`. These locations
+The two test-only occurrences are `src/api/routes.rs:970,1104`. These locations
 must be expanded or receive narrow, reasoned local expectations before the
 workspace lint can become an inherited deny. The audit also remained blocked
 under the existing `-D warnings` policy by the unrelated unused
