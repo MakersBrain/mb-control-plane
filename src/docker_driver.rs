@@ -31,7 +31,6 @@ use control_driver::runtime::RuntimeBackendKind as DriverBackendKind;
 use control_persistence::{Store, TenantStore};
 
 mod docker_client;
-mod fleet_reconciliation;
 mod gateway;
 mod generation_retention_scheduler;
 mod postgres;
@@ -863,6 +862,108 @@ fn fleet_reconciliation_inconclusive() -> DriverError {
         StatusCode::SERVICE_UNAVAILABLE,
         FLEET_RECONCILIATION_INCONCLUSIVE_MESSAGE.into(),
     )
+}
+
+#[tracing::instrument(
+    name = "deployment_driver.release_reconciliation.observe_fleet",
+    skip_all,
+    fields(
+        reconciliation.id = %reconciliation.id,
+        driver_operation_id = %reconciliation.driver_operation_id,
+        reconciliation.outcome = tracing::field::Empty
+    )
+)]
+async fn reconcile_fleet_release(
+    state: &DriverState,
+    payload: &Value,
+    reconciliation: &FleetReleaseReconciliation,
+) -> Result<Value, DriverError> {
+    use control_driver::fleet_reconciliation::{
+        FleetGatewayClaim, FleetObservationError, FleetReconciliationClaim,
+        FleetReconciliationError,
+    };
+
+    let claim = FleetReconciliationClaim::new(
+        reconciliation.id,
+        reconciliation.driver_operation_id,
+        reconciliation.original_fence_token,
+        reconciliation.original_instance_owner,
+        reconciliation.instance_owner,
+        reconciliation.execution_token,
+        FleetGatewayClaim::new(
+            reconciliation.gateway_identity.fleet_run_id,
+            reconciliation.gateway_identity.driver_action_id,
+            reconciliation.gateway_identity.original_driver_fence_token,
+            reconciliation
+                .gateway_identity
+                .gateway_configuration_digest
+                .clone(),
+            reconciliation
+                .gateway_identity
+                .target_slot
+                .as_str()
+                .to_owned(),
+        ),
+    );
+    let store = Store::from_existing_pool(state.ledger.clone());
+    match control_driver::fleet_reconciliation::reconcile_fleet_release(
+        &release_runtime_observation::LiveFleetRuntimeObservation::new(state),
+        &store,
+        payload,
+        &claim,
+    )
+    .await
+    {
+        Ok(response) => {
+            tracing::Span::current().record("reconciliation.outcome", "succeeded");
+            Ok(response)
+        }
+        Err(FleetReconciliationError::ObservationInconclusive(error)) => {
+            tracing::warn!(
+                error_class = match error {
+                    FleetObservationError::InvalidRequest(_) => "invalid_request",
+                    FleetObservationError::Inconclusive(_) => "deployment_backend_failure",
+                },
+                "fleet release observation was inconclusive"
+            );
+            tracing::Span::current().record("reconciliation.outcome", "inconclusive");
+            Err(fleet_reconciliation_inconclusive())
+        }
+        Err(FleetReconciliationError::ObservationFinalizationFailed(error)) => {
+            tracing::warn!(
+                error_class = match error {
+                    FleetObservationError::InvalidRequest(_) => "invalid_request",
+                    FleetObservationError::Inconclusive(_) => "deployment_backend_failure",
+                },
+                "fleet release observation was inconclusive"
+            );
+            tracing::warn!(
+                error_class = "deployment_backend_failure",
+                "fleet release reconciliation inconclusive result was not durably confirmed"
+            );
+            tracing::Span::current().record("reconciliation.outcome", "inconclusive");
+            Err(fleet_reconciliation_inconclusive())
+        }
+        Err(FleetReconciliationError::TimedOut) => {
+            tracing::Span::current().record("reconciliation.outcome", "timed_out");
+            Err(fleet_reconciliation_inconclusive())
+        }
+        Err(FleetReconciliationError::TimeoutFinalizationFailed) => {
+            tracing::warn!(
+                error_class = "deployment_backend_failure",
+                "fleet release reconciliation timeout was not durably confirmed"
+            );
+            tracing::Span::current().record("reconciliation.outcome", "timed_out");
+            Err(fleet_reconciliation_inconclusive())
+        }
+        Err(FleetReconciliationError::SuccessFinalizationFailed) => {
+            tracing::warn!(
+                error_class = "deployment_backend_failure",
+                "fleet release reconciliation success was not durably confirmed"
+            );
+            Err(fleet_reconciliation_inconclusive())
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -2657,7 +2758,7 @@ async fn tenant(
             .map(Json);
     }
     if let Some(reconciliation) = &fleet_release_reconciliation {
-        return fleet_reconciliation::reconcile_fleet_release(&state, &payload, reconciliation)
+        return reconcile_fleet_release(&state, &payload, reconciliation)
             .await
             .map(Json);
     }

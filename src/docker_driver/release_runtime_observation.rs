@@ -13,6 +13,9 @@ use control_driver::executor_quiescence::{
     ExecutorObservationError, ExecutorRuntimeObservationPort, ReleaseExecutorFleetState,
     ReleaseExecutorObservationTarget, observe_release_executor_fleet_quiescence,
 };
+use control_driver::fleet_reconciliation::{
+    FleetObservationError, FleetRuntimeObservation, FleetRuntimeObservationPort,
+};
 
 use super::*;
 
@@ -38,6 +41,80 @@ impl ExecutorRuntimeObservationPort for LiveExecutorRuntimeObservation<'_> {
                 .await
                 .map_err(|_| ExecutorObservationError::ObservationFailed),
         }
+    }
+}
+
+pub(super) struct LiveFleetRuntimeObservation<'a> {
+    state: &'a DriverState,
+}
+
+impl<'a> LiveFleetRuntimeObservation<'a> {
+    pub(super) const fn new(state: &'a DriverState) -> Self {
+        Self { state }
+    }
+}
+
+#[async_trait]
+impl FleetRuntimeObservationPort for LiveFleetRuntimeObservation<'_> {
+    async fn observe_runtime(
+        &self,
+        request: &FleetRuntimeObservation<'_>,
+    ) -> Result<Value, FleetObservationError> {
+        let manifest: crate::release::ApplicationReleaseManifest =
+            serde_json::from_value(request.manifest().clone()).map_err(|_| {
+                FleetObservationError::Inconclusive(
+                    "fleet reconciliation release manifest is invalid",
+                )
+            })?;
+        manifest.validate().map_err(|_| {
+            FleetObservationError::Inconclusive("fleet reconciliation release manifest is invalid")
+        })?;
+        let gateway = ReleaseGatewayGenerationIdentity::new(
+            request.identity().gateway().fleet_run_id(),
+            request.identity().gateway().driver_action_id(),
+            request.identity().gateway().original_driver_fence_token(),
+            request
+                .identity()
+                .gateway()
+                .gateway_configuration_digest()
+                .to_owned(),
+            request.identity().gateway().target_slot(),
+        )
+        .map_err(|_| {
+            FleetObservationError::Inconclusive("fleet reconciliation gateway identity is invalid")
+        })?;
+        let observation = observe_release_runtime(
+            self.state,
+            ReleaseRuntimeObservationRequest {
+                reconciliation_authority: Some(ReleaseRuntimeReconciliationAuthority {
+                    reconciliation_id: request.identity().reconciliation_id(),
+                    instance_owner: request.identity().instance_owner(),
+                    execution_token: request.identity().execution_token(),
+                }),
+                fleet_run_id: request.identity().gateway().fleet_run_id(),
+                release_id: request.release_id(),
+                control_operation_id: request.control_operation_id(),
+                driver_operation_id: request.identity().driver_operation_id(),
+                original_instance_owner: request.identity().original_instance_owner(),
+                original_global_fence_token: request.identity().original_fence_token(),
+                target_slot: gateway.target_slot,
+                manifest: &manifest,
+                expected_tenant_snapshot: request.tenant_snapshot(),
+                gateway_identity: &gateway,
+            },
+        )
+        .await
+        .map_err(|_| {
+            FleetObservationError::Inconclusive("fleet runtime observation was inconclusive")
+        })?;
+        Ok(observation.completion_evidence(
+            request.release_id(),
+            &manifest,
+            request.fleet_generation(),
+            &gateway,
+            request.identity().driver_operation_id(),
+            request.identity().original_fence_token(),
+        ))
     }
 }
 
