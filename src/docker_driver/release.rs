@@ -147,7 +147,7 @@ pub(super) async fn release_fleet(
         .await
         {
             renew_release_driver_lease(state, lease).await?;
-            let failure_class = match rollback_failed_release_tenant(
+            let failure = match rollback_failed_release_tenant(
                 state,
                 tenant,
                 &runtime_role_authority,
@@ -155,17 +155,38 @@ pub(super) async fn release_fleet(
             )
             .await
             {
-                Ok(()) => "release_preparation_failed_rolled_back",
+                Ok(()) => control_persistence::driver_release_operation::ReleaseTenantPreparationFailure::RolledBack,
                 Err(rollback_error) => {
                     tracing::error!(
                         adoption_id=%tenant.id,
                         error_class=rollback_error.safe_class(),
                         "release preparation and verified recovery rollback both failed; maintenance remains enabled"
                     );
-                    "release_preparation_rollback_failed"
+                    control_persistence::driver_release_operation::ReleaseTenantPreparationFailure::RollbackFailed
                 }
             };
-            mark_release_tenant_failed(state, tenant.workshop_id, tenant.id, failure_class).await?;
+            renew_release_driver_lease(state, lease).await?;
+            match control_persistence::driver_release_operation::fail_release_tenant_preparation(
+                &state.tenant_ledger,
+                &lease.authority,
+                tenant,
+                failure,
+            )
+            .await
+            .map_err(DriverError::internal)?
+            {
+                control_persistence::driver_release_operation::ReleaseTenantPreparationFailureOutcome::Recorded
+                | control_persistence::driver_release_operation::ReleaseTenantPreparationFailureOutcome::Replayed => {}
+                control_persistence::driver_release_operation::ReleaseTenantPreparationFailureOutcome::AuthorityLost => {
+                    return Err(DriverError::internal("release activation authority was lost"));
+                }
+                control_persistence::driver_release_operation::ReleaseTenantPreparationFailureOutcome::IdentityMismatch => {
+                    return Err(DriverError::internal("release tenant identity differs from durable release identity"));
+                }
+                control_persistence::driver_release_operation::ReleaseTenantPreparationFailureOutcome::PhaseConflict => {
+                    return Err(DriverError::internal("release tenant failure phase conflicts with durable state"));
+                }
+            }
             control_persistence::driver_release_operation::pause_fleet_run(
                 &state.store,
                 &lease.authority,
@@ -1274,42 +1295,23 @@ async fn ensure_release_runtime_role(
     Ok((password, bound_role))
 }
 
-async fn transition_release_tenant(
-    state: &DriverState,
-    workshop: Uuid,
-    adoption: Uuid,
-    from: &str,
-    to: &str,
-    evidence: Option<&Value>,
-) -> Result<(), DriverError> {
-    let mut tx = state
-        .tenant_ledger
-        .begin(workshop)
-        .await
-        .map_err(DriverError::internal)?;
-    let changed = sqlx::query(
-        "update control.tenant_release_adoptions set state=$4,version=version+1,
-                started_at=case when $4='isolating' then coalesce(started_at,now()) else started_at end,
-                verified_at=case when $4='prepared' then now() else verified_at end,
-                evidence=case when $5::jsonb is null then evidence else evidence || $5 end
-         where id=$1 and workshop_id=$2 and state=$3",
-    )
-    .bind(adoption)
-    .bind(workshop)
-    .bind(from)
-    .bind(to)
-    .bind(evidence)
-    .execute(&mut *tx)
-    .await
-    .map_err(DriverError::internal)?
-    .rows_affected();
-    if changed != 1 {
-        return Err(DriverError::internal(format!(
-            "tenant adoption transition {from} -> {to} lost its compare-and-set"
-        )));
+fn exact_release_tenant_preparation(
+    outcome: control_persistence::driver_release_operation::ReleaseTenantPreparationOutcome,
+) -> Result<control_persistence::driver_release_operation::ReleaseTenantPreparation, DriverError> {
+    match outcome {
+        control_persistence::driver_release_operation::ReleaseTenantPreparationOutcome::Ready(
+            preparation,
+        ) => Ok(preparation),
+        control_persistence::driver_release_operation::ReleaseTenantPreparationOutcome::AuthorityLost => {
+            Err(DriverError::internal("release activation authority was lost"))
+        }
+        control_persistence::driver_release_operation::ReleaseTenantPreparationOutcome::IdentityMismatch => {
+            Err(DriverError::internal("release tenant identity differs from durable release identity"))
+        }
+        control_persistence::driver_release_operation::ReleaseTenantPreparationOutcome::PhaseConflict => {
+            Err(DriverError::internal("release tenant preparation phase conflicts with durable state"))
+        }
     }
-    tx.commit().await.map_err(DriverError::internal)?;
-    Ok(())
 }
 
 async fn prepare_release_tenant(
@@ -1323,51 +1325,54 @@ async fn prepare_release_tenant(
 ) -> Result<(), DriverError> {
     let runtime_role = runtime_role_authority.name();
     renew_release_driver_lease(state, lease).await?;
-    let mut phase_tx = state
-        .tenant_ledger
-        .begin(tenant.workshop_id)
-        .await
-        .map_err(DriverError::internal)?;
-    let mut phase = sqlx::query_scalar::<_, String>(
-        "select state from control.tenant_release_adoptions where id=$1 and workshop_id=$2",
-    )
-    .bind(tenant.id)
-    .bind(tenant.workshop_id)
-    .fetch_one(&mut *phase_tx)
-    .await
-    .map_err(DriverError::internal)?;
-    phase_tx.commit().await.map_err(DriverError::internal)?;
-    if phase == "pending" {
-        renew_release_driver_lease(state, lease).await?;
-        transition_release_tenant(
-            state,
-            tenant.workshop_id,
-            tenant.id,
-            "pending",
-            "isolating",
-            None,
+    let mut preparation = exact_release_tenant_preparation(
+        control_persistence::driver_release_operation::release_tenant_preparation(
+            &state.tenant_ledger,
+            &lease.authority,
+            tenant,
         )
-        .await?;
-        phase = "isolating".into();
+        .await
+        .map_err(DriverError::internal)?,
+    )?;
+    if preparation.phase()
+        == control_persistence::driver_release_operation::ReleaseTenantPreparationPhase::Pending
+    {
+        renew_release_driver_lease(state, lease).await?;
+        preparation = exact_release_tenant_preparation(
+            control_persistence::driver_release_operation::advance_release_tenant_preparation(
+                &state.tenant_ledger,
+                &lease.authority,
+                tenant,
+                &preparation,
+                control_persistence::driver_release_operation::ReleaseTenantPreparationAdvance::BeginIsolation,
+            )
+            .await
+            .map_err(DriverError::internal)?,
+        )?;
     }
-    if phase == "isolating" {
+    if preparation.phase()
+        == control_persistence::driver_release_operation::ReleaseTenantPreparationPhase::Isolating
+    {
         renew_release_driver_lease(state, lease).await?;
         enter_release_maintenance(state, tenant.workshop_id, lease).await?;
         drain_workshop_operations(state, tenant.workshop_id).await?;
         isolate_release_database(state, tenant, runtime_role_authority, lease).await?;
         renew_release_driver_lease(state, lease).await?;
-        transition_release_tenant(
-            state,
-            tenant.workshop_id,
-            tenant.id,
-            "isolating",
-            "backing_up",
-            Some(&json!({"old_runtime_access_revoked":true})),
-        )
-        .await?;
-        phase = "backing_up".into();
+        preparation = exact_release_tenant_preparation(
+            control_persistence::driver_release_operation::advance_release_tenant_preparation(
+                &state.tenant_ledger,
+                &lease.authority,
+                tenant,
+                &preparation,
+                control_persistence::driver_release_operation::ReleaseTenantPreparationAdvance::IsolationCompleted,
+            )
+            .await
+            .map_err(DriverError::internal)?,
+        )?;
     }
-    if phase == "backing_up" {
+    if preparation.phase()
+        == control_persistence::driver_release_operation::ReleaseTenantPreparationPhase::BackingUp
+    {
         renew_release_driver_lease(state, lease).await?;
         create_recovery_set(
             state,
@@ -1379,18 +1384,23 @@ async fn prepare_release_tenant(
         )
         .await?;
         renew_release_driver_lease(state, lease).await?;
-        transition_release_tenant(
-            state,
-            tenant.workshop_id,
-            tenant.id,
-            "backing_up",
-            "upgrading",
-            Some(&json!({"verified_recovery_point_id":tenant.backup_recovery_id})),
-        )
-        .await?;
-        phase = "upgrading".into();
+        preparation = exact_release_tenant_preparation(
+            control_persistence::driver_release_operation::advance_release_tenant_preparation(
+                &state.tenant_ledger,
+                &lease.authority,
+                tenant,
+                &preparation,
+                control_persistence::driver_release_operation::ReleaseTenantPreparationAdvance::BackupCompleted {
+                    recovery_point_id: tenant.backup_recovery_id,
+                },
+            )
+            .await
+            .map_err(DriverError::internal)?,
+        )?;
     }
-    if phase == "upgrading" {
+    if preparation.phase()
+        == control_persistence::driver_release_operation::ReleaseTenantPreparationPhase::Upgrading
+    {
         renew_release_driver_lease(state, lease).await?;
         run_odoo_release_upgrade(
             state,
@@ -1403,73 +1413,48 @@ async fn prepare_release_tenant(
         )
         .await?;
         renew_release_driver_lease(state, lease).await?;
-        transition_release_tenant(
-            state,
-            tenant.workshop_id,
-            tenant.id,
-            "upgrading",
-            "verifying",
-            None,
-        )
-        .await?;
-        phase = "verifying".into();
+        preparation = exact_release_tenant_preparation(
+            control_persistence::driver_release_operation::advance_release_tenant_preparation(
+                &state.tenant_ledger,
+                &lease.authority,
+                tenant,
+                &preparation,
+                control_persistence::driver_release_operation::ReleaseTenantPreparationAdvance::UpgradeCompleted,
+            )
+            .await
+            .map_err(DriverError::internal)?,
+        )?;
     }
-    if phase == "verifying" {
+    if preparation.phase()
+        == control_persistence::driver_release_operation::ReleaseTenantPreparationPhase::Verifying
+    {
         renew_release_driver_lease(state, lease).await?;
         verify_release_database(state, tenant, manifest).await?;
         renew_release_driver_lease(state, lease).await?;
-        transition_release_tenant(
-            state,
-            tenant.workshop_id,
-            tenant.id,
-            "verifying",
-            "prepared",
-            Some(&json!({
-                "odoo_subject_digest":manifest.odoo_runtime.subject_digest,
-                "extension_subject_digest":manifest.extension_bundle.subject_digest,
-                "addon_versions":manifest.addons,
-                "postconditions":manifest.required_postconditions,
-            })),
-        )
-        .await?;
-        phase = "prepared".into();
+        preparation = exact_release_tenant_preparation(
+            control_persistence::driver_release_operation::advance_release_tenant_preparation(
+                &state.tenant_ledger,
+                &lease.authority,
+                tenant,
+                &preparation,
+                control_persistence::driver_release_operation::ReleaseTenantPreparationAdvance::VerificationCompleted(
+                    control_persistence::driver_release_operation::VerifiedReleaseTenant {
+                        odoo_subject_digest: &manifest.odoo_runtime.subject_digest,
+                        extension_subject_digest: &manifest.extension_bundle.subject_digest,
+                        addon_versions: &manifest.addons,
+                        postconditions: &manifest.required_postconditions,
+                    },
+                ),
+            )
+            .await
+            .map_err(DriverError::internal)?,
+        )?;
     }
-    if phase != "prepared" {
+    if preparation.phase()
+        != control_persistence::driver_release_operation::ReleaseTenantPreparationPhase::Prepared
+    {
         return Err(DriverError::bad("tenant adoption is not preparable"));
     }
-    Ok(())
-}
-
-async fn mark_release_tenant_failed(
-    state: &DriverState,
-    workshop: Uuid,
-    adoption: Uuid,
-    failure_class: &str,
-) -> Result<(), DriverError> {
-    let mut tx = state
-        .tenant_ledger
-        .begin(workshop)
-        .await
-        .map_err(DriverError::internal)?;
-    let changed = sqlx::query(
-        "update control.tenant_release_adoptions
-         set state='failed',failure_class=$3,version=version+1
-         where id=$1 and workshop_id=$2
-           and state in ('pending','isolating','backing_up','upgrading','verifying')",
-    )
-    .bind(adoption)
-    .bind(workshop)
-    .bind(failure_class)
-    .execute(&mut *tx)
-    .await
-    .map_err(DriverError::internal)?
-    .rows_affected();
-    if changed != 1 {
-        return Err(DriverError::internal(
-            "scoped release failure target was lost",
-        ));
-    }
-    tx.commit().await.map_err(DriverError::internal)?;
     Ok(())
 }
 
@@ -2474,21 +2459,20 @@ mod tests {
     }
 
     #[test]
-    fn release_adoption_reads_and_mutations_use_composite_tenant_identity() {
+    fn release_adoption_persistence_is_package_owned() {
         let source = include_str!("release.rs");
 
-        assert!(!source.contains(&["join control.", "workshop_recovery_points"].concat()));
-        assert!(source.contains(
-            "select state from control.tenant_release_adoptions where id=$1 and workshop_id=$2"
-        ));
-        assert!(source.contains("where id=$1 and workshop_id=$2 and state=$3"));
-        assert_eq!(
-            source
-                .matches("where id=$1 and workshop_id=$2\n           and state in")
-                .count(),
-            1,
-            "the remaining failure transition must be tenant scoped; rollback evidence is proven in the persistence PostgreSQL suite"
-        );
+        let retired_table = ["control.tenant_release_", "adoptions"].concat();
+        assert!(!source.contains(&retired_table));
+        for capability in [
+            "::release_tenant_preparation(",
+            "::advance_release_tenant_preparation(",
+            "::fail_release_tenant_preparation(",
+        ] {
+            assert!(source.contains(capability), "missing {capability}");
+        }
+        let query_prefix = ["sqlx::", "query"].concat();
+        assert_eq!(source.matches(&query_prefix).count(), 5);
     }
 
     #[test]
@@ -2638,7 +2622,7 @@ mod tests {
             .split("async fn prepare_release_tenant(")
             .nth(1)
             .unwrap()
-            .split("async fn mark_release_tenant_failed(")
+            .split("async fn isolate_release_database(")
             .next()
             .unwrap();
         assert!(
@@ -2648,5 +2632,18 @@ mod tests {
                 >= 9,
             "every resumable tenant phase must renew before and after its external effect"
         );
+        let failed_tenant = fleet
+            .split("rollback_failed_release_tenant(")
+            .nth(1)
+            .unwrap();
+        let post_rollback_renewal = failed_tenant
+            .find("renew_release_driver_lease(state, lease).await?")
+            .unwrap();
+        let failure_record = failed_tenant
+            .find("::fail_release_tenant_preparation(")
+            .unwrap();
+        let fleet_pause = failed_tenant.find("::pause_fleet_run(").unwrap();
+        assert!(post_rollback_renewal < failure_record);
+        assert!(failure_record < fleet_pause);
     }
 }

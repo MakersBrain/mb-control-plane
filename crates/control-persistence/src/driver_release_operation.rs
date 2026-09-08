@@ -1,11 +1,14 @@
 //! Durable shared-runtime release operation authority.
 
+use std::collections::BTreeMap;
+
+use control_domain::release::Postcondition;
 use serde_json::Value;
 use sqlx::{AssertSqlSafe, FromRow, PgPool, Postgres, Transaction};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::{PersistenceError, Store};
+use crate::{PersistenceError, Store, TenantStore};
 
 /// Persistence or commit-ambiguous release-operation failure.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
@@ -139,6 +142,142 @@ pub struct ReleaseTenant {
     pub backup_recovery_id: Uuid,
     /// Closed component scope.
     pub component_scope: Vec<String>,
+}
+
+/// Closed resumable phase of one tenant's release preparation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseTenantPreparationPhase {
+    /// No external preparation effect has started.
+    Pending,
+    /// Maintenance and database isolation are the current effect.
+    Isolating,
+    /// Creation of the verified recovery point is the current effect.
+    BackingUp,
+    /// The Odoo upgrade job is the current effect.
+    Upgrading,
+    /// Exact database postconditions are the current effect.
+    Verifying,
+    /// Every tenant preparation effect has been verified.
+    Prepared,
+}
+
+impl ReleaseTenantPreparationPhase {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Isolating => "isolating",
+            Self::BackingUp => "backing_up",
+            Self::Upgrading => "upgrading",
+            Self::Verifying => "verifying",
+            Self::Prepared => "prepared",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "pending" => Some(Self::Pending),
+            "isolating" => Some(Self::Isolating),
+            "backing_up" => Some(Self::BackingUp),
+            "upgrading" => Some(Self::Upgrading),
+            "verifying" => Some(Self::Verifying),
+            "prepared" => Some(Self::Prepared),
+            _ => None,
+        }
+    }
+}
+
+/// Opaque authority-bound snapshot used across one external preparation effect.
+#[derive(Debug)]
+pub struct ReleaseTenantPreparation {
+    adoption_id: Uuid,
+    workshop_id: Uuid,
+    database_id: Uuid,
+    database_ref: String,
+    release_id: String,
+    phase: ReleaseTenantPreparationPhase,
+    version: i64,
+}
+
+impl ReleaseTenantPreparation {
+    /// Returns the exact resumable phase authorized by this snapshot.
+    #[must_use]
+    pub const fn phase(&self) -> ReleaseTenantPreparationPhase {
+        self.phase
+    }
+}
+
+/// Exact evidence accepted after database postcondition verification.
+pub struct VerifiedReleaseTenant<'a> {
+    /// Odoo runtime subject digest.
+    pub odoo_subject_digest: &'a str,
+    /// Extension bundle subject digest.
+    pub extension_subject_digest: &'a str,
+    /// Exact installed addon versions.
+    pub addon_versions: &'a BTreeMap<String, String>,
+    /// Exact release-required postconditions.
+    pub postconditions: &'a [Postcondition],
+}
+
+/// Closed legal advancement after one external preparation effect.
+pub enum ReleaseTenantPreparationAdvance<'a> {
+    /// Persist intent before maintenance and isolation begin.
+    BeginIsolation,
+    /// Record verified revocation of old runtime access.
+    IsolationCompleted,
+    /// Record the exact verified recovery point.
+    BackupCompleted {
+        /// Recovery point reserved by the admitted fleet snapshot.
+        recovery_point_id: Uuid,
+    },
+    /// Record successful completion of the Odoo upgrade process.
+    UpgradeCompleted,
+    /// Record exact database verification evidence.
+    VerificationCompleted(VerifiedReleaseTenant<'a>),
+}
+
+/// Closed observation or advancement result for tenant preparation.
+pub enum ReleaseTenantPreparationOutcome {
+    /// Exact authority and identity produced a usable snapshot.
+    Ready(ReleaseTenantPreparation),
+    /// The admitted release authority is no longer live or exact.
+    AuthorityLost,
+    /// Tenant or database identity differs from the admitted fleet snapshot.
+    IdentityMismatch,
+    /// Durable phase, version, or replay evidence is not the exact requested edge.
+    PhaseConflict,
+}
+
+/// Closed failure classification for a preparation whose recovery was attempted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseTenantPreparationFailure {
+    /// The preparation effect failed and verified recovery completed.
+    RolledBack,
+    /// Both preparation and verified recovery failed.
+    RollbackFailed,
+}
+
+impl ReleaseTenantPreparationFailure {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::RolledBack => "release_preparation_failed_rolled_back",
+            Self::RollbackFailed => "release_preparation_rollback_failed",
+        }
+    }
+}
+
+/// Closed result from authority-bound tenant preparation failure recording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseTenantPreparationFailureOutcome {
+    /// The exact failure was recorded.
+    Recorded,
+    /// The identical failure was already durably recorded.
+    Replayed,
+    /// The admitted release authority is no longer live or exact.
+    AuthorityLost,
+    /// Tenant or database identity differs from the admitted fleet snapshot.
+    IdentityMismatch,
+    /// Durable phase or failure evidence conflicts with this request.
+    PhaseConflict,
 }
 
 /// Durable fleet run state read before materialization begins.
@@ -634,6 +773,361 @@ pub async fn tenants(
     .fetch_all(store.pool())
     .await
     .map_err(|error| ReleaseOperationError::Persistence(PersistenceError::from(error)))
+}
+
+type LockedTenantPreparation = (
+    String,
+    i64,
+    Value,
+    Option<time::OffsetDateTime>,
+    Option<time::OffsetDateTime>,
+    Option<String>,
+);
+
+async fn locked_tenant_preparation(
+    transaction: &mut Transaction<'_, Postgres>,
+    lease: &Lease,
+    tenant: &ReleaseTenant,
+    release_id: &str,
+) -> Result<Option<LockedTenantPreparation>, ReleaseOperationError> {
+    sqlx::query_as(
+        "select adoption.state,adoption.version,adoption.evidence,
+                adoption.started_at,adoption.verified_at,adoption.failure_class
+           from control.tenant_release_adoptions adoption
+           join control.odoo_databases database
+             on database.id=adoption.database_id
+            and database.workshop_id=adoption.workshop_id
+           join control.workshop_recovery_points recovery
+             on recovery.id=adoption.backup_recovery_id
+            and recovery.workshop_id=adoption.workshop_id
+            and recovery.database_id=adoption.database_id
+           join control.release_fleet_runs fleet
+             on fleet.id=$10 and fleet.operation_id=adoption.operation_id
+            and fleet.release_id=adoption.release_id
+          where adoption.id=$1 and adoption.workshop_id=$2
+            and adoption.database_id=$3 and adoption.release_id=$4
+            and adoption.operation_id=$5 and database.database_ref=$6
+            and database.public_hostname=$7 and recovery.id=$8
+            and recovery.component_scope=$9
+            and fleet.tenant_snapshot @> jsonb_build_array(jsonb_build_object(
+                  'workshop_id',$2::uuid,'database_id',$3::uuid,'database_ref',$6::text))
+          for update of adoption,database,recovery",
+    )
+    .bind(tenant.id)
+    .bind(tenant.workshop_id)
+    .bind(tenant.database_id)
+    .bind(release_id)
+    .bind(lease.control_operation_id)
+    .bind(&tenant.database_ref)
+    .bind(&tenant.public_hostname)
+    .bind(tenant.backup_recovery_id)
+    .bind(&tenant.component_scope)
+    .bind(lease.fleet_run_id)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(|error| ReleaseOperationError::Persistence(PersistenceError::from(error)))
+}
+
+async fn locked_backup_recovery_is_usable(
+    transaction: &mut Transaction<'_, Postgres>,
+    tenant: &ReleaseTenant,
+) -> Result<bool, ReleaseOperationError> {
+    sqlx::query_scalar(
+        "select kind='backup' and state='ready' and ready_at is not null
+                and (expires_at is null or expires_at>now())
+                and verification_state='verified' and verified_at is not null
+                and storage_ref is not null and btrim(storage_ref)<>''
+                and format_version='mb-workshop-recovery-v2'
+           from control.workshop_recovery_points
+          where id=$1 and workshop_id=$2 and database_id=$3
+          for share",
+    )
+    .bind(tenant.backup_recovery_id)
+    .bind(tenant.workshop_id)
+    .bind(tenant.database_id)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map(|usable| usable.unwrap_or(false))
+    .map_err(|error| ReleaseOperationError::Persistence(PersistenceError::from(error)))
+}
+
+fn preparation_from_locked(
+    tenant: &ReleaseTenant,
+    release_id: String,
+    phase: ReleaseTenantPreparationPhase,
+    version: i64,
+) -> ReleaseTenantPreparation {
+    ReleaseTenantPreparation {
+        adoption_id: tenant.id,
+        workshop_id: tenant.workshop_id,
+        database_id: tenant.database_id,
+        database_ref: tenant.database_ref.clone(),
+        release_id,
+        phase,
+        version,
+    }
+}
+
+fn preparation_matches_tenant(
+    preparation: &ReleaseTenantPreparation,
+    tenant: &ReleaseTenant,
+) -> bool {
+    preparation.adoption_id == tenant.id
+        && preparation.workshop_id == tenant.workshop_id
+        && preparation.database_id == tenant.database_id
+        && preparation.database_ref == tenant.database_ref
+}
+
+fn tenant_mutation_commit(error: PersistenceError) -> ReleaseOperationError {
+    if error == PersistenceError::AmbiguousCommit {
+        ReleaseOperationError::OutcomeUnknown
+    } else {
+        ReleaseOperationError::Persistence(error)
+    }
+}
+
+/// Observes the exact resumable tenant preparation under live release authority.
+pub async fn release_tenant_preparation(
+    tenant_store: &TenantStore,
+    lease: &Lease,
+    tenant: &ReleaseTenant,
+) -> Result<ReleaseTenantPreparationOutcome, ReleaseOperationError> {
+    if lease.fleet_run_id.is_none() {
+        return Err(ReleaseOperationError::InvalidRequest);
+    }
+    let mut transaction = tenant_store.begin(tenant.workshop_id).await?;
+    let Some((release_id, _)) =
+        locked_release_database_authority(transaction.as_transaction(), lease).await?
+    else {
+        transaction.commit().await?;
+        return Ok(ReleaseTenantPreparationOutcome::AuthorityLost);
+    };
+    let Some((state, version, _, _, _, _)) =
+        locked_tenant_preparation(transaction.as_transaction(), lease, tenant, &release_id).await?
+    else {
+        transaction.commit().await?;
+        return Ok(ReleaseTenantPreparationOutcome::IdentityMismatch);
+    };
+    let Some(phase) = ReleaseTenantPreparationPhase::parse(&state) else {
+        transaction.commit().await?;
+        return Ok(ReleaseTenantPreparationOutcome::PhaseConflict);
+    };
+    transaction.commit().await?;
+    Ok(ReleaseTenantPreparationOutcome::Ready(
+        preparation_from_locked(tenant, release_id, phase, version),
+    ))
+}
+
+fn preparation_advance_contract(
+    advance: &ReleaseTenantPreparationAdvance<'_>,
+) -> (
+    ReleaseTenantPreparationPhase,
+    ReleaseTenantPreparationPhase,
+    Value,
+) {
+    match advance {
+        ReleaseTenantPreparationAdvance::BeginIsolation => (
+            ReleaseTenantPreparationPhase::Pending,
+            ReleaseTenantPreparationPhase::Isolating,
+            serde_json::json!({}),
+        ),
+        ReleaseTenantPreparationAdvance::IsolationCompleted => (
+            ReleaseTenantPreparationPhase::Isolating,
+            ReleaseTenantPreparationPhase::BackingUp,
+            serde_json::json!({"old_runtime_access_revoked":true}),
+        ),
+        ReleaseTenantPreparationAdvance::BackupCompleted { recovery_point_id } => (
+            ReleaseTenantPreparationPhase::BackingUp,
+            ReleaseTenantPreparationPhase::Upgrading,
+            serde_json::json!({"verified_recovery_point_id":recovery_point_id}),
+        ),
+        ReleaseTenantPreparationAdvance::UpgradeCompleted => (
+            ReleaseTenantPreparationPhase::Upgrading,
+            ReleaseTenantPreparationPhase::Verifying,
+            serde_json::json!({}),
+        ),
+        ReleaseTenantPreparationAdvance::VerificationCompleted(verified) => (
+            ReleaseTenantPreparationPhase::Verifying,
+            ReleaseTenantPreparationPhase::Prepared,
+            serde_json::json!({
+                "odoo_subject_digest":verified.odoo_subject_digest,
+                "extension_subject_digest":verified.extension_subject_digest,
+                "addon_versions":verified.addon_versions,
+                "postconditions":verified.postconditions,
+            }),
+        ),
+    }
+}
+
+fn evidence_contains(stored: &Value, expected: &Value) -> bool {
+    let (Some(stored), Some(expected)) = (stored.as_object(), expected.as_object()) else {
+        return false;
+    };
+    expected
+        .iter()
+        .all(|(key, value)| stored.get(key) == Some(value))
+}
+
+/// Advances one exact preparation edge after its external effect is verified.
+pub async fn advance_release_tenant_preparation(
+    tenant_store: &TenantStore,
+    lease: &Lease,
+    tenant: &ReleaseTenant,
+    preparation: &ReleaseTenantPreparation,
+    advance: ReleaseTenantPreparationAdvance<'_>,
+) -> Result<ReleaseTenantPreparationOutcome, ReleaseOperationError> {
+    if lease.fleet_run_id.is_none() || !preparation_matches_tenant(preparation, tenant) {
+        return Err(ReleaseOperationError::InvalidRequest);
+    }
+    let (from, to, evidence) = preparation_advance_contract(&advance);
+    if preparation.phase != from
+        || matches!(
+            advance,
+            ReleaseTenantPreparationAdvance::BackupCompleted { recovery_point_id }
+                if recovery_point_id != tenant.backup_recovery_id
+        )
+    {
+        return Ok(ReleaseTenantPreparationOutcome::PhaseConflict);
+    }
+
+    let mut transaction = tenant_store.begin(tenant.workshop_id).await?;
+    let Some((release_id, _)) =
+        locked_release_database_authority(transaction.as_transaction(), lease).await?
+    else {
+        transaction.commit().await?;
+        return Ok(ReleaseTenantPreparationOutcome::AuthorityLost);
+    };
+    if release_id != preparation.release_id {
+        transaction.commit().await?;
+        return Ok(ReleaseTenantPreparationOutcome::IdentityMismatch);
+    }
+    let Some((state, version, stored_evidence, started_at, verified_at, _)) =
+        locked_tenant_preparation(transaction.as_transaction(), lease, tenant, &release_id).await?
+    else {
+        transaction.commit().await?;
+        return Ok(ReleaseTenantPreparationOutcome::IdentityMismatch);
+    };
+    if matches!(
+        advance,
+        ReleaseTenantPreparationAdvance::BackupCompleted { .. }
+    ) && !locked_backup_recovery_is_usable(transaction.as_transaction(), tenant).await?
+    {
+        transaction.commit().await?;
+        return Ok(ReleaseTenantPreparationOutcome::PhaseConflict);
+    }
+
+    if state == to.as_str() {
+        let exact_replay = version == preparation.version + 1
+            && evidence_contains(&stored_evidence, &evidence)
+            && (to != ReleaseTenantPreparationPhase::Isolating || started_at.is_some())
+            && (to != ReleaseTenantPreparationPhase::Prepared || verified_at.is_some());
+        transaction.commit().await?;
+        return Ok(if exact_replay {
+            ReleaseTenantPreparationOutcome::Ready(preparation_from_locked(
+                tenant, release_id, to, version,
+            ))
+        } else {
+            ReleaseTenantPreparationOutcome::PhaseConflict
+        });
+    }
+    if state != from.as_str() || version != preparation.version {
+        transaction.commit().await?;
+        return Ok(ReleaseTenantPreparationOutcome::PhaseConflict);
+    }
+
+    let changed = sqlx::query(
+        "update control.tenant_release_adoptions
+            set state=$4,version=version+1,
+                started_at=case when $4='isolating' then coalesce(started_at,now()) else started_at end,
+                verified_at=case when $4='prepared' then now() else verified_at end,
+                evidence=evidence || $6
+          where id=$1 and workshop_id=$2 and state=$3 and version=$5",
+    )
+    .bind(tenant.id)
+    .bind(tenant.workshop_id)
+    .bind(from.as_str())
+    .bind(to.as_str())
+    .bind(preparation.version)
+    .bind(&evidence)
+    .execute(&mut *transaction)
+    .await
+    .map_err(mutation_error)?
+    .rows_affected();
+    if changed != 1 {
+        transaction.rollback().await?;
+        return Ok(ReleaseTenantPreparationOutcome::PhaseConflict);
+    }
+    transaction.commit().await.map_err(tenant_mutation_commit)?;
+    Ok(ReleaseTenantPreparationOutcome::Ready(
+        preparation_from_locked(tenant, release_id, to, version + 1),
+    ))
+}
+
+/// Records an exact preparation failure under a current release fence.
+pub async fn fail_release_tenant_preparation(
+    tenant_store: &TenantStore,
+    lease: &Lease,
+    tenant: &ReleaseTenant,
+    failure: ReleaseTenantPreparationFailure,
+) -> Result<ReleaseTenantPreparationFailureOutcome, ReleaseOperationError> {
+    if lease.fleet_run_id.is_none() {
+        return Err(ReleaseOperationError::InvalidRequest);
+    }
+    let mut transaction = tenant_store.begin(tenant.workshop_id).await?;
+    let Some((release_id, _)) =
+        locked_release_database_authority(transaction.as_transaction(), lease).await?
+    else {
+        transaction.commit().await?;
+        return Ok(ReleaseTenantPreparationFailureOutcome::AuthorityLost);
+    };
+    let Some((state, version, _, _, _, stored_failure)) =
+        locked_tenant_preparation(transaction.as_transaction(), lease, tenant, &release_id).await?
+    else {
+        transaction.commit().await?;
+        return Ok(ReleaseTenantPreparationFailureOutcome::IdentityMismatch);
+    };
+    if state == "failed" {
+        transaction.commit().await?;
+        return Ok(if stored_failure.as_deref() == Some(failure.as_str()) {
+            ReleaseTenantPreparationFailureOutcome::Replayed
+        } else {
+            ReleaseTenantPreparationFailureOutcome::PhaseConflict
+        });
+    }
+    if !matches!(
+        ReleaseTenantPreparationPhase::parse(&state),
+        Some(
+            ReleaseTenantPreparationPhase::Pending
+                | ReleaseTenantPreparationPhase::Isolating
+                | ReleaseTenantPreparationPhase::BackingUp
+                | ReleaseTenantPreparationPhase::Upgrading
+                | ReleaseTenantPreparationPhase::Verifying
+        )
+    ) {
+        transaction.commit().await?;
+        return Ok(ReleaseTenantPreparationFailureOutcome::PhaseConflict);
+    }
+
+    let changed = sqlx::query(
+        "update control.tenant_release_adoptions
+            set state='failed',failure_class=$4,version=version+1
+          where id=$1 and workshop_id=$2 and state=$3 and version=$5",
+    )
+    .bind(tenant.id)
+    .bind(tenant.workshop_id)
+    .bind(&state)
+    .bind(failure.as_str())
+    .bind(version)
+    .execute(&mut *transaction)
+    .await
+    .map_err(mutation_error)?
+    .rows_affected();
+    if changed != 1 {
+        transaction.rollback().await?;
+        return Ok(ReleaseTenantPreparationFailureOutcome::PhaseConflict);
+    }
+    transaction.commit().await.map_err(tenant_mutation_commit)?;
+    Ok(ReleaseTenantPreparationFailureOutcome::Recorded)
 }
 
 /// Reads an exact fleet run under admitted release authority.

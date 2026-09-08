@@ -1,20 +1,26 @@
 use std::collections::BTreeMap;
 
-use control_persistence::Store;
+use control_domain::release::Postcondition;
 use control_persistence::driver_release_database_identity::{
     ReleaseDatabaseIdentityError, ReleaseDatabaseIdentityReader,
 };
 use control_persistence::driver_release_operation::{
-    AdmissionRequest, InitialRuntimeSlotSelection, NewPreparedInitialRuntime,
+    AdmissionRequest, InitialRuntimeSlotSelection, Lease, NewPreparedInitialRuntime,
     PrepareInitialRuntimeOutcome, ReleaseDatabaseIsolation, ReleaseDatabaseIsolationProof,
     ReleaseDatabaseRollbackAdmission, ReleaseDatabaseRollbackProof,
-    ReleaseDatabaseRollbackRecording, ReleaseTenant, RuntimeRoleCreation, RuntimeRoleObservation,
-    admit, admit_release_database_rollback, apply_release_database_rollback,
-    create_release_runtime_role, initial_application_release, initial_release_preparable,
-    initial_runtime_slot, isolate_release_database, prepared_initial_runtime,
-    record_prepared_initial_runtime, record_release_database_rollback, release_runtime_role,
+    ReleaseDatabaseRollbackRecording, ReleaseTenant, ReleaseTenantPreparation,
+    ReleaseTenantPreparationAdvance, ReleaseTenantPreparationFailure,
+    ReleaseTenantPreparationFailureOutcome, ReleaseTenantPreparationOutcome,
+    ReleaseTenantPreparationPhase, RuntimeRoleCreation, RuntimeRoleObservation,
+    VerifiedReleaseTenant, admit, admit_release_database_rollback,
+    advance_release_tenant_preparation, apply_release_database_rollback,
+    create_release_runtime_role, fail_release_tenant_preparation, fence_fleet_run, fleet_run,
+    initial_application_release, initial_release_preparable, initial_runtime_slot,
+    isolate_release_database, prepared_initial_runtime, record_prepared_initial_runtime,
+    record_release_database_rollback, release_runtime_role, release_tenant_preparation,
     verify_release_database_isolation, verify_release_database_rollback,
 };
+use control_persistence::{Store, TenantStore};
 use serde_json::json;
 use sqlx::AssertSqlSafe;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -418,6 +424,716 @@ async fn release_database_identity_snapshot_is_exact_fail_closed_and_closes_ever
     assert_eq!(
         verify_release_identity(&fixture, workshop_id, &addons).await,
         Err(ReleaseDatabaseIdentityError::RegistryUnavailable)
+    );
+
+    fixture.cleanup().await;
+}
+
+fn ready_preparation(outcome: ReleaseTenantPreparationOutcome) -> ReleaseTenantPreparation {
+    match outcome {
+        ReleaseTenantPreparationOutcome::Ready(preparation) => preparation,
+        ReleaseTenantPreparationOutcome::AuthorityLost => panic!("release authority lost"),
+        ReleaseTenantPreparationOutcome::IdentityMismatch => panic!("tenant identity mismatch"),
+        ReleaseTenantPreparationOutcome::PhaseConflict => panic!("preparation phase conflict"),
+    }
+}
+
+async fn assert_backup_advancement_rejected(
+    store: &Store,
+    tenant_store: &TenantStore,
+    authority: &Lease,
+    tenant: &ReleaseTenant,
+    preparation: &ReleaseTenantPreparation,
+) {
+    assert!(matches!(
+        advance_release_tenant_preparation(
+            tenant_store,
+            authority,
+            tenant,
+            preparation,
+            ReleaseTenantPreparationAdvance::BackupCompleted {
+                recovery_point_id: tenant.backup_recovery_id,
+            },
+        )
+        .await
+        .expect("classify unusable backup recovery point"),
+        ReleaseTenantPreparationOutcome::PhaseConflict
+            | ReleaseTenantPreparationOutcome::IdentityMismatch
+    ));
+    assert_eq!(
+        sqlx::query_as::<_, (String, i64)>(
+            "select state,version from control.tenant_release_adoptions where id=$1",
+        )
+        .bind(tenant.id)
+        .fetch_one(store.pool())
+        .await
+        .expect("read unchanged backing-up adoption"),
+        ("backing_up".to_owned(), 3)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn tenant_preparation_is_fenced_exact_replayable_and_atomic() {
+    let fixture = fixture().await;
+    let release_id = format!(
+        "odoo-2026.09.08-{}",
+        &Uuid::new_v4().simple().to_string()[..12]
+    );
+    let fleet_run_id = Uuid::new_v4();
+    let control_operation_id = Uuid::new_v4();
+    let control_owner = format!("tenant-preparation-owner-{}", Uuid::new_v4());
+    let requester = Uuid::new_v4();
+    sqlx::query("insert into control.users(id,email) values($1,$2)")
+        .bind(requester)
+        .bind(format!("tenant-preparation-{requester}@example.test"))
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert tenant preparation recovery requester");
+    sqlx::query(
+        "insert into control.operations(
+           id,kind,queue,payload,correlation_id,idempotency_key,state,attempt,
+           leased_by,lease_expires_at)
+         values($1,'odoo.release.adopt','release-adoption',$2,$3,$4,'in_flight',1,$5,
+                now()+interval '10 minutes')",
+    )
+    .bind(control_operation_id)
+    .bind(json!({"phase":"adopt", "release_id":release_id}))
+    .bind(Uuid::new_v4())
+    .bind(format!("tenant-preparation-{control_operation_id}"))
+    .bind(&control_owner)
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert tenant preparation operation");
+    sqlx::query(
+        "insert into control.capability_registry_versions(version,source_digest,active)
+         values(1,$1,true)",
+    )
+    .bind(digest('1'))
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert tenant preparation registry");
+    sqlx::query(
+        "insert into control.application_releases(
+           id,source_commit,odoo_version,odoo_subject_digest,extension_subject_digest,
+           odoo_runtime,extension_bundle,pair_qualifications,manifest_digest,addon_versions,
+           compatibility,bridge_contract,schema_epoch,change_class,required_postconditions,
+           manifest,signature_bundle_ref,extension_signature_ref,sbom_ref,published_at,status,
+           publication_idempotency_key,publication_request_digest)
+         values($1,$2,'19.0',$3,$4,'{}','{}','[{}]',$5,'{}','{}','mb_control/v1',1,'A',
+                '[]',$6,'oci://signature','oci://extension-signature','oci://sbom',now(),
+                'prepared',$7,$8)",
+    )
+    .bind(&release_id)
+    .bind("a".repeat(40))
+    .bind(digest('2'))
+    .bind(digest('3'))
+    .bind(digest('4'))
+    .bind(json!({"release_id":release_id, "capability_registry_version":1}))
+    .bind(format!("tenant-preparation-publish-{release_id}"))
+    .bind(vec![8_u8; 32])
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert tenant preparation release");
+
+    let identities = [
+        (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        ),
+        (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        ),
+    ];
+    let snapshot = identities
+        .iter()
+        .map(|(_, workshop_id, database_id, _)| {
+            json!({
+                "workshop_id":workshop_id,
+                "database_id":database_id,
+                "database_ref":format!("mb_{}",database_id.simple()),
+                "paperless_enabled":false,
+            })
+        })
+        .collect::<Vec<_>>();
+    sqlx::query(
+        "insert into control.release_fleet_runs(
+           id,release_id,operation_id,fleet_generation,state,tenant_snapshot)
+         values($1,$2,$3,1,'preparing',$4)",
+    )
+    .bind(fleet_run_id)
+    .bind(&release_id)
+    .bind(control_operation_id)
+    .bind(json!(snapshot))
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert tenant preparation fleet run");
+
+    let mut tenants = Vec::new();
+    for (adoption_id, workshop_id, database_id, recovery_id) in identities {
+        let database_ref = format!("mb_{}", database_id.simple());
+        let public_hostname = format!("{}.tenant-preparation.example.test", workshop_id.simple());
+        sqlx::query(
+            "insert into control.workshops(id,slug,display_name,time_zone,status)
+             values($1,$2,'Tenant preparation','Europe/Paris','active')",
+        )
+        .bind(workshop_id)
+        .bind(format!("tenant-preparation-{}", workshop_id.simple()))
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert tenant preparation workshop");
+        sqlx::query(
+            "insert into control.odoo_databases(
+               id,workshop_id,kind,database_ref,public_hostname,label,state,routable,last_restored_at)
+             values($1,$2,'primary',$3,$4,'Tenant preparation database','ready',true,now())",
+        )
+        .bind(database_id)
+        .bind(workshop_id)
+        .bind(&database_ref)
+        .bind(&public_hostname)
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert tenant preparation database");
+        sqlx::query(
+            "insert into control.workshop_recovery_points(
+               id,workshop_id,database_id,kind,label,state,storage_ref,requested_by,ready_at,
+               component_scope,verification_state,verified_at)
+             values($1,$2,$3,'backup','Tenant preparation recovery','ready',$4,$5,now(),
+                    array['odoo'],'verified',now())",
+        )
+        .bind(recovery_id)
+        .bind(workshop_id)
+        .bind(database_id)
+        .bind(format!("file:///{recovery_id}.tar"))
+        .bind(requester)
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert tenant preparation recovery point");
+        sqlx::query(
+            "insert into control.tenant_release_adoptions(
+               id,workshop_id,database_id,release_id,registry_version,state,operation_id,
+               backup_recovery_id,target_schema_epoch)
+             values($1,$2,$3,$4,1,'pending',$5,$6,1)",
+        )
+        .bind(adoption_id)
+        .bind(workshop_id)
+        .bind(database_id)
+        .bind(&release_id)
+        .bind(control_operation_id)
+        .bind(recovery_id)
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert tenant preparation adoption");
+        tenants.push(ReleaseTenant {
+            id: adoption_id,
+            workshop_id,
+            database_id,
+            database_ref,
+            public_hostname,
+            backup_recovery_id: recovery_id,
+            component_scope: vec!["odoo".into()],
+        });
+    }
+
+    let admission = admit(
+        &fixture.store,
+        &AdmissionRequest {
+            control_operation_id,
+            control_operation_attempt: 1,
+            control_operation_owner: &control_owner,
+            idempotency_key: &format!("tenant-preparation-{fleet_run_id}"),
+            target_key: &format!("fleet/{fleet_run_id}"),
+            fleet_run_id: Some(fleet_run_id),
+            request_digest: &"b".repeat(64),
+            instance_owner: Uuid::new_v4(),
+            execution_token: Uuid::new_v4(),
+            resource_lease_token: Uuid::new_v4(),
+            ttl_seconds: 300,
+        },
+    )
+    .await
+    .expect("admit tenant preparation release");
+    let authority = admission
+        .into_authority()
+        .expect("tenant preparation authority");
+    let run = fleet_run(&fixture.store, &authority, fleet_run_id, &release_id)
+        .await
+        .expect("read tenant preparation fleet")
+        .expect("tenant preparation fleet exists");
+    assert!(
+        fence_fleet_run(&fixture.store, &authority, &run)
+            .await
+            .expect("fence tenant preparation fleet")
+    );
+    let tenant_store = fixture.store.worker_tenant_scope();
+    let tenant = &tenants[0];
+
+    let pending = ready_preparation(
+        release_tenant_preparation(&tenant_store, &authority, tenant)
+            .await
+            .expect("observe pending tenant preparation"),
+    );
+    assert_eq!(pending.phase(), ReleaseTenantPreparationPhase::Pending);
+    sqlx::query("update control.deployment_driver_operations set execution_token=$2 where id=$1")
+        .bind(authority.driver_operation_id())
+        .bind(Uuid::new_v4())
+        .execute(fixture.store.pool())
+        .await
+        .expect("substitute tenant preparation execution token");
+    assert!(matches!(
+        release_tenant_preparation(&tenant_store, &authority, tenant)
+            .await
+            .expect("classify stale tenant preparation authority"),
+        ReleaseTenantPreparationOutcome::AuthorityLost
+    ));
+    sqlx::query("update control.deployment_driver_operations set execution_token=$2 where id=$1")
+        .bind(authority.driver_operation_id())
+        .bind(authority.execution_token())
+        .execute(fixture.store.pool())
+        .await
+        .expect("restore tenant preparation execution token");
+    let substituted = ReleaseTenant {
+        database_ref: format!("mb_{}", Uuid::new_v4().simple()),
+        ..ReleaseTenant {
+            id: tenant.id,
+            workshop_id: tenant.workshop_id,
+            database_id: tenant.database_id,
+            database_ref: tenant.database_ref.clone(),
+            public_hostname: tenant.public_hostname.clone(),
+            backup_recovery_id: tenant.backup_recovery_id,
+            component_scope: tenant.component_scope.clone(),
+        }
+    };
+    assert!(matches!(
+        release_tenant_preparation(&tenant_store, &authority, &substituted)
+            .await
+            .expect("reject substituted tenant preparation identity"),
+        ReleaseTenantPreparationOutcome::IdentityMismatch
+    ));
+
+    let isolating = ready_preparation(
+        advance_release_tenant_preparation(
+            &tenant_store,
+            &authority,
+            tenant,
+            &pending,
+            ReleaseTenantPreparationAdvance::BeginIsolation,
+        )
+        .await
+        .expect("begin tenant isolation"),
+    );
+    assert_eq!(isolating.phase(), ReleaseTenantPreparationPhase::Isolating);
+    assert!(matches!(
+        advance_release_tenant_preparation(
+            &tenant_store,
+            &authority,
+            tenant,
+            &pending,
+            ReleaseTenantPreparationAdvance::BeginIsolation,
+        )
+        .await
+        .expect("replay tenant isolation intent"),
+        ReleaseTenantPreparationOutcome::Ready(_)
+    ));
+    let backing_up = ready_preparation(
+        advance_release_tenant_preparation(
+            &tenant_store,
+            &authority,
+            tenant,
+            &isolating,
+            ReleaseTenantPreparationAdvance::IsolationCompleted,
+        )
+        .await
+        .expect("record tenant isolation proof"),
+    );
+
+    let other_database_id = Uuid::new_v4();
+    sqlx::query(
+        "insert into control.odoo_databases(
+           id,workshop_id,kind,database_ref,label,state,source_database_id,routable,last_restored_at)
+         values($1,$2,'duplicate',$3,'Wrong recovery database','ready',$4,false,now())",
+    )
+    .bind(other_database_id)
+    .bind(tenant.workshop_id)
+    .bind(format!("mb_{}", other_database_id.simple()))
+    .bind(tenant.database_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert substituted recovery database");
+    sqlx::query("update control.workshop_recovery_points set database_id=$2 where id=$1")
+        .bind(tenant.backup_recovery_id)
+        .bind(other_database_id)
+        .execute(fixture.store.pool())
+        .await
+        .expect("substitute recovery database identity");
+    assert_backup_advancement_rejected(
+        &fixture.store,
+        &tenant_store,
+        &authority,
+        tenant,
+        &backing_up,
+    )
+    .await;
+    sqlx::query("update control.workshop_recovery_points set database_id=$2 where id=$1")
+        .bind(tenant.backup_recovery_id)
+        .bind(tenant.database_id)
+        .execute(fixture.store.pool())
+        .await
+        .expect("restore recovery database identity");
+
+    for (column, bad_value, restored_value) in [
+        ("kind", "snapshot", "backup"),
+        ("state", "creating", "ready"),
+        ("verification_state", "pending", "verified"),
+    ] {
+        sqlx::query(AssertSqlSafe(format!(
+            "update control.workshop_recovery_points set {column}='{bad_value}' where id=$1"
+        )))
+        .bind(tenant.backup_recovery_id)
+        .execute(fixture.store.pool())
+        .await
+        .expect("make recovery lifecycle evidence unusable");
+        assert_backup_advancement_rejected(
+            &fixture.store,
+            &tenant_store,
+            &authority,
+            tenant,
+            &backing_up,
+        )
+        .await;
+        sqlx::query(AssertSqlSafe(format!(
+            "update control.workshop_recovery_points set {column}='{restored_value}' where id=$1"
+        )))
+        .bind(tenant.backup_recovery_id)
+        .execute(fixture.store.pool())
+        .await
+        .expect("restore recovery lifecycle evidence");
+    }
+
+    sqlx::query(
+        "alter table control.workshop_recovery_points
+         drop constraint workshop_recovery_points_verified_check",
+    )
+    .execute(fixture.store.pool())
+    .await
+    .expect("permit verified recovery without timestamp fixture");
+    sqlx::query(
+        "update control.workshop_recovery_points
+            set verification_state='verified',verified_at=null where id=$1",
+    )
+    .bind(tenant.backup_recovery_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("remove recovery verification timestamp");
+    assert_backup_advancement_rejected(
+        &fixture.store,
+        &tenant_store,
+        &authority,
+        tenant,
+        &backing_up,
+    )
+    .await;
+    sqlx::query("update control.workshop_recovery_points set verified_at=now() where id=$1")
+        .bind(tenant.backup_recovery_id)
+        .execute(fixture.store.pool())
+        .await
+        .expect("restore recovery verification timestamp");
+    sqlx::query(
+        "alter table control.workshop_recovery_points
+         add constraint workshop_recovery_points_verified_check
+         check(verification_state<>'verified' or verified_at is not null)",
+    )
+    .execute(fixture.store.pool())
+    .await
+    .expect("restore recovery verification constraint");
+
+    sqlx::query(
+        "alter table control.workshop_recovery_points drop constraint odoo_recovery_points_check",
+    )
+    .execute(fixture.store.pool())
+    .await
+    .expect("permit ready recovery without timestamp fixture");
+    sqlx::query(
+        "update control.workshop_recovery_points set state='ready',ready_at=null where id=$1",
+    )
+    .bind(tenant.backup_recovery_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("remove recovery ready timestamp");
+    assert_backup_advancement_rejected(
+        &fixture.store,
+        &tenant_store,
+        &authority,
+        tenant,
+        &backing_up,
+    )
+    .await;
+    sqlx::query("update control.workshop_recovery_points set ready_at=now() where id=$1")
+        .bind(tenant.backup_recovery_id)
+        .execute(fixture.store.pool())
+        .await
+        .expect("restore recovery ready timestamp");
+    sqlx::query(
+        "alter table control.workshop_recovery_points add constraint odoo_recovery_points_check
+         check(state<>'ready' or ready_at is not null)",
+    )
+    .execute(fixture.store.pool())
+    .await
+    .expect("restore recovery ready constraint");
+
+    for storage_ref in [None, Some("   ")] {
+        sqlx::query("update control.workshop_recovery_points set storage_ref=$2 where id=$1")
+            .bind(tenant.backup_recovery_id)
+            .bind(storage_ref)
+            .execute(fixture.store.pool())
+            .await
+            .expect("make recovery storage evidence unusable");
+        assert_backup_advancement_rejected(
+            &fixture.store,
+            &tenant_store,
+            &authority,
+            tenant,
+            &backing_up,
+        )
+        .await;
+    }
+    sqlx::query("update control.workshop_recovery_points set storage_ref=$2 where id=$1")
+        .bind(tenant.backup_recovery_id)
+        .bind(format!("file:///{}.tar", tenant.backup_recovery_id))
+        .execute(fixture.store.pool())
+        .await
+        .expect("restore recovery storage evidence");
+    sqlx::query(
+        "update control.workshop_recovery_points
+            set created_at=now()-interval '2 days',expires_at=now()-interval '1 day'
+          where id=$1",
+    )
+    .bind(tenant.backup_recovery_id)
+    .execute(fixture.store.pool())
+    .await
+    .expect("expire recovery storage evidence");
+    assert_backup_advancement_rejected(
+        &fixture.store,
+        &tenant_store,
+        &authority,
+        tenant,
+        &backing_up,
+    )
+    .await;
+    sqlx::query("update control.workshop_recovery_points set expires_at=null where id=$1")
+        .bind(tenant.backup_recovery_id)
+        .execute(fixture.store.pool())
+        .await
+        .expect("restore recovery expiry");
+
+    let upgrading = ready_preparation(
+        advance_release_tenant_preparation(
+            &tenant_store,
+            &authority,
+            tenant,
+            &backing_up,
+            ReleaseTenantPreparationAdvance::BackupCompleted {
+                recovery_point_id: tenant.backup_recovery_id,
+            },
+        )
+        .await
+        .expect("record tenant recovery proof"),
+    );
+    assert!(matches!(
+        advance_release_tenant_preparation(
+            &tenant_store,
+            &authority,
+            tenant,
+            &backing_up,
+            ReleaseTenantPreparationAdvance::BackupCompleted {
+                recovery_point_id: Uuid::new_v4(),
+            },
+        )
+        .await
+        .expect("reject changed recovery replay"),
+        ReleaseTenantPreparationOutcome::PhaseConflict
+    ));
+    let verifying = ready_preparation(
+        advance_release_tenant_preparation(
+            &tenant_store,
+            &authority,
+            tenant,
+            &upgrading,
+            ReleaseTenantPreparationAdvance::UpgradeCompleted,
+        )
+        .await
+        .expect("record tenant upgrade completion"),
+    );
+    let addons = BTreeMap::from([("mb_control_bridge".to_owned(), "19.0.1.0.0".to_owned())]);
+    let postconditions = vec![
+        Postcondition::RegistryLoad,
+        Postcondition::InstalledVersions,
+        Postcondition::Health,
+    ];
+    let prepared = ready_preparation(
+        advance_release_tenant_preparation(
+            &tenant_store,
+            &authority,
+            tenant,
+            &verifying,
+            ReleaseTenantPreparationAdvance::VerificationCompleted(VerifiedReleaseTenant {
+                odoo_subject_digest: &digest('2'),
+                extension_subject_digest: &digest('3'),
+                addon_versions: &addons,
+                postconditions: &postconditions,
+            }),
+        )
+        .await
+        .expect("record exact tenant verification"),
+    );
+    assert_eq!(prepared.phase(), ReleaseTenantPreparationPhase::Prepared);
+    assert!(matches!(
+        advance_release_tenant_preparation(
+            &tenant_store,
+            &authority,
+            tenant,
+            &verifying,
+            ReleaseTenantPreparationAdvance::VerificationCompleted(VerifiedReleaseTenant {
+                odoo_subject_digest: &digest('9'),
+                extension_subject_digest: &digest('3'),
+                addon_versions: &addons,
+                postconditions: &postconditions,
+            }),
+        )
+        .await
+        .expect("reject changed verification replay"),
+        ReleaseTenantPreparationOutcome::PhaseConflict
+    ));
+    let stored = sqlx::query_as::<
+        _,
+        (
+            String,
+            i64,
+            Option<time::OffsetDateTime>,
+            Option<time::OffsetDateTime>,
+            serde_json::Value,
+        ),
+    >(
+        "select state,version,started_at,verified_at,evidence
+           from control.tenant_release_adoptions where id=$1",
+    )
+    .bind(tenant.id)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("read exact prepared tenant evidence");
+    assert_eq!(stored.0, "prepared");
+    assert_eq!(stored.1, 6);
+    assert!(stored.2.is_some());
+    assert!(stored.3.is_some());
+    assert_eq!(stored.4["old_runtime_access_revoked"], true);
+    assert_eq!(
+        stored.4["verified_recovery_point_id"],
+        tenant.backup_recovery_id.to_string()
+    );
+    assert_eq!(stored.4["addon_versions"], json!(addons));
+    assert_eq!(stored.4["postconditions"], json!(postconditions));
+    assert_eq!(
+        fail_release_tenant_preparation(
+            &tenant_store,
+            &authority,
+            tenant,
+            ReleaseTenantPreparationFailure::RolledBack,
+        )
+        .await
+        .expect("reject failure after preparation"),
+        ReleaseTenantPreparationFailureOutcome::PhaseConflict
+    );
+
+    let failure_tenant = &tenants[1];
+    let failure_pending = ready_preparation(
+        release_tenant_preparation(&tenant_store, &authority, failure_tenant)
+            .await
+            .expect("observe concurrent failure tenant"),
+    );
+    let left = advance_release_tenant_preparation(
+        &tenant_store,
+        &authority,
+        failure_tenant,
+        &failure_pending,
+        ReleaseTenantPreparationAdvance::BeginIsolation,
+    );
+    let right = advance_release_tenant_preparation(
+        &tenant_store,
+        &authority,
+        failure_tenant,
+        &failure_pending,
+        ReleaseTenantPreparationAdvance::BeginIsolation,
+    );
+    let (left, right) = tokio::join!(left, right);
+    assert!(matches!(
+        left.unwrap(),
+        ReleaseTenantPreparationOutcome::Ready(_)
+    ));
+    assert!(matches!(
+        right.unwrap(),
+        ReleaseTenantPreparationOutcome::Ready(_)
+    ));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select version from control.tenant_release_adoptions where id=$1",
+        )
+        .bind(failure_tenant.id)
+        .fetch_one(fixture.store.pool())
+        .await
+        .expect("read concurrently advanced tenant version"),
+        2
+    );
+    assert_eq!(
+        fail_release_tenant_preparation(
+            &tenant_store,
+            &authority,
+            failure_tenant,
+            ReleaseTenantPreparationFailure::RolledBack,
+        )
+        .await
+        .expect("record exact tenant failure"),
+        ReleaseTenantPreparationFailureOutcome::Recorded
+    );
+    assert_eq!(
+        fail_release_tenant_preparation(
+            &tenant_store,
+            &authority,
+            failure_tenant,
+            ReleaseTenantPreparationFailure::RolledBack,
+        )
+        .await
+        .expect("replay exact tenant failure"),
+        ReleaseTenantPreparationFailureOutcome::Replayed
+    );
+    assert_eq!(
+        fail_release_tenant_preparation(
+            &tenant_store,
+            &authority,
+            failure_tenant,
+            ReleaseTenantPreparationFailure::RollbackFailed,
+        )
+        .await
+        .expect("reject conflicting tenant failure replay"),
+        ReleaseTenantPreparationFailureOutcome::PhaseConflict
+    );
+    assert_eq!(
+        sqlx::query_as::<_, (String, Option<String>, i64)>(
+            "select state,failure_class,version from control.tenant_release_adoptions where id=$1",
+        )
+        .bind(failure_tenant.id)
+        .fetch_one(fixture.store.pool())
+        .await
+        .expect("read exact tenant failure evidence"),
+        (
+            "failed".to_owned(),
+            Some("release_preparation_failed_rolled_back".to_owned()),
+            3,
+        )
     );
 
     fixture.cleanup().await;
