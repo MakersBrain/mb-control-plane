@@ -72,6 +72,10 @@ Current measured state:
   events. The shared platform read state, handlers, projections, metadata, and
   bounded errors live in `control-api`; root composition retains only the
   authorization bridge and release mutation lifecycle handlers.
+- Platform release command routes are now package-owned for preflight, adoption,
+  and retry-failed-tenants. `control-api` owns their command state, durable
+  authority revalidation, idempotency/version projection, typed errors, and
+  route metadata; root composition retains only the concrete route guard.
 - Privacy read and mutation ownership is now package-owned for platform privacy
   overview, request reads, retention runs, request decisions, processor-task
   acknowledgements, incident commands, and legal-hold commands. Each mutation
