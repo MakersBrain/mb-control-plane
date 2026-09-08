@@ -47,6 +47,27 @@ pub fn exact_bearer(headers: &HeaderMap, expected: &[u8]) -> bool {
     difference == 0
 }
 
+/// Opaque bearer credential retained by an internal route capability.
+///
+/// The bytes are deliberately not exposed or debug-formatted; callers can
+/// only ask whether a request carries the exact expected credential.
+#[derive(Clone)]
+pub struct BearerCredential(Box<[u8]>);
+
+impl BearerCredential {
+    /// Creates a credential from already-resolved secret bytes.
+    #[must_use]
+    pub fn from_bytes(bytes: Box<[u8]>) -> Self {
+        Self(bytes)
+    }
+
+    /// Checks the request's authorization header against this credential.
+    #[must_use]
+    pub fn authorizes(&self, headers: &HeaderMap) -> bool {
+        exact_bearer(headers, &self.0)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 /// Enabled control-plane identity established from a verified bearer token.
 pub struct Principal {

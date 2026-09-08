@@ -84,10 +84,10 @@ pub struct AppState {
     cors_origin: url::Url,
     tenant_domain: String,
     tenant_public_port: Option<u16>,
-    internal_credential: BearerCredential,
-    metrics_credential: BearerCredential,
-    mail_event_credential: BearerCredential,
-    release_publish_credential: BearerCredential,
+    internal_credential: control_api::authentication::BearerCredential,
+    metrics_credential: control_api::authentication::BearerCredential,
+    mail_event_credential: control_api::authentication::BearerCredential,
+    release_publish_credential: control_api::authentication::BearerCredential,
     operator_emails: std::collections::HashSet<String>,
     allow_self_signup: bool,
     request_timeout: Duration,
@@ -177,10 +177,34 @@ impl AppState {
             cors_origin: config.cors_origin,
             tenant_domain: config.tenant_domain,
             tenant_public_port: config.tenant_public_port,
-            internal_credential: BearerCredential::new(config.internal_token),
-            metrics_credential: BearerCredential::new(config.metrics_token),
-            mail_event_credential: BearerCredential::new(config.mail_event_token),
-            release_publish_credential: BearerCredential::new(config.release_publish_token),
+            internal_credential: control_api::authentication::BearerCredential::from_bytes(
+                config
+                    .internal_token
+                    .expose_for_construction()
+                    .into_bytes()
+                    .into_boxed_slice(),
+            ),
+            metrics_credential: control_api::authentication::BearerCredential::from_bytes(
+                config
+                    .metrics_token
+                    .expose_for_construction()
+                    .into_bytes()
+                    .into_boxed_slice(),
+            ),
+            mail_event_credential: control_api::authentication::BearerCredential::from_bytes(
+                config
+                    .mail_event_token
+                    .expose_for_construction()
+                    .into_bytes()
+                    .into_boxed_slice(),
+            ),
+            release_publish_credential: control_api::authentication::BearerCredential::from_bytes(
+                config
+                    .release_publish_token
+                    .expose_for_construction()
+                    .into_bytes()
+                    .into_boxed_slice(),
+            ),
             operator_emails: config.operator_emails,
             allow_self_signup: config.allow_self_signup,
             request_timeout: config.request_timeout,
@@ -194,24 +218,6 @@ impl AppState {
                 deployment_driver_authorization,
             ),
         })
-    }
-}
-
-#[derive(Clone)]
-struct BearerCredential(Box<[u8]>);
-
-impl BearerCredential {
-    fn new(secret: control_runtime_secrets::SecretString) -> Self {
-        Self(
-            secret
-                .expose_for_construction()
-                .into_bytes()
-                .into_boxed_slice(),
-        )
-    }
-
-    fn authorizes(&self, headers: &HeaderMap) -> bool {
-        control_api::authentication::exact_bearer(headers, &self.0)
     }
 }
 
