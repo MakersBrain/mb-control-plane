@@ -60,6 +60,29 @@ fn tagged_digest(character: char) -> String {
 #[ignore = "requires a disposable CONTROL_TEST_DATABASE_URL"]
 async fn route_set_retention_adapter_is_bounded_closed_and_fenced() {
     let store = store().await;
+    // This integration binary runs several ignored fixtures against one
+    // disposable database.  Retention discovery is intentionally global, so
+    // isolate this fixture before asserting that its three rows produce one
+    // eligible candidate (the older fixtures may leave completed publications
+    // behind).
+    sqlx::query(
+        "truncate table control.workshop_route_set_publication_targets,
+                              control.workshop_route_set_publications cascade",
+    )
+    .execute(store.pool())
+    .await
+    .expect("isolate route-set retention fixture");
+    sqlx::query(
+        "insert into control.deployment_driver_resource_leases(resource_key,state,fence_token)
+         values('runtime/shared-odoo','idle',0)
+         on conflict (resource_key) do update
+            set state='idle', driver_operation_id=null, lease_owner=null,
+                lease_token=null, lease_expires_at=null, heartbeat_at=null,
+                quarantined_at=null, safe_error=null, updated_at=now()",
+    )
+    .execute(store.pool())
+    .await
+    .expect("reset route-set retention global lease");
     let missing_publication = Uuid::new_v4();
     let owner = Uuid::new_v4();
     let token = Uuid::new_v4();
