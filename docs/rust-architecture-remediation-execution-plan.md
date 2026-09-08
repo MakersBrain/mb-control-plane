@@ -1191,7 +1191,9 @@ only as fixed-size SHA-256 digests with constant-time-style byte comparison;
 the raw bearer strings are dropped after startup validation. Dedicated tests
 cover exact scheme, whitespace, mismatch, and digest-size behavior, and the
 digest/matcher implementation is now owned by `control-driver` rather than the
-root compatibility crate.
+root compatibility crate. The startup-only `DRIVER_DATABASE_URL` is likewise
+now consumed from an `Option` immediately after the ledger pool is created, so
+it is absent from retained driver configuration.
 
 Expose `DriverApplication::from_startup_inputs` with the same consumption rule:
 the constructor creates persistence/runtime clients and drops resolved secrets

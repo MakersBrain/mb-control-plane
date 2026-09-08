@@ -73,7 +73,7 @@ pub struct DockerDriverConfig {
     systemd_runtime_dir: Option<PathBuf>,
     image_grant_root: Option<PathBuf>,
     allow_raw_podman_migration: bool,
-    database_url: String,
+    database_url: Option<String>,
     postgres_admin_url: String,
     postgres_admin_user: String,
     postgres_admin_password: String,
@@ -324,7 +324,7 @@ impl DockerDriverConfig {
             systemd_runtime_dir,
             image_grant_root,
             allow_raw_podman_migration,
-            database_url: required_secret("DRIVER_DATABASE_URL")?,
+            database_url: Some(required_secret("DRIVER_DATABASE_URL")?),
             postgres_admin_url,
             postgres_admin_user,
             postgres_admin_password,
@@ -627,7 +627,10 @@ pub async fn build_application(
     host_guard::SharedOdooHostGuard::prepare(&config.route_root)?;
     std::fs::create_dir_all(&config.backup_root)?;
     let instance_id = Uuid::new_v4();
-    let ledger_store = Store::connect(&config.database_url).await?;
+    let database_url = std::mem::take(&mut config.database_url)
+        .ok_or_else(|| anyhow::anyhow!("driver database URL was already consumed"))?;
+    let ledger_store = Store::connect(&database_url).await?;
+    drop(database_url);
     let ledger = ledger_store.pool().clone();
     let tenant_ledger = ledger_store.worker_tenant_scope();
     let postgres_options = config
