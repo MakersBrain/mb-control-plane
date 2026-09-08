@@ -1219,11 +1219,8 @@ async fn ensure_release_runtime_role(
         ));
     }
     let password = secret_value(&password_path, 48).map_err(DriverError::internal)?;
-    write_secret(
-        &directory.join("bridge-token"),
-        &state.config.odoo_bridge_token,
-    )
-    .map_err(DriverError::internal)?;
+    let bridge_token = super::odoo_bridge_token(state)?;
+    write_secret(&directory.join("bridge-token"), &bridge_token).map_err(DriverError::internal)?;
     if !exists {
         let created = control_persistence::driver_release_operation::create_release_runtime_role(
             &state.persistence.store,
@@ -1558,13 +1555,14 @@ struct LiveReleaseUpgradeDispatcher<'a> {
 #[async_trait]
 impl ReleaseUpgradeDispatcher for LiveReleaseUpgradeDispatcher<'_> {
     async fn dispatch(&self, request: ReleaseUpgradeJobRequest) -> Result<(), DriverError> {
+        let bridge_token = super::odoo_bridge_token(self.state)?;
         run_docker_job_with_secrets(
             self.state,
             &request.container,
             request.body,
             &[
                 ("odoo.conf", request.odoo_configuration.as_str()),
-                ("bridge-token", self.state.config.odoo_bridge_token.as_str()),
+                ("bridge-token", bridge_token.as_str()),
             ],
         )
         .await

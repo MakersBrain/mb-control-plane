@@ -1197,6 +1197,10 @@ it is absent from retained driver configuration.
 The PostgreSQL admin URL is also consumed for pool creation and retained only
 with its password removed; target-role observations continue to supply their
 request-local credentials explicitly.
+The Odoo bridge token is now written once to the protected driver secret root
+and consumed from that scoped file at each job boundary; the raw startup value
+is removed from retained configuration while preserving the mounted
+`bridge-token` contract.
 
 Expose `DriverApplication::from_startup_inputs` with the same consumption rule:
 the constructor creates persistence/runtime clients and drops resolved secrets

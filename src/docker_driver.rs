@@ -81,7 +81,8 @@ pub struct DockerDriverConfig {
     postgres_port: u16,
     postgres_ca_source: Option<PathBuf>,
     odoo_postgres_password: String,
-    odoo_bridge_token: String,
+    odoo_bridge_token: Option<String>,
+    odoo_bridge_token_path: PathBuf,
     extension_helper_image: String,
     postgres_image: String,
     paperless_image: Option<String>,
@@ -314,6 +315,7 @@ impl DockerDriverConfig {
             anyhow::bail!("DRIVER_WORKSPACE_NAMESPACE contains unsafe characters");
         }
         let listen = DriverListen::from_environment(backend, systemd_runtime_dir.as_deref())?;
+        let secret_root: PathBuf = required("DRIVER_SECRET_ROOT")?.into();
         Ok(Self {
             listen,
             token_digest,
@@ -332,7 +334,8 @@ impl DockerDriverConfig {
             postgres_port: required("DRIVER_POSTGRES_PORT")?.parse()?,
             postgres_ca_source,
             odoo_postgres_password: required_secret("DRIVER_ODOO_POSTGRES_PASSWORD")?,
-            odoo_bridge_token: required_secret("DRIVER_ODOO_BRIDGE_TOKEN")?,
+            odoo_bridge_token: Some(required_secret("DRIVER_ODOO_BRIDGE_TOKEN")?),
+            odoo_bridge_token_path: secret_root.join("odoo-bridge-token"),
             extension_helper_image: {
                 let image = required("DRIVER_EXTENSION_HELPER_IMAGE")?;
                 if environment == "development" {
@@ -365,7 +368,7 @@ impl DockerDriverConfig {
             s3_backup,
             redis_address: required("DRIVER_REDIS_ADDRESS")?,
             redis_admin_address: required("DRIVER_REDIS_ADMIN_ADDRESS")?,
-            secret_root: required("DRIVER_SECRET_ROOT")?.into(),
+            secret_root,
             odoo_client_secret_root: required("DRIVER_ODOO_CLIENT_SECRET_ROOT")?.into(),
             paperless_client_secret_root: required("DRIVER_PAPERLESS_CLIENT_SECRET_ROOT")?.into(),
             runtime_secret_source,
@@ -568,6 +571,10 @@ pub async fn build_application(
 ) -> anyhow::Result<DriverApplication> {
     std::fs::create_dir_all(&config.secret_root)?;
     normalize_secret_permissions(&config.secret_root)?;
+    let bridge_token = std::mem::take(&mut config.odoo_bridge_token)
+        .ok_or_else(|| anyhow::anyhow!("driver Odoo bridge token was already consumed"))?;
+    write_secret(&config.odoo_bridge_token_path, &bridge_token)?;
+    drop(bridge_token);
     let expected_odoo_client_root = match config.backend {
         DriverBackendKind::Docker => PathBuf::from("/run/mb-odoo-client-secrets"),
         DriverBackendKind::Quadlet => {
@@ -3148,8 +3155,9 @@ async fn provision(
     // bootstrap is authenticated by the process bootstrap credential. On
     // retries the persisted tenant credential is used directly; an
     // Unauthorized response is never retried with the shared credential.
+    let process_bridge_token = odoo_bridge_token(state)?;
     let bootstrap_token = if tenant_credential_created {
-        &state.config.odoo_bridge_token
+        &process_bridge_token
     } else {
         &tenant_bridge_token
     };
@@ -3545,6 +3553,10 @@ fn write_secret(path: &Path, value: &str) -> std::io::Result<()> {
         let _ = std::fs::remove_file(temporary);
     }
     result
+}
+
+fn odoo_bridge_token(state: &DriverState) -> Result<String, DriverError> {
+    secret_value(&state.config.odoo_bridge_token_path, 65_536).map_err(DriverError::internal)
 }
 
 fn write_protected_configuration(path: &Path, value: &str) -> std::io::Result<()> {
