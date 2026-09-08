@@ -231,6 +231,10 @@ Current measured state:
   runtime config to package`). `control-api` now owns `ApiStateConfig`; the root
   retains only environment parsing and process bootstrap assembly. The import
   ledger and architecture checks pass.
+- The follow-up bootstrap checkpoint is `5a99cb8` (`refactor: move api
+  bootstrap parts to package`). `ApiBootstrapParts` now resides beside the API
+  runtime configuration, leaving the root with only the environment-backed
+  `Config` parser and its conversion logic.
 - The latest dormant-driver cleanup is `77398bb` (`refactor: remove dormant
   route publication coordinator`). The unreachable 4,379-line speculative
   coordinator and its three source scans are deleted; active startup continues
