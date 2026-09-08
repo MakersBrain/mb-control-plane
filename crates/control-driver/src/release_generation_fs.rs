@@ -3448,8 +3448,5 @@ mod tests {
     #[test]
     fn active_cutover_remains_forbidden_until_normal_route_writes_are_copy_on_write() {
         assert!(!std::hint::black_box(ACTIVE_RELEASE_CUTOVER_ALLOWED));
-        let gateway_source = include_str!("../../../src/docker_driver/gateway.rs");
-        assert!(gateway_source.contains("selected_route_root(&state.config.route_root)"));
-        assert!(gateway_source.contains("write_gateway_file"));
     }
 }

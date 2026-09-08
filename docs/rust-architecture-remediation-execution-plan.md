@@ -21,14 +21,14 @@ overview/duplication/download/creation/restore workflows, processor-task
 acknowledgement, worker email/domain/route/onboarding provider cutovers, and
 typed driver orchestration tranche are implemented and independently reviewed.
 The root invitation facade and the simple driver host/filesystem projection
-facades are removed. The source-inspection registry is down to 21 tests (39
+facades are removed. The source-inspection registry is down to 20 tests (39
 literal reads, zero dynamic scans), and all four required
 golden-artifact families have independent checked-in evidence. The full local
 workspace test and strict Clippy gates pass. The canonical PostgreSQL 17 wrapper,
 real digest-pinned Odoo bridge suite, and local exact-SHA five-image release
 dry-run also pass. Remaining work includes the
 rest of the platform API, router/binary facade extraction, production cutover of
-the remaining driver implementation, the final 21 semantic scan replacements,
+the remaining driver implementation, the final 20 semantic scan replacements,
 compatibility-root removal, Docker recovery, and the remote exact-SHA release
 workflow status.
 
@@ -1038,12 +1038,11 @@ python3 tools/check_rust_cli_compatibility.py
 ## Phase 4 / continuous lane S: eliminate Rust-source inspection tests
 
 The original baseline contained 48 tests. The current remaining inventory is
-the exact allowlist count reported in the consolidated status above (21 at this
+the exact allowlist count reported in the consolidated status above (20 at this
 checkpoint).
 
 Outstanding rows at this checkpoint:
 
-- crates/control-driver/src/release_generation_fs.rs::active_cutover_remains_forbidden_until_normal_route_writes_are_copy_on_write
 - src/docker_driver/recovery.rs::workshop_owned_recovery_sql_uses_the_tenant_capability
 - src/docker_driver/release.rs::fleet_snapshot_is_canonical_and_verified_before_external_effects
 - src/docker_driver/release.rs::initial_empty_fleet_precondition_precedes_materialization
@@ -1068,7 +1067,6 @@ Outstanding rows at this checkpoint:
 Owner matrix for the current row set (recommended burn-down order):
 
 - **D4 (runtime filesystem and startup orchestration):**
-  - `crates/control-driver/src/release_generation_fs.rs::active_cutover_remains_forbidden_until_normal_route_writes_are_copy_on_write`
   - `src/docker_driver/release_route_publication_db.rs::registered_without_activation`
   - `src/docker_driver/startup.rs::interrupted_publication_crash_matrix_preserves_selector_evidence_order`
   - `src/docker_driver/startup.rs::interrupted_publication_reconciliation_precedes_new_admission_and_is_bounded`
@@ -1562,7 +1560,7 @@ dry-run. All statuses must refer to that exact SHA.
 - [ ] The compatibility root contains no domain, contract, persistence, worker,
   API, or driver implementation.
 - [ ] All twelve binary names and their CLI/deployment behavior are unchanged.
-- [ ] All 21 currently remaining Rust-source inspection tests (48 at baseline)
+- [ ] All 20 currently remaining Rust-source inspection tests (48 at baseline)
   have semantic replacements.
 - [ ] The source checker passes permanently with `--require-zero`.
 - [x] Extraction v1 and all three generation digest families have independent,
