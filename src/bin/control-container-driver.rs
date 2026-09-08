@@ -1,6 +1,6 @@
 use std::process::ExitCode;
 
-use control_driver::application::DriverListen;
+use control_driver::application::{DriverListen, DriverListener};
 use control_process_runtime::{shutdown_signal, supervise_shutdown};
 use mb_control_plane::docker_driver::{DockerDriverConfig, build_application};
 
@@ -26,8 +26,11 @@ async fn main() -> ExitCode {
     };
     match config.listen.clone() {
         DriverListen::Tcp(address) => {
-            let listener = match tokio::net::TcpListener::bind(address).await {
-                Ok(listener) => listener,
+            let listener = match DriverListen::Tcp(address).bind().await {
+                Ok(DriverListener::Tcp(listener)) => listener,
+                Ok(DriverListener::Unix(_)) => {
+                    unreachable!("TCP listen mode returned Unix listener")
+                }
                 Err(error) => {
                     tracing::error!(
                         error_class = mb_control_plane::error_reporting::safe_error_class(&error),
@@ -89,11 +92,14 @@ async fn main() -> ExitCode {
             }
         }
         DriverListen::SystemdUnix(path) => {
-            let listener = match systemd_unix_listener(&path) {
-                Ok(listener) => listener,
+            let listener = match DriverListen::SystemdUnix(path).bind().await {
+                Ok(DriverListener::Unix(listener)) => listener,
+                Ok(DriverListener::Tcp(_)) => {
+                    unreachable!("systemd listen mode returned TCP listener")
+                }
                 Err(error) => {
                     let (error_classes, error_chain_truncated) =
-                        mb_control_plane::error_reporting::safe_anyhow_chain(&error);
+                        mb_control_plane::error_reporting::safe_anyhow_chain(&error.into());
                     tracing::error!(
                         ?error_classes,
                         error_chain_truncated,
@@ -159,9 +165,4 @@ async fn main() -> ExitCode {
         }
     }
     ExitCode::SUCCESS
-}
-
-fn systemd_unix_listener(path: &std::path::Path) -> anyhow::Result<tokio::net::UnixListener> {
-    let listener = control_driver_os::adopt_systemd_unix_listener(path)?;
-    Ok(tokio::net::UnixListener::from_std(listener)?)
 }

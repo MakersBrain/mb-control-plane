@@ -2,9 +2,9 @@ family	method	path	access	handler
 public	GET	/v1/version	Public	version
 public	GET	/v1/me	Authenticated	me
 public	POST	/v1/identity/link	VerifiedBearer	identity::link_identity
-public	GET	/v1/platform/overview	Platform(ViewPlatform)	platform::platform_overview
-public	GET	/v1/platform/workshops	Platform(ViewPlatform)	platform::platform_workshops
-public	GET	/v1/platform/workshops/{id}	Platform(ViewPlatform)	platform::platform_workshop
+public	GET	/v1/platform/overview	Platform(ViewPlatform)	platform::overview
+public	GET	/v1/platform/workshops	Platform(ViewPlatform)	platform::workshops
+public	GET	/v1/platform/workshops/{id}	Platform(ViewPlatform)	platform::workshop
 public	GET	/v1/platform/workshops/{id}/webshop	Platform(ViewPlatform)	webshop::platform_get
 public	POST	/v1/platform/workshops/{id}/deletion	Platform(AdministerPlatform)	platform::platform_delete_workshop
 public	POST	/v1/platform/workshops/{id}/reconcile	Platform(OperateFleet)	platform::platform_reconcile_workshop

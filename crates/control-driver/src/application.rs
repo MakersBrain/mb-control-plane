@@ -20,6 +20,27 @@ pub enum DriverListen {
     SystemdUnix(PathBuf),
 }
 
+impl DriverListen {
+    /// Binds the configured listener, including systemd socket activation.
+    ///
+    /// Keeping listener acquisition here ensures binary composition cannot
+    /// bypass the driver's transport contract or duplicate descriptor logic.
+    ///
+    /// # Errors
+    ///
+    /// Returns the operating-system bind or socket-adoption error.
+    pub async fn bind(self) -> Result<DriverListener, std::io::Error> {
+        match self {
+            Self::Tcp(address) => TcpListener::bind(address).await.map(DriverListener::Tcp),
+            Self::SystemdUnix(path) => {
+                let listener = control_driver_os::adopt_systemd_unix_listener(&path)
+                    .map_err(std::io::Error::other)?;
+                UnixListener::from_std(listener).map(DriverListener::Unix)
+            }
+        }
+    }
+}
+
 /// Owned asynchronous listener; inherited raw descriptors never cross this boundary.
 pub enum DriverListener {
     /// Bound development TCP listener.
@@ -159,9 +180,7 @@ impl<R> DriverApplication<R> {
             .construct(runtime_credential)
             .await
             .map_err(DriverStartupError::Runtime)?;
-        let listener = bind_listener(listen)
-            .await
-            .map_err(DriverStartupError::Listener)?;
+        let listener = listen.bind().await.map_err(DriverStartupError::Listener)?;
         let supervisor =
             DriverTaskSupervisor::new(task_capacity).map_err(DriverStartupError::Supervision)?;
         Ok(Self {
@@ -170,17 +189,6 @@ impl<R> DriverApplication<R> {
             listener,
             supervisor,
         })
-    }
-}
-
-async fn bind_listener(listen: DriverListen) -> Result<DriverListener, std::io::Error> {
-    match listen {
-        DriverListen::Tcp(address) => TcpListener::bind(address).await.map(DriverListener::Tcp),
-        DriverListen::SystemdUnix(path) => {
-            let listener = control_driver_os::adopt_systemd_unix_listener(&path)
-                .map_err(std::io::Error::other)?;
-            UnixListener::from_std(listener).map(DriverListener::Unix)
-        }
     }
 }
 

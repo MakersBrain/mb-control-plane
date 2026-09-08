@@ -365,6 +365,39 @@ where
     ))
 }
 
+async fn bridge_platform_read_authority(
+    Extension(state): Extension<Arc<control_api::platform::PlatformReadState>>,
+    Extension(scope): Extension<PlatformScope>,
+    mut request: AxumRequest,
+    next: axum::middleware::Next,
+) -> Response {
+    let authority = match state.authorize(scope.principal(), scope.permission()).await {
+        Ok(authority) => authority,
+        Err(error) => return super::platform::platform_error(error).into_response(),
+    };
+    request.extensions_mut().insert(authority);
+    next.run(request).await
+}
+
+fn platform_read_router<S>(
+    lookup: Arc<dyn RouteAuthorizationLookup>,
+    state: Arc<control_api::platform::PlatformReadState>,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let router = control_api::platform::read_router::<S>(state);
+    router
+        .route_layer(axum::middleware::from_fn(bridge_platform_read_authority))
+        .route_layer(axum::middleware::from_fn_with_state(
+            RouteAuthorization {
+                lookup,
+                access: RouteAccess::Platform(PlatformPermission::ViewPlatform),
+            },
+            enforce_route_access,
+        ))
+}
+
 async fn bridge_email_domain_scope(
     mut request: AxumRequest,
     next: axum::middleware::Next,
@@ -684,6 +717,7 @@ macro_rules! public_routes {
             email_domains: Arc<control_api::email_domains::EmailDomainsState>,
             domains: Arc<control_api::domains::DomainsState>,
             webshop: Arc<control_api::webshop::WebshopState>,
+            platform_read: Arc<control_api::platform::PlatformReadState>,
         ) -> Router<Arc<AppState>> {
             let router = control_api::router::version_router::<Arc<AppState>>()
                 .merge(current_identity_router(lookup.clone()))
@@ -704,6 +738,7 @@ macro_rules! public_routes {
                 webshop,
                 Arc::new(crate::telemetry::current_trace_context),
             ));
+            let mut router = router.merge(platform_read_router(lookup.clone(), platform_read));
             $(
                 let mut methods = MethodRouter::<Arc<AppState>>::new();
                 $(
@@ -724,6 +759,7 @@ macro_rules! public_routes {
                 control_api::identity::me_route_spec(),
                 control_api::identity::link_route_spec(),
             ];
+            specs.extend(control_api::platform::read_route_specs());
             specs.extend([
                 $($(
                     PublicRouteSpec {
@@ -748,9 +784,6 @@ macro_rules! public_routes {
 }
 
 public_routes! {
-    "/v1/platform/overview" => [get(platform::platform_overview) => Platform(ViewPlatform)];
-    "/v1/platform/workshops" => [get(platform::platform_workshops) => Platform(ViewPlatform)];
-    "/v1/platform/workshops/{id}" => [get(platform::platform_workshop) => Platform(ViewPlatform)];
     "/v1/platform/workshops/{id}/deletion" => [post(platform::platform_delete_workshop) => Platform(AdministerPlatform)];
     "/v1/platform/workshops/{id}/reconcile" => [post(platform::platform_reconcile_workshop) => Platform(OperateFleet)];
     "/v1/platform/operations" => [get(platform::platform_operations) => Platform(ViewPlatform)];
@@ -1872,6 +1905,7 @@ mod tests {
         let email_domains = crate::api::email_domains_state(&state);
         let domains = crate::api::domains_state(&state);
         let webshop = crate::api::webshop_state(&state);
+        let platform_read = crate::api::platform_read_state(&state);
         let app = build(
             lookup,
             identity_link,
@@ -1879,6 +1913,7 @@ mod tests {
             email_domains,
             domains,
             webshop,
+            platform_read,
         )
         .with_state(state);
         let method = Method::from_bytes(route.method.to_ascii_uppercase().as_bytes())
@@ -2037,6 +2072,7 @@ mod tests {
             crate::api::email_domains_state(&state),
             crate::api::domains_state(&state),
             crate::api::webshop_state(&state),
+            crate::api::platform_read_state(&state),
         )
         .with_state(state.clone())
         .oneshot(
@@ -2057,6 +2093,7 @@ mod tests {
             crate::api::email_domains_state(&state),
             crate::api::domains_state(&state),
             crate::api::webshop_state(&state),
+            crate::api::platform_read_state(&state),
         )
         .with_state(state.clone())
         .oneshot(

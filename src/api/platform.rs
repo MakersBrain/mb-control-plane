@@ -30,50 +30,6 @@ pub(super) fn platform_error(error: control_api::platform::PlatformError) -> Api
     }
 }
 
-pub(super) async fn platform_overview(
-    State(state): State<Arc<AppState>>,
-    Extension(scope): Extension<PlatformScope>,
-) -> ApiResult<Json<PlatformOverviewResponse>> {
-    let authority = application_authority(&state, &scope).await?;
-    control_api::platform::overview(&platform_overview_store(&state.store), &authority)
-        .await
-        .map(Json)
-        .map_err(platform_error)
-}
-
-pub(super) async fn platform_workshops(
-    State(state): State<Arc<AppState>>,
-    Extension(scope): Extension<PlatformScope>,
-) -> ApiResult<Json<Vec<PlatformWorkshopResponse>>> {
-    let authority = application_authority(&state, &scope).await?;
-    control_api::platform::workshops(&platform_overview_store(&state.store), &authority)
-        .await
-        .map(Json)
-        .map_err(platform_error)
-}
-
-pub(super) async fn platform_workshop(
-    State(state): State<Arc<AppState>>,
-    Extension(scope): Extension<PlatformScope>,
-    Path(id): Path<Uuid>,
-) -> ApiResult<Json<PlatformWorkshopDetailResponse>> {
-    let authority = application_authority(&state, &scope).await?;
-    let origins = control_api::platform::PlatformServiceOrigins {
-        scheme: state.public_origin.scheme().to_owned(),
-        tenant_domain: state.tenant_domain.clone(),
-        tenant_public_port: state.tenant_public_port,
-    };
-    control_api::platform::workshop_detail(
-        &platform_overview_store(&state.store),
-        &authority,
-        id,
-        &origins,
-    )
-    .await
-    .map(Json)
-    .map_err(platform_error)
-}
-
 pub(crate) use control_api::platform::DeleteWorkshopBody;
 
 pub(super) async fn platform_delete_workshop(

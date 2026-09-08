@@ -1,6 +1,6 @@
 use std::process::ExitCode;
 
-use control_driver::application::DriverListen;
+use control_driver::application::{DriverListen, DriverListener};
 use control_process_runtime::{shutdown_signal, supervise_shutdown};
 use mb_control_plane::docker_driver::{DockerDriverConfig, build_application};
 
@@ -34,8 +34,15 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let listener = match tokio::net::TcpListener::bind(address).await {
-        Ok(listener) => listener,
+    let listener = match config.listen.clone().bind().await {
+        Ok(DriverListener::Tcp(listener)) => listener,
+        Ok(DriverListener::Unix(_)) => {
+            tracing::error!(
+                error_class = "listen_transport_invalid",
+                "Docker driver listener bind returned a Unix listener"
+            );
+            return ExitCode::FAILURE;
+        }
         Err(error) => {
             tracing::error!(
                 error_class = mb_control_plane::error_reporting::safe_error_class(&error),

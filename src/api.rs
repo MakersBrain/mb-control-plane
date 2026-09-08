@@ -297,6 +297,7 @@ fn app_with_route_lookup(
         email_domains_state(&state),
         domains_state(&state),
         webshop_state(&state),
+        platform_read_state(&state),
     )
         .merge(routes::build_internal(
             state.clone(),
@@ -413,6 +414,17 @@ fn webshop_state(state: &AppState) -> Arc<control_api::webshop::WebshopState> {
         state.public_origin.scheme().to_owned(),
         state.tenant_domain == "localhost",
         state.tenant_public_port,
+    ))
+}
+
+fn platform_read_state(state: &AppState) -> Arc<control_api::platform::PlatformReadState> {
+    Arc::new(control_api::platform::PlatformReadState::new(
+        platform_overview_store(&state.store),
+        control_api::platform::PlatformServiceOrigins {
+            scheme: state.public_origin.scheme().to_owned(),
+            tenant_domain: state.tenant_domain.clone(),
+            tenant_public_port: state.tenant_public_port,
+        },
     ))
 }
 

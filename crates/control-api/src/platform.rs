@@ -1,6 +1,11 @@
 //! Platform administration application workflows.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::response::Response;
+use axum::routing::get;
+use axum::{Extension, Json, Router};
 
 use control_persistence::PersistenceError;
 use control_persistence::api_platform::{PlatformOverviewStore, PrivacyProductionGateStore};
@@ -634,6 +639,130 @@ impl PlatformServiceOrigins {
         }
         Some(origin)
     }
+}
+
+const OVERVIEW_ROUTE: crate::router::PublicRouteSpec = crate::router::PublicRouteSpec {
+    path: "/v1/platform/overview",
+    method: "get",
+    handler: "platform::overview",
+    access: crate::router::RouteAccess::Platform(PlatformPermission::ViewPlatform),
+};
+const WORKSHOPS_ROUTE: crate::router::PublicRouteSpec = crate::router::PublicRouteSpec {
+    path: "/v1/platform/workshops",
+    method: "get",
+    handler: "platform::workshops",
+    access: crate::router::RouteAccess::Platform(PlatformPermission::ViewPlatform),
+};
+const WORKSHOP_ROUTE: crate::router::PublicRouteSpec = crate::router::PublicRouteSpec {
+    path: "/v1/platform/workshops/{id}",
+    method: "get",
+    handler: "platform::workshop",
+    access: crate::router::RouteAccess::Platform(PlatformPermission::ViewPlatform),
+};
+
+/// Least-capability state for the platform read routes.
+#[derive(Clone)]
+pub struct PlatformReadState {
+    store: PlatformOverviewStore,
+    origins: PlatformServiceOrigins,
+}
+
+impl PlatformReadState {
+    /// Constructs the platform read application state.
+    #[must_use]
+    pub fn new(store: PlatformOverviewStore, origins: PlatformServiceOrigins) -> Self {
+        Self { store, origins }
+    }
+
+    /// Revalidates current durable platform roles for a route authority.
+    pub async fn authorize(
+        &self,
+        principal: &Principal,
+        permission: PlatformPermission,
+    ) -> Result<PlatformAuthority, PlatformError> {
+        authorize(&self.store, principal, permission).await
+    }
+}
+
+/// Builds the package-owned platform overview and workshop read routes.
+pub fn read_router<S>(state: Arc<PlatformReadState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(OVERVIEW_ROUTE.path, get(overview_handler))
+        .route(WORKSHOPS_ROUTE.path, get(workshops_handler))
+        .route(WORKSHOP_ROUTE.path, get(workshop_handler))
+        .layer(Extension(state))
+}
+
+/// Returns authoritative metadata for the platform read routes.
+#[must_use]
+pub const fn read_route_specs() -> [crate::router::PublicRouteSpec; 3] {
+    [OVERVIEW_ROUTE, WORKSHOPS_ROUTE, WORKSHOP_ROUTE]
+}
+
+fn http_error(error: PlatformError) -> Response {
+    let kind = match error {
+        PlatformError::Forbidden => crate::error::ApiErrorKind::Forbidden,
+        PlatformError::Validation(message) => crate::error::ApiErrorKind::Validation(message),
+        PlatformError::NotFound => crate::error::ApiErrorKind::NotFound,
+        PlatformError::Gone(message) => crate::error::ApiErrorKind::Gone(message),
+        PlatformError::Conflict(message) => crate::error::ApiErrorKind::Conflict(message),
+        PlatformError::Precondition(message) => crate::error::ApiErrorKind::Precondition(message),
+        PlatformError::PreconditionFailed(message) => {
+            crate::error::ApiErrorKind::PreconditionFailed(message)
+        }
+        PlatformError::Persistence(_) => crate::error::ApiErrorKind::Internal(
+            crate::error::BoundedInternalError::new(["database"], false),
+        ),
+        PlatformError::Timestamp | PlatformError::StoredContract => {
+            crate::error::ApiErrorKind::Internal(crate::error::BoundedInternalError::new(
+                ["contract_drift"],
+                false,
+            ))
+        }
+    };
+    crate::error::into_response(kind)
+}
+
+struct PlatformHttpError(Box<Response>);
+
+impl axum::response::IntoResponse for PlatformHttpError {
+    fn into_response(self) -> Response {
+        *self.0
+    }
+}
+
+async fn overview_handler(
+    Extension(state): Extension<Arc<PlatformReadState>>,
+    Extension(scope): Extension<PlatformAuthority>,
+) -> Result<Json<PlatformOverviewResponse>, PlatformHttpError> {
+    overview(&state.store, &scope)
+        .await
+        .map(Json)
+        .map_err(|error| PlatformHttpError(Box::new(http_error(error))))
+}
+
+async fn workshops_handler(
+    Extension(state): Extension<Arc<PlatformReadState>>,
+    Extension(scope): Extension<PlatformAuthority>,
+) -> Result<Json<Vec<PlatformWorkshopResponse>>, PlatformHttpError> {
+    workshops(&state.store, &scope)
+        .await
+        .map(Json)
+        .map_err(|error| PlatformHttpError(Box::new(http_error(error))))
+}
+
+async fn workshop_handler(
+    Extension(state): Extension<Arc<PlatformReadState>>,
+    Extension(scope): Extension<PlatformAuthority>,
+    axum::extract::Path(id): axum::extract::Path<Uuid>,
+) -> Result<Json<PlatformWorkshopDetailResponse>, PlatformHttpError> {
+    workshop_detail(&state.store, &scope, id, &state.origins)
+        .await
+        .map(Json)
+        .map_err(|error| PlatformHttpError(Box::new(http_error(error))))
 }
 
 fn require_permission(
