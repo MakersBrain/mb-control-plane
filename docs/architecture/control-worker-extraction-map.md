@@ -36,12 +36,12 @@ without reopening `Store::pool()` to the application crate.
 |---|---|---|
 | loop/dispatcher | `telemetry`, `error_reporting`; consumes `control-process-runtime::shutdown_signal` | `serde_json`, `tokio`, `tracing`, `uuid` |
 | configuration | `config`, `outbound_http`, `invitation`; consumes `control-runtime-secrets::SecretString` | `base64`, `reqwest`, `serde_json`, `time`, `url`, `uuid` |
-| domains | `integrations::{cloudflare,odoo}`, route application port | `async-trait`, `serde_json`, `sha2`, `tracing`, `uuid` |
-| onboarding | `integrations::odoo` | `serde_json` |
+| domains | `integrations::cloudflare`, `control-odoo-client`, route application port | `async-trait`, `serde_json`, `sha2`, `tracing`, `uuid` |
+| onboarding | `control-odoo-client` | `serde_json` |
 | email | `outbound_http::TraceRequestBuilderExt`, `invitation` signer | `reqwest`, `serde_json`, `uuid` |
 | email domains | `integrations::scaleway_tem`; startup must replace handler environment reads | `reqwest`, `serde_json`, `uuid` |
 | routes/lifecycle/release | deployment-driver client is already canonical in `control-worker`; lifecycle also needs a crypto port | `async-trait`, `serde_json`, `sha2`, `tokio`, `tracing`, `uuid` |
-| extraction | `integrations::{extraction,odoo,paperless}` and `control-contracts` | `base64`, `serde`, `serde_json`, `sha2`, `tokio`, `tracing`, `url`, `uuid` |
+| extraction | `control-extraction-client`, `control-odoo-client`, `integrations::paperless`, and `control-contracts` | `base64`, `serde`, `serde_json`, `sha2`, `tokio`, `tracing`, `url`, `uuid` |
 | privacy | privacy crypto and bounded HTTP tracing adapters | `aws-lc-rs`, `base64`, `rand`, `reqwest`, `serde_json`, `sha2`, `time`, `tokio`, `tracing`, `uuid` |
 
 The eventual `control-worker/Cargo.toml` dependency set is therefore expected
@@ -57,7 +57,6 @@ concrete errors before moving.
 with their handlers. The following are not worker-exclusive and cannot simply
 be rehomed without creating a forbidden application dependency:
 
-- `odoo` is also consumed by API and driver/privacy code;
 - `paperless` is also consumed by driver/privacy code;
 - `extraction` is also consumed by API and the invoice CLI;
 - `outbound_http` is shared by API, driver, mail gateway, and integrations;

@@ -8,8 +8,8 @@ use axum::http::{HeaderMap, StatusCode};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::integrations::odoo::{OdooClient, PrivacyExportCommand};
 use crate::integrations::paperless::PaperlessClient;
+use control_odoo_client::{OdooClient, PrivacyExportCommand};
 
 use super::{DriverError, DriverState, payload_uuid};
 

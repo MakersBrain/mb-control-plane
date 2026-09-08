@@ -29,9 +29,6 @@ pub mod legacy_application;
 pub mod legacy_modules;
 /// Durable lifecycle command and route-maintenance authority policy.
 pub mod lifecycle;
-/// Authenticated Odoo control-bridge transport.
-#[allow(missing_docs)]
-pub mod odoo;
 /// Webshop-onboarding reconciliation application workflow.
 pub mod onboarding;
 /// Durable-operation execution errors and dispatcher policy.

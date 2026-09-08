@@ -53,11 +53,11 @@ fn provider_error(error: control_domain::IntegrationError, message: &'static str
 fn odoo(
     endpoint: ServiceEndpoint,
     timeout: Duration,
-) -> ApiResult<crate::integrations::odoo::OdooClient> {
+) -> ApiResult<control_odoo_client::OdooClient> {
     let token = control_runtime_secrets::SecretReferenceResolver
         .resolve(&endpoint.secret_reference)
         .map_err(|_| ApiError::Conflict("Odoo SMTP configuration is unavailable"))?;
-    crate::integrations::odoo::OdooClient::new(
+    control_odoo_client::OdooClient::new(
         &endpoint.base_url,
         &token,
         endpoint.database_reference.as_deref(),
@@ -66,7 +66,7 @@ fn odoo(
     .map_err(|error| ApiError::Internal(anyhow::Error::new(error)))
 }
 
-fn response(status: crate::integrations::odoo::WebshopSmtpStatus) -> WebshopSmtpResponse {
+fn response(status: control_odoo_client::WebshopSmtpStatus) -> WebshopSmtpResponse {
     WebshopSmtpResponse {
         transport: status.transport,
         configured: status.configured,
@@ -104,7 +104,7 @@ impl SmtpProvider for OdooSmtpProvider {
         command: ConfigureSmtpCommand,
     ) -> ApiResult<WebshopSmtpResponse> {
         odoo(endpoint, self.0)?
-            .configure_webshop_smtp(&crate::integrations::odoo::WebshopSmtpConfigureCommand {
+            .configure_webshop_smtp(&control_odoo_client::WebshopSmtpConfigureCommand {
                 operation_key: command.operation_key,
                 workshop_id: command.workshop_id,
                 host: command.host,
@@ -125,7 +125,7 @@ impl SmtpProvider for OdooSmtpProvider {
         command: ResetSmtpCommand,
     ) -> ApiResult<WebshopSmtpResponse> {
         odoo(endpoint, self.0)?
-            .reset_webshop_smtp(&crate::integrations::odoo::WebshopSmtpResetCommand {
+            .reset_webshop_smtp(&control_odoo_client::WebshopSmtpResetCommand {
                 operation_key: command.operation_key,
                 workshop_id: command.workshop_id,
             })
@@ -257,7 +257,7 @@ pub(super) async fn get(
         .await
         .map_err(application_error)?;
     let status = odoo(endpoint, state.request_timeout)?
-        .webshop_smtp_status(&crate::integrations::odoo::WebshopSmtpStatusCommand {
+        .webshop_smtp_status(&control_odoo_client::WebshopSmtpStatusCommand {
             workshop_id: scope.workshop_id,
         })
         .await

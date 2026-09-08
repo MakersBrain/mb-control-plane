@@ -199,7 +199,15 @@ def check_test_targets() -> None:
     )
     if targets != actual:
         raise LedgerError(f"integration test-target ledger differs: {targets!r} != {actual!r}")
-    allowed = {"mb-control-plane", "control-worker", "control-api", "control-contracts", "control-driver", "control-persistence"}
+    allowed = {
+        "mb-control-plane",
+        "control-worker",
+        "control-api",
+        "control-contracts",
+        "control-driver",
+        "control-odoo-client",
+        "control-persistence",
+    }
     for entry in entries:
         if entry["destination"] not in allowed:
             raise LedgerError(f"invalid test destination: {entry!r}")
@@ -485,6 +493,7 @@ def check_package_edges() -> None:
         "control-domain",
         "control-contracts",
         "control-extraction-client",
+        "control-odoo-client",
         "control-persistence",
         "control-process-runtime",
     }

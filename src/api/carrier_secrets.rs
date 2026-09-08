@@ -17,7 +17,7 @@ pub(crate) use control_api::carrier_secrets::{
     ResolveCarrierSecretBody,
 };
 
-pub(crate) type CarrierTargetResponse = crate::integrations::odoo::CarrierTarget;
+pub(crate) type CarrierTargetResponse = control_odoo_client::CarrierTarget;
 
 fn application_state(state: &AppState) -> CarrierSecretsState {
     CarrierSecretsState::new(state.tenant_store.clone())
@@ -77,11 +77,11 @@ fn parse_storage_id(reference: &str, workshop: Uuid) -> Option<Uuid> {
 fn odoo(
     endpoint: &ServiceEndpoint,
     timeout: Duration,
-) -> ApiResult<crate::integrations::odoo::OdooClient> {
+) -> ApiResult<control_odoo_client::OdooClient> {
     let token = control_runtime_secrets::SecretReferenceResolver
         .resolve(&endpoint.secret_reference)
         .map_err(|_| ApiError::Conflict("Odoo carrier configuration is unavailable"))?;
-    crate::integrations::odoo::OdooClient::new(
+    control_odoo_client::OdooClient::new(
         &endpoint.base_url,
         &token,
         endpoint.database_reference.as_deref(),
@@ -161,12 +161,12 @@ trait CarrierEffects: Sync {
     async fn bind(
         &self,
         endpoint: &ServiceEndpoint,
-        binding: &crate::integrations::odoo::CarrierSecretBindingCommand,
+        binding: &control_odoo_client::CarrierSecretBindingCommand,
     ) -> Result<(), control_domain::IntegrationError>;
     async fn unbind(
         &self,
         endpoint: &ServiceEndpoint,
-        binding: &crate::integrations::odoo::CarrierSecretBindingCommand,
+        binding: &control_odoo_client::CarrierSecretBindingCommand,
     ) -> Result<(), control_domain::IntegrationError>;
 }
 
@@ -202,7 +202,7 @@ impl CarrierEffects for LiveCarrierEffects<'_> {
     async fn bind(
         &self,
         endpoint: &ServiceEndpoint,
-        binding: &crate::integrations::odoo::CarrierSecretBindingCommand,
+        binding: &control_odoo_client::CarrierSecretBindingCommand,
     ) -> Result<(), control_domain::IntegrationError> {
         odoo(endpoint, self.0.request_timeout)
             .map_err(|_| control_domain::IntegrationError::Unavailable)?
@@ -213,7 +213,7 @@ impl CarrierEffects for LiveCarrierEffects<'_> {
     async fn unbind(
         &self,
         endpoint: &ServiceEndpoint,
-        binding: &crate::integrations::odoo::CarrierSecretBindingCommand,
+        binding: &control_odoo_client::CarrierSecretBindingCommand,
     ) -> Result<(), control_domain::IntegrationError> {
         odoo(endpoint, self.0.request_timeout)
             .map_err(|_| control_domain::IntegrationError::Unavailable)?
@@ -259,7 +259,7 @@ async fn execute_upsert_effects(
     if secret_ref != expected {
         return Err(application_error(CarrierSecretsError::UnknownOutcome));
     }
-    let binding = crate::integrations::odoo::CarrierSecretBindingCommand {
+    let binding = control_odoo_client::CarrierSecretBindingCommand {
         workshop_id: workshop,
         company_id: body.company_id,
         carrier_id: body.carrier_id,
@@ -289,7 +289,7 @@ async fn execute_delete_effects(
     endpoint: &ServiceEndpoint,
     workshop: Uuid,
     operation_key: &str,
-    binding: &crate::integrations::odoo::CarrierSecretBindingCommand,
+    binding: &control_odoo_client::CarrierSecretBindingCommand,
 ) -> ApiResult<()> {
     effects
         .unbind(endpoint, binding)
@@ -461,7 +461,7 @@ pub(super) async fn delete(
                     let cleanup_key = format!("{operation_key}:cleanup-pending");
                     delete_storage(&state, workshop, &cleanup_key, pending).await?;
                 }
-                let binding = crate::integrations::odoo::CarrierSecretBindingCommand {
+                let binding = control_odoo_client::CarrierSecretBindingCommand {
                     workshop_id: workshop,
                     company_id: existing.company_id,
                     carrier_id: existing.carrier_id,
@@ -593,7 +593,7 @@ mod tests {
         async fn bind(
             &self,
             _: &ServiceEndpoint,
-            _: &crate::integrations::odoo::CarrierSecretBindingCommand,
+            _: &control_odoo_client::CarrierSecretBindingCommand,
         ) -> Result<(), control_domain::IntegrationError> {
             self.events.lock().expect("events").push("bind".into());
             self.bind_error.map_or(Ok(()), Err)
@@ -601,7 +601,7 @@ mod tests {
         async fn unbind(
             &self,
             _: &ServiceEndpoint,
-            _: &crate::integrations::odoo::CarrierSecretBindingCommand,
+            _: &control_odoo_client::CarrierSecretBindingCommand,
         ) -> Result<(), control_domain::IntegrationError> {
             self.events.lock().expect("events").push("unbind".into());
             Ok(())
@@ -719,7 +719,7 @@ mod tests {
             bind_error: None,
             delete_error: true,
         };
-        let binding = crate::integrations::odoo::CarrierSecretBindingCommand {
+        let binding = control_odoo_client::CarrierSecretBindingCommand {
             workshop_id: Uuid::new_v4(),
             company_id: 1,
             carrier_id: 2,

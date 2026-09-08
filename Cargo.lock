@@ -642,6 +642,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "control-odoo-client"
+version = "0.1.0"
+dependencies = [
+ "control-domain",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+ "utoipa",
+ "uuid",
+ "wiremock",
+]
+
+[[package]]
 name = "control-persistence"
 version = "0.1.0"
 dependencies = [
@@ -682,6 +698,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "control-domain",
+ "control-odoo-client",
  "control-persistence",
  "control-runtime-secrets",
  "futures-util",
@@ -699,7 +716,6 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
- "utoipa",
  "uuid",
  "wiremock",
 ]
@@ -1872,6 +1888,7 @@ dependencies = [
  "control-driver",
  "control-driver-os",
  "control-extraction-client",
+ "control-odoo-client",
  "control-persistence",
  "control-process-runtime",
  "control-runtime-secrets",

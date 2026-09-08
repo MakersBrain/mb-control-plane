@@ -1,3 +1,5 @@
+//! Typed, credential-safe client for the tenant-owned Odoo control bridge.
+
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -83,7 +85,19 @@ pub struct EntitlementCommand {
     pub signature: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// Bootstrap request containing the tenant bridge credential.
+///
+/// The command intentionally does not implement `Debug`, so generic diagnostic
+/// formatting cannot disclose its bearer credential.
+///
+/// ```compile_fail
+/// use control_odoo_client::TenantBootstrapCommand;
+///
+/// fn diagnostic_format(command: TenantBootstrapCommand) {
+///     let _ = format!("{command:?}");
+/// }
+/// ```
+#[derive(Clone, Serialize)]
 pub struct TenantBootstrapCommand {
     pub operation_key: String,
     pub workshop_id: Uuid,
