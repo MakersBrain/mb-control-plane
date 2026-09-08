@@ -223,6 +223,10 @@ Current measured state:
   handlers and the production privacy-export artifact adapter now live in
   `control-api`; the root retains only compatibility route composition. The
   route-security inventory was regenerated and all route-policy tests pass.
+- The current API credential checkpoint is `d051985` (`refactor: move bearer
+  credential capability to api`). Internal bearer credentials are now an opaque
+  package-owned capability; the root no longer owns credential storage or
+  comparison policy. API unit tests and workspace compilation pass.
 - The latest dormant-driver cleanup is `77398bb` (`refactor: remove dormant
   route publication coordinator`). The unreachable 4,379-line speculative
   coordinator and its three source scans are deleted; active startup continues
