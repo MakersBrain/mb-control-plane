@@ -40,6 +40,12 @@ must not be read as current counts.
 
 Current measured state:
 
+- The latest driver cleanup checkpoint is `cd75c1a` (`refactor: remove dormant
+  route recovery adapter`). It deletes the unconsumed 2,513-line root duplicate
+  and its six SQL constructors without adding a facade; the canonical
+  `control-persistence` recovery adapter remains. Fresh digest-pinned
+  PostgreSQL 17 evidence proves bounded discovery, exact renewal, and forged
+  token/fence rejection in the end-to-end publication recovery scenario.
 - The latest API checkpoint is `87a2242` (`refactor: extract module enable
   transaction`). The canonical persistence transaction now owns module-enable
   admission and writes under a workshop advisory lock with locked authority,
