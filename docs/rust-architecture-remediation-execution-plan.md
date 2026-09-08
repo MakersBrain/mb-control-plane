@@ -4,9 +4,9 @@
 
 This document turns the remaining work in
 `docs/rust-architecture-remediation-plan.md` into an ordered implementation
-sequence. It starts from commit `0804701`, where the workspace architecture
-checks pass and the Rust-source inspection registry contains 48 tests: 91
-literal Rust-source reads and one dynamic manifest scan.
+sequence. It records the baseline at commit `0804701`, where the workspace
+architecture checks passed and the Rust-source inspection registry contained
+48 tests: 91 literal Rust-source reads and one dynamic manifest scan.
 
 This plan is complete only when the final gate in this document passes at one
 revision. Passing an earlier tranche does not waive a later compatibility,
@@ -28,7 +28,7 @@ workspace test and strict Clippy gates pass. The canonical PostgreSQL 17 wrapper
 real digest-pinned Odoo bridge suite, and local exact-SHA five-image release
 dry-run also pass. Remaining work includes the
 rest of the platform API, router/binary facade extraction, production cutover of
-the remaining driver implementation, and the completed semantic scan replacement lane,
+the remaining driver implementation,
 compatibility-root removal, Docker recovery, and the remote exact-SHA release
 workflow status.
 
@@ -1068,15 +1068,16 @@ python3 tools/check_rust_cli_compatibility.py
 
 ## Phase 4 / continuous lane S: eliminate Rust-source inspection tests
 
-The original baseline contained 48 tests. The current remaining inventory is
-the exact allowlist count reported in the consolidated status above (0 at this
-checkpoint).
+The original baseline contained 48 tests. The current inventory is empty: the
+source-scan checker reports 0 registered tests, 0 literal reads, and 0 dynamic
+scans at this checkpoint.
 
 Outstanding rows at this checkpoint: none. All registered source-inspection
 tests have executable behavioral, capability, filesystem, or retirement proof.
 
-Owner matrix for the current row set: none.
-- **D7 (route-set/runtimes + binary handoff):**
+Owner matrix for the current row set: none. The assignment table below is
+retained as historical guidance for auditability; it does not represent
+outstanding work.
 
 This lane starts in Phase 0 and gates every production move in Phases 1–3; it
 is not deferred until after driver extraction. The registry stores current file
@@ -1144,7 +1145,8 @@ Prefer private constructors, opaque tokens, sealed modules, compile-fail
 doctests, and Cargo metadata checks. A forbidden operation should be impossible
 to name or construct, not merely absent from current source.
 
-The four remaining `tests/worker_route_authority.rs` scans require:
+Historical `tests/worker_route_authority.rs` scans were replaced with the
+following proofs, which are now checked in:
 
 - sealed route-mutation authority for generic driver actions;
 - a committed transaction witness required by route application;
@@ -1186,8 +1188,9 @@ python3 -m unittest tools/test_check_rust_source_scans.py
 
 ## Phase 5: add four independent golden artifact families
 
-The current artifact ledger tracks the generated TypeScript API client and
-marks extraction JSON plus three generation digest families unsupported.
+The artifact ledger tracks the generated TypeScript API client, extraction JSON,
+and all three generation digest families. The compatibility-artifact checker
+reports 15 tracked rows and zero unsupported rows at this checkpoint.
 
 ### G1. Extraction v1 fixtures
 
