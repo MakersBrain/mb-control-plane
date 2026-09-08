@@ -67,6 +67,11 @@ Current measured state:
   method-specific authorization bridge, replay headers, handlers, and route
   metadata. The duplicate root governance handlers are deleted; remaining
   platform dashboard and release lifecycle handlers are still root-owned.
+- Platform dashboard read routes are now package-owned for operations, users,
+  status, release listings/details/tenant adoption, email deliveries, and audit
+  events. The shared platform read state, handlers, projections, metadata, and
+  bounded errors live in `control-api`; root composition retains only the
+  authorization bridge and release mutation lifecycle handlers.
 - Privacy read and mutation ownership is now package-owned for platform privacy
   overview, request reads, retention runs, request decisions, processor-task
   acknowledgements, incident commands, and legal-hold commands. Each mutation
