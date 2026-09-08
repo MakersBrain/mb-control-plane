@@ -1,10 +1,10 @@
 use std::process::ExitCode;
 
+use control_api::authentication::Authenticator;
 use control_api::invitation::InvitationVerifier;
 use control_persistence::{Store, TenantStore};
 use control_process_runtime::{shutdown_signal, supervise_shutdown};
 use mb_control_plane::api::AppState;
-use mb_control_plane::auth::Authenticator;
 use mb_control_plane::{Config, app};
 
 fn startup_failure(error_class: &'static str) -> ExitCode {
@@ -78,6 +78,7 @@ async fn main() -> ExitCode {
         }
     };
     if let Err(error) = auth.warm().await {
+        let error = anyhow::Error::new(error);
         let (error_classes, error_chain_truncated) =
             mb_control_plane::error_reporting::safe_anyhow_chain(&error);
         tracing::error!(

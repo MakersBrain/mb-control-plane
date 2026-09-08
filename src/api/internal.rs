@@ -56,8 +56,14 @@ impl InternalEffects for RootInternalEffects<'_> {
                 .await
                 .map(|identity| identity.subject)
                 .map_err(|error| match error {
-                    ApiError::Unauthenticated => InternalEffectError::Unauthorized,
-                    _ => InternalEffectError::Unavailable,
+                    control_api::authentication::AuthenticationError::Unauthenticated => {
+                        InternalEffectError::Unauthorized
+                    }
+                    control_api::authentication::AuthenticationError::MetadataUnavailable
+                    | control_api::authentication::AuthenticationError::InvalidClient
+                    | control_api::authentication::AuthenticationError::Persistence => {
+                        InternalEffectError::Unavailable
+                    }
                 })
         })
     }

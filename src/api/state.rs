@@ -5,7 +5,7 @@ use std::sync::Arc;
 use axum::extract::FromRef;
 
 use super::AppState;
-use crate::auth::Authenticator;
+use control_api::authentication::Authenticator;
 use control_persistence::{Store, TenantStore};
 
 #[derive(Clone)]

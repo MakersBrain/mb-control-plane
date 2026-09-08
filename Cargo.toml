@@ -126,7 +126,6 @@ control-domain = { path = "crates/control-domain" }
 control-contracts = { path = "crates/control-contracts" }
 control-api = { path = "crates/control-api" }
 control-driver = { path = "crates/control-driver" }
-control-driver-os = { path = "crates/control-driver-os" }
 control-extraction-client = { path = "crates/control-extraction-client" }
 control-odoo-client = { path = "crates/control-odoo-client" }
 control-paperless-client = { path = "crates/control-paperless-client" }

@@ -108,6 +108,14 @@ Current measured state:
   binding transport.
 - The root `command` compatibility module is removed; API and PostgreSQL
   evidence now import `control_persistence::api_commands` directly.
+- The root `auth` compatibility facade is removed. OIDC verification and
+  identity resolution use `control_api::authentication::Authenticator`
+  directly; route authority scopes are defined beside root route composition,
+  and authentication error projection remains explicit in `ApiError`.
+- The root authentication compatibility facade is removed. API composition now
+  uses `control_api::authentication::Authenticator` directly, while route
+  scope types remain local to the composition boundary; the compatibility and
+  import ledgers no longer register `mb_control_plane::auth`.
 - The complete five-route webshop HTTP family is owned by `control-api` at
   `de196ff` (`refactor: move webshop routes to API package`):
   platform and workshop dashboards, refresh, completion, and deactivation use

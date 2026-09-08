@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use super::*;
-use crate::auth::WorkshopScope;
+use crate::api::routes::WorkshopScope;
 use axum::extract::Extension;
 use control_api::smtp::{
     ConfigurePreparation, ConfigureSmtpCommand, ResetPreparation, ResetSmtpCommand, SmtpError,

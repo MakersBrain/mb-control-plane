@@ -22,9 +22,10 @@ use tower_http::trace::TraceLayer;
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 use uuid::Uuid;
 
+use crate::api::routes::{PlatformScope, Principal, VerifiedToken, WorkshopScope};
 use crate::api_error::ApiError;
-use crate::auth::{Authenticator, PlatformScope, Principal, VerifiedToken, WorkshopScope};
 use crate::config::ApiStateConfig;
+use control_api::authentication::Authenticator;
 use control_api::invitation::InvitationVerifier;
 use control_domain::normalize_email;
 use control_extraction_client::ExtractionBrokerClient;
@@ -478,7 +479,14 @@ async fn enforce_privacy_production_gate(
 }
 
 async fn principal(state: &AppState, headers: &HeaderMap) -> ApiResult<Principal> {
-    state.auth.authenticate(headers, &state.store).await
+    state
+        .auth
+        .authenticate(
+            headers,
+            &control_persistence::api_authentication::AuthenticationStore::new(state.store.clone()),
+        )
+        .await
+        .map_err(Into::into)
 }
 
 fn idempotency(headers: &HeaderMap) -> ApiResult<&str> {

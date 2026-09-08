@@ -61,6 +61,17 @@ impl From<control_persistence::PersistenceError> for ApiError {
     }
 }
 
+impl From<control_api::authentication::AuthenticationError> for ApiError {
+    fn from(error: control_api::authentication::AuthenticationError) -> Self {
+        match error {
+            control_api::authentication::AuthenticationError::Unauthenticated => {
+                Self::Unauthenticated
+            }
+            error => Self::Internal(anyhow::Error::new(error)),
+        }
+    }
+}
+
 impl From<control_api::internal::TenantBridgeAuthorizationError> for ApiError {
     fn from(error: control_api::internal::TenantBridgeAuthorizationError) -> Self {
         match error {

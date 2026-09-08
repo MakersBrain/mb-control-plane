@@ -1,7 +1,7 @@
 use super::*;
 use axum::Extension;
 
-use crate::auth::WorkshopScope;
+use crate::api::routes::WorkshopScope;
 
 use control_api::recovery::{DuplicateBody, RecoveryPointBody, RestoreBody};
 

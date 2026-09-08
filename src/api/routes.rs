@@ -5,10 +5,44 @@ use axum::extract::rejection::RawPathParamsRejection;
 use axum::extract::{RawPathParams, Request as AxumRequest};
 use axum::routing::MethodRouter;
 use control_api::authentication::WorkshopRouteMembership;
+pub(crate) use control_api::authentication::{PlatformPermission, Principal, VerifiedToken};
 use control_api::router::{PublicRouteSpec, RouteAccess};
 
-use crate::auth::{PlatformPermission, PlatformScope, Principal, VerifiedToken, WorkshopScope};
-use control_domain::WorkshopPermission;
+use control_domain::{WorkshopPermission, WorkshopRole};
+
+/// Workshop authority admitted by the root route middleware.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct WorkshopScope {
+    pub workshop_id: Uuid,
+    pub principal_id: Uuid,
+    pub role: WorkshopRole,
+    pub authority_epoch: i32,
+    pub permission: WorkshopPermission,
+}
+
+/// Platform authority admitted by the root route middleware.
+#[derive(Debug, Clone)]
+pub(crate) struct PlatformScope {
+    principal: Principal,
+    permission: PlatformPermission,
+}
+
+impl PlatformScope {
+    pub(crate) fn new(principal: Principal, permission: PlatformPermission) -> Self {
+        Self {
+            principal,
+            permission,
+        }
+    }
+
+    pub(crate) fn principal(&self) -> &Principal {
+        &self.principal
+    }
+
+    pub(crate) fn permission(&self) -> PlatformPermission {
+        self.permission
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum InternalRouteAccess {
@@ -123,7 +157,7 @@ pub(crate) trait RouteAuthorizationLookup: Send + Sync {
 #[async_trait]
 impl RouteAuthorizationLookup for AppState {
     async fn verify_bearer(&self, headers: &HeaderMap) -> ApiResult<VerifiedToken> {
-        self.auth.verify_headers(headers).await
+        self.auth.verify_headers(headers).await.map_err(Into::into)
     }
 
     async fn principal(&self, headers: &HeaderMap) -> ApiResult<Principal> {

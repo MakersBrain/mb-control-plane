@@ -4,7 +4,6 @@ application	root_import	destination	prerequisite	scope	class
 control-api	Config	api-binary-composition	R2	temporary	process-composition
 control-api	api	control-api	R2	production	process-composition
 control-api	api_error	control-api	R2	production	process-composition
-control-api	auth	control-api	R2	production	application-integration-adapter
 control-api	config	control-api	R2	production	startup-validation
 control-api	error_reporting	control-api	R2	production	application-integration-adapter
 control-api	integrations	control-api	R2	production	application-integration-adapter

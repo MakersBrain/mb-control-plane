@@ -2,7 +2,7 @@
 
 use super::*;
 
-use crate::auth::WorkshopScope;
+use crate::api::routes::WorkshopScope;
 use crate::outbound_http::TraceRequestBuilderExt as _;
 use axum::extract::Extension;
 use control_api::carrier_secrets::{
