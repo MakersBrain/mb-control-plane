@@ -40,7 +40,13 @@ must not be read as current counts.
 
 Current measured state:
 
-- The latest production checkpoint is `26502fa` (`refactor: move extraction
+- The latest production checkpoint is `910a26f` (`refactor: extract workshop
+  module listing`). The immutable capability catalogue now has one owner in
+  `control-domain`; `control-persistence` owns a tenant-bound repeatable-read
+  module snapshot with exact role/epoch revalidation; and `control-api` owns
+  deterministic projection. This deletes four production SQL sites and the
+  duplicate handler from root `src/api.rs`, with live PostgreSQL 17 authority
+  and isolation evidence. The preceding checkpoint is `26502fa` (`refactor: move extraction
   composition to worker`). `control-worker` now owns the concrete production
   effects and both live dispatch paths call it directly; the complete root
   `src/workers` module is deleted without a facade. The preceding checkpoint is
@@ -116,11 +122,11 @@ Current measured state:
   and all 12 stable executable names. Earlier prose counted 32 before the first
   ten internal rows were retired; the checked TSV is authoritative.
 - Compatibility-source SQL inventory currently contains 17 lexical query
-  constructors in `src/worker.rs` (all inline test fixtures), 24 across
+  constructors in `src/worker.rs` (all inline test fixtures), 20 across
   `src/api.rs` and `src/api/**`, and
   170 across `src/docker_driver.rs` and `src/docker_driver/**`. These are mixed
   production and inline-test counts, not a claim that every occurrence is a
-  production query. Root `src/api.rs` retains 10 production SQL constructors;
+  production query. Root `src/api.rs` retains six production SQL constructors;
   root `src/docker_driver/release.rs` now retains zero.
 
 Execute the remaining work in this order:
@@ -186,6 +192,10 @@ Execute the remaining work in this order:
    policy own active tenant-bound role/epoch observation, 404 concealment and
    403/500 taxonomy remain exact, mutation workflows still revalidate durable
    authority, and disposable PostgreSQL evidence passes.
+   Workshop module listing is complete at `910a26f`: domain owns the immutable
+   catalogue, persistence owns the coherent tenant snapshot and exact durable
+   authority check, API owns projection, and four root SQL constructors plus
+   the duplicate handler are deleted with disposable PostgreSQL evidence.
    Finish route-state,
    router, authentication/error, OpenAPI, application-startup, and binary-facade
    ownership only after their named persistence capabilities exist. Each commit
