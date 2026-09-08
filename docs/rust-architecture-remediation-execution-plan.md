@@ -71,7 +71,7 @@ Current measured state:
   domain/route/onboarding shims, removed five driver facades, and retired one
   registered lexical source test.
 - The last clean full local Rust architecture run passed on exact checkpoint
-  `89be255`. Every gate passed. Focused compile, strict Clippy, architecture,
+  `5e3d2a7`. Every gate passed. Focused compile, strict Clippy, architecture,
   and semantic PostgreSQL gates also pass for the current checkpoints. A later
   full-wrapper attempt was discarded because it overlapped an uncommitted
   worker import edit; it is not evidence for or against a clean revision. The rollback,
