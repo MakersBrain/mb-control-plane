@@ -40,6 +40,13 @@ must not be read as current counts.
 
 Current measured state:
 
+- The latest API ownership checkpoint is `1a7878f` (`refactor: extract webshop
+  mutation transactions`). Persistence owns refresh, completion, and
+  deactivation as lifecycle-fenced atomic workflows; `control-api` owns strict
+  endpoint-specific replay and wire projection. Fresh PostgreSQL 17 evidence
+  covers all three mutations, lock interleavings, exact durable command/audit/
+  trace payloads, replay, stale authority/CAS, no-op paths, and late rollback.
+  The final production SQL helpers are deleted from root `src/api.rs`.
 - The latest dormant-driver cleanup is `b7bf813` (`refactor: remove dormant
   retention coordinators`). Both unregistered root retention coordinators were
   deleted after repository-wide zero-consumer proof; canonical bounded
@@ -166,10 +173,11 @@ Current measured state:
 - Compatibility-source SQL inventory currently contains zero lexical query
   constructors in `src/worker.rs`; its former 17 inline test queries now live in
   the package-owned `control-persistence` worker-runtime PostgreSQL target. The
-  remaining inventory contains 16 across `src/api.rs` and `src/api/**`, and
+  remaining inventory contains 12 inline-test constructors across `src/api.rs`
+  and `src/api/**`, and
   160 across `src/docker_driver.rs` and `src/docker_driver/**`. These are mixed
   production and inline-test counts, not a claim that every occurrence is a
-  production query. Root `src/api.rs` retains two production SQL constructors;
+  production query. Root `src/api.rs` retains zero production SQL constructors;
   root `src/docker_driver/release.rs` now retains zero.
 
 Execute the remaining work in this order:
