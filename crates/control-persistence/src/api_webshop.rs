@@ -718,12 +718,12 @@ mod tests {
             .execute(store.pool())
             .await
             .unwrap();
-        sqlx::query("insert into control.capability_registry_versions(version,source_digest,active) values(1,$1,true)")
+        sqlx::query("insert into control.capability_registry_versions(version,source_digest,active) values(1,$1,true) on conflict (version) do nothing")
             .bind(format!("sha256:{}", "1".repeat(64)))
             .execute(store.pool())
             .await
             .unwrap();
-        sqlx::query("insert into control.capability_registry_entries(registry_version,capability_key,odoo_modules,minimum_release,enforcement_adapter) values(1,'webshop',array['website_sale'],'test','odoo_modules')")
+        sqlx::query("insert into control.capability_registry_entries(registry_version,capability_key,odoo_modules,minimum_release,enforcement_adapter) values(1,'webshop',array['website_sale'],'test','odoo_modules') on conflict do nothing")
             .execute(store.pool())
             .await
             .unwrap();
