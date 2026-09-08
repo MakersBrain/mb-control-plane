@@ -40,14 +40,16 @@ must not be read as current counts.
 
 Current measured state:
 
-- The email-domain API family is package-owned end to end: four Axum handlers,
+- The email-domain API family is package-owned end to end at `1ca20e0`
+  (`refactor: move email domain routes to API package`): four Axum handlers,
   method-specific route metadata, least-capability state, request-time trace
   injection, bounded errors, and strict replay projection live in
   `control-api`. The root compatibility handler and its sole adapter state are
   deleted; root composition retains only workshop authorization and scope
   bridging. Existing disposable-PostgreSQL workflow evidence remains canonical.
 - Shared privacy cryptography is now owned by the dependency-light
-  `control-privacy-crypto` crate. Its concrete capability, startup inputs,
+  `control-privacy-crypto` crate at `77d9458` (`refactor: extract shared privacy
+  cryptography`). Its concrete capability, startup inputs,
   artifact/decryptor ports, and six semantic tests moved together; API,
   driver, and worker composition import it directly, and the root module and
   validation facade are deleted.
