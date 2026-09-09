@@ -682,6 +682,9 @@ Execute the remaining work in this order:
    feature-isolated behind `driver-release-route-drafts`; they are absent from
    the default application graph and compiled only by the explicit all-features
    audit, preserving a checked path for future proven activation or deletion.
+   The explicit all-features persistence target passes its parked-draft
+   semantic tests (88 passed, 13 environment-gated), while the default target
+   excludes those modules.
 5. **Retire the 19 source-inspection tests with semantic evidence.** Delete each
    allowlist row in the same commit as its executable PostgreSQL, filesystem,
    recording-port, compile-fail, graph, activation, or deletion proof. Never
