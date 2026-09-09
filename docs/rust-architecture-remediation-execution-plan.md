@@ -1423,6 +1423,10 @@ The exact lower-case unprefixed SHA-256 hex grammar used by recovery evidence
 is now package-owned by `control_driver::application::valid_sha256_hex`, removing
 the duplicate root predicate (`309c2d6`).
 
+Gateway, runtime-backend, and release-observation prefixed digest checks now
+reuse that same package predicate while preserving module-specific errors
+(`d0100cb`).
+
 PostgreSQL identifier validation in the live driver now reuses the canonical
 `control_persistence::driver_postgres::safe_identifier` predicate rather than
 maintaining a second grammar (`6fb7f53`).
