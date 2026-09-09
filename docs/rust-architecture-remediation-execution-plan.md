@@ -2367,6 +2367,12 @@ keeping the root limited to wiring root-owned state into the package capability.
 Workshop tests, workspace check, strict Clippy, architecture-ledger, and
 zero-source-scan checks pass.
 
+API recovery-composition checkpoint (2026-09-09): the single-use root
+`recovery_persistence` constructor helper was removed. Recovery routes now
+instantiate `control_persistence::api_recovery::RecoveryPersistence` directly
+at each package call site. Recovery tests, workspace check, strict Clippy,
+architecture-ledger, and zero-source-scan checks pass.
+
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current
