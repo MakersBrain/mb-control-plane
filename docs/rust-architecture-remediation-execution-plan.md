@@ -2073,7 +2073,7 @@ The strict workspace Clippy gate (`cargo clippy --workspace --all-targets
 --offline -- -D warnings`) also passes at the current revision.
 
 Verification note (2026-09-09): isolated package test runs pass for
-`control-driver` (162 tests plus 12 doctests), `control-api` (100 unit tests
+`control-driver` (162 tests plus 12 doctests), `control-api` (101 unit tests
 plus 5 doctests), and `control-worker` (148 unit tests plus 2 doctests). These
 results provide package-level evidence but do not yet prove that each package
 owns its complete production application; the corresponding definition-of-
@@ -2278,7 +2278,7 @@ secret files directly through the bounded package-owned loader. Workspace
 check, strict Clippy, formatting, architecture-ledger, and zero-source-scan
 checks pass.
 
-Checklist audit (2026-09-09): five definition-of-complete rows remain open:
+Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current
 static, package, or live-service evidence; no unchecked row is treated as
@@ -2324,7 +2324,7 @@ complete by inference.
 - [x] Workspace formatting, Clippy, unit tests, doctests, rustdoc, release build,
   graph checks, ledgers, and diff hygiene pass at the current revision. The
   full repository verifier completed successfully on exact code revision
-  `7c92a84`
+  `8ebc8be`
   after the transport and driver startup extractions; external Docker, Odoo,
   and release suites remain separately gated on their required environments.
 
