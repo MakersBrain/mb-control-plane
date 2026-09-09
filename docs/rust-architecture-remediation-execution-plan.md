@@ -1317,6 +1317,15 @@ only its domain-specific lifecycle implementation. This reduces the root
 application facade without changing either driver binary's listener or drain
 behavior.
 
+The driver transport capability is now package-owned as
+`control_driver::application::DriverTransport` (`ceb3615`). Runtime and Rauthy
+client construction, including bounded timeouts, optional Unix-socket wiring,
+and one-way Rauthy credential consumption, occur behind that constructor. The
+root retains only domain `DriverState` composition and no longer defines a
+duplicate runtime/client wrapper. Remaining D7 work is moving persistence,
+secret-backed configuration, and orchestration state behind package-owned
+capabilities before deleting the root driver implementation.
+
 The startup constructor now consumes `rauthy_admin_key` with `mem::take` while
 building the authenticated client, so the retained `DriverState.config` no
 longer contains that credential; the field is now an `Option` that is consumed
