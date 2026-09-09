@@ -1451,6 +1451,10 @@ Administrative database creation now uses the pool-backed
 `control_persistence::driver_postgres::ensure_database_on_pool` capability, so
 the root PostgreSQL module no longer owns that SQL workflow (`e1be92c`).
 
+Administrative database replacement and drop now use the corresponding
+pool-backed persistence capabilities; the root PostgreSQL module no longer
+contains duplicate create/replace/drop SQL (`2b4c400`).
+
 PostgreSQL identifier validation in the live driver now reuses the canonical
 `control_persistence::driver_postgres::safe_identifier` predicate rather than
 maintaining a second grammar (`6fb7f53`).
