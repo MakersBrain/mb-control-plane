@@ -2328,6 +2328,12 @@ gateway contract implementation is duplicated in the compatibility root.
 Gateway tests, workspace check, strict Clippy, architecture-ledger, and
 zero-source-scan checks pass.
 
+Extraction-broker configuration checkpoint (2026-09-09): the unused
+`broker_environment` alias was removed. Vision-provider startup now uses the
+single bounded `broker_configuration` accessor directly; broker tests,
+workspace check, strict Clippy, architecture-ledger, and zero-source-scan
+checks pass.
+
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current
