@@ -2106,9 +2106,10 @@ selection because `REGISTRY` is not configured; the read-only private-package
 
 Verification note (2026-09-09): PostgreSQL (20 targets), Docker recovery, and
 release dry-run wrappers all pass self-validation, and the external-wrapper
-unit suite passes. These checks validate target selection and fail-closed
-behavior only; live service execution remains unavailable without the required
-database, Odoo, registry, signing-key, and release credentials.
+unit suite passes. The PostgreSQL wrapper has additionally passed its complete
+live matrix against a disposable PostgreSQL 17 server; Docker recovery and
+release dry-run live execution remain gated on their required runtime,
+registry, signing-key, and release credentials.
 
 Live bridge attempt (2026-09-09): the local Odoo containers were reachable on
 their published HTTP ports, but all eight ignored `control-worker` bridge
@@ -2180,10 +2181,17 @@ The final revision must also have successful required CI statuses for Rust
 architecture, PostgreSQL architecture, Odoo bridge, Docker recovery, and release
 dry-run. All statuses must refer to that exact SHA.
 
-Checklist audit (2026-09-09): six definition-of-complete rows remain open:
+PostgreSQL live verification (2026-09-09): a disposable PostgreSQL 17
+container ran `tools/verify-postgres-suites.sh` through the full schema,
+aggregate, startup-publication, API, worker, driver, and runtime-role matrix.
+Every target passed and the wrapper cleaned up its temporary databases before
+the container was removed. This confirms the PostgreSQL gate against a real
+server, not only the wrapper self-test.
+
+Checklist audit (2026-09-09): five definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
-and the three live external-service gates. All other rows are checked with
-current static, package, or wrapper evidence; no unchecked row is treated as
+and the two live Docker/release gates. All other rows are checked with current
+static, package, or live-service evidence; no unchecked row is treated as
 complete by inference.
 
 ## Definition of complete
