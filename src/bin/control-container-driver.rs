@@ -1,8 +1,11 @@
 use std::process::ExitCode;
 
-use control_driver::application::{DriverListen, DriverListener, DriverServerError, serve_driver};
+use control_driver::application::{
+    DriverLifecycle, DriverListen, DriverListener, DriverServerApplication, DriverServerError,
+    serve_driver,
+};
 use control_driver::config::DriverStartupConfig;
-use mb_control_plane::docker_driver::{DriverApplication, build_application};
+use mb_control_plane::docker_driver::build_application;
 
 fn startup_failure(error_class: &'static str) -> ExitCode {
     eprintln!(
@@ -11,7 +14,10 @@ fn startup_failure(error_class: &'static str) -> ExitCode {
     ExitCode::FAILURE
 }
 
-async fn serve_application(listener: DriverListener, application: DriverApplication) -> ExitCode {
+async fn serve_application(
+    listener: DriverListener,
+    application: DriverServerApplication<DriverLifecycle>,
+) -> ExitCode {
     let (router, lifecycle) = application.into_parts();
     match serve_driver(listener, router, lifecycle).await {
         Ok(()) => ExitCode::SUCCESS,

@@ -20,13 +20,13 @@ use url::Url;
 use uuid::Uuid;
 
 use control_driver::application::{
-    DriverAdmission, DriverError, DriverTransport, ResourceLockRegistry,
-    fleet_reconciliation_inconclusive, prepare_startup_files, readiness_status,
-    runtime_secret_root, safe_component_path, secret_value, secure_directory, tenant_bridge_secret,
-    tenant_key, valid_job_secret_name, valid_resource_key, valid_runtime_name, valid_sha256_hex,
-    validate_digest_pinned_image, validate_hostname, validate_s3_storage_ref,
-    validate_secret_relative_path, validate_storage_ref, write_protected_configuration,
-    write_secret,
+    DriverAdmission, DriverError, DriverLifecycle, DriverServerApplication, DriverTransport,
+    ResourceLockRegistry, fleet_reconciliation_inconclusive, prepare_startup_files,
+    readiness_status, runtime_secret_root, safe_component_path, secret_value, secure_directory,
+    tenant_bridge_secret, tenant_key, valid_job_secret_name, valid_resource_key,
+    valid_runtime_name, valid_sha256_hex, validate_digest_pinned_image, validate_hostname,
+    validate_s3_storage_ref, validate_secret_relative_path, validate_storage_ref,
+    write_protected_configuration, write_secret,
 };
 use control_driver::config::{DriverStartupConfig, scrub_postgres_admin_url};
 use control_driver::host_guard;
@@ -81,14 +81,9 @@ struct DriverState {
     startup: DriverStartupAuthority,
 }
 
-/// The HTTP router and the asynchronous work lifecycle that must outlive it.
-pub type DriverApplication = control_driver::application::DriverServerApplication<DriverLifecycle>;
-
-pub type DriverLifecycle = control_driver::application::DriverLifecycle;
-
 pub async fn build_application(
     mut config: DriverStartupConfig,
-) -> anyhow::Result<DriverApplication> {
+) -> anyhow::Result<DriverServerApplication<DriverLifecycle>> {
     prepare_startup_files(&mut config)?;
     let instance_id = Uuid::new_v4();
     let database_url = std::mem::take(&mut config.database_url)
@@ -139,7 +134,7 @@ pub async fn build_application(
         .route("/v1/tenants/{workshop}/{action}", post(tenant))
         .route("/v1/privacy/{workshop}/export", post(privacy::export))
         .with_state(state.clone());
-    Ok(DriverApplication::new(
+    Ok(DriverServerApplication::new(
         router,
         DriverLifecycle::new(task_lifecycle, state.clone()),
     ))
