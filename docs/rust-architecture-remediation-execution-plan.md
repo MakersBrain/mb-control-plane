@@ -2284,6 +2284,13 @@ secret files directly through the bounded package-owned loader. Workspace
 check, strict Clippy, formatting, architecture-ledger, and zero-source-scan
 checks pass.
 
+Root transport-wrapper checkpoint (2026-09-09): the compatibility root's
+forwarding HTTP builders and unused tenant transport pool were removed from
+`outbound_http`. Production adapters already call `control-http-client`
+directly; the root module now retains only the request-local trace-context
+extension that still has active callers. Focused trace/redirect tests,
+workspace compilation, architecture ledgers, and zero-source-scan checks pass.
+
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current
