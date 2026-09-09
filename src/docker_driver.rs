@@ -14,7 +14,6 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgPool, Row};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::RwLock;
 use url::Url;
 use uuid::Uuid;
@@ -3251,7 +3250,7 @@ mod tests {
 
     #[test]
     fn paperless_redis_acl_excludes_shared_service_administration() {
-        let rules = redis_acl_arguments("tenant", "password", "mb:tenant:");
+        let rules = control_driver::redis_acl::acl_arguments("tenant", "password", "mb:tenant:");
         let position = |rule: &str| {
             rules
                 .iter()

@@ -20,6 +20,8 @@ pub mod provisioning;
 pub mod recovery_contracts;
 /// Authorized recovery and maintenance orchestration.
 pub mod recovery_orchestration;
+/// Tenant-scoped Redis ACL provisioning.
+pub mod redis_acl;
 /// Immutable release-overlay generation filesystem typestates.
 pub mod release_generation_fs;
 /// Fleet release adoption and publication orchestration.

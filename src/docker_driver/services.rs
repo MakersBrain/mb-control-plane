@@ -8,74 +8,9 @@ pub(super) async fn ensure_redis_acl(
     password: &str,
     prefix: &str,
 ) -> Result<(), DriverError> {
-    if let Some(path) = address.strip_prefix("unix:") {
-        let mut stream = tokio::net::UnixStream::connect(path)
-            .await
-            .map_err(DriverError::internal)?;
-        return send_redis_acl(&mut stream, username, password, prefix).await;
-    }
-    let mut stream = tokio::net::TcpStream::connect(address)
+    control_driver::redis_acl::ensure_acl(address, username, password, prefix)
         .await
-        .map_err(DriverError::internal)?;
-    send_redis_acl(&mut stream, username, password, prefix).await
-}
-
-async fn send_redis_acl<S>(
-    stream: &mut S,
-    username: &str,
-    password: &str,
-    prefix: &str,
-) -> Result<(), DriverError>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    let arguments = redis_acl_arguments(username, password, prefix);
-    let mut command = format!("*{}\r\n", arguments.len());
-    for argument in arguments {
-        command.push_str(&format!("${}\r\n{}\r\n", argument.len(), argument));
-    }
-    stream
-        .write_all(command.as_bytes())
-        .await
-        .map_err(DriverError::internal)?;
-    let mut response = [0_u8; 128];
-    let count = stream
-        .read(&mut response)
-        .await
-        .map_err(DriverError::internal)?;
-    if !response[..count].starts_with(b"+OK") {
-        return Err(DriverError::internal("Redis rejected tenant ACL"));
-    }
-    Ok(())
-}
-
-pub(super) fn redis_acl_arguments(username: &str, password: &str, prefix: &str) -> Vec<String> {
-    vec![
-        "ACL".into(),
-        "SETUSER".into(),
-        username.into(),
-        "reset".into(),
-        "on".into(),
-        format!(">{password}"),
-        format!("~{prefix}*"),
-        format!("&{prefix}*"),
-        // Redis checks a PSUBSCRIBE pattern literally against ACL channel
-        // patterns, so the Celery pidbox subscription needs its own rule.
-        format!("&{prefix}/0.celery.pidbox"),
-        "+@all".into(),
-        // Paperless/Celery needs ordinary data, transaction, Pub/Sub and Lua
-        // commands. It must never be able to alter shared Redis configuration,
-        // ACL users, persistence, replication, or another tenant's database.
-        "-@admin".into(),
-        "-@dangerous".into(),
-        "+eval".into(),
-        "+eval_ro".into(),
-        "+evalsha".into(),
-        "+evalsha_ro".into(),
-        "+script|exists".into(),
-        "+script|load".into(),
-        "+script|kill".into(),
-    ]
+        .map_err(|error| DriverError::internal(error.to_string()))
 }
 
 pub(super) async fn ensure_oidc_clients(
