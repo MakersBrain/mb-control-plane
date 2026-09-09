@@ -2056,6 +2056,13 @@ wiremock timeout was transient and passed in focused rerun.
 The strict workspace Clippy gate (`cargo clippy --workspace --all-targets
 --offline -- -D warnings`) also passes at the current revision.
 
+Verification note (2026-09-09): isolated package test runs pass for
+`control-driver` (163 tests plus 13 doctests), `control-api` (100 unit tests
+plus 5 doctests), and `control-worker` (147 unit tests plus 2 doctests). These
+results provide package-level evidence but do not yet prove that each package
+owns its complete production application; the corresponding definition-of-
+complete boxes remain intentionally open.
+
 Live-gate note (2026-09-08): the live wrapper currently stops before build
 selection because `REGISTRY` is not configured; the read-only private-package
 `GITHUB_TOKEN` and `REPOSITORY_PREFIX` inputs are absent as well.
