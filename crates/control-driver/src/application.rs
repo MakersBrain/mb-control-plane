@@ -231,6 +231,16 @@ pub enum DigestImageError {
     Invalid,
 }
 
+/// Projects startup readiness and task admission into an HTTP status.
+#[must_use]
+pub fn readiness_status(startup_ready: bool, accepting_tasks: bool) -> axum::http::StatusCode {
+    if startup_ready && accepting_tasks {
+        axum::http::StatusCode::OK
+    } else {
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    }
+}
+
 /// Bounded Docker Engine client used by driver effects.
 #[derive(Clone)]
 pub struct DriverRuntimeClient {
@@ -638,6 +648,19 @@ mod tests {
                 "A".repeat(64)
             )),
             Err(DigestImageError::Invalid)
+        );
+    }
+
+    #[test]
+    fn readiness_requires_both_startup_and_admission() {
+        assert_eq!(readiness_status(true, true), axum::http::StatusCode::OK);
+        assert_eq!(
+            readiness_status(false, true),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            readiness_status(true, false),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
         );
     }
 }

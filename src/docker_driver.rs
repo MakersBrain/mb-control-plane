@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use control_domain::IntegrationError;
 use control_driver::application::{
-    DriverAdmission, DriverListen, DriverTransport, ResourceLockRegistry,
+    DriverAdmission, DriverListen, DriverTransport, ResourceLockRegistry, readiness_status,
     validate_digest_pinned_image, validate_tenant_domain,
 };
 use control_driver::host_guard;
@@ -641,14 +641,6 @@ async fn ready(State(state): State<Arc<DriverState>>) -> Response {
         state.startup.admission.is_accepting(),
     );
     (status, Json(report)).into_response()
-}
-
-fn readiness_status(startup_ready: bool, accepting_tasks: bool) -> StatusCode {
-    if startup_ready && accepting_tasks {
-        StatusCode::OK
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE
-    }
 }
 
 #[tracing::instrument(
