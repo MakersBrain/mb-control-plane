@@ -2143,6 +2143,11 @@ The same package now owns the validated S3/age recovery configuration used by
 those manifests. Root configuration parsing supplies the values, while
 recovery behavior consumes the package-owned `S3BackupConfig` capability.
 
+Driver secret-filesystem checkpoint (2026-09-09): secure-directory creation,
+atomic secret writes, stale-job cleanup, and retained-job validation now live
+in `control_driver::application`; root startup only composes these package
+primitives. The existing atomic-write and permission tests continue to pass.
+
 Live-gate note (2026-09-08): the live wrapper currently stops before build
 selection because `REGISTRY` is not configured; the read-only private-package
 `GITHUB_TOKEN` and `REPOSITORY_PREFIX` inputs are absent as well.
