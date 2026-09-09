@@ -9,7 +9,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine;
-use rand::distr::{Alphanumeric, SampleString};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -23,7 +22,7 @@ use uuid::Uuid;
 use control_driver::application::{
     DriverAdmission, DriverError, DriverListen, DriverTransport, ResourceLockRegistry,
     clear_stale_job_secrets, fleet_reconciliation_inconclusive, normalize_secret_permissions,
-    readiness_status, runtime_secret_root, safe_component_path, secure_directory,
+    readiness_status, runtime_secret_root, safe_component_path, secret_value, secure_directory,
     tenant_bridge_secret, tenant_key, valid_job_secret_name, valid_resource_key,
     valid_runtime_name, valid_sha256_hex, validate_digest_pinned_image, validate_hostname,
     validate_retained_job_secrets, validate_s3_storage_ref, validate_secret_relative_path,
@@ -3231,15 +3230,6 @@ fn postgres_ca_mount(state: &DriverState) -> Result<Option<Value>, DriverError> 
         "Target":"/run/mb-postgres-ca/postgres-ca.crt",
         "ReadOnly":true
     })))
-}
-
-fn secret_value(path: &Path, length: usize) -> std::io::Result<String> {
-    if path.exists() {
-        return std::fs::read_to_string(path).map(|value| value.trim().to_owned());
-    }
-    let value = Alphanumeric.sample_string(&mut rand::rng(), length);
-    write_secret(path, &value)?;
-    Ok(value)
 }
 
 async fn run_docker_job(

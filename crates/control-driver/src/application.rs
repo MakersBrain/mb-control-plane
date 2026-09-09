@@ -253,6 +253,17 @@ pub fn tenant_bridge_secret(path: &Path) -> std::io::Result<(String, bool)> {
     Ok((value, true))
 }
 
+/// Reads a bounded secret file, generating and atomically persisting a value
+/// when the file is absent.
+pub fn secret_value(path: &Path, length: usize) -> std::io::Result<String> {
+    if path.exists() {
+        return std::fs::read_to_string(path).map(|value| value.trim().to_owned());
+    }
+    let value = Alphanumeric.sample_string(&mut rand::rng(), length);
+    write_secret(path, &value)?;
+    Ok(value)
+}
+
 impl DriverError {
     /// Creates a client-side bad-request error.
     pub fn bad(message: impl Into<String>) -> Self {
