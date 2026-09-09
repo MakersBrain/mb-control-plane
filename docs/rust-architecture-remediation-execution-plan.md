@@ -2068,8 +2068,8 @@ The strict workspace Clippy gate (`cargo clippy --workspace --all-targets
 --offline -- -D warnings`) also passes at the current revision.
 
 Verification note (2026-09-09): isolated package test runs pass for
-`control-driver` (163 tests plus 13 doctests), `control-api` (100 unit tests
-plus 5 doctests), and `control-worker` (147 unit tests plus 2 doctests). These
+`control-driver` (162 tests plus 12 doctests), `control-api` (100 unit tests
+plus 5 doctests), and `control-worker` (148 unit tests plus 2 doctests). These
 results provide package-level evidence but do not yet prove that each package
 owns its complete production application; the corresponding definition-of-
 complete boxes remain intentionally open.
@@ -2117,8 +2117,10 @@ Driver error-boundary checkpoint (2026-09-09): bounded driver HTTP error
 projection, integration classification, response error codes, and generation
 identity adapters now live in `control_driver::application`. The root driver
 retains only route-specific orchestration and concrete runtime composition;
-driver package tests (163 passed, one ignored, 13 doctests) and workspace
-compilation remain green. Complete driver ownership is still open while
+driver package tests (162 passed, one ignored, 12 doctests) and workspace
+compilation remain green. The unused generic startup/application draft was
+retired because it had no production consumers. Complete driver ownership is
+still open while
 `DockerDriverConfig` and `build_application` remain root-owned.
 
 Live-gate note (2026-09-08): the live wrapper currently stops before build
