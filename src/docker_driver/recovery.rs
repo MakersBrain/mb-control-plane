@@ -671,15 +671,17 @@ pub(super) async fn drain_database_sessions(
     state: &DriverState,
     database: &str,
 ) -> Result<(), DriverError> {
-    if !control_persistence::driver_postgres::safe_identifier(database) {
-        return Err(DriverError::bad("unsafe database reference"));
-    }
-    sqlx::query("select pg_terminate_backend(pid) from pg_stat_activity where datname=$1 and pid<>pg_backend_pid()")
-        .bind(database)
-        .execute(&state.persistence.postgres)
-        .await
-        .map_err(DriverError::internal)?;
-    Ok(())
+    control_persistence::driver_postgres::terminate_database_sessions_on_pool(
+        &state.persistence.postgres,
+        database,
+    )
+    .await
+    .map_err(|error| match error {
+        control_persistence::driver_postgres::DriverPostgresError::InvalidIdentifier => {
+            DriverError::bad("unsafe database reference")
+        }
+        other => DriverError::internal(other),
+    })
 }
 
 pub(super) async fn drain_workshop_operations(

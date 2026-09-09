@@ -219,6 +219,25 @@ pub async fn set_database_connection_limit(
     Ok(())
 }
 
+/// Terminates sessions connected to a validated physical database.
+pub async fn terminate_database_sessions_on_pool(
+    pool: &PgPool,
+    database: &str,
+) -> Result<(), DriverPostgresError> {
+    if !safe_identifier(database) {
+        return Err(DriverPostgresError::InvalidIdentifier);
+    }
+    sqlx::query(
+        "select pg_terminate_backend(pid) from pg_stat_activity
+          where datname=$1 and pid<>pg_backend_pid()",
+    )
+    .bind(database)
+    .execute(pool)
+    .await
+    .map_err(PersistenceError::from)?;
+    Ok(())
+}
+
 /// Ensures that a login role and its owned database exist.
 ///
 /// The return value is `true` only when this call created the role. Existing
