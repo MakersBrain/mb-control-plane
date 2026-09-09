@@ -2073,6 +2073,13 @@ unit suite passes. These checks validate target selection and fail-closed
 behavior only; live service execution remains unavailable without the required
 database, Odoo, registry, signing-key, and release credentials.
 
+Live bridge attempt (2026-09-09): the local Odoo containers were reachable on
+their published HTTP ports, but all eight ignored `control-worker` bridge
+compatibility cases failed during tenant bootstrap with `NotFound`. The
+running image therefore does not expose the expected `/mb_control/v1` bridge
+contract; the Odoo addon/image must be installed or corrected before this gate
+can be marked complete.
+
 ## Final verification sequence
 
 Run these commands at the same revision, with no generated or source diff:
