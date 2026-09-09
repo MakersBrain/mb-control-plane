@@ -2083,9 +2083,16 @@ construction from validated `WorkerStartupInputs`, including runtime-config
 projection, privacy capability construction, and the persistence connection.
 The root worker binary retains only queue/process selection, telemetry hooks,
 signal/exit composition, and delegation to the package runtime. The worker
-package suite remains green (147 unit tests and one environment-gated test).
+package suite remains green (148 unit tests and one environment-gated test).
 Complete worker application ownership remains open until the dedicated binary
 composition package and remaining root process adapters are extracted.
+
+Worker process-policy checkpoint (2026-09-09): queue-to-service and
+queue-to-startup-contract process identity is now resolved by
+`control_worker::queue_policy::WorkerProcess`; the root binary no longer owns
+the closed queue mapping. `control_worker::runtime::run_and_report` also owns
+bounded runtime failure classification and logging, leaving the binary with
+only exit-code projection. Focused worker tests pass (148 passed, one ignored).
 
 Driver-boundary checkpoint (2026-09-09): `control-driver::application` now
 owns the shared TCP/Unix HTTP serving, shutdown admission fence, and task
