@@ -669,6 +669,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "clap",
  "control-contracts",
  "control-domain",
@@ -681,6 +682,7 @@ dependencies = [
  "mailparse",
  "opentelemetry",
  "regex",
+ "reqwest",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -690,6 +692,7 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "url",
  "uuid",
 ]
 
@@ -798,6 +801,7 @@ dependencies = [
  "futures-util",
  "jsonwebtoken",
  "lopdf",
+ "opentelemetry",
  "reqwest",
  "rust_decimal",
  "serde",
@@ -809,6 +813,7 @@ dependencies = [
  "time",
  "tokio",
  "tracing",
+ "tracing-opentelemetry",
  "url",
  "uuid",
  "wiremock",

@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+
 use control_domain::IntegrationError;
 use control_persistence::route_projection::CommittedRouteProjection;
 use reqwest::header::{AUTHORIZATION, HeaderValue};
@@ -11,6 +13,28 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::driver_response::classify_driver_response;
+
+/// Adds the current request-local trace context to a deployment-driver call.
+pub fn traced(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    let mut carrier = std::collections::HashMap::new();
+    opentelemetry::global::get_text_map_propagator(|propagator| {
+        propagator.inject_context(&tracing::Span::current().context(), &mut carrier);
+    });
+    let mut request = request;
+    if let Some(parent) = carrier.get("traceparent")
+        && let Ok(mut value) = reqwest::header::HeaderValue::from_str(parent)
+    {
+        value.set_sensitive(true);
+        request = request.header("traceparent", value);
+        if let Some(state) = carrier.get("tracestate")
+            && let Ok(mut value) = reqwest::header::HeaderValue::from_str(state)
+        {
+            value.set_sensitive(true);
+            request = request.header("tracestate", value);
+        }
+    }
+    request
+}
 
 /// Closed set of tenant effects that cannot mutate route-writer state.
 ///

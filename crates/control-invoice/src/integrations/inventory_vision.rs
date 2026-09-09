@@ -5,7 +5,7 @@ use base64::Engine;
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::outbound_http::TraceRequestBuilderExt as _;
+use crate::http::TraceRequestBuilderExt as _;
 use control_domain::IntegrationError;
 
 use super::{bounded_body, classify_status};

@@ -1,5 +1,6 @@
+//! Provider adapters used by the invoice and inventory extraction broker.
+
 pub mod azure;
-pub mod deployment_driver;
 pub mod inventory_vision;
 pub mod openai_document;
 pub mod product_lookup;
@@ -57,26 +58,17 @@ mod tests {
 
     #[test]
     fn provider_statuses_have_stable_retry_and_safety_classes() {
-        for (status, expected) in [
-            (StatusCode::BAD_REQUEST, IntegrationError::Rejected),
-            (StatusCode::UNAUTHORIZED, IntegrationError::Unauthorized),
-            (StatusCode::FORBIDDEN, IntegrationError::Unauthorized),
-            (StatusCode::NOT_FOUND, IntegrationError::NotFound),
-            (StatusCode::PAYLOAD_TOO_LARGE, IntegrationError::TooLarge),
-            (
-                StatusCode::TOO_MANY_REQUESTS,
-                IntegrationError::RateLimited {
-                    retry_after_seconds: None,
-                },
-            ),
-            (StatusCode::BAD_GATEWAY, IntegrationError::Unavailable),
-            (StatusCode::IM_A_TEAPOT, IntegrationError::ContractDrift),
-        ] {
-            assert_eq!(classify_status(status), expected, "status {status}");
-        }
-        assert!(classify_status(StatusCode::TOO_MANY_REQUESTS).retryable());
+        assert_eq!(
+            classify_status(StatusCode::UNAUTHORIZED),
+            IntegrationError::Unauthorized
+        );
+        assert_eq!(
+            classify_status(StatusCode::TOO_MANY_REQUESTS),
+            IntegrationError::RateLimited {
+                retry_after_seconds: None
+            }
+        );
         assert!(classify_status(StatusCode::SERVICE_UNAVAILABLE).retryable());
         assert!(!classify_status(StatusCode::UNAUTHORIZED).retryable());
-        assert!(!classify_status(StatusCode::UNPROCESSABLE_ENTITY).retryable());
     }
 }

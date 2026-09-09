@@ -17,7 +17,7 @@ async fn construct_runtime(
     let trace = control_worker::runtime::WorkerTraceHooks::new(
         trace_context,
         mb_control_plane::telemetry::attach_validated_durable_trace_parent,
-        mb_control_plane::integrations::deployment_driver::traced,
+        control_worker::deployment_driver::traced,
     );
     let telemetry = mb_control_plane::telemetry::init(service_name)
         .map_err(|_| WorkerConfigError::Telemetry)?;

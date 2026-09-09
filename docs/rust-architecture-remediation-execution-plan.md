@@ -2527,6 +2527,19 @@ now live in `control-invoice::cli`. The root library no longer exports
 the five checked-in CLI fixtures remain unchanged. The package suite now
 covers 32 tests, including the CLI's structured-input and broker policies.
 
+Worker transport checkpoint (2026-09-09): request-local deployment-driver
+trace propagation now belongs to `control-worker::deployment_driver`; the
+root integration transport shim is deleted and the worker binary consumes its
+package-owned capability directly.
+
+Provider-integration checkpoint (2026-09-09): Azure invoice, OpenAI document,
+multi-provider inventory vision, and UPC lookup adapters moved into
+`control-invoice::integrations`, together with bounded response/status
+classification and request trace propagation. The extraction broker imports
+those package-owned adapters directly; the root integrations module and its
+provider implementations are deleted. The focused `control-invoice` suite
+now passes 50 tests, including the moved provider tests.
+
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current

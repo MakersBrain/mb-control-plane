@@ -22,15 +22,15 @@ use tower_http::trace::TraceLayer;
 use tracing::Instrument as _;
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
-use crate::integrations::azure::AzureInvoiceClient;
-use crate::integrations::inventory_vision::{InventoryVisionClient, VisionProviderKind};
-use crate::integrations::openai_document::OpenAiDocumentClient;
-use crate::integrations::product_lookup::UpcItemDbClient;
 use control_contracts::{
     INVOICE_JOB_SCHEMA_VERSION, InvoiceCapabilities, InvoiceJobCreateRequest, InvoiceJobError,
     InvoiceJobFailureStage, InvoiceJobLimits, InvoiceJobState, InvoiceJobTask,
     InvoiceProviderCapability,
 };
+use control_invoice::integrations::azure::AzureInvoiceClient;
+use control_invoice::integrations::inventory_vision::{InventoryVisionClient, VisionProviderKind};
+use control_invoice::integrations::openai_document::OpenAiDocumentClient;
+use control_invoice::integrations::product_lookup::UpcItemDbClient;
 
 /// The broker specializes the wire-neutral envelope to its typed provider result.
 pub type InvoiceJobStatusEnvelope =

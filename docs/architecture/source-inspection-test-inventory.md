@@ -125,7 +125,7 @@ priority.
 
 `src/lib.rs` publicly exports the remaining root composition modules: `api`,
 `api_error`, `docker_driver`, `error_reporting`, `extraction_broker`,
-`integrations`, `mail_gateway`, `openapi`, and `telemetry`.
+`mail_gateway`, `openapi`, and `telemetry`.
 Invoice models, input inspection, inventory-label normalization, and PDF
 assembly, and the `mb-invoice-extract` CLI are now owned by the
 `control-invoice` package.
@@ -163,7 +163,8 @@ docker_driver/startup_publication.rs 15, and 50 across the dedicated
 `*_db.rs` route/release modules; remaining driver helpers contribute 23.
 
 Other composition/integration files: command.rs 2,
-migration configuration 2, integrations/azure.rs 1, and mail_gateway.rs 4.
+migration configuration 2, and mail_gateway.rs 4. Provider adapters are owned
+by `control-invoice::integrations`.
 ```
 
 This count includes inline test SQL and query-like helper calls, so it is an
