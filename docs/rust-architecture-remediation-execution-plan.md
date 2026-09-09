@@ -1427,6 +1427,9 @@ Gateway, runtime-backend, and release-observation prefixed digest checks now
 reuse that same package predicate while preserving module-specific errors
 (`d0100cb`).
 
+Startup-publication digest validation now reuses `valid_sha256_hex` as well;
+its duplicate `is_lower_hex_64` helper was removed (`f201f46`).
+
 PostgreSQL identifier validation in the live driver now reuses the canonical
 `control_persistence::driver_postgres::safe_identifier` predicate rather than
 maintaining a second grammar (`6fb7f53`).
