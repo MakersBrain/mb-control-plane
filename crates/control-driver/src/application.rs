@@ -360,6 +360,29 @@ pub fn valid_runtime_name(value: &str) -> bool {
         })
 }
 
+/// Validates a workshop-scoped S3 recovery reference and returns its key and ID.
+pub fn validate_s3_storage_ref(
+    storage_ref: &str,
+    expected_bucket: &str,
+    workshop: uuid::Uuid,
+) -> Result<(String, uuid::Uuid), S3StorageRefError> {
+    let prefix = storage_ref
+        .strip_prefix(&format!("s3://{expected_bucket}/"))
+        .ok_or(S3StorageRefError::Bucket)?;
+    let parts = prefix.split('/').collect::<Vec<_>>();
+    if parts.len() != 4
+        || parts[0] != "workshops"
+        || parts[1] != workshop.to_string()
+        || parts[2] != "recovery"
+    {
+        return Err(S3StorageRefError::Prefix);
+    }
+    let recovery = parts[3]
+        .parse()
+        .map_err(|_| S3StorageRefError::RecoveryId)?;
+    Ok((prefix.to_owned(), recovery))
+}
+
 /// Returns the runtime-secret directory adjacent to the validated job root.
 #[must_use]
 pub fn runtime_secret_root(job_secret_root: &Path) -> Option<PathBuf> {
@@ -374,6 +397,20 @@ pub enum StorageRefError {
     /// The reference does not match the canonical bounded grammar.
     #[error("storage reference is invalid")]
     Invalid,
+}
+
+/// Failure while validating a workshop-scoped S3 recovery reference.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+pub enum S3StorageRefError {
+    /// The URI bucket did not match the expected bucket.
+    #[error("S3 recovery bucket is invalid")]
+    Bucket,
+    /// The key prefix did not match the workshop recovery contract.
+    #[error("S3 recovery prefix is invalid")]
+    Prefix,
+    /// The recovery identifier was not a UUID.
+    #[error("S3 recovery ID is invalid")]
+    RecoveryId,
 }
 
 /// Bounded Docker Engine client used by driver effects.
@@ -892,6 +929,24 @@ mod tests {
         assert!(!valid_runtime_name(""));
         assert!(!valid_runtime_name("MB-odoo"));
         assert!(!valid_runtime_name(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn s3_storage_references_bind_bucket_workshop_and_recovery_id() {
+        let workshop = uuid::Uuid::new_v4();
+        let recovery = uuid::Uuid::new_v4();
+        let reference = format!("s3://bucket/workshops/{workshop}/recovery/{recovery}");
+        assert_eq!(
+            validate_s3_storage_ref(&reference, "bucket", workshop).unwrap(),
+            (
+                format!("workshops/{workshop}/recovery/{recovery}"),
+                recovery
+            )
+        );
+        assert_eq!(
+            validate_s3_storage_ref(&reference, "other", workshop),
+            Err(S3StorageRefError::Bucket)
+        );
     }
 
     #[test]

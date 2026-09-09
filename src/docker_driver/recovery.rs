@@ -2316,21 +2316,8 @@ pub(super) fn safe_s3_storage_ref(
     expected_bucket: &str,
     workshop: Uuid,
 ) -> Result<(String, Uuid), DriverError> {
-    let prefix = storage_ref
-        .strip_prefix(&format!("s3://{expected_bucket}/"))
-        .ok_or_else(|| DriverError::bad("S3 recovery bucket is invalid"))?;
-    let parts = prefix.split('/').collect::<Vec<_>>();
-    if parts.len() != 4
-        || parts[0] != "workshops"
-        || parts[1] != workshop.to_string()
-        || parts[2] != "recovery"
-    {
-        return Err(DriverError::bad("S3 recovery prefix is invalid"));
-    }
-    let recovery = parts[3]
-        .parse()
-        .map_err(|_| DriverError::bad("S3 recovery ID is invalid"))?;
-    Ok((prefix.to_owned(), recovery))
+    validate_s3_storage_ref(storage_ref, expected_bucket, workshop)
+        .map_err(|error| DriverError::bad(error.to_string()))
 }
 
 fn validate_paperless_version(

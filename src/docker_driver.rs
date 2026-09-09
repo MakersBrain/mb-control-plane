@@ -25,7 +25,8 @@ use control_driver::application::{
     DriverAdmission, DriverListen, DriverTransport, ResourceLockRegistry, readiness_status,
     runtime_secret_root, safe_component_path, tenant_key, valid_job_secret_name,
     valid_resource_key, valid_runtime_name, valid_sha256_hex, validate_digest_pinned_image,
-    validate_hostname, validate_secret_relative_path, validate_storage_ref, validate_tenant_domain,
+    validate_hostname, validate_s3_storage_ref, validate_secret_relative_path,
+    validate_storage_ref, validate_tenant_domain,
 };
 use control_driver::host_guard;
 use control_driver::runtime::RuntimeBackendKind as DriverBackendKind;
