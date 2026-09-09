@@ -2155,6 +2155,10 @@ Protected runtime-configuration creation is package-owned too, including
 bounded content validation, no-overwrite semantics, atomic replacement, and
 mode enforcement.
 
+Tenant-bridge credential loading and first-use generation are now package-owned
+as `control_driver::application::tenant_bridge_secret`; root startup retains
+only configuration assembly and path selection.
+
 Live-gate note (2026-09-08): the live wrapper currently stops before build
 selection because `REGISTRY` is not configured; the read-only private-package
 `GITHUB_TOKEN` and `REPOSITORY_PREFIX` inputs are absent as well.
