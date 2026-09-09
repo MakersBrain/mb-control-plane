@@ -390,6 +390,10 @@ Current measured state:
   own driver operation lease check`). The workshop-scoped operation-lease
   predicate now lives in `control-persistence`; the root driver keeps only
   fail-closed HTTP mapping.
+- The follow-up recovery checkpoint is `2c78285` (`refactor(persistence): own
+  reconciliation finalization`). Initial release reconciliation finalization
+  now uses a typed persistence capability; root code retains tracing and
+  fail-closed fence-loss handling.
 - The latest dormant-driver cleanup is `b7bf813` (`refactor: remove dormant
   retention coordinators`). Both unregistered root retention coordinators were
   deleted after repository-wide zero-consumer proof; canonical bounded
