@@ -2398,6 +2398,13 @@ package while retaining database and transport assembly. Driver and root tests,
 workspace check, strict Clippy, architecture-ledger, and zero-source-scan checks
 pass.
 
+Driver credential-retention checkpoint (2026-09-09): PostgreSQL administrator
+URL scrubbing now lives in `control_driver::config::scrub_postgres_admin_url`
+with typed validation and package coverage. Root startup retains only the
+database connection orchestration and consumes the scrubbed URL before state
+retention. Driver tests, workspace check, strict Clippy, architecture-ledger,
+and zero-source-scan checks pass.
+
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current
