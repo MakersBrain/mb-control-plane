@@ -2474,6 +2474,12 @@ validation moved from the root `startup_config` module into
 package-owned validator, and the root module is deleted. Workspace check and
 package tests pass offline.
 
+Migration-configuration checkpoint (2026-09-09): one-shot migration database
+and privacy-governance configuration moved from root `config.rs` into
+`control_persistence::migration_config`, alongside the migration owner. The
+root configuration module is deleted and the migration binary imports the
+canonical persistence capability. Persistence tests and workspace checks pass.
+
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current

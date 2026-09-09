@@ -93,6 +93,8 @@ pub mod email_delivery;
 pub mod email_domains;
 /// Durable lifecycle admission and route-projection capabilities.
 pub mod lifecycle;
+/// One-shot schema migration startup configuration.
+pub mod migration_config;
 /// Webshop-onboarding reconciliation persistence workflows.
 pub mod onboarding;
 /// Bounded periodic fleet-admission queries.

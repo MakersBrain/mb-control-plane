@@ -1,6 +1,5 @@
 pub mod api;
 pub mod api_error;
-pub mod config;
 pub mod docker_driver;
 pub mod document;
 pub mod error_reporting;

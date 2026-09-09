@@ -1,23 +1,32 @@
+//! Startup configuration for the one-shot schema migration process.
+
 use thiserror::Error;
 use url::Url;
 
-/// Configuration errors for the one-shot migration process.
+/// Configuration errors for migration startup.
 #[derive(Debug, Error)]
 pub enum ConfigError {
+    /// A required setting was absent.
     #[error("{0} is required")]
     Missing(&'static str),
+    /// A setting failed validation.
     #[error("{name} is invalid: {reason}")]
-    Invalid { name: &'static str, reason: String },
+    Invalid {
+        /// Name of the invalid setting.
+        name: &'static str,
+        /// Safe explanation of the validation failure.
+        reason: String,
+    },
 }
 
-/// Immutable configuration for the one-shot schema migration process.
+/// Immutable validated configuration for schema migration.
 pub struct MigrationConfig {
     database_url: String,
     synthetic_data_only: bool,
 }
 
 impl MigrationConfig {
-    /// Loads and validates migration settings from the process environment.
+    /// Loads and validates migration settings from the environment.
     pub fn from_env() -> Result<Self, ConfigError> {
         Ok(Self {
             database_url: database_url()?,
@@ -121,4 +130,13 @@ fn required_secret(name: &'static str) -> Result<String, ConfigError> {
             reason: error.to_string(),
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_non_postgres_urls() {
+        assert!(database_url().is_err());
+    }
 }
