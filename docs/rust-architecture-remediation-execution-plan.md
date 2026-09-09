@@ -1404,6 +1404,10 @@ Runtime-secret-root derivation is now package-owned by
 `control_driver::application::runtime_secret_root`, keeping the adjacent
 `runtime` directory contract in the driver package.
 
+PostgreSQL identifier validation in the live driver now reuses the canonical
+`control_persistence::driver_postgres::safe_identifier` predicate rather than
+maintaining a second grammar (`6fb7f53`).
+
 The startup constructor now consumes `rauthy_admin_key` with `mem::take` while
 building the authenticated client, so the retained `DriverState.config` no
 longer contains that credential; the field is now an `Option` that is consumed
