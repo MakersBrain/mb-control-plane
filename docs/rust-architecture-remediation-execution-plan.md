@@ -80,6 +80,12 @@ Current measured state:
   `control-driver::task_supervision`; `src/docker_driver/task_supervisor.rs`
   and its root module edge are deleted, while both driver binaries retain
   their existing lifecycle behavior.
+- API startup transport construction is now package-owned at `568c225`
+  (`refactor(api): move startup transport construction`):
+  `control-api::transport::ApiTransportConfig::from_startup_inputs` consumes
+  deployment and extraction credentials while constructing validated clients;
+  root `AppState::new` retains only composition of stores, identity, and the
+  returned capability bundle.
 - Platform read-route ownership is now complete for the overview, workshop list,
   and workshop-detail endpoints: `control-api` owns their least-capability
   state, durable authorization revalidation, handlers, route metadata, and
