@@ -25,7 +25,10 @@ pub(super) async fn publish_release(
     release_publisher(&state, &headers)?;
     let key = control_api::command::validate_idempotency_key(&headers)?.to_owned();
     let outcome = control_api::platform::publish_release(
-        &platform_mutation_store(&state.store, &state.tenant_store),
+        &control_persistence::api_platform::PlatformMutationStore::new(
+            state.store.clone(),
+            state.tenant_store.clone(),
+        ),
         manifest_value,
         control_api::platform::ReleasePublicationCommand {
             idempotency_key: key,

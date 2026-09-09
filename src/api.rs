@@ -74,16 +74,6 @@ pub struct AppState {
     transport: control_api::transport::ApiTransportConfig,
 }
 
-fn platform_mutation_store(
-    store: &Store,
-    tenant_store: &TenantStore,
-) -> control_persistence::api_platform::PlatformMutationStore {
-    control_persistence::api_platform::PlatformMutationStore::new(
-        store.clone(),
-        tenant_store.clone(),
-    )
-}
-
 fn identity_link_state(state: &AppState) -> Arc<control_api::identity::IdentityLinkState> {
     Arc::new(control_api::identity::IdentityLinkState::new(
         control_persistence::api_authentication::IdentityLinkStore::new(state.store.clone()),
@@ -326,7 +316,10 @@ fn platform_read_state(state: &AppState) -> Arc<control_api::platform::PlatformR
 fn platform_mutation_state(state: &AppState) -> Arc<control_api::platform::PlatformMutationState> {
     Arc::new(control_api::platform::PlatformMutationState::new(
         control_persistence::api_platform::PlatformOverviewStore::new(state.store.clone()),
-        platform_mutation_store(&state.store, &state.tenant_store),
+        control_persistence::api_platform::PlatformMutationStore::new(
+            state.store.clone(),
+            state.tenant_store.clone(),
+        ),
         state.tenant_domain.clone(),
         Arc::new(control_api::trace_context::current_trace_context),
     ))
@@ -337,7 +330,10 @@ fn platform_privacy_mutation_state(
 ) -> Arc<control_api::platform::PrivacyMutationState> {
     Arc::new(control_api::platform::PrivacyMutationState::new(
         control_persistence::api_platform::PlatformOverviewStore::new(state.store.clone()),
-        platform_mutation_store(&state.store, &state.tenant_store),
+        control_persistence::api_platform::PlatformMutationStore::new(
+            state.store.clone(),
+            state.tenant_store.clone(),
+        ),
         Arc::new(control_api::trace_context::current_trace_context),
     ))
 }
@@ -347,7 +343,10 @@ fn platform_release_mutation_state(
 ) -> Arc<control_api::platform::ReleaseMutationState> {
     Arc::new(control_api::platform::ReleaseMutationState::new(
         control_persistence::api_platform::PlatformOverviewStore::new(state.store.clone()),
-        platform_mutation_store(&state.store, &state.tenant_store),
+        control_persistence::api_platform::PlatformMutationStore::new(
+            state.store.clone(),
+            state.tenant_store.clone(),
+        ),
         Arc::new(control_api::trace_context::current_trace_context),
     ))
 }

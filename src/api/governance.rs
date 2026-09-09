@@ -12,7 +12,10 @@ pub(super) async fn create_privacy_request(
 ) -> ApiResult<(StatusCode, HeaderMap, Json<Value>)> {
     let creation = control_api::platform::validate_privacy_request_creation(body)
         .map_err(super::platform::platform_error)?;
-    let store = platform_mutation_store(&state.store, &state.tenant_store);
+    let store = control_persistence::api_platform::PlatformMutationStore::new(
+        state.store.clone(),
+        state.tenant_store.clone(),
+    );
     control_api::platform::authorize_privacy_request_creation(&store, &who, &creation)
         .await
         .map_err(super::platform::platform_error)?;
@@ -53,7 +56,10 @@ pub(super) async fn consume_privacy_export(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Response> {
     let export = control_api::platform::consume_privacy_export(
-        &platform_mutation_store(&state.store, &state.tenant_store),
+        &control_persistence::api_platform::PlatformMutationStore::new(
+            state.store.clone(),
+            state.tenant_store.clone(),
+        ),
         &who,
         id,
         &control_api::privacy_artifacts::FilePrivacyExportArtifacts,
