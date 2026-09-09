@@ -398,6 +398,9 @@ Current measured state:
   maintenance exit finalization`). Recovery maintenance-exit completion now
   uses a typed, documented persistence request; root orchestration retains
   only outcome handling and tracing.
+- The follow-up recovery checkpoint is `b619940` (`refactor(persistence): own
+  maintenance start fence`). The maintenance-start SQL function is now called
+  through `control-persistence`; root code retains only fence-loss mapping.
 - The latest dormant-driver cleanup is `b7bf813` (`refactor: remove dormant
   retention coordinators`). Both unregistered root retention coordinators were
   deleted after repository-wide zero-consumer proof; canonical bounded
