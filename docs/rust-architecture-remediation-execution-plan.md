@@ -1447,6 +1447,10 @@ Administrative database-session draining now likewise lives in
 `control_persistence::driver_postgres::terminate_database_sessions_on_pool`;
 the root recovery module no longer issues that SQL directly (`75bd7ae`).
 
+Administrative database creation now uses the pool-backed
+`control_persistence::driver_postgres::ensure_database_on_pool` capability, so
+the root PostgreSQL module no longer owns that SQL workflow (`e1be92c`).
+
 PostgreSQL identifier validation in the live driver now reuses the canonical
 `control_persistence::driver_postgres::safe_identifier` predicate rather than
 maintaining a second grammar (`6fb7f53`).
