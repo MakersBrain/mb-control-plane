@@ -317,6 +317,14 @@ pub fn tenant_key(workshop: uuid::Uuid) -> String {
     workshop.simple().to_string()
 }
 
+/// Returns the runtime-secret directory adjacent to the validated job root.
+#[must_use]
+pub fn runtime_secret_root(job_secret_root: &Path) -> Option<PathBuf> {
+    job_secret_root
+        .parent()
+        .map(|parent| parent.join("runtime"))
+}
+
 /// Invalid workshop-scoped recovery storage reference.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum StorageRefError {
@@ -807,5 +815,17 @@ mod tests {
         assert_eq!(tenant_key(first).len(), 32);
         assert_ne!(tenant_key(first), tenant_key(second));
         assert!(!tenant_key(first).contains('-'));
+    }
+
+    #[test]
+    fn runtime_secret_root_is_adjacent_to_the_job_root() {
+        assert_eq!(
+            runtime_secret_root(Path::new("/run/mb-backup-secrets/jobs")),
+            Some(PathBuf::from("/run/mb-backup-secrets/runtime"))
+        );
+        assert_eq!(
+            runtime_secret_root(Path::new("jobs")),
+            Some(PathBuf::from("runtime"))
+        );
     }
 }

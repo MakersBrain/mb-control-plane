@@ -1395,6 +1395,10 @@ The compact UUID-to-tenant resource-key mapping is now package-owned by
 `control_driver::application::tenant_key`; all driver submodules reuse the
 canonical 32-character, hyphen-free representation.
 
+Runtime-secret-root derivation is now package-owned by
+`control_driver::application::runtime_secret_root`, keeping the adjacent
+`runtime` directory contract in the driver package.
+
 The startup constructor now consumes `rauthy_admin_key` with `mem::take` while
 building the authenticated client, so the retained `DriverState.config` no
 longer contains that credential; the field is now an `Option` that is consumed

@@ -23,8 +23,8 @@ use uuid::Uuid;
 use control_domain::IntegrationError;
 use control_driver::application::{
     DriverAdmission, DriverListen, DriverTransport, ResourceLockRegistry, readiness_status,
-    tenant_key, valid_job_secret_name, validate_digest_pinned_image, validate_hostname,
-    validate_secret_relative_path, validate_storage_ref, validate_tenant_domain,
+    runtime_secret_root, tenant_key, valid_job_secret_name, validate_digest_pinned_image,
+    validate_hostname, validate_secret_relative_path, validate_storage_ref, validate_tenant_domain,
 };
 use control_driver::host_guard;
 use control_driver::runtime::RuntimeBackendKind as DriverBackendKind;
@@ -3528,12 +3528,8 @@ fn validate_retained_job_secrets(root: &Path) -> std::io::Result<()> {
 }
 
 fn driver_runtime_secret_root(state: &DriverState) -> PathBuf {
-    state
-        .config
-        .job_secret_root
-        .parent()
+    runtime_secret_root(&state.config.job_secret_root)
         .expect("validated job-secret root has a parent")
-        .join("runtime")
 }
 
 async fn active_odoo_runtime_url(state: &DriverState) -> Result<String, DriverError> {
