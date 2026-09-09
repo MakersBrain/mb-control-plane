@@ -2433,6 +2433,11 @@ canonical `control_contracts::InvoiceProviderCapability` directly; the typed
 results to the broker wire contract. Broker tests, workspace check, ledgers,
 source scans, and diff hygiene pass.
 
+Root API-export checkpoint (2026-09-09): the unused crate-root `app` re-export
+was removed. API startup continues to call the explicit `mb_control_plane::api`
+module, leaving no redundant root-level application forward. Workspace check,
+strict Clippy, architecture-ledger, and zero-source-scan checks pass.
+
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current

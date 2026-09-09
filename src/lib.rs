@@ -17,8 +17,6 @@ pub(crate) mod outbound_http;
 pub mod startup_config;
 pub mod telemetry;
 
-pub use api::app;
-
 #[cfg(test)]
 pub(crate) mod test_tracing {
     use std::sync::{Condvar, Mutex, OnceLock};
