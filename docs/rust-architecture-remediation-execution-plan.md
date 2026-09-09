@@ -2251,6 +2251,14 @@ Every target passed and the wrapper cleaned up its temporary databases before
 the container was removed. This confirms the PostgreSQL gate against a real
 server, not only the wrapper self-test.
 
+Driver recovery validation shim checkpoint (2026-09-09): the final
+`safe_storage_ref` root wrapper was removed. Recovery now calls the
+package-owned `validate_storage_ref` directly and applies the stable
+`storage_ref is invalid` boundary error at the call site; no duplicate root
+validator remains. `cargo fmt --all -- --check`, the focused recovery-manifest
+test, `check_rust_architecture_ledgers.py`, and
+`check_rust_source_scans.py --require-zero` all pass on this revision.
+
 Checklist audit (2026-09-09): five definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current
