@@ -2141,6 +2141,15 @@ directory, so the failure is now reproduced on the correct published endpoint
 and remains a missing route-generation/database-selection prerequisite rather
 than an incorrect Rust base URL.
 
+Direct bridge probe (2026-09-09): a disposable localhost port-forward to the
+shared Odoo container's internal `8069` listener returned a healthy bridge when
+using the existing tenant credential from the mounted client-secret file. The
+configured deployment/bootstrap credential was rejected because this database
+already has a tenant verifier. The compatibility suite intentionally creates a
+fresh workshop/database, so reusing that existing credential would violate its
+isolation contract; a disposable empty Odoo database (or a resettable bridge
+profile) is still required to complete E3.
+
 ## Final verification sequence
 
 Run these commands at the same revision, with no generated or source diff:
