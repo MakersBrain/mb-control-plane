@@ -14,7 +14,6 @@ async fn construct_runtime(
     WorkerConfigError,
 > {
     let (database_url, release_id, runtime, queue) = inputs.into_parts();
-    let database_url = database_url.into_string();
     let trace_context = std::sync::Arc::new(mb_control_plane::telemetry::current_trace_context);
     let (config, privacy_inputs) =
         control_worker::runtime_config::WorkerRuntimeConfig::from_startup_inputs(
