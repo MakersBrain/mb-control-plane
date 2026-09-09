@@ -2405,6 +2405,14 @@ database connection orchestration and consumes the scrubbed URL before state
 retention. Driver tests, workspace check, strict Clippy, architecture-ledger,
 and zero-source-scan checks pass.
 
+Driver persistence-connection checkpoint (2026-09-09): control-plane and
+administrative PostgreSQL pool construction now lives in
+`control_persistence::driver_persistence::DriverPersistence::connect`. The
+root driver supplies only the bounded application name and consumes the typed
+persistence capability; `control-driver` gains no SQL client dependency. The
+persistence and driver suites, workspace check, strict Clippy,
+architecture-ledger, and zero-source-scan checks pass.
+
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current
