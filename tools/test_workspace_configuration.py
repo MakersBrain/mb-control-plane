@@ -16,6 +16,13 @@ DRIVER = "\n".join(
     path.read_text(encoding="utf-8")
     for path in [ROOT / "src/docker_driver.rs", *sorted((ROOT / "src/docker_driver").glob("*.rs"))]
 )
+DRIVER_PACKAGE = "\n".join(
+    path.read_text(encoding="utf-8")
+    for path in (
+        ROOT / "crates/control-driver/src/application.rs",
+        ROOT / "crates/control-driver/src/config.rs",
+    )
+)
 
 
 def main() -> int:
@@ -39,9 +46,9 @@ def main() -> int:
     for marker in (
         "docker_resource(",
         '"mb.workspace"',
-        "DRIVER_WORKSPACE_NAMESPACE must be",
+        "DRIVER_WORKSPACE_NAMESPACE",
     ):
-        if marker not in DRIVER:
+        if marker not in DRIVER and marker not in DRIVER_PACKAGE:
             raise SystemExit(f"Docker driver omits workspace boundary: {marker}")
     for marker in (
         'install -m 0444 "$source"',

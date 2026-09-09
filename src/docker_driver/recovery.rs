@@ -1045,15 +1045,6 @@ pub(super) async fn resolve_stored_recovery(
     Ok(stored)
 }
 
-pub(super) fn payload_uuid(payload: &Value, key: &str) -> Result<Uuid, DriverError> {
-    payload
-        .get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| DriverError::bad(format!("{key} is required")))?
-        .parse()
-        .map_err(|_| DriverError::bad(format!("{key} is invalid")))
-}
-
 pub(super) async fn database_ref(
     ledger: WorkshopRecoveryLedger<'_>,
     database_id: Uuid,

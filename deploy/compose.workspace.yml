@@ -39,12 +39,15 @@ services:
 
   docker-driver:
     environment:
+      DRIVER_RECOVERY_SECRET_SOURCE: /run/mb-recovery-secrets
       BACKUP_S3_ENDPOINT: http://minio:9000
       BACKUP_S3_BUCKET: ${BACKUP_S3_BUCKET:?BACKUP_S3_BUCKET is required}
       BACKUP_S3_REGION: us-east-1
       BACKUP_AGE_IDENTITY_FILE: /run/mb-recovery-secrets/BACKUP_AGE_IDENTITY
       BACKUP_ENCRYPTION_KEY_ID: ${BACKUP_ENCRYPTION_KEY_ID:?BACKUP_ENCRYPTION_KEY_ID is required}
       BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-7}
+    volumes:
+      - ${WORKSPACE_RECOVERY_SECRET_SOURCE:?WORKSPACE_RECOVERY_SECRET_SOURCE is required}:/run/mb-recovery-secrets:ro
     depends_on:
       minio-init: {condition: service_completed_successfully}
 

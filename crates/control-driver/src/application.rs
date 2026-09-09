@@ -36,6 +36,20 @@ impl From<crate::runtime::RuntimeError> for DriverError {
     }
 }
 
+/// Extracts a required UUID field from a driver request payload.
+///
+/// # Errors
+///
+/// Returns a bounded driver error when the field is absent or invalid.
+pub fn payload_uuid(payload: &Value, key: &str) -> Result<Uuid, DriverError> {
+    payload
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| DriverError::bad(format!("{key} is required")))?
+        .parse()
+        .map_err(|_| DriverError::bad(format!("{key} is invalid")))
+}
+
 /// Digest-bound route-projection admission contract.
 #[derive(Clone)]
 pub struct RouteProjectionContract {

@@ -468,6 +468,11 @@ fn optional(name: &'static str) -> Result<Option<String>, DriverConfigError> {
         .map(|value| value.filter(|value| !value.trim().is_empty()))
         .map_err(|error| invalid(name, error.to_string()))
 }
+fn secret_optional(name: &'static str) -> Result<Option<String>, DriverConfigError> {
+    control_runtime_secrets::environment(name)
+        .map(|value| value.filter(|value| !value.trim().is_empty()))
+        .map_err(|error| invalid(name, error.to_string()))
+}
 fn absolute_http(name: &'static str) -> Result<String, DriverConfigError> {
     control_http_client::absolute_http_url(required(name)?)
         .map_err(|_| invalid(name, "must be an absolute HTTP(S) URL"))
@@ -478,11 +483,11 @@ fn parse_s3(backup_agent_image: Option<&str>) -> Result<Option<S3BackupConfig>, 
         optional("BACKUP_S3_BUCKET")?,
         optional("BACKUP_S3_ENDPOINT")?,
         optional("BACKUP_S3_REGION")?,
-        optional("BACKUP_S3_ACCESS_KEY_ID")?,
-        optional("BACKUP_S3_SECRET_ACCESS_KEY")?,
-        optional("RESTORE_S3_ACCESS_KEY_ID")?,
-        optional("RESTORE_S3_SECRET_ACCESS_KEY")?,
-        optional("BACKUP_AGE_RECIPIENT")?,
+        secret_optional("BACKUP_S3_ACCESS_KEY_ID")?,
+        secret_optional("BACKUP_S3_SECRET_ACCESS_KEY")?,
+        secret_optional("RESTORE_S3_ACCESS_KEY_ID")?,
+        secret_optional("RESTORE_S3_SECRET_ACCESS_KEY")?,
+        secret_optional("BACKUP_AGE_RECIPIENT")?,
         optional("BACKUP_AGE_IDENTITY_FILE")?,
         optional("BACKUP_ENCRYPTION_KEY_ID")?,
         optional("BACKUP_RETENTION_DAYS")?,
