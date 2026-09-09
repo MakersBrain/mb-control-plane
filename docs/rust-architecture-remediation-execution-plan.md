@@ -2259,6 +2259,12 @@ validator remains. `cargo fmt --all -- --check`, the focused recovery-manifest
 test, `check_rust_architecture_ledgers.py`, and
 `check_rust_source_scans.py --require-zero` all pass on this revision.
 
+Driver bridge-secret shim checkpoint (2026-09-09): the root
+`odoo_bridge_token` forwarding helper was removed. The three production call
+sites now use the package-owned bounded `secret_value` loader directly while
+retaining the existing internal-error projection. Workspace check, strict
+Clippy, formatting, architecture-ledger, and zero-source-scan checks pass.
+
 Checklist audit (2026-09-09): five definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current
