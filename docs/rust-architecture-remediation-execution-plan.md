@@ -2437,6 +2437,12 @@ including the stricter `pgpass` mode and `odoo.conf` configuration path, now
 lives in `control_driver::filesystem`; the root driver no longer contains this
 filesystem policy.
 
+Driver secret-mount checkpoint (2026-09-09): Docker volume and Quadlet bind
+mount payload construction now lives in `control_driver::application`, with
+the package-owned relative-path validator enforcing the boundary. Root driver
+orchestration consumes the package helper directly; workspace checks, strict
+Clippy, focused tests, and ledgers pass.
+
 Extraction-broker compatibility checkpoint (2026-09-09): the unused root
 `InvoiceProviderDescriptor` re-export was removed. Broker code now uses the
 canonical `control_contracts::InvoiceProviderCapability` directly; the typed
