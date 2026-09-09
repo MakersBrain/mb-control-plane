@@ -2125,8 +2125,11 @@ dry-run. All statuses must refer to that exact SHA.
   SQL dependencies remain dev-dependencies).
 - [x] `control-persistence` exposes concrete `thiserror` errors and has no
   `anyhow` dependency or source use.
-- [ ] `control-runtime-secrets` owns secret resolution; application runtime and
+- [x] `control-runtime-secrets` owns secret resolution; application runtime and
   handler state contain no `SecretString`, raw database URL, or bearer value.
+  Current composition consumes `SecretString` only at startup boundaries;
+  runtime state retains boxed construction inputs, digests, or opaque client
+  credentials as appropriate.
 - [x] Only `control-driver` depends on `control-driver-os`; only
   `control-driver-os` contains registered unsafe code.
 - [x] `control-persistence` owns every production SQL workflow and migration;
