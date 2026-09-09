@@ -2426,6 +2426,13 @@ Driver application-alias checkpoint (2026-09-09): root `DriverApplication` and
 leaving root code with no forwarding application aliases. Workspace check,
 strict Clippy, architecture-ledger, and zero-source-scan checks pass.
 
+Extraction-broker compatibility checkpoint (2026-09-09): the unused root
+`InvoiceProviderDescriptor` re-export was removed. Broker code now uses the
+canonical `control_contracts::InvoiceProviderCapability` directly; the typed
+`InvoiceJobStatusEnvelope` specialization remains because it binds provider
+results to the broker wire contract. Broker tests, workspace check, ledgers,
+source scans, and diff hygiene pass.
+
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current
