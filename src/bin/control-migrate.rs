@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 
-use control_persistence::migration_config::MigrationConfig;
 use control_persistence::{EMBEDDED_SCHEMA_RELEASE, Store};
+use control_process_runtime::migration_config::MigrationConfig;
 
 fn startup_failure(error_class: &'static str) -> ExitCode {
     eprintln!(

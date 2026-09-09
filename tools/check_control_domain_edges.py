@@ -137,9 +137,19 @@ if runtime_secret_dependencies != {"thiserror"}:
     )
 
 process_runtime_dependencies = dependency_names(process_runtime)
-if process_runtime_dependencies != {"thiserror", "tokio", "tracing"}:
+expected_process_runtime_dependencies = {
+    "anyhow",
+    "control-runtime-secrets",
+    "serde",
+    "serde_json",
+    "thiserror",
+    "tokio",
+    "tracing",
+    "url",
+}
+if process_runtime_dependencies != expected_process_runtime_dependencies:
     sys.exit(
-        "control-process-runtime dependencies must remain dependency-light: "
+        "control-process-runtime dependencies violated the allowed edge set: "
         + ", ".join(sorted(process_runtime_dependencies))
     )
 

@@ -720,7 +720,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "control-domain",
- "control-runtime-secrets",
  "serde",
  "serde_jcs",
  "serde_json",

@@ -2,6 +2,8 @@
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
+/// Startup configuration for the one-shot schema migration process.
+pub mod migration_config;
 /// Startup environment contract validation shared by process binaries.
 pub mod startup_config;
 
