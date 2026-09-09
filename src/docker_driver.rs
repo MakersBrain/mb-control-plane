@@ -2327,7 +2327,13 @@ async fn apply_route_projection(
             ));
         }
         let public_hostname = validated_hostname(payload, "public_hostname")?;
-        let custom_hostnames = custom_hostname_routes(payload)?;
+        let custom_hostnames: Vec<CustomHostnameRoute> = parse_custom_hostname_pairs(payload)?
+            .into_iter()
+            .map(|(hostname, canonical)| CustomHostnameRoute {
+                hostname,
+                canonical,
+            })
+            .collect();
         let paperless_mode = payload
             .get("paperless_mode")
             .and_then(Value::as_str)
@@ -2375,16 +2381,6 @@ async fn apply_route_projection(
             "route_fence_token":lease.authority.fence_token()
         }
     }))
-}
-
-fn custom_hostname_routes(payload: &Value) -> Result<Vec<CustomHostnameRoute>, DriverError> {
-    Ok(parse_custom_hostname_pairs(payload)?
-        .into_iter()
-        .map(|(hostname, canonical)| CustomHostnameRoute {
-            hostname,
-            canonical,
-        })
-        .collect())
 }
 
 async fn active_odoo_runtime_url(state: &DriverState) -> Result<String, DriverError> {
@@ -3024,21 +3020,21 @@ mod tests {
 
     #[test]
     fn custom_hostname_routes_are_bounded_unique_and_injection_safe() {
-        let routes = custom_hostname_routes(&json!({"custom_hostnames":[
+        let routes = parse_custom_hostname_pairs(&json!({"custom_hostnames":[
             {"hostname":"www.atelier-luna.fr","canonical":true},
             {"hostname":"shop.atelier-luna.fr","canonical":false}
         ]}))
         .unwrap();
         assert_eq!(routes.len(), 2);
-        assert!(routes[0].canonical);
+        assert!(routes[0].1);
         assert!(
-            custom_hostname_routes(&json!({"custom_hostnames":[
+            parse_custom_hostname_pairs(&json!({"custom_hostnames":[
                 {"hostname":"atelier; return 200","canonical":true}
             ]}))
             .is_err()
         );
         assert!(
-            custom_hostname_routes(&json!({"custom_hostnames":[
+            parse_custom_hostname_pairs(&json!({"custom_hostnames":[
                 {"hostname":"a.example.fr","canonical":true},
                 {"hostname":"b.example.fr","canonical":true}
             ]}))

@@ -612,7 +612,14 @@ fn render_startup_routes(
                             ));
                         }
                         let public_hostname = validated_hostname(&projection, "public_hostname")?;
-                        let custom_hostnames = custom_hostname_routes(&projection)?;
+                        let custom_hostnames: Vec<CustomHostnameRoute> =
+                            parse_custom_hostname_pairs(&projection)?
+                                .into_iter()
+                                .map(|(hostname, canonical)| CustomHostnameRoute {
+                                    hostname,
+                                    canonical,
+                                })
+                                .collect();
                         let paperless_mode = projection
                             .get("paperless_mode")
                             .and_then(Value::as_str)
