@@ -259,12 +259,14 @@ Current measured state:
   recovery state, route metadata, authorization-scope bridge contract, and
   bounded error projection. The root recovery handler module is deleted; route
   security inventory and step-up authentication behavior remain covered.
-- The privacy-request HTTP checkpoint is the current working change:
+- The privacy-request HTTP checkpoint is `3a5524a` (`refactor(api): move
+  privacy request handlers into control-api`):
   authenticated privacy-request creation and export consumption now use
   `control-api::platform` routers and state. The root governance handler module
   and duplicate route entries are deleted; package-owned error projection,
   artifact cleanup, and route inventory remain aligned.
-- The internal release-publication checkpoint is now package-owned:
+- The internal release-publication checkpoint is `72aa5ce` (`refactor(api):
+  move release publication handler into control-api`):
   `control-api::platform::publish_release_handler` owns manifest validation,
   idempotency admission, durable publication dispatch, and response projection.
   The root retains only the release-publisher credential guard and route
