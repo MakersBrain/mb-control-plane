@@ -22,7 +22,7 @@ use url::Url;
 use uuid::Uuid;
 
 use control_domain::IntegrationError;
-use control_driver::application::DriverListen;
+use control_driver::application::{DriverListen, DriverTransport};
 use control_driver::host_guard;
 use control_driver::runtime::RuntimeBackendKind as DriverBackendKind;
 use control_driver::task_supervision::{
@@ -53,17 +53,6 @@ use recovery::*;
 use runtime_backend::*;
 use services::*;
 use startup::*;
-
-#[derive(Clone)]
-struct ContainerRuntime {
-    client: reqwest::Client,
-}
-
-impl ContainerRuntime {
-    fn endpoint(&self, path: &str) -> String {
-        format!("http://localhost/v1.47{path}")
-    }
-}
 
 #[derive(Clone)]
 pub struct DockerDriverConfig {
@@ -478,12 +467,6 @@ fn driver_tenant_domain() -> anyhow::Result<String> {
 }
 
 #[derive(Clone)]
-struct DriverTransport {
-    runtime: ContainerRuntime,
-    rauthy: reqwest::Client,
-}
-
-#[derive(Clone)]
 struct DriverPersistence {
     store: Store,
     ledger: PgPool,
@@ -674,26 +657,11 @@ pub async fn build_application(
         .map_err(|_| anyhow::anyhow!("invalid PostgreSQL admin URL password"))?;
     config.postgres_admin_url = retained_admin_url.to_string();
     drop(postgres_admin_url);
-    let mut runtime_builder =
-        control_http_client::internal_service_builder("mb-control-container-driver/runtime")
-            .timeout(Duration::from_secs(180));
-    if let Some(socket) = &config.runtime_socket {
-        runtime_builder = runtime_builder.unix_socket(socket.as_path());
-    }
-    let runtime_client = runtime_builder.build()?;
     let rauthy_admin_key = std::mem::take(&mut config.rauthy_admin_key)
         .ok_or_else(|| anyhow::anyhow!("Rauthy admin key was already consumed"))?;
-    let mut authorization =
-        reqwest::header::HeaderValue::from_str(&format!("API-Key {rauthy_admin_key}"))?;
-    drop(rauthy_admin_key);
-    authorization.set_sensitive(true);
-    let mut headers = reqwest::header::HeaderMap::new();
-    headers.insert(reqwest::header::AUTHORIZATION, authorization);
-    let rauthy =
-        control_http_client::internal_service_builder("mb-control-container-driver/rauthy")
-            .default_headers(headers)
-            .timeout(Duration::from_secs(30))
-            .build()?;
+    let transport =
+        DriverTransport::construct(config.runtime_socket.as_deref(), rauthy_admin_key.into())
+            .map_err(|error| anyhow::anyhow!(error))?;
     let backend = RuntimeBackend::from_config(&config)?;
     let (task_supervisor, task_lifecycle) =
         new_driver_task_supervisor(DriverTaskSupervisorConfig {
@@ -709,12 +677,7 @@ pub async fn build_application(
             tenant_ledger,
             postgres,
         },
-        transport: DriverTransport {
-            runtime: ContainerRuntime {
-                client: runtime_client,
-            },
-            rauthy,
-        },
+        transport,
         backend,
         resource_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
         startup: DriverStartupAuthority {

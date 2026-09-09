@@ -1,7 +1,9 @@
 //! Driver application construction and listener ownership.
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::Router;
@@ -135,6 +137,80 @@ pub enum DriverListener {
     Tcp(TcpListener),
     /// Safely adopted systemd Unix listener.
     Unix(UnixListener),
+}
+
+/// Authenticated HTTP capabilities retained by the driver after startup.
+#[derive(Clone)]
+pub struct DriverTransport {
+    /// Bounded Docker Engine client.
+    pub runtime: DriverRuntimeClient,
+    /// Authenticated Rauthy administration client.
+    pub rauthy: reqwest::Client,
+}
+
+/// Bounded Docker Engine client used by driver effects.
+#[derive(Clone)]
+pub struct DriverRuntimeClient {
+    /// Underlying HTTP client.
+    pub client: reqwest::Client,
+}
+
+impl DriverRuntimeClient {
+    /// Builds a Docker Engine endpoint for the pinned API version.
+    #[must_use]
+    pub fn endpoint(&self, path: &str) -> String {
+        format!("http://localhost/v1.47{path}")
+    }
+}
+
+/// Privacy-safe failure while constructing driver HTTP capabilities.
+#[derive(Debug, Error)]
+pub enum DriverTransportError {
+    /// The runtime HTTP client could not be constructed.
+    #[error("driver runtime transport could not be constructed")]
+    Runtime(#[source] reqwest::Error),
+    /// The Rauthy authorization header could not be represented as HTTP data.
+    #[error("driver Rauthy transport could not be constructed")]
+    RauthyHeader(#[source] reqwest::header::InvalidHeaderValue),
+    /// The Rauthy HTTP client could not be constructed.
+    #[error("driver Rauthy transport could not be constructed")]
+    Rauthy(#[source] reqwest::Error),
+}
+
+impl DriverTransport {
+    /// Constructs both driver clients and consumes the Rauthy credential.
+    pub fn construct(
+        runtime_socket: Option<&Path>,
+        rauthy_admin_key: SecretString,
+    ) -> Result<Self, DriverTransportError> {
+        let mut runtime_builder =
+            control_http_client::internal_service_builder("mb-control-container-driver/runtime")
+                .timeout(Duration::from_secs(180));
+        if let Some(socket) = runtime_socket {
+            runtime_builder = runtime_builder.unix_socket(socket);
+        }
+        let runtime = runtime_builder
+            .build()
+            .map_err(DriverTransportError::Runtime)?;
+
+        let key = rauthy_admin_key.expose_for_construction();
+        let mut authorization = reqwest::header::HeaderValue::from_str(&format!("API-Key {key}"))
+            .map_err(DriverTransportError::RauthyHeader)?;
+        authorization.set_sensitive(true);
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::AUTHORIZATION, authorization);
+        let rauthy =
+            control_http_client::internal_service_builder("mb-control-container-driver/rauthy")
+                .default_headers(headers)
+                .timeout(Duration::from_secs(30))
+                .build()
+                .map_err(DriverTransportError::Rauthy)?;
+
+        Ok(Self {
+            runtime: DriverRuntimeClient { client: runtime },
+            rauthy,
+        })
+    }
 }
 
 /// Private-field startup inputs created by binary composition.
