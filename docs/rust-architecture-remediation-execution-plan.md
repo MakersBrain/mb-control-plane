@@ -2095,7 +2095,9 @@ dry-run. All statuses must refer to that exact SHA.
   handler state contain no `SecretString`, raw database URL, or bearer value.
 - [x] Only `control-driver` depends on `control-driver-os`; only
   `control-driver-os` contains registered unsafe code.
-- [ ] `control-persistence` owns every production SQL workflow and migration.
+- [x] `control-persistence` owns every production SQL workflow and migration;
+  repository-wide inspection now finds SQL constructors outside that crate only
+  in test modules and fixtures.
 - [ ] The compatibility root contains no domain, contract, persistence, worker,
   API, or driver implementation.
 - [ ] All twelve binary names and their CLI/deployment behavior are unchanged.
