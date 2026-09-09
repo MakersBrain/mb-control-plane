@@ -382,6 +382,10 @@ Current measured state:
   now owns the shared-Odoo active-slot query; the root Docker driver retains
   only URL/container selection and error mapping. This removes the duplicate
   raw SQL from both runtime lookup paths without changing their wire behavior.
+- The follow-up persistence-boundary checkpoint is `f4be3fd` (`refactor(persistence):
+  own release fleet provisioning fence`). The release-fleet provisioning
+  predicate is now package-owned; the root provisioning path retains only the
+  conflict response and downstream orchestration.
 - The latest dormant-driver cleanup is `b7bf813` (`refactor: remove dormant
   retention coordinators`). Both unregistered root retention coordinators were
   deleted after repository-wide zero-consumer proof; canonical bounded
