@@ -101,6 +101,32 @@ pub fn postgres_ca_mount(source: Option<&Path>) -> Result<Option<serde_json::Val
     })))
 }
 
+/// Derives the bounded on-disk path for a carrier secret.
+///
+/// # Errors
+///
+/// Returns a bounded driver error when the payload does not contain a UUID
+/// secret identifier.
+pub fn carrier_secret_path(
+    secret_root: &Path,
+    workshop: Uuid,
+    payload: &serde_json::Value,
+) -> Result<(Uuid, PathBuf), DriverError> {
+    let id = payload
+        .get("secret_id")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|value| Uuid::parse_str(value).ok())
+        .ok_or_else(|| DriverError::bad("secret_id must be a UUID"))?;
+    Ok((
+        id,
+        secret_root
+            .join("docker")
+            .join(workshop.to_string())
+            .join("carrier")
+            .join(id.to_string()),
+    ))
+}
+
 /// Stable wire error code for inconclusive fleet reconciliation.
 pub const FLEET_RECONCILIATION_INCONCLUSIVE_CODE: &str = "release_reconciliation_inconclusive";
 /// Stable wire message for inconclusive fleet reconciliation.

@@ -21,12 +21,13 @@ use uuid::Uuid;
 
 use control_driver::application::{
     DriverAdmission, DriverError, DriverLifecycle, DriverServerApplication, DriverTransport,
-    ResourceLockRegistry, fleet_reconciliation_inconclusive,
-    postgres_ca_mount as build_postgres_ca_mount, prepare_startup_files, readiness_status,
-    runtime_secret_root, safe_component_path, secret_mount_payload, secret_value, secure_directory,
-    tenant_bridge_secret, tenant_key, valid_job_secret_name, valid_resource_key, valid_sha256_hex,
-    validate_digest_pinned_image, validate_s3_storage_ref, validate_secret_relative_path,
-    validate_storage_ref, validated_hostname, write_protected_configuration, write_secret,
+    ResourceLockRegistry, carrier_secret_path as build_carrier_secret_path,
+    fleet_reconciliation_inconclusive, postgres_ca_mount as build_postgres_ca_mount,
+    prepare_startup_files, readiness_status, runtime_secret_root, safe_component_path,
+    secret_mount_payload, secret_value, secure_directory, tenant_bridge_secret, tenant_key,
+    valid_job_secret_name, valid_resource_key, valid_sha256_hex, validate_digest_pinned_image,
+    validate_s3_storage_ref, validate_secret_relative_path, validate_storage_ref,
+    validated_hostname, write_protected_configuration, write_secret,
 };
 use control_driver::config::{DriverStartupConfig, scrub_postgres_admin_url};
 use control_driver::filesystem::{copy_directory, directory_size, write_job_secret};
@@ -2178,28 +2179,6 @@ async fn tenant(
     }
 }
 
-fn carrier_secret_path(
-    state: &DriverState,
-    workshop: Uuid,
-    payload: &Value,
-) -> Result<(Uuid, PathBuf), DriverError> {
-    let id = payload
-        .get("secret_id")
-        .and_then(Value::as_str)
-        .and_then(|value| Uuid::parse_str(value).ok())
-        .ok_or_else(|| DriverError::bad("secret_id must be a UUID"))?;
-    Ok((
-        id,
-        state
-            .config
-            .secret_root
-            .join("docker")
-            .join(workshop.to_string())
-            .join("carrier")
-            .join(id.to_string()),
-    ))
-}
-
 fn write_carrier_secret(
     state: &DriverState,
     workshop: Uuid,
@@ -2251,7 +2230,7 @@ fn write_carrier_secret(
     if !valid {
         return Err(DriverError::bad("carrier credentials are invalid"));
     }
-    let (id, path) = carrier_secret_path(state, workshop, payload)?;
+    let (id, path) = build_carrier_secret_path(&state.config.secret_root, workshop, payload)?;
     let parent = path
         .parent()
         .ok_or_else(|| DriverError::bad("carrier secret path is invalid"))?;
@@ -2277,7 +2256,7 @@ fn delete_carrier_secret(
             "carrier secret deletion payload is invalid",
         ));
     }
-    let (id, path) = carrier_secret_path(state, workshop, payload)?;
+    let (id, path) = build_carrier_secret_path(&state.config.secret_root, workshop, payload)?;
     match std::fs::remove_file(&path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
