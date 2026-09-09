@@ -2,19 +2,13 @@ use super::*;
 use std::path::{Component, PathBuf};
 
 pub(super) use control_driver::route_generation_fs::{
-    GatewayGenerationIdentity, GenerationIdentityError, ReleaseOverlayGenerationIdentity,
-    ReleaseTargetSlot, RouteSetGenerationIdentity,
+    GatewayGenerationIdentity, ReleaseOverlayGenerationIdentity, ReleaseTargetSlot,
+    RouteSetGenerationIdentity,
 };
 #[cfg(test)]
 use control_driver::route_generation_fs::{
     ReleaseOverlayKind, RouteSetPublicationKind, RunningRouteWorkerIdentity,
 };
-
-impl From<GenerationIdentityError> for DriverError {
-    fn from(error: GenerationIdentityError) -> Self {
-        Self::internal(error)
-    }
-}
 
 const GATEWAY_GENERATION_ENDPOINT: &str = "http://127.0.0.1:8081/_mb/generation";
 const RELEASE_GATEWAY_GENERATION_ENDPOINT: &str = "http://127.0.0.1:8082/_mb/release-generation";

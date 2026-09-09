@@ -20,10 +20,9 @@ use tokio::sync::RwLock;
 use url::Url;
 use uuid::Uuid;
 
-use control_domain::IntegrationError;
 use control_driver::application::{
-    DriverAdmission, DriverListen, DriverTransport, ResourceLockRegistry, readiness_status,
-    runtime_secret_root, safe_component_path, tenant_key, valid_job_secret_name,
+    DriverAdmission, DriverError, DriverListen, DriverTransport, ResourceLockRegistry,
+    readiness_status, runtime_secret_root, safe_component_path, tenant_key, valid_job_secret_name,
     valid_resource_key, valid_runtime_name, valid_sha256_hex, validate_digest_pinned_image,
     validate_hostname, validate_s3_storage_ref, validate_secret_relative_path,
     validate_storage_ref, validate_tenant_domain,
@@ -670,93 +669,6 @@ async fn recover_database_connection_limits(state: &DriverState) -> Result<(), D
     Ok(())
 }
 
-#[derive(Debug)]
-struct DriverError(StatusCode, String);
-
-impl DriverError {
-    fn bad(message: impl Into<String>) -> Self {
-        Self(StatusCode::BAD_REQUEST, message.into())
-    }
-    fn internal(_error: impl std::fmt::Display) -> Self {
-        tracing::error!(
-            error_class = "deployment_backend",
-            "Docker deployment operation failed"
-        );
-        Self(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "deployment backend unavailable".into(),
-        )
-    }
-    fn integration(error: IntegrationError) -> Self {
-        let (status, message) = match error {
-            IntegrationError::TooLarge => (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "processor export exceeds the secure export limit",
-            ),
-            IntegrationError::NotFound => {
-                (StatusCode::NOT_FOUND, "processor subject was not found")
-            }
-            IntegrationError::Rejected | IntegrationError::ContractDrift => (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "processor export contract was rejected",
-            ),
-            IntegrationError::Unauthorized => {
-                (StatusCode::UNAUTHORIZED, "processor authorization failed")
-            }
-            _ => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "processor export is unavailable",
-            ),
-        };
-        if status.is_server_error() {
-            tracing::error!(
-                error_class = crate::error_reporting::safe_error_class(&error),
-                "privacy processor export failed"
-            );
-        }
-        Self(status, message.into())
-    }
-
-    fn safe_class(&self) -> &'static str {
-        match self.0 {
-            StatusCode::BAD_REQUEST => "invalid_request",
-            StatusCode::UNAUTHORIZED => "unauthorized",
-            StatusCode::NOT_FOUND => "not_found",
-            StatusCode::CONFLICT => "conflict",
-            StatusCode::UNPROCESSABLE_ENTITY => "contract_rejected",
-            StatusCode::PAYLOAD_TOO_LARGE => "payload_too_large",
-            status if status.is_server_error() => "deployment_backend_failure",
-            _ => "deployment_driver_failure",
-        }
-    }
-}
-
-impl IntoResponse for DriverError {
-    fn into_response(self) -> Response {
-        let mut body = json!({"error": self.1});
-        if self.0 == StatusCode::SERVICE_UNAVAILABLE
-            && body.get("error").and_then(Value::as_str)
-                == Some(FLEET_RECONCILIATION_INCONCLUSIVE_MESSAGE)
-        {
-            body["error_code"] = json!(FLEET_RECONCILIATION_INCONCLUSIVE_CODE);
-        }
-        (self.0, Json(body)).into_response()
-    }
-}
-
-impl From<control_driver::route_projection::RouteProjectionError> for DriverError {
-    fn from(error: control_driver::route_projection::RouteProjectionError) -> Self {
-        Self::internal(error)
-    }
-}
-
-impl From<control_driver::executor_quiescence::ExecutorObservationError> for DriverError {
-    fn from(error: control_driver::executor_quiescence::ExecutorObservationError) -> Self {
-        Self::internal(error)
-    }
-}
-
-const FLEET_RECONCILIATION_INCONCLUSIVE_CODE: &str = "release_reconciliation_inconclusive";
 const FLEET_RECONCILIATION_INCONCLUSIVE_MESSAGE: &str =
     "fleet release forward observation was inconclusive";
 
@@ -4129,7 +4041,8 @@ mod tests {
             crate::test_tracing::refresh_interest_cache();
             let error = DriverError::internal(canary);
             assert_eq!(error.safe_class(), "deployment_backend_failure");
-            let integration = DriverError::integration(IntegrationError::UnknownOutcome);
+            let integration =
+                DriverError::integration(control_domain::IntegrationError::UnknownOutcome);
             assert_eq!(integration.safe_class(), "deployment_backend_failure");
         });
 

@@ -10,8 +10,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::Router;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use control_domain::IntegrationError;
 use control_persistence::{PersistenceError, Store};
 use control_runtime_secrets::SecretString;
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::net::{TcpListener, UnixListener};
@@ -22,6 +26,106 @@ use crate::task_supervision::{
     DrainError, DriverTaskSupervisorConfig, DriverTaskSupervisorHandle,
     DriverTaskSupervisorLifecycle, InvalidSupervisorConfig, new_driver_task_supervisor,
 };
+
+/// Bounded HTTP error projected by driver application handlers.
+#[derive(Debug)]
+pub struct DriverError(pub StatusCode, pub String);
+
+impl DriverError {
+    /// Creates a client-side bad-request error.
+    pub fn bad(message: impl Into<String>) -> Self {
+        Self(StatusCode::BAD_REQUEST, message.into())
+    }
+
+    /// Projects an internal adapter failure without exposing its details.
+    pub fn internal(_error: impl std::fmt::Display) -> Self {
+        tracing::error!(
+            error_class = "deployment_backend",
+            "Docker deployment operation failed"
+        );
+        Self(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "deployment backend unavailable".into(),
+        )
+    }
+
+    /// Projects an integration failure into the stable driver wire contract.
+    pub fn integration(error: IntegrationError) -> Self {
+        let (status, message) = match error {
+            IntegrationError::TooLarge => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "processor export exceeds the secure export limit",
+            ),
+            IntegrationError::NotFound => {
+                (StatusCode::NOT_FOUND, "processor subject was not found")
+            }
+            IntegrationError::Rejected | IntegrationError::ContractDrift => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "processor export contract was rejected",
+            ),
+            IntegrationError::Unauthorized => {
+                (StatusCode::UNAUTHORIZED, "processor authorization failed")
+            }
+            _ => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "processor export is unavailable",
+            ),
+        };
+        if status.is_server_error() {
+            tracing::error!(
+                error_class = "integration_failure",
+                "privacy processor export failed"
+            );
+        }
+        Self(status, message.into())
+    }
+
+    /// Returns the bounded diagnostic class for this response.
+    #[must_use]
+    pub fn safe_class(&self) -> &'static str {
+        match self.0 {
+            StatusCode::BAD_REQUEST => "invalid_request",
+            StatusCode::UNAUTHORIZED => "unauthorized",
+            StatusCode::NOT_FOUND => "not_found",
+            StatusCode::CONFLICT => "conflict",
+            StatusCode::UNPROCESSABLE_ENTITY => "contract_rejected",
+            StatusCode::PAYLOAD_TOO_LARGE => "payload_too_large",
+            status if status.is_server_error() => "deployment_backend_failure",
+            _ => "deployment_driver_failure",
+        }
+    }
+}
+
+impl IntoResponse for DriverError {
+    fn into_response(self) -> Response {
+        let mut body = json!({"error": self.1});
+        if self.0 == StatusCode::SERVICE_UNAVAILABLE
+            && body.get("error").and_then(serde_json::Value::as_str)
+                == Some("fleet release forward observation was inconclusive")
+        {
+            body["error_code"] = json!("release_reconciliation_inconclusive");
+        }
+        (self.0, axum::Json(body)).into_response()
+    }
+}
+
+impl From<crate::route_projection::RouteProjectionError> for DriverError {
+    fn from(error: crate::route_projection::RouteProjectionError) -> Self {
+        Self::internal(error)
+    }
+}
+
+impl From<crate::executor_quiescence::ExecutorObservationError> for DriverError {
+    fn from(error: crate::executor_quiescence::ExecutorObservationError) -> Self {
+        Self::internal(error)
+    }
+}
+
+impl From<crate::route_generation_fs::GenerationIdentityError> for DriverError {
+    fn from(error: crate::route_generation_fs::GenerationIdentityError) -> Self {
+        Self::internal(error)
+    }
+}
 
 /// Hashes a bearer credential for secret-free long-lived driver state.
 #[must_use]
