@@ -1361,7 +1361,8 @@ pub(super) async fn restore_recovery_set(
         )
         .await;
     }
-    let relative = safe_storage_ref(storage_ref, workshop)?;
+    let relative = validate_storage_ref(storage_ref, &workshop)
+        .map_err(|_| DriverError::bad("storage_ref is invalid"))?;
     let directory = state.config.backup_root.join(&relative);
     let resolved = std::fs::canonicalize(&directory).map_err(DriverError::internal)?;
     let root = std::fs::canonicalize(&state.config.backup_root).map_err(DriverError::internal)?;

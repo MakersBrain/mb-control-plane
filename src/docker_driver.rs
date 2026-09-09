@@ -3063,11 +3063,6 @@ async fn apply_route_projection(
     }))
 }
 
-fn safe_storage_ref(storage_ref: &str, workshop: Uuid) -> Result<PathBuf, DriverError> {
-    validate_storage_ref(storage_ref, &workshop)
-        .map_err(|_| DriverError::bad("storage_ref is invalid"))
-}
-
 fn hostname<'a>(payload: &'a Value, key: &str) -> Result<&'a str, DriverError> {
     let value = payload
         .get(key)
