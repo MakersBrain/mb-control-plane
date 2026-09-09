@@ -2049,6 +2049,11 @@ the current revision after the driver PostgreSQL-policy and API concurrency
 extractions, including release build, package/root tests, doctests, rustdoc,
 and workspace-governance checks.
 
+Verification note (2026-09-09, revision `5a6c90e`): the full verifier passed
+again after the API, worker, and driver lifecycle extractions, including the
+release build, all workspace tests and doctests, rustdoc generation, and
+workspace-governance checks.
+
 The same verifier was rerun successfully at revision `ba218d7` after the
 connection-limit and session-draining persistence extractions; the sole prior
 wiremock timeout was transient and passed in focused rerun.
