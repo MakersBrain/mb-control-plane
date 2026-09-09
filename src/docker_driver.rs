@@ -2386,46 +2386,32 @@ async fn admit_driver_operation(
     idempotency_key: &str,
     request_digest: &str,
 ) -> Result<DriverOperationAdmission, DriverError> {
-    let inserted = sqlx::query(
-        "insert into control.deployment_driver_operations(
-             idempotency_key,workshop_id,action,request_digest)
-         values($1,$2,$3,$4)
-         on conflict on constraint deployment_driver_operations_scope_key do nothing",
+    let record = control_persistence::driver_postgres::admit_driver_operation(
+        ledger,
+        workshop,
+        action,
+        idempotency_key,
+        request_digest,
     )
-    .bind(idempotency_key)
-    .bind(workshop)
-    .bind(action)
-    .bind(request_digest)
-    .execute(ledger)
-    .await
-    .map_err(DriverError::internal)?
-    .rows_affected();
-    if inserted == 1 {
-        return Ok(DriverOperationAdmission::New);
-    }
-    let row = sqlx::query(
-        "select request_digest,state,response,safe_error
-           from control.deployment_driver_operations
-          where workshop_id is not distinct from $1
-            and action=$2 and idempotency_key=$3",
-    )
-    .bind(workshop)
-    .bind(action)
-    .bind(idempotency_key)
-    .fetch_one(ledger)
     .await
     .map_err(DriverError::internal)?;
-    if row.get::<String, _>("request_digest") != request_digest {
+    let Some(record) = record else {
+        return Ok(DriverOperationAdmission::New);
+    };
+    if record.request_digest != request_digest {
         return Err(DriverError(
             StatusCode::CONFLICT,
             "idempotency key reused with different payload".into(),
         ));
     }
-    match row.get::<String, _>("state").as_str() {
-        "succeeded" => Ok(DriverOperationAdmission::Replay(row.get("response"))),
+    match record.state.as_str() {
+        "succeeded" => Ok(DriverOperationAdmission::Replay(
+            record
+                .response
+                .ok_or_else(|| DriverError::internal("successful operation response is absent"))?,
+        )),
         "in_progress" => {
-            let unknown = row.get::<Option<String>, _>("safe_error").as_deref()
-                == Some("runtime_outcome_unknown");
+            let unknown = record.safe_error.as_deref() == Some("runtime_outcome_unknown");
             Err(DriverError(
                 if unknown {
                     StatusCode::SERVICE_UNAVAILABLE
@@ -2461,23 +2447,18 @@ async fn finish_driver_operation(
     response: Option<&Value>,
     safe_error: Option<&str>,
 ) -> Result<(), DriverError> {
-    let changed = sqlx::query(
-        "update control.deployment_driver_operations
-            set state=$4,response=$5,safe_error=$6,updated_at=now()
-          where workshop_id is not distinct from $1
-            and action=$2 and idempotency_key=$3 and state='in_progress'",
+    let changed = control_persistence::driver_postgres::finish_driver_operation(
+        ledger,
+        workshop,
+        action,
+        idempotency_key,
+        state,
+        response,
+        safe_error,
     )
-    .bind(workshop)
-    .bind(action)
-    .bind(idempotency_key)
-    .bind(state)
-    .bind(response)
-    .bind(safe_error)
-    .execute(ledger)
     .await
-    .map_err(DriverError::internal)?
-    .rows_affected();
-    if changed != 1 {
+    .map_err(DriverError::internal)?;
+    if !changed {
         return Err(DriverError::internal(
             "deployment driver operation scope was lost",
         ));

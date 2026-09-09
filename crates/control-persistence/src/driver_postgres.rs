@@ -480,6 +480,94 @@ pub async fn succeeded_recovery_maintenance_response(
     .map_err(PersistenceError::from)?)
 }
 
+/// Existing idempotent driver-operation state returned by admission.
+pub struct DriverOperationRecord {
+    /// Original request digest.
+    pub request_digest: String,
+    /// Durable operation state.
+    pub state: String,
+    /// Stored response, when successful.
+    pub response: Option<serde_json::Value>,
+    /// Safe durable error class, when present.
+    pub safe_error: Option<String>,
+}
+
+/// Inserts a driver operation or loads its existing idempotent record.
+pub async fn admit_driver_operation(
+    pool: &PgPool,
+    workshop_id: Option<Uuid>,
+    action: &str,
+    idempotency_key: &str,
+    request_digest: &str,
+) -> Result<Option<DriverOperationRecord>, DriverPostgresError> {
+    let inserted = sqlx::query(
+        "insert into control.deployment_driver_operations(
+             idempotency_key,workshop_id,action,request_digest)
+         values($1,$2,$3,$4)
+         on conflict on constraint deployment_driver_operations_scope_key do nothing",
+    )
+    .bind(idempotency_key)
+    .bind(workshop_id)
+    .bind(action)
+    .bind(request_digest)
+    .execute(pool)
+    .await
+    .map_err(PersistenceError::from)?
+    .rows_affected();
+    if inserted == 1 {
+        return Ok(None);
+    }
+    let row = sqlx::query(
+        "select request_digest,state,response,safe_error
+           from control.deployment_driver_operations
+          where workshop_id is not distinct from $1
+            and action=$2 and idempotency_key=$3",
+    )
+    .bind(workshop_id)
+    .bind(action)
+    .bind(idempotency_key)
+    .fetch_one(pool)
+    .await
+    .map_err(PersistenceError::from)?;
+    Ok(Some(DriverOperationRecord {
+        request_digest: row
+            .try_get("request_digest")
+            .map_err(PersistenceError::from)?,
+        state: row.try_get("state").map_err(PersistenceError::from)?,
+        response: row.try_get("response").map_err(PersistenceError::from)?,
+        safe_error: row.try_get("safe_error").map_err(PersistenceError::from)?,
+    }))
+}
+
+/// Finalizes an idempotent driver operation under its unique scope.
+pub async fn finish_driver_operation(
+    pool: &PgPool,
+    workshop_id: Option<Uuid>,
+    action: &str,
+    idempotency_key: &str,
+    state: &str,
+    response: Option<&serde_json::Value>,
+    safe_error: Option<&str>,
+) -> Result<bool, DriverPostgresError> {
+    Ok(sqlx::query(
+        "update control.deployment_driver_operations
+            set state=$4,response=$5,safe_error=$6,updated_at=now()
+          where workshop_id is not distinct from $1
+            and action=$2 and idempotency_key=$3 and state='in_progress'",
+    )
+    .bind(workshop_id)
+    .bind(action)
+    .bind(idempotency_key)
+    .bind(state)
+    .bind(response)
+    .bind(safe_error)
+    .execute(pool)
+    .await
+    .map_err(PersistenceError::from)?
+    .rows_affected()
+        == 1)
+}
+
 /// Ensures that a login role and its owned database exist.
 ///
 /// The return value is `true` only when this call created the role. Existing
