@@ -2233,6 +2233,12 @@ input. The full disposable profile intentionally stops before durable recovery
 because it has no S3 or age-recovery authority; a registered managed workspace
 is still required for that gate.
 
+Live-gate recheck (2026-09-09): Docker is available and the full
+`standalone-disposable` profile was attempted. It fails closed before service
+startup for the same declared reason: standalone mode has no S3 bucket/writer/
+reader authority or age identity. No test or implementation change can close
+the durable-recovery row without a registered disposable managed workspace.
+
 Live bridge attempt (2026-09-09): the local Odoo containers were reachable on
 their published HTTP ports, but all eight ignored `control-worker` bridge
 compatibility cases failed during tenant bootstrap with `NotFound`. The
