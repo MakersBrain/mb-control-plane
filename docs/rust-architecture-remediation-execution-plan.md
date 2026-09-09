@@ -2310,6 +2310,12 @@ absolute-HTTP validator directly for S3 and configured service URLs, retaining
 only the startup-specific environment-variable error labels. Workspace check,
 strict Clippy, architecture-ledger, and zero-source-scan checks pass.
 
+Driver image-policy checkpoint (2026-09-09): the root `digest_pinned_image`
+forwarding helper was removed. Extension-helper and Paperless image startup
+validation now call the package-owned digest validator directly, retaining
+their exact variable-specific diagnostics. Configuration tests, workspace
+check, strict Clippy, architecture-ledger, and zero-source-scan checks pass.
+
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current
