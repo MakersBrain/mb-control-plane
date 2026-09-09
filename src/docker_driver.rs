@@ -23,7 +23,8 @@ use uuid::Uuid;
 use control_domain::IntegrationError;
 use control_driver::application::{
     DriverAdmission, DriverListen, DriverTransport, ResourceLockRegistry, readiness_status,
-    valid_job_secret_name, validate_digest_pinned_image, validate_tenant_domain,
+    valid_job_secret_name, validate_digest_pinned_image, validate_secret_relative_path,
+    validate_tenant_domain,
 };
 use control_driver::host_guard;
 use control_driver::runtime::RuntimeBackendKind as DriverBackendKind;
@@ -3596,17 +3597,8 @@ async fn active_odoo_runtime_container(state: &DriverState) -> Result<String, Dr
 }
 
 fn validated_secret_relative_path(relative: &Path) -> Result<String, DriverError> {
-    if relative.as_os_str().is_empty()
-        || relative
-            .components()
-            .any(|component| !matches!(component, Component::Normal(_)))
-    {
-        return Err(DriverError::internal("invalid secret mount scope"));
-    }
-    relative
-        .to_str()
-        .map(str::to_owned)
-        .ok_or_else(|| DriverError::internal("secret mount scope must be UTF-8"))
+    validate_secret_relative_path(relative)
+        .map_err(|error| DriverError::internal(error.to_string()))
 }
 
 fn secret_mount_payload(

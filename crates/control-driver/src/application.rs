@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -254,6 +255,32 @@ pub fn valid_job_secret_name(name: &str) -> bool {
         && !name.starts_with('.')
         && !name.ends_with('.')
         && !name.contains("..")
+}
+
+/// Validates and renders a relative secret-mount scope.
+pub fn validate_secret_relative_path(relative: &Path) -> Result<String, SecretPathError> {
+    if relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err(SecretPathError::Invalid);
+    }
+    relative
+        .to_str()
+        .map(str::to_owned)
+        .ok_or(SecretPathError::Utf8)
+}
+
+/// Invalid relative secret-mount scope.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+pub enum SecretPathError {
+    /// The path is empty or contains a non-normal component.
+    #[error("secret mount scope is invalid")]
+    Invalid,
+    /// The path cannot be represented as UTF-8.
+    #[error("secret mount scope must be UTF-8")]
+    Utf8,
 }
 
 /// Bounded Docker Engine client used by driver effects.
@@ -686,5 +713,21 @@ mod tests {
         assert!(!valid_job_secret_name("../pgpass"));
         assert!(!valid_job_secret_name(".hidden"));
         assert!(!valid_job_secret_name("UPPER"));
+    }
+
+    #[test]
+    fn secret_relative_path_validation_rejects_traversal() {
+        assert_eq!(
+            validate_secret_relative_path(Path::new("jobs/pgpass")),
+            Ok("jobs/pgpass".to_owned())
+        );
+        assert_eq!(
+            validate_secret_relative_path(Path::new("../pgpass")),
+            Err(SecretPathError::Invalid)
+        );
+        assert_eq!(
+            validate_secret_relative_path(Path::new("")),
+            Err(SecretPathError::Invalid)
+        );
     }
 }

@@ -1378,6 +1378,10 @@ Scoped job-secret filename policy is now package-owned by
 `control_driver::application::valid_job_secret_name`; root filesystem effects
 reuse that validator without retaining a duplicate grammar.
 
+Relative secret-mount scope validation is likewise package-owned by
+`control_driver::application::validate_secret_relative_path`, with typed invalid
+and UTF-8 outcomes and semantic traversal tests.
+
 The startup constructor now consumes `rauthy_admin_key` with `mem::take` while
 building the authenticated client, so the retained `DriverState.config` no
 longer contains that credential; the field is now an `Option` that is consumed
