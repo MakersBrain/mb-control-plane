@@ -14,7 +14,7 @@ use axum::response::{IntoResponse, Response};
 use control_domain::IntegrationError;
 use control_runtime_secrets::SecretString;
 use rand::distr::{Alphanumeric, SampleString};
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::net::{TcpListener, UnixListener};
@@ -203,6 +203,71 @@ pub fn delete_carrier_secret(
     Ok(serde_json::json!({
         "secret_ref": format!("docker/{workshop}/carrier/{id}"),
         "deleted": true
+    }))
+}
+
+/// Validates and stores a carrier credential payload in the driver's secret tree.
+pub fn write_carrier_secret(
+    secret_root: &Path,
+    workshop: Uuid,
+    payload: &Value,
+) -> Result<Value, DriverError> {
+    let object = payload
+        .as_object()
+        .filter(|value| {
+            value.len() == 3
+                && value.contains_key("secret_id")
+                && value.contains_key("provider")
+                && value.contains_key("credentials")
+        })
+        .ok_or_else(|| DriverError::bad("carrier secret payload is invalid"))?;
+    let provider = object
+        .get("provider")
+        .and_then(Value::as_str)
+        .ok_or_else(|| DriverError::bad("carrier provider is invalid"))?;
+    let credentials = object
+        .get("credentials")
+        .and_then(Value::as_object)
+        .ok_or_else(|| DriverError::bad("carrier credentials are invalid"))?;
+    let valid_value = |key: &str, minimum: usize, maximum: usize| {
+        credentials
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|secret| {
+                (minimum..=maximum).contains(&secret.len())
+                    && !secret
+                        .chars()
+                        .any(|character| matches!(character, '\r' | '\n' | '\0'))
+            })
+    };
+    let valid = match provider {
+        "boxtal" => {
+            credentials.len() == 3
+                && valid_value("access_key", 8, 256)
+                && valid_value("secret_key", 24, 512)
+                && valid_value("webhook_secret", 24, 512)
+        }
+        "sendcloud" => {
+            matches!(credentials.len(), 2 | 3)
+                && valid_value("public_key", 8, 256)
+                && valid_value("private_key", 16, 512)
+                && (credentials.len() == 2 || valid_value("webhook_signature_key", 16, 512))
+        }
+        _ => false,
+    };
+    if !valid {
+        return Err(DriverError::bad("carrier credentials are invalid"));
+    }
+    let (id, path) = carrier_secret_path(secret_root, workshop, payload)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| DriverError::bad("carrier secret path is invalid"))?;
+    secure_directory(parent).map_err(DriverError::internal)?;
+    let serialized = serde_json::to_string(credentials).map_err(DriverError::internal)?;
+    write_secret(&path, &serialized).map_err(DriverError::internal)?;
+    Ok(json!({
+        "secret_ref": format!("docker/{workshop}/carrier/{id}"),
+        "stored": true
     }))
 }
 

@@ -21,14 +21,15 @@ use uuid::Uuid;
 
 use control_driver::application::{
     ControlOperationLease, DriverAdmission, DriverError, DriverLifecycle, DriverServerApplication,
-    DriverTransport, ResourceLockRegistry, carrier_secret_path as build_carrier_secret_path,
-    delete_carrier_secret as delete_carrier_secret_package, fleet_reconciliation_inconclusive,
-    optional_control_operation, postgres_ca_mount as build_postgres_ca_mount,
-    prepare_startup_files, readiness_status, release_admission_error, release_control_operation,
-    runtime_secret_root, safe_component_path, secret_mount_payload, secret_value, secure_directory,
-    tenant_bridge_secret, tenant_key, valid_job_secret_name, valid_resource_key, valid_sha256_hex,
-    validate_digest_pinned_image, validate_s3_storage_ref, validate_secret_relative_path,
-    validate_storage_ref, validated_hostname, write_protected_configuration, write_secret,
+    DriverTransport, ResourceLockRegistry, delete_carrier_secret as delete_carrier_secret_package,
+    fleet_reconciliation_inconclusive, optional_control_operation,
+    postgres_ca_mount as build_postgres_ca_mount, prepare_startup_files, readiness_status,
+    release_admission_error, release_control_operation, runtime_secret_root, safe_component_path,
+    secret_mount_payload, secret_value, secure_directory, tenant_bridge_secret, tenant_key,
+    valid_job_secret_name, valid_resource_key, valid_sha256_hex, validate_digest_pinned_image,
+    validate_s3_storage_ref, validate_secret_relative_path, validate_storage_ref,
+    validated_hostname, write_carrier_secret as write_carrier_secret_package,
+    write_protected_configuration, write_secret,
 };
 use control_driver::config::{DriverStartupConfig, scrub_postgres_admin_url};
 use control_driver::filesystem::{copy_directory, directory_size, write_job_secret};
@@ -1984,7 +1985,9 @@ async fn tenant(
         }
         "erasure" => apply_restored_erasure(&state, workshop, &payload).await,
         "restrict" => restrict_capability(&state, workshop, &payload).await,
-        "carrier-secret" => write_carrier_secret(&state, workshop, &payload),
+        "carrier-secret" => {
+            write_carrier_secret_package(&state.config.secret_root, workshop, &payload)
+        }
         "carrier-secret-delete" => {
             delete_carrier_secret_package(&state.config.secret_root, workshop, &payload)
         }
@@ -2096,70 +2099,6 @@ async fn tenant(
             Err(error)
         }
     }
-}
-
-fn write_carrier_secret(
-    state: &DriverState,
-    workshop: Uuid,
-    payload: &Value,
-) -> Result<Value, DriverError> {
-    let object = payload
-        .as_object()
-        .filter(|value| {
-            value.len() == 3
-                && value.contains_key("secret_id")
-                && value.contains_key("provider")
-                && value.contains_key("credentials")
-        })
-        .ok_or_else(|| DriverError::bad("carrier secret payload is invalid"))?;
-    let provider = object
-        .get("provider")
-        .and_then(Value::as_str)
-        .ok_or_else(|| DriverError::bad("carrier provider is invalid"))?;
-    let credentials = object
-        .get("credentials")
-        .and_then(Value::as_object)
-        .ok_or_else(|| DriverError::bad("carrier credentials are invalid"))?;
-    let valid_value = |key: &str, minimum: usize, maximum: usize| {
-        credentials
-            .get(key)
-            .and_then(Value::as_str)
-            .is_some_and(|secret| {
-                (minimum..=maximum).contains(&secret.len())
-                    && !secret
-                        .chars()
-                        .any(|character| matches!(character, '\r' | '\n' | '\0'))
-            })
-    };
-    let valid = match provider {
-        "boxtal" => {
-            credentials.len() == 3
-                && valid_value("access_key", 8, 256)
-                && valid_value("secret_key", 24, 512)
-                && valid_value("webhook_secret", 24, 512)
-        }
-        "sendcloud" => {
-            matches!(credentials.len(), 2 | 3)
-                && valid_value("public_key", 8, 256)
-                && valid_value("private_key", 16, 512)
-                && (credentials.len() == 2 || valid_value("webhook_signature_key", 16, 512))
-        }
-        _ => false,
-    };
-    if !valid {
-        return Err(DriverError::bad("carrier credentials are invalid"));
-    }
-    let (id, path) = build_carrier_secret_path(&state.config.secret_root, workshop, payload)?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| DriverError::bad("carrier secret path is invalid"))?;
-    secure_directory(parent).map_err(DriverError::internal)?;
-    let serialized = serde_json::to_string(credentials).map_err(DriverError::internal)?;
-    write_secret(&path, &serialized).map_err(DriverError::internal)?;
-    Ok(json!({
-        "secret_ref": format!("docker/{workshop}/carrier/{id}"),
-        "stored": true
-    }))
 }
 
 async fn provision(
