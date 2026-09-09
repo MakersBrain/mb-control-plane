@@ -2360,6 +2360,13 @@ alias. The API route test set and workspace governance checks remain green; the
 remaining small state constructors are retained where they combine root-owned
 configuration with package capabilities rather than duplicate package policy.
 
+API workshop-composition checkpoint (2026-09-09): the single-use root
+`workshop_persistence` helper was removed. Workshop route composition now
+instantiates `control_persistence::api_workshops::WorkshopPersistence` directly,
+keeping the root limited to wiring root-owned state into the package capability.
+Workshop tests, workspace check, strict Clippy, architecture-ledger, and
+zero-source-scan checks pass.
+
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current
