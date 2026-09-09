@@ -404,6 +404,9 @@ Current measured state:
 - The next recovery checkpoint is `bf82fae` (`refactor(persistence): own
   recovery effect renewal`). Renewal now uses a typed persistence request that
   carries every operation, instance, resource, and route fence explicitly.
+- The follow-up recovery checkpoint is `4ba077c` (`refactor(persistence): own
+  maintenance entry finalization`). Entry completion now uses a typed
+  persistence request and removes its raw SQL from the root driver.
 - The latest dormant-driver cleanup is `b7bf813` (`refactor: remove dormant
   retention coordinators`). Both unregistered root retention coordinators were
   deleted after repository-wide zero-consumer proof; canonical bounded
