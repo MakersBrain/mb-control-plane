@@ -29,7 +29,7 @@ use control_driver::application::{
 };
 use control_driver::host_guard;
 use control_driver::recovery_contracts::{
-    RECOVERY_FORMAT_V2, RecoveryComponent, RecoveryManifest, StoredRecovery,
+    RECOVERY_FORMAT_V2, RecoveryComponent, RecoveryManifest, S3BackupConfig, StoredRecovery,
 };
 use control_driver::runtime::RuntimeBackendKind as DriverBackendKind;
 use control_driver::task_supervision::{DriverTaskSupervisorConfig, new_driver_task_supervisor};
@@ -113,21 +113,6 @@ pub struct DockerDriverConfig {
     oidc_issuer: String,
     public_scheme: String,
     public_port: Option<u16>,
-}
-
-#[derive(Clone)]
-struct S3BackupConfig {
-    bucket: String,
-    endpoint: String,
-    region: String,
-    writer_access_key_id: String,
-    writer_secret_access_key: String,
-    reader_access_key_id: String,
-    reader_secret_access_key: String,
-    age_recipient: String,
-    age_identity_file: String,
-    encryption_key_id: String,
-    retention_days: i32,
 }
 
 impl DockerDriverConfig {

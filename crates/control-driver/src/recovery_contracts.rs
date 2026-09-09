@@ -6,6 +6,33 @@ use uuid::Uuid;
 /// Current on-disk and object-storage recovery format identifier.
 pub const RECOVERY_FORMAT_V2: &str = "mb-workshop-recovery-v2";
 
+/// Validated object-storage and age-encryption configuration for recovery.
+#[derive(Clone)]
+pub struct S3BackupConfig {
+    /// Writer bucket name.
+    pub bucket: String,
+    /// S3-compatible endpoint.
+    pub endpoint: String,
+    /// S3 region identifier.
+    pub region: String,
+    /// Writer access key.
+    pub writer_access_key_id: String,
+    /// Writer secret key.
+    pub writer_secret_access_key: String,
+    /// Reader access key.
+    pub reader_access_key_id: String,
+    /// Reader secret key.
+    pub reader_secret_access_key: String,
+    /// Age recipient used for backup encryption.
+    pub age_recipient: String,
+    /// Mounted age identity file.
+    pub age_identity_file: String,
+    /// Encryption-key identity recorded in manifests.
+    pub encryption_key_id: String,
+    /// Retention window in days.
+    pub retention_days: i32,
+}
+
 /// Versioned recovery manifest persisted for a workshop.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RecoveryManifest {
