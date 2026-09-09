@@ -1307,61 +1307,45 @@ async fn claim_recovery_maintenance_exit(
     }
     let execution_token = Uuid::new_v4();
     let resource_lease_token = Uuid::new_v4();
-    let row = sqlx::query_as::<
-        _,
-        (
-            String,
-            Option<i64>,
-            Option<String>,
-            Option<Value>,
-            Option<i64>,
-            Option<String>,
-        ),
-    >(
-        "with claimed as (
-             select * from control.claim_workshop_route_maintenance_exit(
-                 $1,$2,$3,$4,$5,$6,$7,$8))
-         select claimed.outcome,claimed.route_fence_token,claimed.disposition,
-                claimed.projection,reservation.generation,reservation.projection_digest
-           from claimed
-           left join control.workshop_route_effect_reservations reservation
-             on reservation.effect_run_id=$1 and reservation.workshop_id=$9",
+    let row = control_persistence::driver_postgres::claim_recovery_maintenance_exit(
+        &state.persistence.ledger,
+        &control_persistence::driver_postgres::MaintenanceExitClaimRequest {
+            effect_run_id,
+            control_operation_id: control_operation.id,
+            control_operation_attempt: control_operation.attempt,
+            control_operation_owner: &control_operation.owner,
+            instance_owner: state.instance_id,
+            execution_token,
+            resource_lease_token,
+            lease_seconds: RECOVERY_ROUTE_EFFECT_LEASE_SECONDS,
+            workshop_id: workshop,
+        },
     )
-    .bind(effect_run_id)
-    .bind(control_operation.id)
-    .bind(control_operation.attempt)
-    .bind(&control_operation.owner)
-    .bind(state.instance_id)
-    .bind(execution_token)
-    .bind(resource_lease_token)
-    .bind(RECOVERY_ROUTE_EFFECT_LEASE_SECONDS)
-    .bind(workshop)
-    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
-    match row.0.as_str() {
+    match row.outcome.as_str() {
         "acquired" => Ok(RecoveryMaintenanceExitClaim::Acquired(
             RecoveryRouteEffectLease {
                 effect_run_id,
                 control_operation,
                 workshop,
                 generation: row
-                    .4
+                    .generation
                     .ok_or_else(|| DriverError::internal("recovery exit generation is absent"))?,
                 projection_digest: row
-                    .5
+                    .projection_digest
                     .ok_or_else(|| DriverError::internal("recovery exit digest is absent"))?,
                 disposition: row
-                    .2
+                    .disposition
                     .ok_or_else(|| DriverError::internal("recovery exit disposition is absent"))?,
                 instance_owner: state.instance_id,
                 execution_token,
                 resource_lease_token,
                 fence_token: row
-                    .1
+                    .route_fence_token
                     .ok_or_else(|| DriverError::internal("recovery exit fence is absent"))?,
             },
-            row.3,
+            row.projection,
         )),
         "fleet_busy" | "upstream_lease_lost" | "projection_missing" => Err(DriverError(
             StatusCode::SERVICE_UNAVAILABLE,

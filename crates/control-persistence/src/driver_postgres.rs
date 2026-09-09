@@ -649,6 +649,91 @@ pub async fn admit_fleet_release_reconciliation(
     })
 }
 
+/// Row returned by recovery maintenance-exit claim.
+pub struct MaintenanceExitClaimRecord {
+    /// Durable claim outcome.
+    pub outcome: String,
+    /// Route fence token, when acquired.
+    pub route_fence_token: Option<i64>,
+    /// Durable reservation disposition.
+    pub disposition: Option<String>,
+    /// Route projection, when available.
+    pub projection: Option<serde_json::Value>,
+    /// Reservation generation, when acquired.
+    pub generation: Option<i64>,
+    /// Reservation projection digest, when acquired.
+    pub projection_digest: Option<String>,
+}
+
+/// Inputs for claiming a recovery maintenance exit.
+pub struct MaintenanceExitClaimRequest<'a> {
+    /// Effect run identity.
+    pub effect_run_id: Uuid,
+    /// Control operation identity.
+    pub control_operation_id: Uuid,
+    /// Control operation attempt.
+    pub control_operation_attempt: i32,
+    /// Control operation lease owner.
+    pub control_operation_owner: &'a str,
+    /// Process instance identity.
+    pub instance_owner: Uuid,
+    /// Per-attempt execution token.
+    pub execution_token: Uuid,
+    /// Resource lease token.
+    pub resource_lease_token: Uuid,
+    /// Effect lease duration in seconds.
+    pub lease_seconds: i32,
+    /// Workshop scope.
+    pub workshop_id: Uuid,
+}
+
+/// Claims a recovery maintenance exit and loads its reservation evidence.
+pub async fn claim_recovery_maintenance_exit(
+    pool: &PgPool,
+    request: &MaintenanceExitClaimRequest<'_>,
+) -> Result<MaintenanceExitClaimRecord, DriverPostgresError> {
+    let row = sqlx::query_as::<
+        _,
+        (
+            String,
+            Option<i64>,
+            Option<String>,
+            Option<serde_json::Value>,
+            Option<i64>,
+            Option<String>,
+        ),
+    >(
+        "with claimed as (
+             select * from control.claim_workshop_route_maintenance_exit(
+                 $1,$2,$3,$4,$5,$6,$7,$8))
+         select claimed.outcome,claimed.route_fence_token,claimed.disposition,
+                claimed.projection,reservation.generation,reservation.projection_digest
+           from claimed
+           left join control.workshop_route_effect_reservations reservation
+             on reservation.effect_run_id=$1 and reservation.workshop_id=$9",
+    )
+    .bind(request.effect_run_id)
+    .bind(request.control_operation_id)
+    .bind(request.control_operation_attempt)
+    .bind(request.control_operation_owner)
+    .bind(request.instance_owner)
+    .bind(request.execution_token)
+    .bind(request.resource_lease_token)
+    .bind(request.lease_seconds)
+    .bind(request.workshop_id)
+    .fetch_one(pool)
+    .await
+    .map_err(PersistenceError::from)?;
+    Ok(MaintenanceExitClaimRecord {
+        outcome: row.0,
+        route_fence_token: row.1,
+        disposition: row.2,
+        projection: row.3,
+        generation: row.4,
+        projection_digest: row.5,
+    })
+}
+
 /// Ensures that a login role and its owned database exist.
 ///
 /// The return value is `true` only when this call created the role. Existing
