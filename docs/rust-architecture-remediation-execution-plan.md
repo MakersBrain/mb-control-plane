@@ -1334,7 +1334,7 @@ secret-backed configuration, and orchestration state behind package-owned
 capabilities before deleting the root driver implementation.
 
 The lifecycle keepalive and drain adapter is now package-owned as the generic
-`control_driver::application::DriverLifecycle` (`pending checkpoint`). It keeps
+`control_driver::application::DriverLifecycle` (`509cbd5`). It keeps
 the supervised state alive behind an erased capability boundary and exposes
 only begin-draining, admission, and bounded shutdown operations; the root no
 longer defines a duplicate lifecycle implementation.
