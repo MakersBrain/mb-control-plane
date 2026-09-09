@@ -818,6 +818,31 @@ where
     .await
 }
 
+/// Runs one worker and emits only the bounded failure class at the process
+/// boundary.
+///
+/// The executable still decides its exit code, but the application package
+/// owns the runtime failure policy and never needs an `anyhow` error chain to
+/// report a worker failure.
+pub async fn run_and_report<P>(
+    runtime: &WorkerRuntime<P>,
+    queue: &str,
+) -> Result<(), crate::runner::WorkerRunError>
+where
+    P: PrivacyArtifacts + ErasureSubjectDecryptor,
+{
+    let result = run(runtime, queue).await;
+    if let Err(error) = &result {
+        let error_class = match error {
+            crate::runner::WorkerRunError::Persistence => "database",
+            crate::runner::WorkerRunError::RegistrationLost => "worker_registration_lost",
+            crate::runner::WorkerRunError::ShutdownSignal => "shutdown_signal_failed",
+        };
+        tracing::error!(error_class, "worker stopped unexpectedly");
+    }
+    result
+}
+
 fn tenant_domain(config: &WorkerRuntimeConfig) -> Result<&str, IntegrationError> {
     config
         .tenant_domain()

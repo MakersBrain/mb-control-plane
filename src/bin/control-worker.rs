@@ -73,15 +73,10 @@ async fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-    if let Err(error) = control_worker::runtime::run(&runtime, &validated_queue).await {
-        let error = anyhow::Error::from(error);
-        let (error_classes, error_chain_truncated) =
-            mb_control_plane::error_reporting::safe_anyhow_chain(&error);
-        tracing::error!(
-            ?error_classes,
-            error_chain_truncated,
-            "worker stopped unexpectedly"
-        );
+    if control_worker::runtime::run_and_report(&runtime, &validated_queue)
+        .await
+        .is_err()
+    {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
