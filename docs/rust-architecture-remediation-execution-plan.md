@@ -1910,7 +1910,7 @@ dry-run. All statuses must refer to that exact SHA.
 - [ ] Release dry-run suite passes in a publishing-free release environment.
 - [x] Workspace formatting, Clippy, unit tests, doctests, rustdoc, release build,
   graph checks, ledgers, and diff hygiene pass at the current revision. The
-  full repository verifier completed successfully on the combined revision
+  full repository verifier completed successfully on exact revision `9f68b44`
   after the transport and driver startup extractions; external Docker, Odoo,
   and release suites remain separately gated on their required environments.
 
