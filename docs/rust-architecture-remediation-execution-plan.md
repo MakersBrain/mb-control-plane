@@ -2058,6 +2058,12 @@ The same verifier was rerun successfully at revision `ba218d7` after the
 connection-limit and session-draining persistence extractions; the sole prior
 wiremock timeout was transient and passed in focused rerun.
 
+Verification note (2026-09-09, revision `352da3b`): the full verifier passed
+after moving worker queue process identity and bounded failure reporting into
+`control-worker`, and driver HTTP error projection into `control-driver`.
+Static ledgers, release build, all workspace tests and doctests, rustdoc, and
+workspace governance all passed.
+
 The strict workspace Clippy gate (`cargo clippy --workspace --all-targets
 --offline -- -D warnings`) also passes at the current revision.
 
