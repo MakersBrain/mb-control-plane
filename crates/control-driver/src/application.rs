@@ -51,6 +51,73 @@ pub fn secure_directory(path: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o750))
 }
 
+/// Normalizes the mounted tenant-secret tree to the driver’s expected modes.
+pub fn normalize_secret_permissions(root: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tenants = root.join("docker");
+    std::fs::create_dir_all(&tenants)?;
+    std::fs::set_permissions(&tenants, std::fs::Permissions::from_mode(0o750))?;
+    for tenant in std::fs::read_dir(&tenants)? {
+        let tenant = tenant?;
+        let file_type = tenant.file_type()?;
+        if !file_type.is_dir()
+            || tenant
+                .file_name()
+                .to_str()
+                .and_then(|name| Uuid::parse_str(name).ok())
+                .is_none()
+        {
+            return Err(std::io::Error::other(
+                "tenant secret root contains an unexpected entry",
+            ));
+        }
+        std::fs::set_permissions(tenant.path(), std::fs::Permissions::from_mode(0o750))?;
+        for secret in std::fs::read_dir(tenant.path())? {
+            let secret = secret?;
+            let file_type = secret.file_type()?;
+            if file_type.is_dir() && secret.file_name() == "paperless-runtime" {
+                std::fs::set_permissions(secret.path(), std::fs::Permissions::from_mode(0o750))?;
+                for runtime_secret in std::fs::read_dir(secret.path())? {
+                    let runtime_secret = runtime_secret?;
+                    if !runtime_secret.file_type()?.is_file() {
+                        return Err(std::io::Error::other(
+                            "Paperless secret directory contains a non-file entry",
+                        ));
+                    }
+                    std::fs::set_permissions(
+                        runtime_secret.path(),
+                        std::fs::Permissions::from_mode(0o640),
+                    )?;
+                }
+            } else if file_type.is_dir() && secret.file_name() == "carrier" {
+                std::fs::set_permissions(secret.path(), std::fs::Permissions::from_mode(0o750))?;
+                for carrier_secret in std::fs::read_dir(secret.path())? {
+                    let carrier_secret = carrier_secret?;
+                    if !carrier_secret.file_type()?.is_file()
+                        || Uuid::parse_str(&carrier_secret.file_name().to_string_lossy()).is_err()
+                    {
+                        return Err(std::io::Error::other(
+                            "carrier secret directory contains an unexpected entry",
+                        ));
+                    }
+                    std::fs::set_permissions(
+                        carrier_secret.path(),
+                        std::fs::Permissions::from_mode(0o640),
+                    )?;
+                }
+            } else if file_type.is_file() {
+                std::fs::set_permissions(secret.path(), std::fs::Permissions::from_mode(0o640))?;
+            } else {
+                return Err(std::io::Error::other(
+                    "tenant secret directory contains a non-file entry",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Atomically writes one bounded, private, single-line secret value.
 pub fn write_secret(path: &Path, value: &str) -> std::io::Result<()> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
