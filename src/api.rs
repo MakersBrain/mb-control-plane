@@ -38,7 +38,6 @@ use control_api::contracts::*;
 use governance::*;
 pub(crate) mod carrier_secrets;
 pub(crate) mod internal;
-#[cfg(test)]
 pub(crate) mod platform;
 pub(crate) mod recovery;
 pub(crate) mod routes;
