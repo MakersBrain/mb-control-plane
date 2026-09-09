@@ -2067,6 +2067,12 @@ Live-gate note (2026-09-08): the live wrapper currently stops before build
 selection because `REGISTRY` is not configured; the read-only private-package
 `GITHUB_TOKEN` and `REPOSITORY_PREFIX` inputs are absent as well.
 
+Verification note (2026-09-09): PostgreSQL (20 targets), Docker recovery, and
+release dry-run wrappers all pass self-validation, and the external-wrapper
+unit suite passes. These checks validate target selection and fail-closed
+behavior only; live service execution remains unavailable without the required
+database, Odoo, registry, signing-key, and release credentials.
+
 ## Final verification sequence
 
 Run these commands at the same revision, with no generated or source diff:
