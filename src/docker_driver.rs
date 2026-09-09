@@ -3148,18 +3148,14 @@ async fn active_odoo_runtime_container(state: &DriverState) -> Result<String, Dr
     }
 }
 
-fn validated_secret_relative_path(relative: &Path) -> Result<String, DriverError> {
-    validate_secret_relative_path(relative)
-        .map_err(|error| DriverError::internal(error.to_string()))
-}
-
 fn secret_mount_payload(
     backend: DriverBackendKind,
     source: &str,
     relative: &Path,
     target: &str,
 ) -> Result<Value, DriverError> {
-    let relative = validated_secret_relative_path(relative)?;
+    let relative = validate_secret_relative_path(relative)
+        .map_err(|error| DriverError::internal(error.to_string()))?;
     Ok(match backend {
         DriverBackendKind::Docker => json!({
             "Type":"volume",

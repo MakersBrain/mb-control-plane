@@ -1932,7 +1932,8 @@ fn recovery_identity_bind(state: &DriverState, s3: &S3BackupConfig) -> Result<St
     let relative = identity
         .strip_prefix(container_root)
         .map_err(|_| DriverError::internal("age identity escapes recovery-secret mount"))?;
-    let relative = validated_secret_relative_path(relative)?;
+    let relative = validate_secret_relative_path(relative)
+        .map_err(|error| DriverError::internal(error.to_string()))?;
     Ok(format!(
         "{}:{}:ro",
         Path::new(&state.config.recovery_secret_source)
