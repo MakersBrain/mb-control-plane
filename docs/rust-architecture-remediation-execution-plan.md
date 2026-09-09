@@ -2075,6 +2075,11 @@ loader shim removals. Source scans, unsafe-authority checks, CLI and artifact
 compatibility, release build, all workspace tests and doctests, rustdoc, and
 workspace governance all passed.
 
+Verification note (2026-09-09, revision `a9ee24c`): the full verifier passed
+again after the driver URL and image validation shim removals. Source scans,
+unsafe-authority checks, CLI and artifact compatibility, release build, all
+workspace tests and doctests, rustdoc, and workspace governance all passed.
+
 The strict workspace Clippy gate (`cargo clippy --workspace --all-targets
 --offline -- -D warnings`) also passes at the current revision.
 
