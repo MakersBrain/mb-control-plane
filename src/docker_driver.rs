@@ -1290,17 +1290,15 @@ async fn claim_recovery_maintenance_exit(
     workshop: Uuid,
     effect_run_id: Uuid,
 ) -> Result<RecoveryMaintenanceExitClaim, DriverError> {
-    if let Some(response) = sqlx::query_scalar::<_, Value>(
-        "select response from control.workshop_route_effect_runs
-          where id=$1 and kind='recovery-maintenance' and workshop_id=$2
-            and control_operation_id=$3 and state='succeeded' and response is not null",
-    )
-    .bind(effect_run_id)
-    .bind(workshop)
-    .bind(control_operation.id)
-    .fetch_optional(&state.persistence.ledger)
-    .await
-    .map_err(DriverError::internal)?
+    if let Some(response) =
+        control_persistence::driver_postgres::succeeded_recovery_maintenance_response(
+            &state.persistence.ledger,
+            effect_run_id,
+            workshop,
+            control_operation.id,
+        )
+        .await
+        .map_err(DriverError::internal)?
     {
         let mut response = response;
         response["outcome"] = json!("restored");

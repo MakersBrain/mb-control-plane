@@ -460,6 +460,26 @@ pub async fn finish_workshop_route_maintenance_entry(
     .map_err(PersistenceError::from)?)
 }
 
+/// Loads a previously succeeded recovery-maintenance response for replay.
+pub async fn succeeded_recovery_maintenance_response(
+    pool: &PgPool,
+    effect_run_id: Uuid,
+    workshop_id: Uuid,
+    control_operation_id: Uuid,
+) -> Result<Option<serde_json::Value>, DriverPostgresError> {
+    Ok(sqlx::query_scalar(
+        "select response from control.workshop_route_effect_runs
+          where id=$1 and kind='recovery-maintenance' and workshop_id=$2
+            and control_operation_id=$3 and state='succeeded' and response is not null",
+    )
+    .bind(effect_run_id)
+    .bind(workshop_id)
+    .bind(control_operation_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(PersistenceError::from)?)
+}
+
 /// Ensures that a login role and its owned database exist.
 ///
 /// The return value is `true` only when this call created the role. Existing
