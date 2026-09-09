@@ -8,19 +8,19 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use url::Url;
 
-use crate::document::{
+use crate::outbound_http::TraceRequestBuilderExt as _;
+use control_invoice::document::{
     ClassifiedDocument, ContractDocument, CorrespondenceDocument, DeliveryDocument, DocumentDate,
     DocumentKind, DocumentLine, DocumentPageProbe, DocumentParty, DocumentPayload,
     DocumentReference, FinancialDocument, OrderDocument, OtherDocument, StatementDocument,
     TermsDocument, UtilityBillDocument,
 };
-use crate::invoice::{
+use control_invoice::invoice::{
     InvoiceExtractionProvider, InvoiceLine, InvoiceMediaType, InvoiceProviderDescriptor,
     InvoiceProviderError, InvoiceProviderId, InvoiceTask, NormalizedInvoice,
     ProviderDocumentPageProbeResult, ProviderDocumentResult, ProviderInvoiceRequest,
     ProviderInvoiceResult, ProviderMetadata,
 };
-use crate::outbound_http::TraceRequestBuilderExt as _;
 
 use super::{bounded_body, classify_status};
 

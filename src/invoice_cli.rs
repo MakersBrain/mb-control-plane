@@ -646,7 +646,7 @@ fn invoice_document(invoice: &Value, requires_review: bool) -> Value {
 
 struct ProbedPage {
     group: LogicalGroup,
-    probe: crate::invoice::InvoicePageProbe,
+    probe: control_invoice::invoice::InvoicePageProbe,
     candidate_invoice: Option<Value>,
     field_confidence: Value,
     requires_review: bool,
@@ -851,7 +851,7 @@ async fn flush_probe_segment(
         probes
             .iter()
             .enumerate()
-            .map(|(start, _)| crate::invoice::GroupingDecision {
+            .map(|(start, _)| control_invoice::invoice::GroupingDecision {
                 start,
                 page_count: 1,
                 score: 0,
@@ -861,7 +861,7 @@ async fn flush_probe_segment(
             })
             .collect()
     } else {
-        crate::invoice::optimize_groups(&probes)
+        control_invoice::invoice::optimize_groups(&probes)
     };
     for decision in decisions {
         let id = format!("invoice-{:04}", *next_id);
@@ -974,7 +974,7 @@ fn parse_probe_result(
         let payload = result
             .get("result")
             .ok_or(InvoiceJobClientError::Contract)?;
-        let document_probe: crate::document::DocumentPageProbe = serde_json::from_value(
+        let document_probe: control_invoice::document::DocumentPageProbe = serde_json::from_value(
             payload
                 .get("probe")
                 .cloned()
@@ -985,17 +985,19 @@ fn parse_probe_result(
         let input = inputs
             .get(logical_source.input_index)
             .ok_or(InvoiceJobClientError::Contract)?;
-        let page = crate::invoice::PageNumber::new(
+        let page = control_invoice::invoice::PageNumber::new(
             u32::try_from(logical_source.pages[0]).map_err(|_| InvoiceJobClientError::Contract)?,
         )
         .map_err(|_| InvoiceJobClientError::Contract)?;
         let page_marker = match (document_probe.page_current, document_probe.page_total) {
-            (Some(current), Some(total)) => crate::invoice::PageMarker::new(current, total),
+            (Some(current), Some(total)) => {
+                control_invoice::invoice::PageMarker::new(current, total)
+            }
             _ => None,
         };
         return Ok(ProbedPage {
             group: group.clone(),
-            probe: crate::invoice::InvoicePageProbe {
+            probe: control_invoice::invoice::InvoicePageProbe {
                 document_type: Some(document_probe.document_type),
                 document_references: document_probe.references,
                 supplier_name: document_probe.party_keys.first().cloned(),
@@ -1012,7 +1014,7 @@ fn parse_probe_result(
                 page_marker,
                 has_total_label: document_probe.ends_document,
                 new_invoice_heading: document_probe.starts_document,
-                source: crate::invoice::PageIdentity {
+                source: control_invoice::invoice::PageIdentity {
                     source: display_path(&input.path),
                     page,
                 },
@@ -1068,15 +1070,15 @@ fn legacy_probe(
     source: &LogicalSource,
     inputs: &[InspectedInput],
     confidence: &Value,
-) -> Option<crate::invoice::InvoicePageProbe> {
+) -> Option<control_invoice::invoice::InvoicePageProbe> {
     use rust_decimal::Decimal;
     let input = inputs.get(source.input_index)?;
     let text = |name: &str| value.get(name).and_then(Value::as_str).map(str::to_owned);
     let decimal = |name: &str| text(name).and_then(|value| value.parse::<Decimal>().ok());
-    Some(crate::invoice::InvoicePageProbe {
-        document_type: Some(crate::document::DocumentKind::Invoice),
+    Some(control_invoice::invoice::InvoicePageProbe {
+        document_type: Some(control_invoice::document::DocumentKind::Invoice),
         document_references: text("invoice_number")
-            .map(|value| crate::document::DocumentReference {
+            .map(|value| control_invoice::document::DocumentReference {
                 kind: "invoice_number".into(),
                 value,
             })
@@ -1096,15 +1098,16 @@ fn legacy_probe(
         page_marker: None,
         has_total_label: false,
         new_invoice_heading: false,
-        source: crate::invoice::PageIdentity {
+        source: control_invoice::invoice::PageIdentity {
             source: display_path(&input.path),
-            page: crate::invoice::PageNumber::new(u32::try_from(source.pages[0]).ok()?).ok()?,
+            page: control_invoice::invoice::PageNumber::new(u32::try_from(source.pages[0]).ok()?)
+                .ok()?,
         },
         content_digest: input.sha256.clone(),
     })
 }
 
-fn snake_case_evidence(evidence: crate::invoice::GroupingEvidence) -> String {
+fn snake_case_evidence(evidence: control_invoice::invoice::GroupingEvidence) -> String {
     serde_json::to_value(evidence)
         .ok()
         .and_then(|value| value.as_str().map(str::to_owned))
@@ -1532,7 +1535,7 @@ fn validate_capabilities(capabilities: &InvoiceCapabilities) -> anyhow::Result<(
     }
     let mut provider_ids = std::collections::BTreeSet::new();
     for provider in &capabilities.providers {
-        if crate::invoice::InvoiceProviderId::new(provider.id.clone()).is_err()
+        if control_invoice::invoice::InvoiceProviderId::new(provider.id.clone()).is_err()
             || !provider_ids.insert(provider.id.as_str())
             || provider.model.is_empty()
             || provider.version.is_empty()

@@ -19,6 +19,7 @@ members = [
     "crates/control-domain",
     "crates/control-extraction-client",
     "crates/control-http-client",
+    "crates/control-invoice",
     "crates/control-odoo-client",
     "crates/control-paperless-client",
     "crates/control-persistence",
@@ -130,6 +131,7 @@ control-api = { path = "crates/control-api" }
 control-driver = { path = "crates/control-driver" }
 control-extraction-client = { path = "crates/control-extraction-client" }
 control-http-client = { path = "crates/control-http-client" }
+control-invoice = { path = "crates/control-invoice" }
 control-odoo-client = { path = "crates/control-odoo-client" }
 control-paperless-client = { path = "crates/control-paperless-client" }
 control-persistence = { path = "crates/control-persistence" }

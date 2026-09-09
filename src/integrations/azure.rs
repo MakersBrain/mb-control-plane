@@ -5,14 +5,14 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use url::Url;
 
-use crate::invoice::{
+use crate::outbound_http::TraceRequestBuilderExt as _;
+use control_domain::IntegrationError;
+use control_invoice::invoice::{
     InvoiceExtractionProvider, InvoiceMediaType, InvoiceProviderDescriptor, InvoiceProviderError,
     InvoiceProviderId, InvoiceTask, ProviderExtractResult, ProviderInvoiceRequest,
     ProviderInvoiceResult, ProviderMetadata, ProviderPageProbeResult, normalize_azure_documents,
     normalize_azure_page_probe,
 };
-use crate::outbound_http::TraceRequestBuilderExt as _;
-use control_domain::IntegrationError;
 
 use super::{bounded_body, classify_status};
 
@@ -656,9 +656,9 @@ mod tests {
     async fn provider_rejects_pdf_probe_without_selection_before_submission() {
         let source = b"%PDF-fixture";
         let digest = format!("{:x}", Sha256::digest(source));
-        let identity = crate::invoice::PageIdentity {
+        let identity = control_invoice::invoice::PageIdentity {
             source: "fixture.pdf".into(),
-            page: crate::invoice::PageNumber::new(1).unwrap(),
+            page: control_invoice::invoice::PageNumber::new(1).unwrap(),
         };
         let result = InvoiceExtractionProvider::analyze(
             &client(),

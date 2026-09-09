@@ -11,7 +11,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt,
+};
+
+pub use control_domain::invoice::{
+    PageIdentity, PageMarker, PageNumber, PageRange, PageValidationError, validate_page_selection,
 };
 
 pub type FieldConfidence = BTreeMap<String, Option<f64>>;
@@ -66,113 +69,6 @@ impl NormalizedInvoice {
             || confidence.values().flatten().any(|score| *score < 0.75)
             || (self.untaxed_amount + self.tax_amount - self.total_amount).abs()
                 > Decimal::new(2, 2)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(transparent)]
-pub struct PageNumber(u32);
-impl PageNumber {
-    pub fn new(value: u32) -> Result<Self, PageValidationError> {
-        (value > 0)
-            .then_some(Self(value))
-            .ok_or(PageValidationError::Zero)
-    }
-    pub const fn get(self) -> u32 {
-        self.0
-    }
-}
-impl fmt::Display for PageNumber {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-impl<'de> Deserialize<'de> for PageNumber {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let value = u32::deserialize(deserializer)?;
-        Self::new(value).map_err(serde::de::Error::custom)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct PageRange {
-    pub first: PageNumber,
-    pub last: PageNumber,
-}
-impl<'de> Deserialize<'de> for PageRange {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct WireRange {
-            first: PageNumber,
-            last: PageNumber,
-        }
-        let wire = WireRange::deserialize(deserializer)?;
-        Self::new(wire.first, wire.last).map_err(serde::de::Error::custom)
-    }
-}
-impl PageRange {
-    pub fn new(first: PageNumber, last: PageNumber) -> Result<Self, PageValidationError> {
-        (first <= last)
-            .then_some(Self { first, last })
-            .ok_or(PageValidationError::Descending)
-    }
-    pub fn page_count(self) -> u32 {
-        self.last.0 - self.first.0 + 1
-    }
-    pub fn contains(self, page: PageNumber) -> bool {
-        page >= self.first && page <= self.last
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum PageValidationError {
-    #[error("page numbers start at one")]
-    Zero,
-    #[error("page range is descending")]
-    Descending,
-    #[error("page ranges overlap or are not ascending")]
-    Overlap,
-}
-
-pub fn validate_page_selection(ranges: &[PageRange]) -> Result<u32, PageValidationError> {
-    let mut previous = None;
-    let mut count = 0_u32;
-    for range in ranges {
-        if previous.is_some_and(|last| range.first <= last) {
-            return Err(PageValidationError::Overlap);
-        }
-        count = count
-            .checked_add(range.page_count())
-            .ok_or(PageValidationError::Overlap)?;
-        previous = Some(range.last);
-    }
-    Ok(count)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PageIdentity {
-    pub source: String,
-    pub page: PageNumber,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PageMarker {
-    pub current: u16,
-    pub total: u16,
-}
-impl PageMarker {
-    pub fn new(current: u16, total: u16) -> Option<Self> {
-        (current > 0 && current <= total && total <= 100).then_some(Self { current, total })
     }
 }
 

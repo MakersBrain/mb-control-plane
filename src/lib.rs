@@ -1,12 +1,10 @@
 pub mod api;
 pub mod api_error;
 pub mod docker_driver;
-pub mod document;
 pub mod error_reporting;
 pub mod extraction_broker;
 pub mod integrations;
 pub mod inventory_label;
-pub mod invoice;
 pub mod invoice_cli;
 pub mod invoice_input;
 pub mod invoice_pdf;

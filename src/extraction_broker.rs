@@ -34,7 +34,7 @@ use control_contracts::{
 
 /// The broker specializes the wire-neutral envelope to its typed provider result.
 pub type InvoiceJobStatusEnvelope =
-    control_contracts::InvoiceJobStatusEnvelope<crate::invoice::ProviderInvoiceResult>;
+    control_contracts::InvoiceJobStatusEnvelope<control_invoice::invoice::ProviderInvoiceResult>;
 
 const MAX_SOURCE_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_AZURE_API_VERSION: &str = "2024-11-30";
@@ -110,7 +110,7 @@ pub struct BrokerState {
     invoice_job_token: String,
     broker_instance_id: String,
     invoice_job_config: InvoiceJobConfig,
-    invoice_providers: Vec<Arc<dyn crate::invoice::InvoiceExtractionProvider>>,
+    invoice_providers: Vec<Arc<dyn control_invoice::invoice::InvoiceExtractionProvider>>,
     invoice_provider_policy: Vec<String>,
     invoice_jobs: Mutex<BTreeMap<String, InvoiceJobEntry>>,
     invoice_job_semaphore: Arc<Semaphore>,
@@ -132,7 +132,7 @@ struct InvoiceJobEntry {
     expires_at: Instant,
     state: InvoiceJobState,
     source: Option<Vec<u8>>,
-    result: Option<crate::invoice::ProviderInvoiceResult>,
+    result: Option<control_invoice::invoice::ProviderInvoiceResult>,
     error: Option<InvoiceJobError>,
     retry_after_seconds: Option<u64>,
     tombstone: bool,
@@ -357,7 +357,7 @@ impl From<BrokerConfig> for BrokerState {
     fn from(config: BrokerConfig) -> Self {
         let max_concurrency = config.invoice_jobs.max_concurrency;
         let mut invoice_providers =
-            Vec::<Arc<dyn crate::invoice::InvoiceExtractionProvider>>::new();
+            Vec::<Arc<dyn control_invoice::invoice::InvoiceExtractionProvider>>::new();
         if let Some(provider) = config.azure.as_ref().cloned() {
             invoice_providers.push(Arc::new(provider));
         }
@@ -565,7 +565,7 @@ fn broker_route_label(path: &str) -> &'static str {
 }
 
 fn public_provider_descriptor(
-    descriptor: &crate::invoice::InvoiceProviderDescriptor,
+    descriptor: &control_invoice::invoice::InvoiceProviderDescriptor,
 ) -> InvoiceProviderCapability {
     InvoiceProviderCapability {
         id: descriptor.id.to_string(),
@@ -575,10 +575,10 @@ fn public_provider_descriptor(
             .supported_media
             .iter()
             .map(|media| match media {
-                crate::invoice::InvoiceMediaType::Pdf => "application/pdf".into(),
-                crate::invoice::InvoiceMediaType::Png => "image/png".into(),
-                crate::invoice::InvoiceMediaType::Jpeg => "image/jpeg".into(),
-                crate::invoice::InvoiceMediaType::Eml => "message/rfc822".into(),
+                control_invoice::invoice::InvoiceMediaType::Pdf => "application/pdf".into(),
+                control_invoice::invoice::InvoiceMediaType::Png => "image/png".into(),
+                control_invoice::invoice::InvoiceMediaType::Jpeg => "image/jpeg".into(),
+                control_invoice::invoice::InvoiceMediaType::Eml => "message/rfc822".into(),
             })
             .collect(),
         maximum_source_bytes: descriptor.maximum_source_size,
@@ -1150,8 +1150,8 @@ async fn run_invoice_job(state: Arc<BrokerState>, job_key: String) {
         .unwrap_or_default()
         .iter()
         .filter_map(|page| {
-            let page = crate::invoice::PageNumber::new(*page).ok()?;
-            crate::invoice::PageRange::new(page, page).ok()
+            let page = control_invoice::invoice::PageNumber::new(*page).ok()?;
+            control_invoice::invoice::PageRange::new(page, page).ok()
         })
         .collect::<Vec<_>>();
     let page_identity = if identity.task == InvoiceJobTask::PageProbe {
@@ -1160,9 +1160,9 @@ async fn run_invoice_job(state: Arc<BrokerState>, job_key: String) {
             .as_ref()
             .and_then(|pages| pages.first().copied())
             .unwrap_or(1);
-        crate::invoice::PageNumber::new(page)
+        control_invoice::invoice::PageNumber::new(page)
             .ok()
-            .map(|page| crate::invoice::PageIdentity {
+            .map(|page| control_invoice::invoice::PageIdentity {
                 source: job_key.clone(),
                 page,
             })
@@ -1170,15 +1170,15 @@ async fn run_invoice_job(state: Arc<BrokerState>, job_key: String) {
         None
     };
     let media_type = match identity.mimetype.as_str() {
-        "application/pdf" => crate::invoice::InvoiceMediaType::Pdf,
-        "image/png" => crate::invoice::InvoiceMediaType::Png,
-        "image/jpeg" => crate::invoice::InvoiceMediaType::Jpeg,
-        "message/rfc822" => crate::invoice::InvoiceMediaType::Eml,
+        "application/pdf" => control_invoice::invoice::InvoiceMediaType::Pdf,
+        "image/png" => control_invoice::invoice::InvoiceMediaType::Png,
+        "image/jpeg" => control_invoice::invoice::InvoiceMediaType::Jpeg,
+        "message/rfc822" => control_invoice::invoice::InvoiceMediaType::Eml,
         _ => return,
     };
     let invoice_task = match identity.task {
-        InvoiceJobTask::Invoice => crate::invoice::InvoiceTask::Extract,
-        InvoiceJobTask::PageProbe => crate::invoice::InvoiceTask::PageProbe,
+        InvoiceJobTask::Invoice => control_invoice::invoice::InvoiceTask::Extract,
+        InvoiceJobTask::PageProbe => control_invoice::invoice::InvoiceTask::PageProbe,
     };
     let page_count = identity.page_count;
     let mut selected_provider = None;
@@ -1199,7 +1199,7 @@ async fn run_invoice_job(state: Arc<BrokerState>, job_key: String) {
         {
             continue;
         }
-        let mut attempt = Err(crate::invoice::InvoiceProviderError::Unavailable);
+        let mut attempt = Err(control_invoice::invoice::InvoiceProviderError::Unavailable);
         for provider_attempt in 0..3_u32 {
             wait_for_invoice_submission_slot(&state).await;
             let permit = match Arc::clone(&state.invoice_job_semaphore)
@@ -1211,7 +1211,7 @@ async fn run_invoice_job(state: Arc<BrokerState>, job_key: String) {
             };
             let started = Instant::now();
             attempt = provider
-                .analyze(crate::invoice::ProviderInvoiceRequest {
+                .analyze(control_invoice::invoice::ProviderInvoiceRequest {
                     source: &source,
                     media_type,
                     task: invoice_task,
@@ -1236,7 +1236,7 @@ async fn run_invoice_job(state: Arc<BrokerState>, job_key: String) {
                 started.elapsed(),
             );
             let retry_delay = match &attempt {
-                Err(crate::invoice::InvoiceProviderError::RateLimited {
+                Err(control_invoice::invoice::InvoiceProviderError::RateLimited {
                     retry_after_seconds,
                 }) if provider_attempt < 2 => Some(
                     retry_after_seconds
@@ -1244,7 +1244,9 @@ async fn run_invoice_job(state: Arc<BrokerState>, job_key: String) {
                         .unwrap_or(Duration::from_secs(2))
                         .min(Duration::from_secs(30)),
                 ),
-                Err(crate::invoice::InvoiceProviderError::Unavailable) if provider_attempt < 2 => {
+                Err(control_invoice::invoice::InvoiceProviderError::Unavailable)
+                    if provider_attempt < 2 =>
+                {
                     Some(Duration::from_millis(
                         250_u64.saturating_mul(1_u64 << provider_attempt),
                     ))
@@ -1260,7 +1262,7 @@ async fn run_invoice_job(state: Arc<BrokerState>, job_key: String) {
         }
         let may_fallback = attempt
             .as_ref()
-            .is_err_and(crate::invoice::InvoiceProviderError::safe_to_fallback);
+            .is_err_and(control_invoice::invoice::InvoiceProviderError::safe_to_fallback);
         selected_provider = Some(provider_id.clone());
         outcome = Some(attempt);
         if !may_fallback {
@@ -1268,7 +1270,9 @@ async fn run_invoice_job(state: Arc<BrokerState>, job_key: String) {
         }
     }
     let selected_provider = selected_provider.unwrap_or_else(|| "none".into());
-    let outcome = outcome.unwrap_or(Err(crate::invoice::InvoiceProviderError::ContractDrift));
+    let outcome = outcome.unwrap_or(Err(
+        control_invoice::invoice::InvoiceProviderError::ContractDrift,
+    ));
     drop(source);
     let completed = match outcome {
         Ok(result)
@@ -1288,7 +1292,7 @@ async fn run_invoice_job(state: Arc<BrokerState>, job_key: String) {
             let class = invoice_provider_error_class(&error);
             tracing::warn!(provider = %selected_provider, operation = "invoice-job", outcome = "failure", error_class = class, "invoice provider call failed");
             let retry_after = match &error {
-                crate::invoice::InvoiceProviderError::RateLimited {
+                control_invoice::invoice::InvoiceProviderError::RateLimited {
                     retry_after_seconds,
                 } => *retry_after_seconds,
                 _ => None,
@@ -1341,15 +1345,17 @@ fn invoice_job_task_label(task: InvoiceJobTask) -> &'static str {
     }
 }
 
-fn invoice_provider_error_class(error: &crate::invoice::InvoiceProviderError) -> &'static str {
+fn invoice_provider_error_class(
+    error: &control_invoice::invoice::InvoiceProviderError,
+) -> &'static str {
     match error {
-        crate::invoice::InvoiceProviderError::Rejected => "rejected",
-        crate::invoice::InvoiceProviderError::Unauthorized => "unauthorized",
-        crate::invoice::InvoiceProviderError::RateLimited { .. } => "rate_limited",
-        crate::invoice::InvoiceProviderError::Unavailable => "upstream_unavailable",
-        crate::invoice::InvoiceProviderError::UnknownOutcome => "unknown_outcome",
-        crate::invoice::InvoiceProviderError::TooLarge => "document_too_large",
-        crate::invoice::InvoiceProviderError::ContractDrift => "contract_drift",
+        control_invoice::invoice::InvoiceProviderError::Rejected => "rejected",
+        control_invoice::invoice::InvoiceProviderError::Unauthorized => "unauthorized",
+        control_invoice::invoice::InvoiceProviderError::RateLimited { .. } => "rate_limited",
+        control_invoice::invoice::InvoiceProviderError::Unavailable => "upstream_unavailable",
+        control_invoice::invoice::InvoiceProviderError::UnknownOutcome => "unknown_outcome",
+        control_invoice::invoice::InvoiceProviderError::TooLarge => "document_too_large",
+        control_invoice::invoice::InvoiceProviderError::ContractDrift => "contract_drift",
     }
 }
 
@@ -1514,8 +1520,8 @@ async fn extract(
                 record_provider_failure("azure-document-intelligence", "invoice", error);
             }
             let result = result.map_err(|_| StatusCode::BAD_GATEWAY)?;
-            let (invoice, confidence, pages) =
-                crate::invoice::normalize_azure(&result).map_err(|_| StatusCode::BAD_GATEWAY)?;
+            let (invoice, confidence, pages) = control_invoice::invoice::normalize_azure(&result)
+                .map_err(|_| StatusCode::BAD_GATEWAY)?;
             json!({"provider":"azure-document-intelligence","model":"prebuilt-invoice","version":state.azure_version.as_str(),
                    "invoice":invoice,"confidence":confidence,"pages":pages})
         }
@@ -2056,22 +2062,24 @@ mod tests {
     }
 
     struct FakeInvoiceProvider {
-        descriptor: crate::invoice::InvoiceProviderDescriptor,
-        error: crate::invoice::InvoiceProviderError,
+        descriptor: control_invoice::invoice::InvoiceProviderDescriptor,
+        error: control_invoice::invoice::InvoiceProviderError,
         calls: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     #[async_trait::async_trait]
-    impl crate::invoice::InvoiceExtractionProvider for FakeInvoiceProvider {
-        fn descriptor(&self) -> &crate::invoice::InvoiceProviderDescriptor {
+    impl control_invoice::invoice::InvoiceExtractionProvider for FakeInvoiceProvider {
+        fn descriptor(&self) -> &control_invoice::invoice::InvoiceProviderDescriptor {
             &self.descriptor
         }
 
         async fn analyze(
             &self,
-            _request: crate::invoice::ProviderInvoiceRequest<'_>,
-        ) -> Result<crate::invoice::ProviderInvoiceResult, crate::invoice::InvoiceProviderError>
-        {
+            _request: control_invoice::invoice::ProviderInvoiceRequest<'_>,
+        ) -> Result<
+            control_invoice::invoice::ProviderInvoiceResult,
+            control_invoice::invoice::InvoiceProviderError,
+        > {
             self.calls.fetch_add(1, Ordering::Relaxed);
             Err(self.error.clone())
         }
@@ -2079,16 +2087,16 @@ mod tests {
 
     fn fake_invoice_provider(
         id: &str,
-        error: crate::invoice::InvoiceProviderError,
+        error: control_invoice::invoice::InvoiceProviderError,
         calls: Arc<std::sync::atomic::AtomicUsize>,
-    ) -> Arc<dyn crate::invoice::InvoiceExtractionProvider> {
+    ) -> Arc<dyn control_invoice::invoice::InvoiceExtractionProvider> {
         Arc::new(FakeInvoiceProvider {
-            descriptor: crate::invoice::InvoiceProviderDescriptor {
-                id: crate::invoice::InvoiceProviderId::new(id).unwrap(),
+            descriptor: control_invoice::invoice::InvoiceProviderDescriptor {
+                id: control_invoice::invoice::InvoiceProviderId::new(id).unwrap(),
                 model: "fixture".into(),
                 adapter_version: "fixture".into(),
                 schema_version: "1".into(),
-                supported_media: vec![crate::invoice::InvoiceMediaType::Png],
+                supported_media: vec![control_invoice::invoice::InvoiceMediaType::Png],
                 maximum_source_size: 1024,
                 maximum_pages: 1,
                 supports_page_selection: false,
@@ -2101,7 +2109,7 @@ mod tests {
     }
 
     async fn run_fake_provider_policy(
-        first_error: crate::invoice::InvoiceProviderError,
+        first_error: control_invoice::invoice::InvoiceProviderError,
     ) -> (InvoiceJobError, usize, usize) {
         let first_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let second_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2111,7 +2119,7 @@ mod tests {
             fake_invoice_provider("first", first_error, Arc::clone(&first_calls)),
             fake_invoice_provider(
                 "second",
-                crate::invoice::InvoiceProviderError::Unauthorized,
+                control_invoice::invoice::InvoiceProviderError::Unauthorized,
                 Arc::clone(&second_calls),
             ),
         ];
@@ -2150,13 +2158,16 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn provider_fallback_occurs_only_after_safe_known_failure() {
         let (error, first_calls, second_calls) =
-            run_fake_provider_policy(crate::invoice::InvoiceProviderError::Unavailable).await;
+            run_fake_provider_policy(control_invoice::invoice::InvoiceProviderError::Unavailable)
+                .await;
         assert_eq!(error.stage, InvoiceJobFailureStage::Provider);
         assert_eq!(error.class, "unauthorized");
         assert_eq!((first_calls, second_calls), (3, 1));
 
-        let (error, first_calls, second_calls) =
-            run_fake_provider_policy(crate::invoice::InvoiceProviderError::UnknownOutcome).await;
+        let (error, first_calls, second_calls) = run_fake_provider_policy(
+            control_invoice::invoice::InvoiceProviderError::UnknownOutcome,
+        )
+        .await;
         assert_eq!(error.stage, InvoiceJobFailureStage::Provider);
         assert_eq!(error.class, "unknown_outcome");
         assert_eq!((first_calls, second_calls), (1, 0));
@@ -2193,12 +2204,12 @@ mod tests {
         state.invoice_providers = vec![
             fake_invoice_provider(
                 "azure-provider",
-                crate::invoice::InvoiceProviderError::Unavailable,
+                control_invoice::invoice::InvoiceProviderError::Unavailable,
                 first_calls,
             ),
             fake_invoice_provider(
                 "openai-provider",
-                crate::invoice::InvoiceProviderError::Unavailable,
+                control_invoice::invoice::InvoiceProviderError::Unavailable,
                 second_calls,
             ),
         ];

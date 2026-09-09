@@ -2496,6 +2496,13 @@ the existing `control-domain::invoice` module is a separate review policy.
 The migration therefore remains a coordinated domain-module tranche, with no
 compatibility wrapper introduced.
 
+Invoice-domain extraction checkpoint (2026-09-09): the coupled invoice,
+provider, grouping, and classified-document models now live in the dedicated
+`control-invoice` package. Root broker, provider integrations, and invoice CLI
+consumers import the package directly; root invoice/document modules and their
+re-exports are deleted. Package tests (16), workspace tests, Clippy, ledgers,
+and zero-source scans pass offline.
+
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current
