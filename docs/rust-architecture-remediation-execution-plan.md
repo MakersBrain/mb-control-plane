@@ -2638,10 +2638,13 @@ Dev1 recovery-wiring checkpoint (2026-09-09): the workspace Compose overlay now
 mounts the host recovery-secret directory at the container-only path expected
 by the driver, and the workspace configuration test scans the canonical
 `control-driver` package validators. S3 credentials and the age recipient are
-resolved as mounted secrets rather than ordinary configuration. The managed
-dev1 stack now starts the driver and reaches the recovery acceptance flow;
-the gate remains open because its recorder currently fails on a missing
-`workshop_id` fixture value while inserting recovery components.
+resolved as mounted secrets rather than ordinary configuration. The recovery
+recorder now binds each component to its recovery point workshop, and the
+wrapper prepares the managed fixture before running the flow. The managed
+dev1 gate reaches the driver, but the existing fixture remains
+`route_initialization_required` after the workspace boot reset; a clean
+registered workspace or explicit fixture teardown is still required before
+the live gate can be marked passed.
 
 Completion-boundary audit (2026-09-09): remaining root implementation is
 limited to coordinated application verticals (`api`, `mail_gateway`, and their
