@@ -79,29 +79,21 @@ pub(super) fn selected_route_root(route_root: &Path) -> Result<PathBuf, DriverEr
     Ok(selected)
 }
 
-/// Render the driver-only endpoint embedded in a selected Nginx generation.
-///
-/// The response is a literal in the parsed Nginx configuration, not a file
-/// read at request time. An exact response therefore proves which generation a
-/// running worker loaded. The staged publisher will place this server beside
-/// the candidate tenant routes; it is deliberately not installed by today's
-/// flat live-directory writer.
-#[allow(dead_code)]
-pub(super) fn gateway_generation_config(
-    identity: &GatewayGenerationIdentity,
-) -> Result<String, DriverError> {
-    control_driver::route_generation_fs::gateway_generation_config(identity)
-        .map_err(DriverError::from)
-}
-
-fn parse_gateway_generation(bytes: &[u8]) -> Result<GatewayGenerationIdentity, DriverError> {
-    control_driver::route_generation_fs::parse_gateway_generation(bytes).map_err(DriverError::from)
-}
-
 /// Parse the exact canonical Nginx snippet stored by a startup generation.
 #[cfg(test)]
 fn parse_gateway_generation_config(bytes: &[u8]) -> Result<GatewayGenerationIdentity, DriverError> {
     control_driver::route_generation_fs::parse_gateway_generation_config(bytes)
+        .map_err(DriverError::from)
+}
+
+#[cfg(test)]
+fn parse_gateway_generation(bytes: &[u8]) -> Result<GatewayGenerationIdentity, DriverError> {
+    control_driver::route_generation_fs::parse_gateway_generation(bytes).map_err(DriverError::from)
+}
+
+#[cfg(test)]
+fn gateway_generation_config(identity: &GatewayGenerationIdentity) -> Result<String, DriverError> {
+    control_driver::route_generation_fs::gateway_generation_config(identity)
         .map_err(DriverError::from)
 }
 
@@ -163,7 +155,7 @@ pub(super) async fn observe_running_gateway_generation_identity(
                 .await?
         }
     };
-    parse_gateway_generation(&bytes)
+    control_driver::route_generation_fs::parse_gateway_generation(&bytes).map_err(DriverError::from)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -1228,7 +1220,10 @@ mod tests {
                     .output()
                     .unwrap();
                 if output.status.success() {
-                    return parse_gateway_generation(&output.stdout).unwrap();
+                    return control_driver::route_generation_fs::parse_gateway_generation(
+                        &output.stdout,
+                    )
+                    .unwrap();
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
