@@ -10,15 +10,15 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
-use crate::invoice_input::{
-    InspectedInput, LogicalGroup, LogicalSource, MediaType, groups_for_file_mode,
-    groups_for_page_mode, inspect_inputs_best_effort, inspect_manifest,
-};
 use control_contracts::{
     INVOICE_JOB_SCHEMA_VERSION, InvoiceCapabilities, InvoiceJobFailureStage, InvoiceJobState,
     InvoiceJobStatusEnvelope, InvoiceJobTask,
 };
 use control_extraction_client::{ExtractionBrokerClient, InvoiceJobClientError};
+use control_invoice::input::{
+    InspectedInput, LogicalGroup, LogicalSource, MediaType, groups_for_file_mode,
+    groups_for_page_mode, inspect_inputs_best_effort, inspect_manifest,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -1525,7 +1525,7 @@ fn validate_capabilities(capabilities: &InvoiceCapabilities) -> anyhow::Result<(
         || capabilities.broker_instance_id.is_empty()
         || capabilities.providers.is_empty()
         || capabilities.limits.maximum_source_bytes == 0
-        || capabilities.limits.maximum_source_bytes > crate::invoice_input::MAX_SOURCE_BYTES
+        || capabilities.limits.maximum_source_bytes > control_invoice::input::MAX_SOURCE_BYTES
         || capabilities.limits.maximum_selected_pages == 0
         || capabilities.limits.maximum_selected_pages > 100
         || usize::try_from(capabilities.limits.maximum_provider_policy)
@@ -1543,7 +1543,7 @@ fn validate_capabilities(capabilities: &InvoiceCapabilities) -> anyhow::Result<(
             || provider.maximum_source_bytes > capabilities.limits.maximum_source_bytes
             || provider.maximum_pages == 0
             || usize::try_from(provider.maximum_pages).map_or(true, |maximum| {
-                maximum > crate::invoice_input::MAX_BATCH_PAGES
+                maximum > control_invoice::input::MAX_BATCH_PAGES
             })
             || provider.supported_media.is_empty()
             || provider.supported_media.iter().any(|media| {
@@ -1805,14 +1805,14 @@ mod tests {
                 model: "prebuilt-invoice".into(),
                 version: "0.1.0".into(),
                 supported_media: vec!["application/pdf".into()],
-                maximum_source_bytes: crate::invoice_input::MAX_SOURCE_BYTES,
-                maximum_pages: crate::invoice_input::MAX_BATCH_PAGES as u32,
+                maximum_source_bytes: control_invoice::input::MAX_SOURCE_BYTES,
+                maximum_pages: control_invoice::input::MAX_BATCH_PAGES as u32,
                 page_selection: true,
                 page_probe: true,
                 multi_page: true,
             }],
             limits: control_contracts::InvoiceJobLimits {
-                maximum_source_bytes: crate::invoice_input::MAX_SOURCE_BYTES,
+                maximum_source_bytes: control_invoice::input::MAX_SOURCE_BYTES,
                 maximum_selected_pages: 100,
                 maximum_provider_policy: 1,
             },

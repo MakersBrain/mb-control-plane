@@ -6,7 +6,6 @@ pub mod extraction_broker;
 pub mod integrations;
 pub mod inventory_label;
 pub mod invoice_cli;
-pub mod invoice_input;
 pub mod invoice_pdf;
 pub mod mail_gateway;
 pub mod openapi;

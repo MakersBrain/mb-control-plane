@@ -9,9 +9,7 @@ use control_domain::IntegrationError;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub use control_domain::invoice::{
     PageIdentity, PageMarker, PageNumber, PageRange, PageValidationError, validate_page_selection,

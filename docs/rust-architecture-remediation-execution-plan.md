@@ -2503,6 +2503,12 @@ consumers import the package directly; root invoice/document modules and their
 re-exports are deleted. Package tests (16), workspace tests, Clippy, ledgers,
 and zero-source scans pass offline.
 
+Invoice-input checkpoint (2026-09-09): bounded source inspection, media/magic
+validation, email attachment handling, and deterministic page-mode grouping
+now also live in `control-invoice::input`. The invoice CLI consumes these
+canonical input capabilities directly; root `invoice_input.rs` is deleted.
+The package suite now covers 22 tests, including the moved input cases.
+
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current
