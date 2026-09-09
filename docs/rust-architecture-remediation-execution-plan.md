@@ -2420,6 +2420,12 @@ runtime-backend composition now refer directly to
 assembly and lifecycle aliases remain. Workspace check, strict Clippy,
 architecture-ledger, and zero-source-scan checks pass.
 
+Driver application-alias checkpoint (2026-09-09): root `DriverApplication` and
+`DriverLifecycle` type aliases were removed. Driver binaries and
+`build_application` now use `control_driver::application` types directly,
+leaving root code with no forwarding application aliases. Workspace check,
+strict Clippy, architecture-ledger, and zero-source-scan checks pass.
+
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current
