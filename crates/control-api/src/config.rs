@@ -186,6 +186,11 @@ fn required_secret(name: &'static str) -> Result<String, ApiConfigError> {
 
 fn database_url(name: &'static str) -> Result<String, ApiConfigError> {
     let value = required(name)?;
+    validate_database_url(name, &value)?;
+    Ok(value)
+}
+
+fn validate_database_url(name: &'static str, value: &str) -> Result<(), ApiConfigError> {
     let url = Url::parse(&value).map_err(|error| ApiConfigError::Invalid {
         name,
         reason: format!("must be a PostgreSQL URL: {error}"),
@@ -196,7 +201,7 @@ fn database_url(name: &'static str) -> Result<String, ApiConfigError> {
             reason: "must use the postgres or postgresql scheme and include a host".into(),
         });
     }
-    Ok(value)
+    Ok(())
 }
 
 fn distinct_database_login(platform_url: &str, tenant_url: &str) -> Result<(), ApiConfigError> {
@@ -270,7 +275,21 @@ fn absolute_url(name: &'static str) -> Result<Url, ApiConfigError> {
 }
 
 fn service_url(name: &'static str) -> Result<Url, ApiConfigError> {
-    let url = absolute_url(name)?;
+    let value = required(name)?;
+    parse_service_url(name, &value)
+}
+
+fn parse_service_url(name: &'static str, value: &str) -> Result<Url, ApiConfigError> {
+    let url = Url::parse(value).map_err(|error| ApiConfigError::Invalid {
+        name,
+        reason: error.to_string(),
+    })?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err(ApiConfigError::Invalid {
+            name,
+            reason: "must be an absolute HTTP(S) URL".into(),
+        });
+    }
     if !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()
@@ -339,6 +358,13 @@ fn configured_socket() -> Result<Option<PathBuf>, ApiConfigError> {
 }
 
 fn data_mode(value: &str) -> Result<bool, ApiConfigError> {
+    data_mode_with(value, &|name| required(name).ok())
+}
+
+fn data_mode_with(
+    value: &str,
+    lookup: &dyn Fn(&'static str) -> Option<String>,
+) -> Result<bool, ApiConfigError> {
     match value {
         "synthetic" => Ok(true),
         "personal" => {
@@ -349,7 +375,7 @@ fn data_mode(value: &str) -> Result<bool, ApiConfigError> {
                 "CONTROL_PRIVACY_PROCESSOR_REGISTER_REF",
                 "CONTROL_PRIVACY_DPIA_APPROVAL_REF",
             ] {
-                let value = required(name)?;
+                let value = lookup(name).ok_or(ApiConfigError::Missing(name))?;
                 let value = value.trim();
                 let lower = value.to_ascii_lowercase();
                 if !(8..=500).contains(&value.len())
@@ -366,7 +392,8 @@ fn data_mode(value: &str) -> Result<bool, ApiConfigError> {
                     });
                 }
             }
-            let region = required("CONTROL_PRIVACY_PROCESSING_REGION")?;
+            let region = lookup("CONTROL_PRIVACY_PROCESSING_REGION")
+                .ok_or(ApiConfigError::Missing("CONTROL_PRIVACY_PROCESSING_REGION"))?;
             if !matches!(
                 region.as_str(),
                 "paris" | "azure-france-central" | "azure-west-europe"
@@ -419,5 +446,94 @@ impl ApiSecret {
             HeaderValue::from_str(&format!("Bearer {}", self.expose_for_construction()))?;
         value.set_sensitive(true);
         Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_urls_reject_credentials_and_non_http_origins() {
+        assert!(parse_service_url("BROKER", "http://document-extraction:8090").is_ok());
+        for value in [
+            "document-extraction:8090",
+            "ftp://document-extraction/archive",
+            "https://token@document-extraction",
+            "https://document-extraction?token=secret",
+            "https://document-extraction/#fragment",
+        ] {
+            assert!(
+                parse_service_url("BROKER", value).is_err(),
+                "{value} must fail"
+            );
+        }
+    }
+
+    #[test]
+    fn database_urls_require_postgres_scheme_and_distinct_roles() {
+        assert!(validate_database_url("DATABASE", "postgresql://control@postgres/control").is_ok());
+        for value in [
+            "control-db",
+            "https://postgres/control",
+            "postgresql:///control",
+        ] {
+            assert!(validate_database_url("DATABASE", value).is_err());
+        }
+        assert!(
+            distinct_database_login(
+                "postgresql://control_api@postgres/control",
+                "postgresql://control_tenant_api@postgres/control",
+            )
+            .is_ok()
+        );
+        assert!(
+            distinct_database_login(
+                "postgresql://control_api@postgres/control",
+                "postgresql://control_api@postgres/control",
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn data_mode_is_explicit_and_governance_is_fail_closed() {
+        let absent = |_| None;
+        assert!(data_mode_with("synthetic", &absent).unwrap());
+        assert!(data_mode_with("personal", &absent).is_err());
+        assert!(data_mode_with("production", &absent).is_err());
+
+        let approved = |name| {
+            Some(
+                match name {
+                    "CONTROL_PRIVACY_PROCESSING_REGION" => "paris",
+                    _ => "evidence://approved/2026-08-14",
+                }
+                .into(),
+            )
+        };
+        assert!(!data_mode_with("personal", &approved).unwrap());
+
+        let pending = |name| {
+            Some(
+                match name {
+                    "CONTROL_PRIVACY_PROCESSING_REGION" => "paris",
+                    "CONTROL_PRIVACY_DPIA_APPROVAL_REF" => "pending-controller-review",
+                    _ => "evidence://approved/2026-08-14",
+                }
+                .into(),
+            )
+        };
+        assert!(data_mode_with("personal", &pending).is_err());
+    }
+
+    #[test]
+    fn tenant_domain_and_origins_are_normalized_and_bounded() {
+        assert_eq!(
+            parse_tenant_domain(" Atelier.Example.TEST ".into()).unwrap(),
+            "atelier.example.test"
+        );
+        assert!(parse_tenant_domain("not a domain".into()).is_err());
+        assert!(trusted_origin("ORIGIN").is_err());
     }
 }
