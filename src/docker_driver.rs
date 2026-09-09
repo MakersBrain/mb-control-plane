@@ -94,18 +94,15 @@ pub async fn build_application(
     let instance_id = Uuid::new_v4();
     let database_url = std::mem::take(&mut config.database_url)
         .ok_or_else(|| anyhow::anyhow!("driver database URL was already consumed"))?;
-    let ledger_store = Store::connect(&database_url).await?;
-    drop(database_url);
     let postgres_admin_url = std::mem::take(&mut config.postgres_admin_url);
-    let postgres_options = postgres_admin_url
-        .parse::<PgConnectOptions>()?
-        .application_name(
-            &control_driver::executor_quiescence::driver_postgres_application_name(instance_id),
-        );
-    let postgres = PgPoolOptions::new()
-        .max_connections(2)
-        .connect_with(postgres_options)
-        .await?;
+    let persistence = DriverPersistence::connect(
+        &database_url,
+        &postgres_admin_url,
+        &control_driver::executor_quiescence::driver_postgres_application_name(instance_id),
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!(error))?;
+    drop(database_url);
     config.postgres_admin_url =
         scrub_postgres_admin_url(&postgres_admin_url).map_err(|error| anyhow::anyhow!(error))?;
     drop(postgres_admin_url);
@@ -123,7 +120,7 @@ pub async fn build_application(
     let state = Arc::new(DriverState {
         instance_id,
         config,
-        persistence: DriverPersistence::new(ledger_store, postgres),
+        persistence,
         transport,
         backend,
         resource_locks: ResourceLockRegistry::new(),
