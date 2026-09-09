@@ -5,15 +5,6 @@ use crate::api::routes::WorkshopScope;
 
 use control_api::recovery::{DuplicateBody, RecoveryPointBody, RestoreBody};
 
-fn recovery_persistence(
-    state: &AppState,
-) -> control_persistence::api_recovery::RecoveryPersistence {
-    control_persistence::api_recovery::RecoveryPersistence::new(
-        state.store.clone(),
-        state.tenant_store.clone(),
-    )
-}
-
 fn recovery_scope(scope: &WorkshopScope) -> control_api::recovery::RecoveryScope {
     control_api::recovery::RecoveryScope {
         workshop_id: scope.workshop_id,
@@ -56,10 +47,16 @@ pub(super) async fn database(
     State(state): State<Arc<AppState>>,
     Extension(scope): Extension<WorkshopScope>,
 ) -> ApiResult<Json<DatabaseResponse>> {
-    control_api::recovery::database_overview(&recovery_persistence(&state), recovery_scope(&scope))
-        .await
-        .map(Json)
-        .map_err(recovery_error)
+    control_api::recovery::database_overview(
+        &control_persistence::api_recovery::RecoveryPersistence::new(
+            state.store.clone(),
+            state.tenant_store.clone(),
+        ),
+        recovery_scope(&scope),
+    )
+    .await
+    .map(Json)
+    .map_err(recovery_error)
 }
 
 pub(super) async fn download_backup(
@@ -74,7 +71,10 @@ pub(super) async fn download_backup(
     )
     .map_err(recovery_error)?;
     control_api::recovery::download_backup(
-        &recovery_persistence(&state),
+        &control_persistence::api_recovery::RecoveryPersistence::new(
+            state.store.clone(),
+            state.tenant_store.clone(),
+        ),
         &driver,
         recovery_scope(&scope),
         recovery,
@@ -93,7 +93,10 @@ pub(super) async fn create_snapshot(
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let client_key = control_api::command::validate_idempotency_key(&headers)?;
     let outcome = control_api::recovery::create_snapshot(
-        &recovery_persistence(&state),
+        &control_persistence::api_recovery::RecoveryPersistence::new(
+            state.store.clone(),
+            state.tenant_store.clone(),
+        ),
         recovery_scope(&scope),
         body,
         client_key,
@@ -114,7 +117,10 @@ pub(super) async fn create_backup(
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let client_key = control_api::command::validate_idempotency_key(&headers)?;
     let outcome = control_api::recovery::create_backup(
-        &recovery_persistence(&state),
+        &control_persistence::api_recovery::RecoveryPersistence::new(
+            state.store.clone(),
+            state.tenant_store.clone(),
+        ),
         recovery_scope(&scope),
         body,
         client_key,
@@ -135,7 +141,10 @@ pub(super) async fn restore_database(
     Json(body): Json<RestoreBody>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let restore = control_api::recovery::validate_restore(
-        &recovery_persistence(&state),
+        &control_persistence::api_recovery::RecoveryPersistence::new(
+            state.store.clone(),
+            state.tenant_store.clone(),
+        ),
         recovery_scope(&scope),
         principal.recent_strong_authentication,
         body,
@@ -144,7 +153,10 @@ pub(super) async fn restore_database(
     .map_err(recovery_error)?;
     let client_key = control_api::command::validate_idempotency_key(&headers)?;
     let outcome = control_api::recovery::restore_database(
-        &recovery_persistence(&state),
+        &control_persistence::api_recovery::RecoveryPersistence::new(
+            state.store.clone(),
+            state.tenant_store.clone(),
+        ),
         restore,
         client_key,
         Uuid::new_v4(),
@@ -164,7 +176,10 @@ pub(super) async fn duplicate_database(
     Json(body): Json<DuplicateBody>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let duplicate = control_api::recovery::validate_duplicate(
-        &recovery_persistence(&state),
+        &control_persistence::api_recovery::RecoveryPersistence::new(
+            state.store.clone(),
+            state.tenant_store.clone(),
+        ),
         recovery_scope(&scope),
         principal.recent_strong_authentication,
         body,
@@ -173,7 +188,10 @@ pub(super) async fn duplicate_database(
     .map_err(recovery_error)?;
     let client_key = control_api::command::validate_idempotency_key(&headers)?;
     let outcome = control_api::recovery::duplicate_database(
-        &recovery_persistence(&state),
+        &control_persistence::api_recovery::RecoveryPersistence::new(
+            state.store.clone(),
+            state.tenant_store.clone(),
+        ),
         duplicate,
         client_key,
         Uuid::new_v4(),
