@@ -15,6 +15,7 @@ use control_persistence::PersistenceError;
 use control_persistence::api_metrics::{MetricsSnapshot, MetricsSnapshotStore};
 use std::future::Future;
 
+use crate::authentication::Authenticator;
 use crate::error::{ApiErrorKind, BoundedInternalError};
 
 /// Prometheus text exposition content type.
@@ -134,6 +135,33 @@ pub trait MetricsRuntimeCapability: Send + Sync {
     async fn identity_available(&self) -> bool;
     /// Returns a coherent process-local HTTP metrics snapshot.
     fn http_metrics(&self) -> Vec<HttpMetricRow>;
+}
+
+/// Runtime metrics capability backed by the process authenticator and HTTP
+/// request collector.  The executable supplies these two capabilities while
+/// the package retains ownership of the metrics route contract.
+pub struct AuthenticatorMetricsRuntime {
+    auth: Arc<Authenticator>,
+    http_metrics: Arc<HttpMetrics>,
+}
+
+impl AuthenticatorMetricsRuntime {
+    /// Constructs the runtime metrics capability from named process services.
+    #[must_use]
+    pub fn new(auth: Arc<Authenticator>, http_metrics: Arc<HttpMetrics>) -> Self {
+        Self { auth, http_metrics }
+    }
+}
+
+#[async_trait]
+impl MetricsRuntimeCapability for AuthenticatorMetricsRuntime {
+    async fn identity_available(&self) -> bool {
+        self.auth.ready().await
+    }
+
+    fn http_metrics(&self) -> Vec<HttpMetricRow> {
+        self.http_metrics.snapshot()
+    }
 }
 
 /// Least-capability state for internal metrics handlers.

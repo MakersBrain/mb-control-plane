@@ -50,22 +50,6 @@ pub(crate) use workshops::{
 
 type ApiResult<T> = Result<T, ApiError>;
 
-struct MetricsRuntimeAdapter {
-    auth: Arc<Authenticator>,
-    http_metrics: Arc<control_api::metrics::HttpMetrics>,
-}
-
-#[async_trait::async_trait]
-impl control_api::metrics::MetricsRuntimeCapability for MetricsRuntimeAdapter {
-    async fn identity_available(&self) -> bool {
-        self.auth.ready().await
-    }
-
-    fn http_metrics(&self) -> Vec<control_api::metrics::HttpMetricRow> {
-        self.http_metrics.snapshot()
-    }
-}
-
 #[derive(Clone)]
 pub struct AppState {
     /// Fleet/platform/internal pool. Tenant handlers must not use this after
@@ -212,10 +196,10 @@ fn app_with_route_lookup(
             state.clone(),
             Arc::new(control_api::metrics::MetricsState::new(
                 control_persistence::api_metrics::MetricsSnapshotStore::new(state.store.clone()),
-                Arc::new(MetricsRuntimeAdapter {
-                    auth: state.auth.clone(),
-                    http_metrics: http_metrics.clone(),
-                }),
+                Arc::new(control_api::metrics::AuthenticatorMetricsRuntime::new(
+                    state.auth.clone(),
+                    http_metrics.clone(),
+                )),
             )),
             Arc::new(internal::application_state(&state)),
             internal::effects(state.clone()),
