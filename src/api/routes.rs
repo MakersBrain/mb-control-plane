@@ -685,6 +685,71 @@ where
     reads.merge(mutations)
 }
 
+async fn bridge_workshop_scope(mut request: AxumRequest, next: axum::middleware::Next) -> Response {
+    let Some(scope) = request.extensions().get::<WorkshopScope>().cloned() else {
+        return ApiError::Internal(anyhow::anyhow!("workshop route authority is missing"))
+            .into_response();
+    };
+    request
+        .extensions_mut()
+        .insert(control_api::workshops::WorkshopScope {
+            workshop_id: scope.workshop_id,
+            principal_id: scope.principal_id,
+            role: scope.role,
+            authority_epoch: scope.authority_epoch,
+            permission: scope.permission,
+        });
+    next.run(request).await
+}
+
+fn workshops_router<S>(
+    lookup: Arc<dyn RouteAuthorizationLookup>,
+    state: Arc<control_api::workshops::WorkshopState>,
+    origins: control_api::workshops::IntegrationOrigins,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let trace = Arc::new(control_api::trace_context::current_trace_context);
+    let auth = |router: Router<S>, access| {
+        let router = router.route_layer(axum::middleware::from_fn_with_state(
+            RouteAuthorization {
+                lookup: lookup.clone(),
+                access,
+            },
+            enforce_route_access,
+        ));
+        if matches!(access, RouteAccess::Workshop(_)) {
+            router.route_layer(axum::middleware::from_fn(bridge_workshop_scope))
+        } else {
+            router
+        }
+    };
+    let mut result = Router::new();
+    for access in [
+        RouteAccess::Authenticated,
+        RouteAccess::VerifiedBearer,
+        RouteAccess::Public,
+        RouteAccess::Workshop(WorkshopPermission::ViewWorkshop),
+        RouteAccess::Workshop(WorkshopPermission::ManageMembers),
+        RouteAccess::Workshop(WorkshopPermission::TransferOwnership),
+        RouteAccess::Workshop(WorkshopPermission::ManageModules),
+    ] {
+        let router = control_api::workshops::router_for_access(
+            state.clone(),
+            trace.clone(),
+            origins.clone(),
+            access,
+        );
+        result = result.merge(if access == RouteAccess::Public {
+            router
+        } else {
+            auth(router, access)
+        });
+    }
+    result
+}
+
 async fn bridge_webshop_domain_scope(
     mut request: AxumRequest,
     next: axum::middleware::Next,
@@ -951,6 +1016,8 @@ macro_rules! public_routes {
             lookup: Arc<dyn RouteAuthorizationLookup>,
             identity_link: Arc<control_api::identity::IdentityLinkState>,
             operations: Arc<control_api::operations::OperationState>,
+            workshops: Arc<control_api::workshops::WorkshopState>,
+            workshop_origins: control_api::workshops::IntegrationOrigins,
             email_domains: Arc<control_api::email_domains::EmailDomainsState>,
             domains: Arc<control_api::domains::DomainsState>,
             webshop: Arc<control_api::webshop::WebshopState>,
@@ -962,7 +1029,8 @@ macro_rules! public_routes {
             let router = control_api::router::version_router::<Arc<AppState>>()
                 .merge(current_identity_router(lookup.clone()))
                 .merge(identity_link_router(lookup.clone(), identity_link))
-                .merge(operation_router(lookup.clone(), operations));
+                .merge(operation_router(lookup.clone(), operations))
+                .merge(workshops_router(lookup.clone(), workshops, workshop_origins));
             let mut router = router.merge(email_domains_router(
                 lookup.clone(),
                 email_domains,
@@ -1019,6 +1087,9 @@ macro_rules! public_routes {
                     },
                 )+)+
             ]);
+            let privacy_export_index = specs.iter().position(|spec| spec.path == "/v1/privacy/requests/{id}/export").expect("privacy export route remains registered") + 1;
+            let workshop_index = privacy_export_index;
+            specs.splice(workshop_index..workshop_index, control_api::workshops::route_specs());
             let email_index = specs.iter().position(|spec| spec.path == "/v1/workshops/{id}/email/smtp").expect("SMTP route remains registered");
             specs.splice(email_index..email_index, control_api::email_domains::route_specs());
             specs.splice(email_index..email_index, control_api::domains::route_specs());
@@ -1037,24 +1108,6 @@ macro_rules! public_routes {
 public_routes! {
     "/v1/privacy/requests" => [post(create_privacy_request) => Authenticated];
     "/v1/privacy/requests/{id}/export" => [post(consume_privacy_export) => Authenticated];
-    "/v1/workshops" => [get(workshops::workshops) => Authenticated, post(workshops::create_workshop) => Authenticated];
-    "/v1/workshops/{id}" => [get(workshops::workshop) => Workshop(ViewWorkshop)];
-    "/v1/workshops/{id}/members" => [get(workshops::members) => Workshop(ViewWorkshop)];
-    "/v1/workshops/{id}/invitations" => [get(workshops::invitations) => Workshop(ManageMembers), post(workshops::invite) => Workshop(ManageMembers)];
-    "/v1/invitations/{id}/resend" => [post(workshops::resend_invitation) => Authenticated];
-    "/v1/invitations/{id}" => [delete(workshops::revoke_invitation) => Authenticated];
-    "/v1/invitations/validate" => [post(workshops::validate_invitation) => Public];
-    "/v1/invitations/accept" => [post(workshops::accept_invitation) => VerifiedBearer];
-    "/v1/workshops/{id}/members/{user_id}" => [
-        get(workshops::member) => Workshop(ViewWorkshop),
-        patch(workshops::update_member) => Workshop(ManageMembers),
-        delete(workshops::remove_member) => Workshop(ManageMembers)
-    ];
-    "/v1/workshops/{id}/ownership-transfers" => [get(workshops::ownership_transfers) => Workshop(ViewWorkshop), post(workshops::create_ownership_transfer) => Workshop(TransferOwnership)];
-    "/v1/ownership-transfers/{id}/accept" => [post(workshops::accept_ownership_transfer) => Authenticated];
-    "/v1/workshops/{id}/integrations" => [get(workshops::integrations) => Workshop(ViewWorkshop)];
-    "/v1/workshops/{id}/modules" => [get(workshops::modules) => Workshop(ViewWorkshop)];
-    "/v1/workshops/{id}/modules/{module_key}/enable" => [post(workshops::enable_module) => Workshop(ManageModules)];
     "/v1/workshops/{id}/carrier-secrets" => [get(carrier_secrets::list) => Workshop(ViewWorkshop), post(carrier_secrets::upsert) => Workshop(ManageModules)];
     "/v1/workshops/{id}/carrier-targets" => [get(carrier_secrets::targets) => Workshop(ViewWorkshop)];
     "/v1/workshops/{id}/carrier-secrets/{secret_id}" => [delete(carrier_secrets::delete) => Workshop(ManageModules)];
@@ -2210,6 +2263,8 @@ mod tests {
             lookup,
             identity_link,
             operations,
+            crate::api::workshop_state(&state),
+            crate::api::workshop_origins(&state),
             email_domains,
             domains,
             webshop,
@@ -2372,6 +2427,8 @@ mod tests {
             lookup.clone(),
             crate::api::identity_link_state(&state),
             crate::api::operation_state(&state),
+            crate::api::workshop_state(&state),
+            crate::api::workshop_origins(&state),
             crate::api::email_domains_state(&state),
             crate::api::domains_state(&state),
             crate::api::webshop_state(&state),
@@ -2396,6 +2453,8 @@ mod tests {
             lookup,
             crate::api::identity_link_state(&state),
             crate::api::operation_state(&state),
+            crate::api::workshop_state(&state),
+            crate::api::workshop_origins(&state),
             crate::api::email_domains_state(&state),
             crate::api::domains_state(&state),
             crate::api::webshop_state(&state),

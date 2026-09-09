@@ -5,7 +5,11 @@ use crate::contracts::{
     MemberResponse, ModuleEnableCommandResponse, ModuleResponse, OwnershipTransferResponse,
     WorkshopSummaryResponse,
 };
+use axum::extract::Path;
 use axum::http::StatusCode;
+use axum::http::{HeaderMap, HeaderValue, header};
+use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json, Router};
 use control_domain::{WorkshopPermission, WorkshopRole, normalize_email};
 use control_persistence::api_commands::CommandError;
 use control_persistence::api_workshops::{self as workshop_db, WorkshopPersistence};
@@ -16,7 +20,13 @@ use thiserror::Error;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::authentication::{Principal, VerifiedToken};
+use crate::concurrency::etag;
+use crate::error::{ApiErrorKind, BoundedInternalError};
 use crate::invitation::{InvitationVerifier, VerifiedInvitation, VerifiedInvitationAcceptance};
+use crate::router::{PublicRouteSpec, RouteAccess};
+/// Request-time trace context supplier used by mutation handlers.
+pub type TraceContextSupplier = Arc<dyn Fn() -> W3cTraceContext + Send + Sync>;
 use std::sync::Arc;
 
 /// Bounded workshop request failure decided before persistence or effects.
@@ -48,6 +58,9 @@ pub enum WorkshopError {
     /// Optimistic concurrency precondition is stale.
     #[error("workshop precondition failed")]
     PreconditionFailed(&'static str),
+    /// A mandatory HTTP precondition is missing.
+    #[error("workshop precondition is missing")]
+    Precondition(&'static str),
     /// Stored role data violates the closed role contract.
     #[error("stored workshop role is invalid")]
     ContractDrift,
@@ -117,6 +130,7 @@ pub struct ModuleEnableMutation {
 }
 
 /// Public-origin inputs used to project tenant service URLs.
+#[derive(Clone)]
 pub struct IntegrationOrigins {
     /// Scheme of the configured public origin.
     pub scheme: String,
@@ -174,6 +188,735 @@ impl WorkshopState {
             .map_err(workflow_error)?;
         Ok(WorkshopAuthority { claim })
     }
+
+    fn verify_invitation(&self, token: &str) -> Result<VerifiedInvitation, WorkshopError> {
+        self.invitation_verifier
+            .verify(token)
+            .map_err(|_| WorkshopError::NotFound)
+    }
+
+    fn bind_invitation(
+        &self,
+        invitation: VerifiedInvitation,
+        verified: VerifiedToken,
+    ) -> Result<VerifiedInvitationAcceptance, WorkshopError> {
+        self.invitation_verifier
+            .bind_identity(
+                invitation,
+                verified.issuer,
+                verified.subject,
+                verified.email,
+            )
+            .map_err(|_| WorkshopError::NotFound)
+    }
+}
+
+const ROUTES: [PublicRouteSpec; 19] = [
+    PublicRouteSpec {
+        path: "/v1/workshops",
+        method: "get",
+        handler: "workshops::workshops",
+        access: RouteAccess::Authenticated,
+    },
+    PublicRouteSpec {
+        path: "/v1/workshops",
+        method: "post",
+        handler: "workshops::create_workshop",
+        access: RouteAccess::Authenticated,
+    },
+    PublicRouteSpec {
+        path: "/v1/workshops/{id}",
+        method: "get",
+        handler: "workshops::workshop",
+        access: RouteAccess::Workshop(WorkshopPermission::ViewWorkshop),
+    },
+    PublicRouteSpec {
+        path: "/v1/workshops/{id}/members",
+        method: "get",
+        handler: "workshops::members",
+        access: RouteAccess::Workshop(WorkshopPermission::ViewWorkshop),
+    },
+    PublicRouteSpec {
+        path: "/v1/workshops/{id}/invitations",
+        method: "get",
+        handler: "workshops::invitations",
+        access: RouteAccess::Workshop(WorkshopPermission::ManageMembers),
+    },
+    PublicRouteSpec {
+        path: "/v1/workshops/{id}/invitations",
+        method: "post",
+        handler: "workshops::invite",
+        access: RouteAccess::Workshop(WorkshopPermission::ManageMembers),
+    },
+    PublicRouteSpec {
+        path: "/v1/invitations/{id}/resend",
+        method: "post",
+        handler: "workshops::resend_invitation",
+        access: RouteAccess::Authenticated,
+    },
+    PublicRouteSpec {
+        path: "/v1/invitations/{id}",
+        method: "delete",
+        handler: "workshops::revoke_invitation",
+        access: RouteAccess::Authenticated,
+    },
+    PublicRouteSpec {
+        path: "/v1/invitations/validate",
+        method: "post",
+        handler: "workshops::validate_invitation",
+        access: RouteAccess::Public,
+    },
+    PublicRouteSpec {
+        path: "/v1/invitations/accept",
+        method: "post",
+        handler: "workshops::accept_invitation",
+        access: RouteAccess::VerifiedBearer,
+    },
+    PublicRouteSpec {
+        path: "/v1/workshops/{id}/members/{user_id}",
+        method: "get",
+        handler: "workshops::member",
+        access: RouteAccess::Workshop(WorkshopPermission::ViewWorkshop),
+    },
+    PublicRouteSpec {
+        path: "/v1/workshops/{id}/members/{user_id}",
+        method: "patch",
+        handler: "workshops::update_member",
+        access: RouteAccess::Workshop(WorkshopPermission::ManageMembers),
+    },
+    PublicRouteSpec {
+        path: "/v1/workshops/{id}/members/{user_id}",
+        method: "delete",
+        handler: "workshops::remove_member",
+        access: RouteAccess::Workshop(WorkshopPermission::ManageMembers),
+    },
+    PublicRouteSpec {
+        path: "/v1/workshops/{id}/ownership-transfers",
+        method: "get",
+        handler: "workshops::ownership_transfers",
+        access: RouteAccess::Workshop(WorkshopPermission::ViewWorkshop),
+    },
+    PublicRouteSpec {
+        path: "/v1/workshops/{id}/ownership-transfers",
+        method: "post",
+        handler: "workshops::create_ownership_transfer",
+        access: RouteAccess::Workshop(WorkshopPermission::TransferOwnership),
+    },
+    PublicRouteSpec {
+        path: "/v1/ownership-transfers/{id}/accept",
+        method: "post",
+        handler: "workshops::accept_ownership_transfer",
+        access: RouteAccess::Authenticated,
+    },
+    PublicRouteSpec {
+        path: "/v1/workshops/{id}/integrations",
+        method: "get",
+        handler: "workshops::integrations",
+        access: RouteAccess::Workshop(WorkshopPermission::ViewWorkshop),
+    },
+    PublicRouteSpec {
+        path: "/v1/workshops/{id}/modules",
+        method: "get",
+        handler: "workshops::modules",
+        access: RouteAccess::Workshop(WorkshopPermission::ViewWorkshop),
+    },
+    PublicRouteSpec {
+        path: "/v1/workshops/{id}/modules/{module_key}/enable",
+        method: "post",
+        handler: "workshops::enable_module",
+        access: RouteAccess::Workshop(WorkshopPermission::ManageModules),
+    },
+];
+
+/// Exact route metadata for workshop HTTP operations.
+#[must_use]
+pub const fn route_specs() -> [PublicRouteSpec; 19] {
+    ROUTES
+}
+
+/// Authorization evidence inserted by the root route guard.
+#[derive(Clone, Copy)]
+pub struct WorkshopScope {
+    /// Authorized workshop.
+    pub workshop_id: Uuid,
+    /// Authenticated principal.
+    pub principal_id: Uuid,
+    /// Role observed by middleware.
+    pub role: WorkshopRole,
+    /// Role epoch observed by middleware.
+    pub authority_epoch: i32,
+    /// Permission selected by the route.
+    pub permission: WorkshopPermission,
+}
+
+/// Builds package-owned workshop routes. Authorization remains a composition concern.
+pub fn router<S>(
+    state: Arc<WorkshopState>,
+    trace: TraceContextSupplier,
+    origins: IntegrationOrigins,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    router_impl(state, trace, origins, None)
+}
+
+/// Builds only the routes with the requested authorization policy.
+pub fn router_for_access<S>(
+    state: Arc<WorkshopState>,
+    trace: TraceContextSupplier,
+    origins: IntegrationOrigins,
+    access: RouteAccess,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    router_impl(state, trace, origins, Some(access))
+}
+
+fn router_impl<S>(
+    state: Arc<WorkshopState>,
+    trace: TraceContextSupplier,
+    origins: IntegrationOrigins,
+    filter: Option<RouteAccess>,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let mut router = Router::new();
+    macro_rules! route {
+        ($path:literal, $method:ident, $handler:ident, $access:expr) => {
+            if filter.is_none_or(|value| value == $access) {
+                router = router.route($path, axum::routing::$method($handler));
+            }
+        };
+    }
+    route!(
+        "/v1/workshops",
+        get,
+        list_handler,
+        RouteAccess::Authenticated
+    );
+    route!(
+        "/v1/workshops",
+        post,
+        create_handler,
+        RouteAccess::Authenticated
+    );
+    route!(
+        "/v1/workshops/{id}",
+        get,
+        workshop_handler,
+        RouteAccess::Workshop(WorkshopPermission::ViewWorkshop)
+    );
+    route!(
+        "/v1/workshops/{id}/members",
+        get,
+        members_handler,
+        RouteAccess::Workshop(WorkshopPermission::ViewWorkshop)
+    );
+    route!(
+        "/v1/workshops/{id}/invitations",
+        get,
+        invitations_handler,
+        RouteAccess::Workshop(WorkshopPermission::ManageMembers)
+    );
+    route!(
+        "/v1/workshops/{id}/invitations",
+        post,
+        invite_handler,
+        RouteAccess::Workshop(WorkshopPermission::ManageMembers)
+    );
+    route!(
+        "/v1/invitations/{id}/resend",
+        post,
+        resend_handler,
+        RouteAccess::Authenticated
+    );
+    route!(
+        "/v1/invitations/{id}",
+        delete,
+        revoke_handler,
+        RouteAccess::Authenticated
+    );
+    route!(
+        "/v1/invitations/validate",
+        post,
+        validate_handler,
+        RouteAccess::Public
+    );
+    route!(
+        "/v1/invitations/accept",
+        post,
+        accept_handler,
+        RouteAccess::VerifiedBearer
+    );
+    route!(
+        "/v1/workshops/{id}/members/{user_id}",
+        get,
+        member_handler,
+        RouteAccess::Workshop(WorkshopPermission::ViewWorkshop)
+    );
+    route!(
+        "/v1/workshops/{id}/members/{user_id}",
+        patch,
+        update_member_handler,
+        RouteAccess::Workshop(WorkshopPermission::ManageMembers)
+    );
+    route!(
+        "/v1/workshops/{id}/members/{user_id}",
+        delete,
+        remove_member_handler,
+        RouteAccess::Workshop(WorkshopPermission::ManageMembers)
+    );
+    route!(
+        "/v1/workshops/{id}/ownership-transfers",
+        get,
+        transfers_handler,
+        RouteAccess::Workshop(WorkshopPermission::ViewWorkshop)
+    );
+    route!(
+        "/v1/workshops/{id}/ownership-transfers",
+        post,
+        create_transfer_handler,
+        RouteAccess::Workshop(WorkshopPermission::TransferOwnership)
+    );
+    route!(
+        "/v1/ownership-transfers/{id}/accept",
+        post,
+        accept_transfer_handler,
+        RouteAccess::Authenticated
+    );
+    route!(
+        "/v1/workshops/{id}/integrations",
+        get,
+        integrations_handler,
+        RouteAccess::Workshop(WorkshopPermission::ViewWorkshop)
+    );
+    route!(
+        "/v1/workshops/{id}/modules",
+        get,
+        modules_handler,
+        RouteAccess::Workshop(WorkshopPermission::ViewWorkshop)
+    );
+    route!(
+        "/v1/workshops/{id}/modules/{module_key}/enable",
+        post,
+        enable_module_handler,
+        RouteAccess::Workshop(WorkshopPermission::ManageModules)
+    );
+    router
+        .layer(Extension(origins))
+        .layer(Extension(trace))
+        .layer(Extension(state))
+}
+
+impl IntoResponse for WorkshopError {
+    fn into_response(self) -> Response {
+        let kind = match self {
+            Self::Request(WorkshopRequestError::Validation(message)) => {
+                ApiErrorKind::Validation(message)
+            }
+            Self::Request(WorkshopRequestError::Forbidden) | Self::Forbidden => {
+                ApiErrorKind::Forbidden
+            }
+            Self::NotFound | Self::Persistence(PersistenceError::NotFound) => {
+                ApiErrorKind::NotFound
+            }
+            Self::Conflict(message) => ApiErrorKind::Conflict(message),
+            Self::Precondition(message) => ApiErrorKind::Precondition(message),
+            Self::PreconditionFailed(message) => ApiErrorKind::PreconditionFailed(message),
+            Self::Command(error) => match error {
+                CommandError::InvalidIdempotencyKey => {
+                    ApiErrorKind::Validation("Idempotency-Key contains invalid characters")
+                }
+                CommandError::PayloadMismatch => {
+                    ApiErrorKind::Conflict("Idempotency-Key was already used for another request")
+                }
+                CommandError::Persistence(PersistenceError::NotFound) => ApiErrorKind::NotFound,
+                CommandError::Persistence(_) => internal("database"),
+                CommandError::Canonicalization => internal("command"),
+            },
+            Self::ContractDrift => internal("contract_drift"),
+            Self::Persistence(_) => internal("database"),
+        };
+        crate::error::into_response(kind)
+    }
+}
+
+fn internal(class: &'static str) -> ApiErrorKind {
+    ApiErrorKind::Internal(BoundedInternalError::new([class], false))
+}
+
+async fn authorized(
+    state: &WorkshopState,
+    scope: WorkshopScope,
+    permission: WorkshopPermission,
+) -> Result<WorkshopAuthority, WorkshopError> {
+    state
+        .authorize(
+            scope.workshop_id,
+            scope.principal_id,
+            scope.role,
+            scope.authority_epoch,
+            permission,
+        )
+        .await
+}
+
+async fn list_handler(
+    Extension(state): Extension<Arc<WorkshopState>>,
+    Extension(who): Extension<Principal>,
+) -> Result<Json<Vec<WorkshopSummaryResponse>>, WorkshopError> {
+    workshops(&state, who.user_id).await.map(Json)
+}
+
+async fn create_handler(
+    Extension(state): Extension<Arc<WorkshopState>>,
+    Extension(trace): Extension<TraceContextSupplier>,
+    headers: HeaderMap,
+    Extension(who): Extension<Principal>,
+    Json(body): Json<CreateWorkshop>,
+) -> Result<(StatusCode, Json<Value>), WorkshopError> {
+    let key = http_idempotency_key(&headers)?;
+    let result = create_workshop(&state, who.user_id, key, body, trace()).await?;
+    Ok((result.status, Json(result.body)))
+}
+
+async fn workshop_handler(
+    Extension(state): Extension<Arc<WorkshopState>>,
+    Extension(scope): Extension<WorkshopScope>,
+) -> Result<(HeaderMap, Json<WorkshopSummaryResponse>), WorkshopError> {
+    let authority = authorized(&state, scope, WorkshopPermission::ViewWorkshop).await?;
+    let row = workshop(&state, authority).await?;
+    Ok((
+        etag(&format!("workshop-{}", scope.workshop_id), row.version),
+        Json(row),
+    ))
+}
+
+async fn integrations_handler(
+    Extension(state): Extension<Arc<WorkshopState>>,
+    Extension(scope): Extension<WorkshopScope>,
+    Extension(origins): Extension<IntegrationOrigins>,
+) -> Result<Json<Vec<IntegrationResponse>>, WorkshopError> {
+    let authority = authorized(&state, scope, WorkshopPermission::ViewWorkshop).await?;
+    integrations(&state, authority, &origins).await.map(Json)
+}
+
+async fn modules_handler(
+    Extension(state): Extension<Arc<WorkshopState>>,
+    Extension(scope): Extension<WorkshopScope>,
+) -> Result<Json<Vec<ModuleResponse>>, WorkshopError> {
+    let authority = authorized(&state, scope, WorkshopPermission::ViewWorkshop).await?;
+    modules(&state, authority).await.map(Json)
+}
+
+async fn enable_module_handler(
+    Extension(state): Extension<Arc<WorkshopState>>,
+    Extension(trace): Extension<TraceContextSupplier>,
+    headers: HeaderMap,
+    Extension(scope): Extension<WorkshopScope>,
+    Path((_id, module_key)): Path<(Uuid, String)>,
+) -> Result<(StatusCode, HeaderMap, Json<Value>), WorkshopError> {
+    let key = http_idempotency_key(&headers)?.to_owned();
+    let resource = format!("capability-{}-{module_key}", scope.workshop_id);
+    let expected = http_expected_version(&headers, &resource)?.0;
+    let result = enable_module(
+        &state,
+        ModuleEnableScope {
+            workshop_id: scope.workshop_id,
+            principal_id: scope.principal_id,
+            role: scope.role,
+            authority_epoch: scope.authority_epoch,
+        },
+        prepare_module_enable(&module_key)?,
+        expected,
+        &key,
+        trace(),
+    )
+    .await?;
+    Ok((
+        result.status,
+        etag(&resource, result.version),
+        Json(result.body),
+    ))
+}
+
+async fn members_handler(
+    Extension(state): Extension<Arc<WorkshopState>>,
+    Extension(scope): Extension<WorkshopScope>,
+) -> Result<Json<Vec<MemberResponse>>, WorkshopError> {
+    members(
+        &state,
+        authorized(&state, scope, WorkshopPermission::ViewWorkshop).await?,
+    )
+    .await
+    .map(Json)
+}
+
+async fn invitations_handler(
+    Extension(state): Extension<Arc<WorkshopState>>,
+    Extension(scope): Extension<WorkshopScope>,
+) -> Result<Json<Vec<InvitationResponse>>, WorkshopError> {
+    invitations(
+        &state,
+        authorized(&state, scope, WorkshopPermission::ManageMembers).await?,
+    )
+    .await
+    .map(Json)
+}
+
+async fn invite_handler(
+    Extension(state): Extension<Arc<WorkshopState>>,
+    Extension(trace): Extension<TraceContextSupplier>,
+    headers: HeaderMap,
+    Extension(scope): Extension<WorkshopScope>,
+    Json(body): Json<InviteBody>,
+) -> Result<(StatusCode, Json<Value>), WorkshopError> {
+    let key = invite_preflight(&headers, &body)?;
+    let result = invite(
+        &state,
+        authorized(&state, scope, WorkshopPermission::ManageMembers).await?,
+        key,
+        body,
+        trace(),
+    )
+    .await?;
+    Ok((result.status, Json(result.body)))
+}
+
+async fn resend_handler(
+    Extension(state): Extension<Arc<WorkshopState>>,
+    Extension(trace): Extension<TraceContextSupplier>,
+    headers: HeaderMap,
+    Extension(who): Extension<Principal>,
+    Path(id): Path<Uuid>,
+) -> Result<(StatusCode, Json<Value>), WorkshopError> {
+    let result = resend_invitation(
+        &state,
+        who.user_id,
+        id,
+        http_idempotency_key(&headers)?,
+        trace(),
+    )
+    .await?;
+    Ok((result.status, Json(result.body)))
+}
+
+async fn revoke_handler(
+    Extension(state): Extension<Arc<WorkshopState>>,
+    headers: HeaderMap,
+    Extension(who): Extension<Principal>,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, WorkshopError> {
+    Ok(
+        revoke_invitation(&state, who.user_id, id, http_idempotency_key(&headers)?)
+            .await?
+            .status,
+    )
+}
+
+async fn validate_handler(
+    Extension(state): Extension<Arc<WorkshopState>>,
+    Json(body): Json<InvitationTokenBody>,
+) -> Result<(HeaderMap, Json<Value>), WorkshopError> {
+    let claims = state.verify_invitation(&body.token)?;
+    Ok((
+        invitation_response_headers(),
+        Json(validate_invitation(&state, claims).await?),
+    ))
+}
+
+async fn accept_handler(
+    Extension(state): Extension<Arc<WorkshopState>>,
+    Extension(trace): Extension<TraceContextSupplier>,
+    headers: HeaderMap,
+    Extension(verified): Extension<VerifiedToken>,
+    Json(body): Json<InvitationTokenBody>,
+) -> Result<(StatusCode, HeaderMap, Json<Value>), WorkshopError> {
+    let claims = state.verify_invitation(&body.token)?;
+    let acceptance = state.bind_invitation(claims, verified)?;
+    let result =
+        accept_invitation(&state, acceptance, http_idempotency_key(&headers)?, trace()).await?;
+    Ok((
+        result.status,
+        invitation_response_headers(),
+        Json(result.body),
+    ))
+}
+
+#[derive(Deserialize)]
+struct MemberPath {
+    user_id: Uuid,
+}
+
+async fn member_handler(
+    Extension(state): Extension<Arc<WorkshopState>>,
+    Extension(scope): Extension<WorkshopScope>,
+    Path(MemberPath { user_id }): Path<MemberPath>,
+) -> Result<(HeaderMap, Json<MemberDetailResponse>), WorkshopError> {
+    let authority = authorized(&state, scope, WorkshopPermission::ViewWorkshop).await?;
+    let row = member(&state, authority, user_id).await?;
+    Ok((
+        etag(
+            &format!("member-{}-{user_id}", scope.workshop_id),
+            row.version,
+        ),
+        Json(row),
+    ))
+}
+
+async fn update_member_handler(
+    Extension(state): Extension<Arc<WorkshopState>>,
+    Extension(trace): Extension<TraceContextSupplier>,
+    headers: HeaderMap,
+    Extension(scope): Extension<WorkshopScope>,
+    Path(MemberPath { user_id }): Path<MemberPath>,
+    Json(body): Json<RoleBody>,
+) -> Result<(HeaderMap, Json<Value>), WorkshopError> {
+    let resource = format!("member-{}-{user_id}", scope.workshop_id);
+    body.validate()?;
+    let (expected, key) = http_expected_version(&headers, &resource)?;
+    let result = update_member(
+        &state,
+        authorized(&state, scope, WorkshopPermission::ManageMembers).await?,
+        user_id,
+        expected,
+        key,
+        body,
+        trace(),
+    )
+    .await?;
+    let version = result.body["version"].as_i64().unwrap_or(expected);
+    Ok((etag(&resource, version), Json(result.body)))
+}
+
+async fn remove_member_handler(
+    Extension(state): Extension<Arc<WorkshopState>>,
+    Extension(trace): Extension<TraceContextSupplier>,
+    headers: HeaderMap,
+    Extension(scope): Extension<WorkshopScope>,
+    Path(MemberPath { user_id }): Path<MemberPath>,
+) -> Result<(StatusCode, Json<Value>), WorkshopError> {
+    let resource = format!("member-{}-{user_id}", scope.workshop_id);
+    let (expected, key) = http_expected_version(&headers, &resource)?;
+    let result = remove_member(
+        &state,
+        authorized(&state, scope, WorkshopPermission::ManageMembers).await?,
+        user_id,
+        expected,
+        key,
+        trace(),
+    )
+    .await?;
+    Ok((result.status, Json(result.body)))
+}
+
+async fn transfers_handler(
+    Extension(state): Extension<Arc<WorkshopState>>,
+    Extension(scope): Extension<WorkshopScope>,
+) -> Result<Json<Vec<OwnershipTransferResponse>>, WorkshopError> {
+    ownership_transfers(
+        &state,
+        authorized(&state, scope, WorkshopPermission::ViewWorkshop).await?,
+    )
+    .await
+    .map(Json)
+}
+
+async fn create_transfer_handler(
+    Extension(state): Extension<Arc<WorkshopState>>,
+    headers: HeaderMap,
+    Extension(scope): Extension<WorkshopScope>,
+    Json(body): Json<TransferBody>,
+) -> Result<(StatusCode, HeaderMap, Json<Value>), WorkshopError> {
+    let resource = format!("workshop-{}", scope.workshop_id);
+    let (expected, key) = http_expected_version(&headers, &resource)?;
+    let result = create_ownership_transfer(
+        &state,
+        authorized(&state, scope, WorkshopPermission::TransferOwnership).await?,
+        body.to_user_id,
+        expected,
+        key,
+    )
+    .await?;
+    let version = result.body["version"].as_i64().unwrap_or(expected);
+    Ok((result.status, etag(&resource, version), Json(result.body)))
+}
+
+async fn accept_transfer_handler(
+    Extension(state): Extension<Arc<WorkshopState>>,
+    Extension(trace): Extension<TraceContextSupplier>,
+    headers: HeaderMap,
+    Extension(who): Extension<Principal>,
+    Path(id): Path<Uuid>,
+) -> Result<(HeaderMap, Json<Value>), WorkshopError> {
+    let prepared = prepare_ownership_acceptance(&state, who.user_id, id).await?;
+    let resource = prepared.resource();
+    let (expected, key) = http_expected_version(&headers, &resource)?;
+    let result = accept_ownership_transfer(&state, prepared, expected, key, trace()).await?;
+    let version = result.body["version"].as_i64().unwrap_or(expected);
+    Ok((etag(&resource, version), Json(result.body)))
+}
+
+fn http_idempotency_key(headers: &HeaderMap) -> Result<&str, WorkshopError> {
+    let key = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| {
+            (1..=255).contains(&v.len())
+                && v.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-')
+                })
+        });
+    if key.is_none() && headers.get("idempotency-key").is_some() {
+        return Err(WorkshopError::Request(WorkshopRequestError::Validation(
+            "Idempotency-Key contains invalid characters",
+        )));
+    }
+    key.ok_or(WorkshopError::Precondition("Idempotency-Key is required"))
+}
+
+fn http_expected_version<'a>(
+    headers: &'a HeaderMap,
+    resource: &str,
+) -> Result<(i64, &'a str), WorkshopError> {
+    let value = headers
+        .get(header::IF_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .ok_or(WorkshopError::Precondition("If-Match is required"))?;
+    let prefix = format!("\"{resource}-v");
+    let version = value
+        .strip_prefix(&prefix)
+        .and_then(|v| v.strip_suffix('\"'))
+        .and_then(|v| v.parse().ok())
+        .filter(|v: &i64| *v > 0)
+        .ok_or(WorkshopError::PreconditionFailed(
+            "If-Match does not match this resource",
+        ))?;
+    Ok((version, http_idempotency_key(headers)?))
+}
+
+fn invite_preflight<'a>(
+    headers: &'a HeaderMap,
+    body: &InviteBody,
+) -> Result<&'a str, WorkshopError> {
+    body.validate_before_idempotency()?;
+    let key = http_idempotency_key(headers)?;
+    normalize_email(&body.email).map_err(WorkshopRequestError::Validation)?;
+    Ok(key)
+}
+
+fn invitation_response_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers
 }
 
 /// Projects workshops visible to one authenticated principal.

@@ -9,7 +9,6 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json, Router};
 use opentelemetry::trace::TraceContextExt as _;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::cors::CorsLayer;
@@ -20,16 +19,15 @@ use tower_http::trace::TraceLayer;
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 use uuid::Uuid;
 
-use crate::api::routes::{Principal, VerifiedToken, WorkshopScope};
+use crate::api::routes::Principal;
 use crate::api_error::ApiError;
 use control_api::authentication::Authenticator;
 use control_api::config::ApiStateConfig;
 use control_api::invitation::InvitationVerifier;
-use control_domain::normalize_email;
 use control_persistence::api_commands::CommandError;
 use control_persistence::{Store, TenantStore};
 
-use control_api::concurrency::{ConcurrencyError, etag, expected_version};
+use control_api::concurrency::{ConcurrencyError, etag};
 use control_api::request_id::{REQUEST_ID_HEADER, RequestId as HttpRequestId, ensure_request_id};
 use control_api::trace_context::remote_trace_context;
 
@@ -43,11 +41,10 @@ pub(crate) mod recovery;
 pub(crate) mod routes;
 pub(crate) mod smtp;
 pub(crate) use control_api::platform::DeleteWorkshopBody;
-pub(crate) use platform::AdoptReleaseBody;
-pub(crate) mod workshops;
-pub(crate) use workshops::{
+pub(crate) use control_api::workshops::{
     CreateWorkshop, InvitationTokenBody, InviteBody, RoleBody, TransferBody,
 };
+pub(crate) use platform::AdoptReleaseBody;
 
 type ApiResult<T> = Result<T, ApiError>;
 
@@ -79,6 +76,26 @@ fn identity_link_state(state: &AppState) -> Arc<control_api::identity::IdentityL
         control_persistence::api_authentication::IdentityLinkStore::new(state.store.clone()),
         state.allow_self_signup,
     ))
+}
+
+fn workshop_state(state: &AppState) -> Arc<control_api::workshops::WorkshopState> {
+    Arc::new(control_api::workshops::WorkshopState::new(
+        control_persistence::api_workshops::WorkshopPersistence::new(
+            control_persistence::Store::from_existing_pool(state.store.pool().clone()),
+            state.tenant_store.clone(),
+        ),
+        state.tenant_domain.clone(),
+        state.invitation_signing_key_id.clone(),
+        state.invitation_verifier.clone(),
+    ))
+}
+
+pub(crate) fn workshop_origins(state: &AppState) -> control_api::workshops::IntegrationOrigins {
+    control_api::workshops::IntegrationOrigins {
+        scheme: state.public_origin.scheme().to_owned(),
+        tenant_domain: state.tenant_domain.clone(),
+        tenant_public_port: state.tenant_public_port,
+    }
 }
 
 impl AppState {
@@ -205,6 +222,8 @@ fn app_with_route_lookup(
         route_lookup,
         identity_link_state(&state),
         operation_state(&state),
+        workshop_state(&state),
+        workshop_origins(&state),
         email_domains_state(&state),
         domains_state(&state),
         webshop_state(&state),
@@ -482,8 +501,9 @@ async fn platform_roles(state: &AppState, who: &Principal) -> ApiResult<Vec<Stri
 
 #[cfg(test)]
 mod tests {
-    use super::{ApiError, etag, expected_version};
+    use super::{ApiError, etag};
     use axum::http::{HeaderMap, HeaderValue, header};
+    use control_api::concurrency::expected_version;
 
     #[test]
     fn product_lookup_accepts_only_checksum_valid_gtin14() {
