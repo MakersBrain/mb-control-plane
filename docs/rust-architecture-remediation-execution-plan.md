@@ -1939,6 +1939,11 @@ Verification note (2026-09-08): `tools/verify-release-dry-run.sh --self-test`
 and the external-wrapper test pass; a publishing-free release environment is
 still required for the live dry-run.
 
+Verification note (2026-09-09): `tools/verify-rust-architecture.sh` passed at
+the current revision after the driver PostgreSQL-policy and API concurrency
+extractions, including release build, package/root tests, doctests, rustdoc,
+and workspace-governance checks.
+
 Live-gate note (2026-09-08): the live wrapper currently stops before build
 selection because `REGISTRY` is not configured; the read-only private-package
 `GITHUB_TOKEN` and `REPOSITORY_PREFIX` inputs are absent as well.

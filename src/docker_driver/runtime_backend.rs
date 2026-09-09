@@ -106,7 +106,9 @@ impl QuadletBackend {
             .get("Image")
             .and_then(Value::as_str)
             .ok_or_else(|| DriverError::internal("archive container image is required"))?;
-        validate_digest_image(image)?;
+        validate_digest_pinned_image(image)
+            .map(|_| ())
+            .map_err(|error| DriverError::internal(error.to_string()))?;
         self.assert_image_admitted(image)?;
         let kind = body
             .pointer("/Labels/mb.kind")
@@ -345,7 +347,9 @@ impl QuadletBackend {
     }
 
     pub(super) async fn image_inspect(&self, image: &str) -> Result<Value, DriverError> {
-        validate_digest_image(image)?;
+        validate_digest_pinned_image(image)
+            .map(|_| ())
+            .map_err(|error| DriverError::internal(error.to_string()))?;
         self.assert_image_admitted(image)?;
         let output = self
             .command("podman", ["image", "inspect", image], None)
@@ -441,7 +445,9 @@ impl QuadletBackend {
             .get("Image")
             .and_then(Value::as_str)
             .ok_or_else(|| DriverError::internal("runtime job image is required"))?;
-        validate_digest_image(image)?;
+        validate_digest_pinned_image(image)
+            .map(|_| ())
+            .map_err(|error| DriverError::internal(error.to_string()))?;
         self.assert_image_admitted(image)?;
         let labels = object.get("Labels").and_then(Value::as_object);
         let kind = labels
@@ -933,7 +939,9 @@ impl QuadletBackend {
         &self,
         desired: &PaperlessDesired,
     ) -> Result<RuntimeObservation, DriverError> {
-        validate_digest_image(&desired.image)?;
+        validate_digest_pinned_image(&desired.image)
+            .map(|_| ())
+            .map_err(|error| DriverError::internal(error.to_string()))?;
         self.assert_image_role(&desired.image, &["paperless"])?;
         validate_digest(&desired.config_digest)?;
         validate_name(&desired.container_name)?;
@@ -986,7 +994,9 @@ impl QuadletBackend {
         ] {
             validate_name(name)?;
         }
-        validate_digest_image(&desired.image)?;
+        validate_digest_pinned_image(&desired.image)
+            .map(|_| ())
+            .map_err(|error| DriverError::internal(error.to_string()))?;
         self.assert_image_role(&desired.image, &["odoo"])?;
         validate_digest(&desired.config_digest)?;
         validate_environment(&desired.environment)?;
@@ -1453,12 +1463,6 @@ fn unit_container_name(source: &str) -> Result<&str, DriverError> {
         .lines()
         .find_map(|line| line.strip_prefix("ContainerName="))
         .ok_or_else(|| DriverError::internal("generated Quadlet has no container name"))
-}
-
-fn validate_digest_image(value: &str) -> Result<(), DriverError> {
-    digest_pinned_image("runtime image", value)
-        .map(|_| ())
-        .map_err(DriverError::internal)
 }
 
 fn validate_digest(value: &str) -> Result<(), DriverError> {
