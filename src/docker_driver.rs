@@ -23,7 +23,7 @@ use control_driver::application::{
     ControlOperationLease, DriverAdmission, DriverError, DriverLifecycle, DriverServerApplication,
     DriverTransport, ResourceLockRegistry, RouteProjectionContract,
     delete_carrier_secret as delete_carrier_secret_package, fleet_reconciliation_inconclusive,
-    optional_control_operation, parse_route_projection_contract,
+    optional_control_operation, parse_custom_hostname_pairs, parse_route_projection_contract,
     postgres_ca_mount as build_postgres_ca_mount, prepare_startup_files, readiness_status,
     release_admission_error, release_control_operation, runtime_secret_root, safe_component_path,
     secret_mount_payload, secret_value, secure_directory, tenant_bridge_secret, tenant_key,
@@ -2378,40 +2378,13 @@ async fn apply_route_projection(
 }
 
 fn custom_hostname_routes(payload: &Value) -> Result<Vec<CustomHostnameRoute>, DriverError> {
-    let Some(values) = payload.get("custom_hostnames") else {
-        return Ok(Vec::new());
-    };
-    let values = values
-        .as_array()
-        .filter(|values| values.len() <= 20)
-        .ok_or_else(|| DriverError::bad("custom_hostnames must be a bounded array"))?;
-    let mut result = Vec::with_capacity(values.len());
-    let mut canonical_seen = false;
-    let mut unique = std::collections::HashSet::new();
-    for value in values {
-        let object = value
-            .as_object()
-            .filter(|object| {
-                object.len() == 2
-                    && object.contains_key("hostname")
-                    && object.contains_key("canonical")
-            })
-            .ok_or_else(|| DriverError::bad("custom hostname route is invalid"))?;
-        let hostname = validated_hostname(value, "hostname")?.to_owned();
-        let canonical = object
-            .get("canonical")
-            .and_then(Value::as_bool)
-            .ok_or_else(|| DriverError::bad("custom hostname canonical flag is invalid"))?;
-        if !unique.insert(hostname.clone()) || (canonical && canonical_seen) {
-            return Err(DriverError::bad("custom hostname routes conflict"));
-        }
-        canonical_seen |= canonical;
-        result.push(CustomHostnameRoute {
+    Ok(parse_custom_hostname_pairs(payload)?
+        .into_iter()
+        .map(|(hostname, canonical)| CustomHostnameRoute {
             hostname,
             canonical,
-        });
-    }
-    Ok(result)
+        })
+        .collect())
 }
 
 async fn active_odoo_runtime_url(state: &DriverState) -> Result<String, DriverError> {

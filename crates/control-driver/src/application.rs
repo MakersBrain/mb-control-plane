@@ -92,6 +92,41 @@ pub fn parse_route_projection_contract(
     }))
 }
 
+/// Validates bounded custom-hostname entries and returns canonical pairs.
+pub fn parse_custom_hostname_pairs(payload: &Value) -> Result<Vec<(String, bool)>, DriverError> {
+    let Some(values) = payload.get("custom_hostnames") else {
+        return Ok(Vec::new());
+    };
+    let values = values
+        .as_array()
+        .filter(|values| values.len() <= 20)
+        .ok_or_else(|| DriverError::bad("custom_hostnames must be a bounded array"))?;
+    let mut result = Vec::with_capacity(values.len());
+    let mut canonical_seen = false;
+    let mut unique = std::collections::HashSet::new();
+    for value in values {
+        let object = value
+            .as_object()
+            .filter(|object| {
+                object.len() == 2
+                    && object.contains_key("hostname")
+                    && object.contains_key("canonical")
+            })
+            .ok_or_else(|| DriverError::bad("custom hostname route is invalid"))?;
+        let hostname = validated_hostname(value, "hostname")?.to_owned();
+        let canonical = object
+            .get("canonical")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| DriverError::bad("custom hostname canonical flag is invalid"))?;
+        if !unique.insert(hostname.clone()) || (canonical && canonical_seen) {
+            return Err(DriverError::bad("custom hostname routes conflict"));
+        }
+        canonical_seen |= canonical;
+        result.push((hostname, canonical));
+    }
+    Ok(result)
+}
+
 /// Release-operation lease carried by authenticated driver request headers.
 #[derive(Clone)]
 pub struct ControlOperationLease {
