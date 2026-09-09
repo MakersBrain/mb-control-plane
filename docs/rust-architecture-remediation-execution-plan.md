@@ -1443,6 +1443,10 @@ The administrative PostgreSQL connection-limit mutation now lives in
 recovery code delegates the SQL effect and keeps only driver error mapping
 (`43cf3a6`).
 
+Administrative database-session draining now likewise lives in
+`control_persistence::driver_postgres::terminate_database_sessions_on_pool`;
+the root recovery module no longer issues that SQL directly (`75bd7ae`).
+
 PostgreSQL identifier validation in the live driver now reuses the canonical
 `control_persistence::driver_postgres::safe_identifier` predicate rather than
 maintaining a second grammar (`6fb7f53`).
