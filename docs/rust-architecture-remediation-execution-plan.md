@@ -2381,6 +2381,15 @@ socket validation, and privacy-governance checks now live in
 root `Config` re-export is gone. Package configuration tests, workspace check,
 strict Clippy, architecture-ledger, and zero-source-scan checks pass.
 
+Driver startup-configuration checkpoint (2026-09-09): driver backend selection,
+listener and path validation, image and database checks, S3 backup validation,
+secret resolution, and bearer digest construction now live in
+`control_driver::config::DriverStartupConfig` with typed `DriverConfigError`.
+Both driver binaries consume the package parser; the root retains only the
+larger `build_application` composition boundary for the next tranche. Driver
+tests, workspace check, strict Clippy, architecture-ledger, and zero-source-scan
+checks pass.
+
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current
