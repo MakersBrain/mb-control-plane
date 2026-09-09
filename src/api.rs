@@ -74,12 +74,6 @@ pub struct AppState {
     transport: control_api::transport::ApiTransportConfig,
 }
 
-fn platform_overview_store(
-    store: &Store,
-) -> control_persistence::api_platform::PlatformOverviewStore {
-    control_persistence::api_platform::PlatformOverviewStore::new(store.clone())
-}
-
 fn platform_mutation_store(
     store: &Store,
     tenant_store: &TenantStore,
@@ -320,7 +314,7 @@ fn webshop_state(state: &AppState) -> Arc<control_api::webshop::WebshopState> {
 
 fn platform_read_state(state: &AppState) -> Arc<control_api::platform::PlatformReadState> {
     Arc::new(control_api::platform::PlatformReadState::new(
-        platform_overview_store(&state.store),
+        control_persistence::api_platform::PlatformOverviewStore::new(state.store.clone()),
         control_api::platform::PlatformServiceOrigins {
             scheme: state.public_origin.scheme().to_owned(),
             tenant_domain: state.tenant_domain.clone(),
@@ -331,7 +325,7 @@ fn platform_read_state(state: &AppState) -> Arc<control_api::platform::PlatformR
 
 fn platform_mutation_state(state: &AppState) -> Arc<control_api::platform::PlatformMutationState> {
     Arc::new(control_api::platform::PlatformMutationState::new(
-        platform_overview_store(&state.store),
+        control_persistence::api_platform::PlatformOverviewStore::new(state.store.clone()),
         platform_mutation_store(&state.store, &state.tenant_store),
         state.tenant_domain.clone(),
         Arc::new(control_api::trace_context::current_trace_context),
@@ -342,7 +336,7 @@ fn platform_privacy_mutation_state(
     state: &AppState,
 ) -> Arc<control_api::platform::PrivacyMutationState> {
     Arc::new(control_api::platform::PrivacyMutationState::new(
-        platform_overview_store(&state.store),
+        control_persistence::api_platform::PlatformOverviewStore::new(state.store.clone()),
         platform_mutation_store(&state.store, &state.tenant_store),
         Arc::new(control_api::trace_context::current_trace_context),
     ))
@@ -352,7 +346,7 @@ fn platform_release_mutation_state(
     state: &AppState,
 ) -> Arc<control_api::platform::ReleaseMutationState> {
     Arc::new(control_api::platform::ReleaseMutationState::new(
-        platform_overview_store(&state.store),
+        control_persistence::api_platform::PlatformOverviewStore::new(state.store.clone()),
         platform_mutation_store(&state.store, &state.tenant_store),
         Arc::new(control_api::trace_context::current_trace_context),
     ))
