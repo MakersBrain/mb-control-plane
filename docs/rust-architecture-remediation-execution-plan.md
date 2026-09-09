@@ -274,6 +274,9 @@ Current measured state:
 - The root platform compatibility facade was removed at `f48cdfb`; bounded
   platform error projection now lives beside route composition, while all
   platform workflows and publication handlers remain package-owned.
+- The root internal API compatibility module was removed at `2de40a2`; the
+  remaining root code is limited to route composition and the two explicit
+  external-effect adapters required by internal workflows.
 - The current API platform checkpoint is `b1c47a9` (`refactor: move platform
   adapters into api package`). Platform workshop deletion/reconciliation route
   handlers and the production privacy-export artifact adapter now live in
