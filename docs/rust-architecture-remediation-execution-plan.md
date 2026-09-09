@@ -2640,11 +2640,11 @@ by the driver, and the workspace configuration test scans the canonical
 `control-driver` package validators. S3 credentials and the age recipient are
 resolved as mounted secrets rather than ordinary configuration. The recovery
 recorder now binds each component to its recovery point workshop, and the
-wrapper prepares the managed fixture before running the flow. The managed
-dev1 gate reaches the driver, but the existing fixture remains
-`route_initialization_required` after the workspace boot reset; a clean
-registered workspace or explicit fixture teardown is still required before
-the live gate can be marked passed.
+wrapper prepares the managed fixture before running the flow. A first managed
+run reached backup successfully; a subsequent run exposed a stale
+`route_initialization_required` fixture, which was removed with the exact
+synthetic-workspace purge. The next live-gate attempt requires a fresh
+Infisical export for `dev1` before the clean workspace can be recreated.
 
 Completion-boundary audit (2026-09-09): remaining root implementation is
 limited to coordinated application verticals (`api`, `mail_gateway`, and their
