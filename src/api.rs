@@ -36,7 +36,6 @@ use control_api::concurrency::etag;
 use control_api::request_id::{REQUEST_ID_HEADER, RequestId as HttpRequestId, ensure_request_id};
 use control_api::trace_context::remote_trace_context;
 
-pub(crate) mod internal;
 pub(crate) mod routes;
 pub(crate) use control_api::platform::AdoptReleaseBody;
 pub(crate) use control_api::platform::DeleteWorkshopBody;
@@ -242,8 +241,8 @@ fn app_with_route_lookup(
                     http_metrics.clone(),
                 )),
             )),
-            Arc::new(internal::application_state(&state)),
-            internal::effects(state.clone()),
+            Arc::new(routes::internal_state(&state)),
+            routes::internal_effects(state.clone()),
             carrier_secrets_state(&state),
             platform_release_mutation_state(&state),
         ))

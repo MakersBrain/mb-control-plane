@@ -11,6 +11,7 @@ pub(crate) use control_api::authentication::{PlatformPermission, Principal, Veri
 use control_api::router::{PublicRouteSpec, RouteAccess};
 
 use control_domain::{WorkshopPermission, WorkshopRole};
+use control_persistence::api_internal::InternalPersistence;
 
 fn platform_error(error: control_api::platform::PlatformError) -> ApiError {
     match error {
@@ -26,6 +27,70 @@ fn platform_error(error: control_api::platform::PlatformError) -> ApiError {
             ApiError::PreconditionFailed(message)
         }
         error => ApiError::Internal(error.into()),
+    }
+}
+
+pub(super) fn internal_state(state: &AppState) -> control_api::internal::InternalState {
+    control_api::internal::InternalState::new(
+        InternalPersistence::new(
+            control_persistence::Store::from_existing_pool(state.store.pool().clone()),
+            state.tenant_store.clone(),
+        ),
+        state.tenant_domain.clone(),
+        Arc::new(control_api::trace_context::current_trace_context),
+    )
+}
+
+struct RootInternalEffects(Arc<AppState>);
+
+pub(super) fn internal_effects(
+    state: Arc<AppState>,
+) -> Arc<dyn control_api::internal::InternalEffects> {
+    Arc::new(RootInternalEffects(state))
+}
+
+impl control_api::internal::InternalEffects for RootInternalEffects {
+    fn verify_id_token<'a>(
+        &'a self,
+        command: &'a control_api::internal::VerifyIdTokenCommand,
+    ) -> control_api::internal::EffectFuture<'a, String> {
+        Box::pin(async move {
+            self.0
+                .auth
+                .verify_id_token(
+                    command.id_token(),
+                    command.access_token(),
+                    command.nonce(),
+                    command.audience(),
+                )
+                .await
+                .map(|identity| identity.subject)
+                .map_err(|error| match error {
+                    control_api::authentication::AuthenticationError::Unauthenticated => {
+                        control_api::internal::InternalEffectError::Unauthorized
+                    }
+                    control_api::authentication::AuthenticationError::MetadataUnavailable
+                    | control_api::authentication::AuthenticationError::InvalidClient
+                    | control_api::authentication::AuthenticationError::Persistence => {
+                        control_api::internal::InternalEffectError::Unavailable
+                    }
+                })
+        })
+    }
+
+    fn product_lookup<'a>(
+        &'a self,
+        provider: &'a str,
+        gtin14: &'a str,
+    ) -> control_api::internal::EffectFuture<'a, Value> {
+        Box::pin(async move {
+            self.0
+                .transport
+                .extraction_broker
+                .product_lookup(provider, gtin14)
+                .await
+                .map_err(|_| control_api::internal::InternalEffectError::Unavailable)
+        })
     }
 }
 
