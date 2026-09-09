@@ -463,6 +463,12 @@ Current measured state:
   Canonical retention evidence now covers bounded pagination and every effect
   cutoff; claim failure preserves the exact unclaimed candidate, while later
   failures preserve the owned claim.
+- The latest active-driver capability checkpoint is `395d4ba`
+  (`refactor(driver): move Redis ACL capability into control-driver`). The
+  bounded TCP/Unix Redis ACL protocol and tenant rule construction now live in
+  `control-driver::redis_acl`; the root Docker driver retains only orchestration
+  and error projection. The existing ACL policy test now exercises the package
+  capability directly, with no compatibility helper remaining in the root.
 - The latest worker ownership checkpoint is `9736469` (`refactor: move Rauthy
   identity client to worker`). `control-worker` now owns the process-pooled,
   bounded Rauthy transport and observe-before-revoke identity workflow; the
