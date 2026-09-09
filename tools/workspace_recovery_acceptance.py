@@ -243,10 +243,12 @@ update control.workshop_recovery_points r set
 from response where r.id='{recovery}';
 delete from control.workshop_recovery_components where recovery_point_id='{recovery}';
 insert into control.workshop_recovery_components(
- recovery_point_id,component,object_key,size_bytes,digest,plaintext_digest,state,verified_at)
-select '{recovery}',item->>'name',item->>'path',(item->>'size_bytes')::bigint,
+ recovery_point_id,workshop_id,component,object_key,size_bytes,digest,plaintext_digest,state,verified_at)
+select '{recovery}',r.workshop_id,item->>'name',item->>'path',(item->>'size_bytes')::bigint,
  item->>'sha256',item->>'plaintext_sha256','verified',now()
-from jsonb_array_elements(({document}::jsonb)->'components') item;
+from control.workshop_recovery_points r
+cross join jsonb_array_elements(({document}::jsonb)->'components') item
+where r.id='{recovery}';
 """)
 
 
@@ -443,6 +445,7 @@ def prepare(workspace: str) -> None:
             tenant,
             "provision",
             {
+                "database_id": state["database_id"],
                 "database_ref": state["database_ref"],
                 "public_hostname": state["public_hostname"],
                 "paperless_enabled": True,

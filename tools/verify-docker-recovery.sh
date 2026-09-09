@@ -306,6 +306,7 @@ print(" ".join(item["container_name"] for item in model.get("services", {}).valu
         volumes=$(docker compose --project-name "mb-$workspace" --env-file "$workspace_environment" -f deploy/compose.yml -f deploy/compose.cloudflare.yml -f deploy/compose.workspace.yml config --volumes | paste -sd, -)
         echo "compose_project=mb-$workspace services=$services volumes=$volumes"
         make up-workspace WORKSPACE="$workspace"
+        make workspace-recovery-prepare WORKSPACE="$workspace"
         make workspace-recovery-test WORKSPACE="$workspace"
         ;;
     *) usage ;;
