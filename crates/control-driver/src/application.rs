@@ -521,4 +521,14 @@ mod tests {
         assert!(!bearer_matches("Bearer other-secret", &digest));
         assert_eq!(digest.len(), 32);
     }
+
+    #[test]
+    fn resource_lock_registry_reuses_keys_and_separates_resources() {
+        let registry = ResourceLockRegistry::new();
+        let first = registry.lock("workshop/a".to_owned()).expect("lock");
+        let repeat = registry.lock("workshop/a".to_owned()).expect("lock");
+        let other = registry.lock("workshop/b".to_owned()).expect("lock");
+        assert!(Arc::ptr_eq(&first, &repeat));
+        assert!(!Arc::ptr_eq(&first, &other));
+    }
 }
