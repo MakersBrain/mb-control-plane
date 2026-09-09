@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -8,17 +9,18 @@ use futures_util::{StreamExt as _, stream};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
+use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 use uuid::Uuid;
 
+use crate::input::{
+    InspectedInput, LogicalGroup, LogicalSource, MediaType, groups_for_file_mode,
+    groups_for_page_mode, inspect_inputs_best_effort, inspect_manifest,
+};
 use control_contracts::{
     INVOICE_JOB_SCHEMA_VERSION, InvoiceCapabilities, InvoiceJobFailureStage, InvoiceJobState,
     InvoiceJobStatusEnvelope, InvoiceJobTask,
 };
 use control_extraction_client::{ExtractionBrokerClient, InvoiceJobClientError};
-use control_invoice::input::{
-    InspectedInput, LogicalGroup, LogicalSource, MediaType, groups_for_file_mode,
-    groups_for_page_mode, inspect_inputs_best_effort, inspect_manifest,
-};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -169,14 +171,11 @@ struct JsonlRecord<'a, T> {
 
 pub async fn main_entry() -> std::process::ExitCode {
     let cli = Cli::parse();
-    let _telemetry =
-        match crate::telemetry::init_cli("mb-invoice-extract", cli.log_format == LogFormat::Json) {
-            Ok(guard) => guard,
-            Err(_) => {
-                eprintln!("mb-invoice-extract: logging configuration is invalid");
-                return std::process::ExitCode::from(1);
-            }
-        };
+    let _telemetry = if cli.log_format == LogFormat::Json {
+        tracing_subscriber::fmt().json().try_init().ok()
+    } else {
+        tracing_subscriber::fmt().compact().try_init().ok()
+    };
     match run(cli).await {
         Ok(code) => code,
         Err(_) => {
@@ -188,6 +187,19 @@ pub async fn main_entry() -> std::process::ExitCode {
             std::process::ExitCode::from(1)
         }
     }
+}
+
+fn current_extraction_trace_context() -> Option<control_extraction_client::TraceContext> {
+    let mut carrier = HashMap::new();
+    opentelemetry::global::get_text_map_propagator(|propagator| {
+        propagator.inject_context(&tracing::Span::current().context(), &mut carrier);
+    });
+    let parent = carrier.get("traceparent")?;
+    control_extraction_client::TraceContext::try_new(
+        parent,
+        carrier.get("tracestate").map(String::as_str),
+    )
+    .ok()
 }
 
 #[tracing::instrument(
@@ -321,7 +333,7 @@ async fn run(cli: Cli) -> anyhow::Result<std::process::ExitCode> {
                 &endpoint,
                 &token,
                 Duration::from_secs(args.timeout_seconds),
-                Arc::new(control_api::trace_context::current_extraction_trace_context),
+                Arc::new(current_extraction_trace_context),
             )?;
             let capabilities = client
                 .invoice_capabilities()
@@ -402,7 +414,7 @@ async fn run(cli: Cli) -> anyhow::Result<std::process::ExitCode> {
             &endpoint,
             &token,
             timeout,
-            Arc::new(control_api::trace_context::current_extraction_trace_context),
+            Arc::new(current_extraction_trace_context),
         )?;
         let capabilities = client
             .invoice_capabilities()
@@ -610,7 +622,7 @@ fn structured_record(group: &LogicalGroup, inputs: &[InspectedInput]) -> Option<
     if input.media != MediaType::Pdf || source.pages.len() != input.page_count {
         return None;
     }
-    let invoice = control_worker::extraction::structured_invoice(&input.bytes)?;
+    let invoice = crate::invoice::structured_invoice(&input.bytes)?;
     let field_confidence = json!({});
     let requires_review = control_domain::invoice::requires_review(&invoice, &field_confidence);
     Some(InvoiceRecord {
@@ -646,7 +658,7 @@ fn invoice_document(invoice: &Value, requires_review: bool) -> Value {
 
 struct ProbedPage {
     group: LogicalGroup,
-    probe: control_invoice::invoice::InvoicePageProbe,
+    probe: crate::invoice::InvoicePageProbe,
     candidate_invoice: Option<Value>,
     field_confidence: Value,
     requires_review: bool,
@@ -851,7 +863,7 @@ async fn flush_probe_segment(
         probes
             .iter()
             .enumerate()
-            .map(|(start, _)| control_invoice::invoice::GroupingDecision {
+            .map(|(start, _)| crate::invoice::GroupingDecision {
                 start,
                 page_count: 1,
                 score: 0,
@@ -861,7 +873,7 @@ async fn flush_probe_segment(
             })
             .collect()
     } else {
-        control_invoice::invoice::optimize_groups(&probes)
+        crate::invoice::optimize_groups(&probes)
     };
     for decision in decisions {
         let id = format!("invoice-{:04}", *next_id);
@@ -974,7 +986,7 @@ fn parse_probe_result(
         let payload = result
             .get("result")
             .ok_or(InvoiceJobClientError::Contract)?;
-        let document_probe: control_invoice::document::DocumentPageProbe = serde_json::from_value(
+        let document_probe: crate::document::DocumentPageProbe = serde_json::from_value(
             payload
                 .get("probe")
                 .cloned()
@@ -985,19 +997,17 @@ fn parse_probe_result(
         let input = inputs
             .get(logical_source.input_index)
             .ok_or(InvoiceJobClientError::Contract)?;
-        let page = control_invoice::invoice::PageNumber::new(
+        let page = crate::invoice::PageNumber::new(
             u32::try_from(logical_source.pages[0]).map_err(|_| InvoiceJobClientError::Contract)?,
         )
         .map_err(|_| InvoiceJobClientError::Contract)?;
         let page_marker = match (document_probe.page_current, document_probe.page_total) {
-            (Some(current), Some(total)) => {
-                control_invoice::invoice::PageMarker::new(current, total)
-            }
+            (Some(current), Some(total)) => crate::invoice::PageMarker::new(current, total),
             _ => None,
         };
         return Ok(ProbedPage {
             group: group.clone(),
-            probe: control_invoice::invoice::InvoicePageProbe {
+            probe: crate::invoice::InvoicePageProbe {
                 document_type: Some(document_probe.document_type),
                 document_references: document_probe.references,
                 supplier_name: document_probe.party_keys.first().cloned(),
@@ -1014,7 +1024,7 @@ fn parse_probe_result(
                 page_marker,
                 has_total_label: document_probe.ends_document,
                 new_invoice_heading: document_probe.starts_document,
-                source: control_invoice::invoice::PageIdentity {
+                source: crate::invoice::PageIdentity {
                     source: display_path(&input.path),
                     page,
                 },
@@ -1070,15 +1080,15 @@ fn legacy_probe(
     source: &LogicalSource,
     inputs: &[InspectedInput],
     confidence: &Value,
-) -> Option<control_invoice::invoice::InvoicePageProbe> {
+) -> Option<crate::invoice::InvoicePageProbe> {
     use rust_decimal::Decimal;
     let input = inputs.get(source.input_index)?;
     let text = |name: &str| value.get(name).and_then(Value::as_str).map(str::to_owned);
     let decimal = |name: &str| text(name).and_then(|value| value.parse::<Decimal>().ok());
-    Some(control_invoice::invoice::InvoicePageProbe {
-        document_type: Some(control_invoice::document::DocumentKind::Invoice),
+    Some(crate::invoice::InvoicePageProbe {
+        document_type: Some(crate::document::DocumentKind::Invoice),
         document_references: text("invoice_number")
-            .map(|value| control_invoice::document::DocumentReference {
+            .map(|value| crate::document::DocumentReference {
                 kind: "invoice_number".into(),
                 value,
             })
@@ -1098,16 +1108,15 @@ fn legacy_probe(
         page_marker: None,
         has_total_label: false,
         new_invoice_heading: false,
-        source: control_invoice::invoice::PageIdentity {
+        source: crate::invoice::PageIdentity {
             source: display_path(&input.path),
-            page: control_invoice::invoice::PageNumber::new(u32::try_from(source.pages[0]).ok()?)
-                .ok()?,
+            page: crate::invoice::PageNumber::new(u32::try_from(source.pages[0]).ok()?).ok()?,
         },
         content_digest: input.sha256.clone(),
     })
 }
 
-fn snake_case_evidence(evidence: control_invoice::invoice::GroupingEvidence) -> String {
+fn snake_case_evidence(evidence: crate::invoice::GroupingEvidence) -> String {
     serde_json::to_value(evidence)
         .ok()
         .and_then(|value| value.as_str().map(str::to_owned))
@@ -1421,7 +1430,7 @@ fn prepare_group(
         let is_partial_pdf =
             input.media == MediaType::Pdf && source.pages.len() != input.page_count;
         let bytes = if is_partial_pdf && !native_pdf_selection {
-            control_invoice::pdf::select_pdf_pages(&input.bytes, &source.pages)?
+            crate::pdf::select_pdf_pages(&input.bytes, &source.pages)?
         } else {
             input.bytes.clone()
         };
@@ -1457,7 +1466,7 @@ fn prepare_group(
                 .ok_or_else(|| anyhow::anyhow!("invalid source index"))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let bytes = control_invoice::pdf::images_to_pdf(&image_bytes)?;
+    let bytes = crate::pdf::images_to_pdf(&image_bytes)?;
     let sha256 = Sha256::digest(&bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -1525,7 +1534,7 @@ fn validate_capabilities(capabilities: &InvoiceCapabilities) -> anyhow::Result<(
         || capabilities.broker_instance_id.is_empty()
         || capabilities.providers.is_empty()
         || capabilities.limits.maximum_source_bytes == 0
-        || capabilities.limits.maximum_source_bytes > control_invoice::input::MAX_SOURCE_BYTES
+        || capabilities.limits.maximum_source_bytes > crate::input::MAX_SOURCE_BYTES
         || capabilities.limits.maximum_selected_pages == 0
         || capabilities.limits.maximum_selected_pages > 100
         || usize::try_from(capabilities.limits.maximum_provider_policy)
@@ -1535,16 +1544,15 @@ fn validate_capabilities(capabilities: &InvoiceCapabilities) -> anyhow::Result<(
     }
     let mut provider_ids = std::collections::BTreeSet::new();
     for provider in &capabilities.providers {
-        if control_invoice::invoice::InvoiceProviderId::new(provider.id.clone()).is_err()
+        if crate::invoice::InvoiceProviderId::new(provider.id.clone()).is_err()
             || !provider_ids.insert(provider.id.as_str())
             || provider.model.is_empty()
             || provider.version.is_empty()
             || provider.maximum_source_bytes == 0
             || provider.maximum_source_bytes > capabilities.limits.maximum_source_bytes
             || provider.maximum_pages == 0
-            || usize::try_from(provider.maximum_pages).map_or(true, |maximum| {
-                maximum > control_invoice::input::MAX_BATCH_PAGES
-            })
+            || usize::try_from(provider.maximum_pages)
+                .map_or(true, |maximum| maximum > crate::input::MAX_BATCH_PAGES)
             || provider.supported_media.is_empty()
             || provider.supported_media.iter().any(|media| {
                 !matches!(
@@ -1805,14 +1813,14 @@ mod tests {
                 model: "prebuilt-invoice".into(),
                 version: "0.1.0".into(),
                 supported_media: vec!["application/pdf".into()],
-                maximum_source_bytes: control_invoice::input::MAX_SOURCE_BYTES,
-                maximum_pages: control_invoice::input::MAX_BATCH_PAGES as u32,
+                maximum_source_bytes: crate::input::MAX_SOURCE_BYTES,
+                maximum_pages: crate::input::MAX_BATCH_PAGES as u32,
                 page_selection: true,
                 page_probe: true,
                 multi_page: true,
             }],
             limits: control_contracts::InvoiceJobLimits {
-                maximum_source_bytes: control_invoice::input::MAX_SOURCE_BYTES,
+                maximum_source_bytes: crate::input::MAX_SOURCE_BYTES,
                 maximum_selected_pages: 100,
                 maximum_provider_policy: 1,
             },

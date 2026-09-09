@@ -1,4 +1,4 @@
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
-    mb_control_plane::invoice_cli::main_entry().await
+    control_invoice::cli::main_entry().await
 }

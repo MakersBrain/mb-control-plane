@@ -667,17 +667,29 @@ dependencies = [
 name = "control-invoice"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "async-trait",
+ "clap",
+ "control-contracts",
  "control-domain",
+ "control-extraction-client",
+ "control-http-client",
+ "control-runtime-secrets",
+ "futures-util",
  "image",
  "lopdf",
  "mailparse",
+ "opentelemetry",
  "regex",
  "rust_decimal",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.19",
+ "tokio",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -776,6 +788,7 @@ dependencies = [
  "base64 0.22.1",
  "control-domain",
  "control-extraction-client",
+ "control-invoice",
  "control-odoo-client",
  "control-paperless-client",
  "control-persistence",

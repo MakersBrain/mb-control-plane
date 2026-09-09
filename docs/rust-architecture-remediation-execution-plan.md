@@ -2482,8 +2482,8 @@ root configuration module is deleted and the migration binary imports the
 canonical persistence capability. Persistence tests and workspace checks pass.
 
 Completion-boundary audit (2026-09-09): remaining root implementation is
-limited to coordinated application verticals (`api`, `mail_gateway`, invoice/
-document processing, and their composition adapters); shared telemetry and
+limited to coordinated application verticals (`api`, `mail_gateway`, document
+broker/integration processing, and their composition adapters); shared telemetry and
 error classification are intentionally retained as cross-process composition
 infrastructure. No additional isolated compatibility shim can be removed
 without first moving one of those complete verticals. Live Docker recovery
@@ -2519,6 +2519,13 @@ Invoice-PDF checkpoint (2026-09-09): bounded PDF page selection and mixed-image
 PDF assembly moved into `control-invoice::pdf`; the invoice CLI imports these
 helpers directly and root `invoice_pdf.rs` is deleted. The package suite now
 covers 28 tests, including deterministic page ordering and size bounds.
+
+Invoice-CLI checkpoint (2026-09-09): the `mb-invoice-extract` command parser,
+structured-input path, broker orchestration, output projection, and CLI tests
+now live in `control-invoice::cli`. The root library no longer exports
+`invoice_cli`; the binary invokes the package-owned entry point directly and
+the five checked-in CLI fixtures remain unchanged. The package suite now
+covers 32 tests, including the CLI's structured-input and broker policies.
 
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,

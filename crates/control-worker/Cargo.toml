@@ -11,6 +11,7 @@ async-trait.workspace = true
 base64.workspace = true
 control-domain = { path = "../control-domain" }
 control-extraction-client = { path = "../control-extraction-client" }
+control-invoice = { path = "../control-invoice" }
 control-odoo-client = { path = "../control-odoo-client" }
 control-paperless-client = { path = "../control-paperless-client" }
 control-persistence = { path = "../control-persistence" }

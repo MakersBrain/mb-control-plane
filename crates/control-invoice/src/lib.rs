@@ -1,6 +1,8 @@
 //! Provider-neutral invoice and classified-document domain models.
 #![forbid(unsafe_code)]
 
+/// Command-line application for deterministic document extraction.
+pub mod cli;
 /// Classified-document models referenced by invoice pages.
 pub mod document;
 /// Bounded invoice source inspection and deterministic grouping inputs.

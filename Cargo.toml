@@ -41,6 +41,8 @@ anyhow = "1"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["http2", "macros"] }
 base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
 libc = "0.2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "webpki-roots", "json", "http2", "charset", "stream"] }
 rand = "0.9"
@@ -52,6 +54,7 @@ thiserror = "2"
 time = { version = "0.3", features = ["serde-human-readable", "serde-well-known", "macros"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "sync", "net", "io-util", "process"] }
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "time"] }
 url = { version = "2", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 wiremock = "0.6"
