@@ -4,6 +4,8 @@
 
 /// Secret-consuming driver application construction and listener ownership.
 pub mod application;
+/// Process-owned driver startup configuration.
+pub mod config;
 /// Read-only release-executor identity and quiescence orchestration.
 pub mod executor_quiescence;
 /// Observation-only fleet reconciliation policy.

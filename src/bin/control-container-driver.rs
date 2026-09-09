@@ -1,7 +1,8 @@
 use std::process::ExitCode;
 
 use control_driver::application::{DriverListen, DriverListener, DriverServerError, serve_driver};
-use mb_control_plane::docker_driver::{DockerDriverConfig, DriverApplication, build_application};
+use control_driver::config::DriverStartupConfig;
+use mb_control_plane::docker_driver::{DriverApplication, build_application};
 
 fn startup_failure(error_class: &'static str) -> ExitCode {
     eprintln!(
@@ -43,7 +44,7 @@ async fn main() -> ExitCode {
     if mb_control_plane::startup_config::validate_process("docker_driver").is_err() {
         return startup_failure("startup_contract_invalid");
     }
-    let config = match DockerDriverConfig::from_env() {
+    let config = match DriverStartupConfig::from_environment() {
         Ok(config) => config,
         Err(_) => return startup_failure("configuration_invalid"),
     };

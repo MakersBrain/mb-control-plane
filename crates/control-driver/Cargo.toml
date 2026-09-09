@@ -26,6 +26,7 @@ thiserror.workspace = true
 tracing = "0.1"
 tokio.workspace = true
 uuid.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "time"] }
