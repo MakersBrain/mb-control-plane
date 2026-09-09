@@ -75,7 +75,7 @@ pub(super) struct QuadletBackend {
 }
 
 impl RuntimeBackend {
-    pub(super) fn from_config(config: &DockerDriverConfig) -> anyhow::Result<Self> {
+    pub(super) fn from_config(config: &DriverStartupConfig) -> anyhow::Result<Self> {
         match config.backend.resolve(
             config.quadlet_root.clone(),
             config.systemd_runtime_dir.clone(),

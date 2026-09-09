@@ -28,7 +28,7 @@ use control_driver::application::{
     validate_secret_relative_path, validate_storage_ref, write_protected_configuration,
     write_secret,
 };
-use control_driver::config::scrub_postgres_admin_url;
+use control_driver::config::{DriverStartupConfig, scrub_postgres_admin_url};
 use control_driver::host_guard;
 use control_driver::recovery_contracts::{
     RECOVERY_FORMAT_V2, RecoveryComponent, RecoveryManifest, S3BackupConfig, StoredRecovery,
@@ -64,7 +64,6 @@ use startup::*;
 #[cfg(test)]
 use control_driver::application::{clear_stale_job_secrets, normalize_secret_permissions};
 
-type DockerDriverConfig = control_driver::config::DriverStartupConfig;
 #[derive(Clone)]
 struct DriverStartupAuthority {
     report: Arc<RwLock<StartupReport>>,
@@ -74,7 +73,7 @@ struct DriverStartupAuthority {
 #[derive(Clone)]
 struct DriverState {
     instance_id: Uuid,
-    config: DockerDriverConfig,
+    config: DriverStartupConfig,
     persistence: DriverPersistence,
     transport: DriverTransport,
     backend: RuntimeBackend,
@@ -88,7 +87,7 @@ pub type DriverApplication = control_driver::application::DriverServerApplicatio
 pub type DriverLifecycle = control_driver::application::DriverLifecycle;
 
 pub async fn build_application(
-    mut config: DockerDriverConfig,
+    mut config: DriverStartupConfig,
 ) -> anyhow::Result<DriverApplication> {
     prepare_startup_files(&mut config)?;
     let instance_id = Uuid::new_v4();
