@@ -474,6 +474,10 @@ Current measured state:
   readiness state, command gating, degradation recording, and low-cardinality
   resource classification are package-owned; the root retains only the
   reconciliation orchestration and its process-level state wiring.
+- The accompanying proof relocation is `13ffd71` (`test(driver): keep startup
+  report proofs with package`): readiness and telemetry-class invariants now
+  execute in `control-driver`, leaving the root startup module with only its
+  orchestration-specific tests.
 - The latest worker ownership checkpoint is `9736469` (`refactor: move Rauthy
   identity client to worker`). `control-worker` now owns the process-pooled,
   bounded Rauthy transport and observe-before-revoke identity workflow; the
