@@ -2094,6 +2094,16 @@ Final endpoint check (2026-09-09): the workspace `shared-odoo` container does
  or an explicit disposable port-forward; no source change is justified by this
  environment-only wiring failure.
 
+Endpoint correction (2026-09-09): the active `mb-dev1` Compose project is this
+repository's stack and resolves `ODOO_HTTP_PORT` to `8269` in its final
+environment assignment. Retrying all eight ignored bridge cases against
+`http://127.0.0.1:8269` with the mounted deployment bridge secret reached the
+tenant gateway, but every bootstrap returned `503` (`Unavailable`). The
+gateway's selected `current` generation is still the empty `boot-live`
+directory, so the failure is now reproduced on the correct published endpoint
+and remains a missing route-generation/database-selection prerequisite rather
+than an incorrect Rust base URL.
+
 ## Final verification sequence
 
 Run these commands at the same revision, with no generated or source diff:
