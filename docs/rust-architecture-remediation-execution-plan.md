@@ -2539,6 +2539,13 @@ without first moving one of those complete verticals. Live Docker recovery
 still requires `TRUSTED_COSIGN_PUBLIC_KEY`; release dry-run still requires
 `REGISTRY` and publishing credentials.
 
+Driver boundary audit (2026-09-09): after the filesystem, mount, hostname,
+carrier-path, admission-error, and operation-lease extractions, the root driver
+retains only route-projection contract parsing, carrier-secret effect handlers,
+and custom-hostname parsing. These functions share root-owned route and
+persistence orchestration and are intentionally reserved for the complete
+`control-driver` application move rather than split into compatibility shims.
+
 Invoice-domain audit (2026-09-09): the invoice/document model was evaluated
 as the next extraction candidate. `NormalizedInvoice`, provider contracts,
 grouping policy, and classified-document types form one coupled domain graph;
