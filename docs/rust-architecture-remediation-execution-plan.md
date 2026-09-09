@@ -2451,6 +2451,15 @@ helpers. API implementation and tests import those capabilities from
 `control_persistence` explicitly, removing another compatibility path without
 changing wire behavior. API package tests and doctests pass.
 
+Driver runtime-policy checkpoint (2026-09-09): the bounded, runtime-owned
+Quadlet policy helpers for systemd job-state parsing, container-name
+extraction, and environment rendering now live in `control-driver::runtime`.
+The root driver retains only the backend orchestration that is still coupled
+to its `DriverState`, Docker transport, and release-specific operations; it
+converts the package's typed runtime errors at that boundary. The extracted
+helpers have focused fail-closed tests, and the control-driver package plus
+root application test suites pass offline.
+
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current

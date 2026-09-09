@@ -6,6 +6,7 @@ use std::process::Stdio;
 use bytes::Bytes;
 
 use super::*;
+use control_driver::runtime::{append_environment, parse_job_active, unit_container_name};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -331,7 +332,10 @@ impl QuadletBackend {
                     continue;
                 }
                 let source = std::fs::read_to_string(&path).map_err(DriverError::internal)?;
-                if unit_container_name(&source)? == name {
+                if unit_container_name(&source)
+                    .map_err(|error| DriverError::internal(error.to_string()))?
+                    == name
+                {
                     let unit = path
                         .file_stem()
                         .and_then(|value| value.to_str())
@@ -811,7 +815,8 @@ impl QuadletBackend {
         }
         self.set_state(unit, desired_state.clone()).await?;
         let health = if desired_state == RuntimeState::Running && category == "paperless" {
-            let container = unit_container_name(&source)?;
+            let container = unit_container_name(&source)
+                .map_err(|error| DriverError::internal(error.to_string()))?;
             let mut healthy = false;
             for _ in 0..3 {
                 let status = self
@@ -1118,7 +1123,8 @@ impl QuadletBackend {
         let selected_existed = selected.exists();
         if !selected_existed {
             self.migrate_matching_raw_container(
-                unit_container_name(source)?,
+                unit_container_name(source)
+                    .map_err(|error| DriverError::internal(error.to_string()))?,
                 image,
                 desired_digest,
             )
@@ -1139,7 +1145,8 @@ impl QuadletBackend {
                         "inspect",
                         "--format",
                         "{{.Id}}",
-                        unit_container_name(source)?,
+                        unit_container_name(source)
+                            .map_err(|error| DriverError::internal(error.to_string()))?,
                     ],
                     None,
                 )
@@ -1356,7 +1363,7 @@ impl QuadletBackend {
                 None,
             )
             .await?;
-        parse_job_active(&output)
+        parse_job_active(&output).map_err(|error| DriverError::internal(error.to_string()))
     }
 
     pub(super) async fn inspect_job(&self, container: &str) -> Result<Option<Value>, DriverError> {
@@ -1425,44 +1432,6 @@ impl QuadletBackend {
         }
         Ok(output.stdout)
     }
-}
-
-fn parse_job_active(output: &str) -> Result<bool, DriverError> {
-    let load = output
-        .lines()
-        .find_map(|line| line.strip_prefix("LoadState="));
-    let active = output
-        .lines()
-        .find_map(|line| line.strip_prefix("ActiveState="));
-    if load == Some("not-found") || matches!(active, Some("inactive" | "failed")) {
-        Ok(false)
-    } else if matches!(
-        active,
-        Some("active" | "activating" | "reloading" | "deactivating")
-    ) {
-        Ok(true)
-    } else {
-        Err(DriverError::internal(
-            "runtime job systemd state is ambiguous",
-        ))
-    }
-}
-
-fn append_environment(source: &mut String, environment: &[(String, String)]) {
-    for (key, value) in environment {
-        source.push_str(&format!(
-            "Environment={}={}\n",
-            systemd_escape(key),
-            systemd_escape(value)
-        ));
-    }
-}
-
-fn unit_container_name(source: &str) -> Result<&str, DriverError> {
-    source
-        .lines()
-        .find_map(|line| line.strip_prefix("ContainerName="))
-        .ok_or_else(|| DriverError::internal("generated Quadlet has no container name"))
 }
 
 fn validate_digest(value: &str) -> Result<(), DriverError> {
@@ -1664,10 +1633,6 @@ fn validate_absolute_directory(path: &Path) -> Result<(), DriverError> {
     }
 }
 
-fn systemd_escape(value: &str) -> String {
-    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1689,15 +1654,6 @@ mod tests {
         assert!(validate_runtime_label("mb.driver-fence", &json!("42")).is_ok());
         assert!(validate_runtime_label("mb.untrusted", &json!("value")).is_err());
         assert!(validate_runtime_label("mb.fleet-run", &json!("bad\nvalue")).is_err());
-    }
-
-    #[test]
-    fn transient_systemd_job_state_is_fail_closed() {
-        assert!(parse_job_active("LoadState=loaded\nActiveState=active\n").unwrap());
-        assert!(!parse_job_active("LoadState=loaded\nActiveState=failed\n").unwrap());
-        assert!(!parse_job_active("LoadState=not-found\nActiveState=inactive\n").unwrap());
-        assert!(parse_job_active("LoadState=loaded\nActiveState=unknown\n").is_err());
-        assert!(parse_job_active("garbled").is_err());
     }
 
     #[test]

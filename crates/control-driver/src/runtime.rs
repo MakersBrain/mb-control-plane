@@ -173,6 +173,61 @@ pub enum RuntimeError {
     /// Response exceeded the fixed one-megabyte limit.
     #[error("Docker Engine response exceeded its bound")]
     ResponseTooLarge,
+    /// Runtime command output did not contain an unambiguous state or identity.
+    #[error("runtime command output is invalid")]
+    InvalidOutput,
+}
+
+/// Parses the bounded systemd state used for transient runtime jobs.
+///
+/// # Errors
+///
+/// Returns [`RuntimeError::InvalidOutput`] when the output does not identify a
+/// known terminal or active state.
+pub fn parse_job_active(output: &str) -> Result<bool, RuntimeError> {
+    let load = output
+        .lines()
+        .find_map(|line| line.strip_prefix("LoadState="));
+    let active = output
+        .lines()
+        .find_map(|line| line.strip_prefix("ActiveState="));
+    if load == Some("not-found") || matches!(active, Some("inactive" | "failed")) {
+        Ok(false)
+    } else if matches!(
+        active,
+        Some("active" | "activating" | "reloading" | "deactivating")
+    ) {
+        Ok(true)
+    } else {
+        Err(RuntimeError::InvalidOutput)
+    }
+}
+
+/// Extracts the deterministic container name from a generated Quadlet unit.
+///
+/// # Errors
+///
+/// Returns [`RuntimeError::InvalidOutput`] when `ContainerName=` is absent.
+pub fn unit_container_name(source: &str) -> Result<&str, RuntimeError> {
+    source
+        .lines()
+        .find_map(|line| line.strip_prefix("ContainerName="))
+        .ok_or(RuntimeError::InvalidOutput)
+}
+
+/// Appends systemd-escaped environment assignments to a Quadlet source.
+pub fn append_environment(source: &mut String, environment: &[(String, String)]) {
+    for (key, value) in environment {
+        source.push_str(&format!(
+            "Environment={}={}\n",
+            systemd_escape(key),
+            systemd_escape(value)
+        ));
+    }
+}
+
+fn systemd_escape(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 #[cfg(test)]
@@ -254,5 +309,31 @@ mod tests {
             })
             .await;
         assert_eq!(oversized, Err(RuntimeError::ResponseTooLarge));
+    }
+
+    #[test]
+    fn transient_job_state_is_fail_closed() {
+        assert!(parse_job_active("LoadState=loaded\nActiveState=active\n").unwrap());
+        assert!(!parse_job_active("LoadState=loaded\nActiveState=failed\n").unwrap());
+        assert!(!parse_job_active("LoadState=not-found\nActiveState=inactive\n").unwrap());
+        assert_eq!(
+            parse_job_active("LoadState=loaded\nActiveState=unknown\n"),
+            Err(RuntimeError::InvalidOutput)
+        );
+        assert_eq!(
+            unit_container_name("[Container]\nContainerName=mb-paperless-a\n").unwrap(),
+            "mb-paperless-a"
+        );
+        assert_eq!(
+            unit_container_name("[Container]\n"),
+            Err(RuntimeError::InvalidOutput)
+        );
+    }
+
+    #[test]
+    fn environment_rendering_quotes_systemd_values() {
+        let mut source = String::new();
+        append_environment(&mut source, &[("HOST".into(), "a\\b\"c".into())]);
+        assert_eq!(source, "Environment=\"HOST\"=\"a\\\\b\\\"c\"\n");
     }
 }
