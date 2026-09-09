@@ -241,6 +241,21 @@ pub fn readiness_status(startup_ready: bool, accepting_tasks: bool) -> axum::htt
     }
 }
 
+/// Validates a bounded filename for a scoped runtime job secret.
+#[must_use]
+pub fn valid_job_secret_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_' | b'.')
+        })
+        && name != "."
+        && name != ".."
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && !name.contains("..")
+}
+
 /// Bounded Docker Engine client used by driver effects.
 #[derive(Clone)]
 pub struct DriverRuntimeClient {
@@ -662,5 +677,14 @@ mod tests {
             readiness_status(true, false),
             axum::http::StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    #[test]
+    fn job_secret_name_validation_rejects_path_like_values() {
+        assert!(valid_job_secret_name("pgpass"));
+        assert!(valid_job_secret_name("odoo.conf"));
+        assert!(!valid_job_secret_name("../pgpass"));
+        assert!(!valid_job_secret_name(".hidden"));
+        assert!(!valid_job_secret_name("UPPER"));
     }
 }

@@ -23,7 +23,7 @@ use uuid::Uuid;
 use control_domain::IntegrationError;
 use control_driver::application::{
     DriverAdmission, DriverListen, DriverTransport, ResourceLockRegistry, readiness_status,
-    validate_digest_pinned_image, validate_tenant_domain,
+    valid_job_secret_name, validate_digest_pinned_image, validate_tenant_domain,
 };
 use control_driver::host_guard;
 use control_driver::runtime::RuntimeBackendKind as DriverBackendKind;
@@ -3803,19 +3803,6 @@ fn write_job_secret(directory: &Path, name: &str, value: &str) -> std::io::Resul
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
-}
-
-fn valid_job_secret_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_' | b'.')
-        })
-        && name != "."
-        && name != ".."
-        && !name.starts_with('.')
-        && !name.ends_with('.')
-        && !name.contains("..")
 }
 
 fn copy_directory(
