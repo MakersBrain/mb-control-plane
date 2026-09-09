@@ -2382,6 +2382,14 @@ the package state constructor and authorization scope bridge. SMTP tests,
 route-registry tests, strict Clippy, formatting, architecture-ledger, and
 zero-source-scan checks pass.
 
+API carrier-secret HTTP checkpoint (2026-09-09, `4d08d8d`): carrier-secret
+listing, target discovery, upsert/delete, bridge resolution, provider effects,
+route metadata, and bounded error projection now live in
+`control-api::carrier_secrets::http`. The root `src/api/carrier_secrets.rs`
+implementation is deleted; composition retains only the package capability
+constructor and authorization bridge. Route-registry, workspace Clippy,
+formatting, architecture-ledger, and zero-source-scan checks pass.
+
 API recovery-composition checkpoint (2026-09-09): the single-use root
 `recovery_persistence` constructor helper was removed. Recovery routes now
 instantiate `control_persistence::api_recovery::RecoveryPersistence` directly
