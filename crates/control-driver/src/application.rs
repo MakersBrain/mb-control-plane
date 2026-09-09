@@ -8,12 +8,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use axum::Router;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use control_domain::IntegrationError;
-use control_persistence::{PersistenceError, Store};
 use control_runtime_secrets::SecretString;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -23,8 +21,7 @@ use tokio::sync::Mutex;
 
 use crate::runtime::RuntimeBackendKind;
 use crate::task_supervision::{
-    DrainError, DriverTaskSupervisorConfig, DriverTaskSupervisorHandle,
-    DriverTaskSupervisorLifecycle, InvalidSupervisorConfig, new_driver_task_supervisor,
+    DrainError, DriverTaskSupervisorHandle, DriverTaskSupervisorLifecycle,
 };
 
 /// Bounded HTTP error projected by driver application handlers.
@@ -580,55 +577,6 @@ impl DriverTransport {
     }
 }
 
-/// Private-field startup inputs created by binary composition.
-pub struct DriverStartupInputs {
-    database_url: Box<str>,
-    runtime_credential: Box<str>,
-    listen: DriverListen,
-    task_capacity: usize,
-}
-
-impl DriverStartupInputs {
-    /// Creates startup inputs whose secrets can only be consumed by application construction.
-    #[must_use]
-    pub fn new(
-        database_url: SecretString,
-        runtime_credential: SecretString,
-        listen: DriverListen,
-        task_capacity: usize,
-    ) -> Self {
-        Self {
-            database_url: database_url.expose_for_construction().into_boxed_str(),
-            runtime_credential: runtime_credential
-                .expose_for_construction()
-                .into_boxed_str(),
-            listen,
-            task_capacity,
-        }
-    }
-}
-
-/// Constructs the concrete runtime capability while consuming its credential.
-#[async_trait]
-pub trait RuntimeFactory {
-    /// Secret-free runtime state retained by the application.
-    type Runtime: Send + Sync;
-    /// Consumes the credential and returns runtime state that contains no secret.
-    async fn construct(
-        &self,
-        credential: Box<str>,
-    ) -> Result<Self::Runtime, RuntimeConstructionError>;
-}
-
-/// Constructed secret-free application capabilities.
-pub struct DriverApplication<R> {
-    store: Store,
-    runtime: R,
-    listener: DriverListener,
-    supervisor: DriverTaskSupervisorHandle,
-    _supervisor_lifecycle: DriverTaskSupervisorLifecycle,
-}
-
 /// HTTP router and lifecycle owner composed by a driver binary.
 pub struct DriverServerApplication<L> {
     router: Router,
@@ -771,119 +719,6 @@ pub async fn serve_driver(
     Ok(())
 }
 
-impl<R> DriverApplication<R> {
-    /// Borrows the persistence capability; no raw pool or URL is exposed.
-    #[must_use]
-    pub const fn store(&self) -> &Store {
-        &self.store
-    }
-
-    /// Borrows the constructed secret-free runtime capability.
-    #[must_use]
-    pub const fn runtime(&self) -> &R {
-        &self.runtime
-    }
-
-    /// Borrows the owned listener.
-    #[must_use]
-    pub const fn listener(&self) -> &DriverListener {
-        &self.listener
-    }
-
-    /// Clones the lifecycle supervisor used by both driver servers.
-    #[must_use]
-    pub fn supervisor(&self) -> DriverTaskSupervisorHandle {
-        self.supervisor.clone()
-    }
-}
-
-/// Bounded startup failure whose formatting never contains startup inputs.
-#[derive(Debug, Error)]
-pub enum DriverStartupError {
-    /// Persistence capability construction failed.
-    #[error("driver persistence startup failed")]
-    Persistence(#[source] PersistenceError),
-    /// Runtime capability construction failed.
-    #[error("driver runtime startup failed")]
-    Runtime(#[source] RuntimeConstructionError),
-    /// Listener bind/adoption failed.
-    #[error("driver listener startup failed")]
-    Listener(#[source] std::io::Error),
-    /// Task-supervisor configuration was invalid.
-    #[error("driver task supervision startup failed")]
-    Supervision(#[source] InvalidSupervisorConfig),
-}
-
-/// Privacy-safe runtime construction failure.
-#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
-pub enum RuntimeConstructionError {
-    /// Runtime authentication was rejected.
-    #[error("runtime authentication failed")]
-    Authentication,
-    /// Runtime endpoint could not be reached.
-    #[error("runtime endpoint is unavailable")]
-    Unavailable,
-    /// Runtime configuration violated the backend contract.
-    #[error("runtime configuration is invalid")]
-    InvalidConfiguration,
-}
-
-impl<R> DriverApplication<R> {
-    /// Consumes all startup secrets before returning supervised application state.
-    ///
-    /// # Errors
-    ///
-    /// Returns a bounded persistence, runtime, listener, or supervision error.
-    pub async fn from_startup_inputs<F>(
-        inputs: DriverStartupInputs,
-        runtime_factory: &F,
-    ) -> Result<Self, DriverStartupError>
-    where
-        F: RuntimeFactory<Runtime = R> + Sync,
-    {
-        let DriverStartupInputs {
-            database_url,
-            runtime_credential,
-            listen,
-            task_capacity,
-        } = inputs;
-        let store = Store::connect(&database_url)
-            .await
-            .map_err(DriverStartupError::Persistence)?;
-        let runtime = runtime_factory
-            .construct(runtime_credential)
-            .await
-            .map_err(DriverStartupError::Runtime)?;
-        let listener = listen.bind().await.map_err(DriverStartupError::Listener)?;
-        let (supervisor, supervisor_lifecycle) =
-            new_driver_task_supervisor(DriverTaskSupervisorConfig {
-                admitted_capacity: task_capacity,
-            })
-            .map_err(DriverStartupError::Supervision)?;
-        Ok(Self {
-            store,
-            runtime,
-            listener,
-            supervisor,
-            _supervisor_lifecycle: supervisor_lifecycle,
-        })
-    }
-}
-
-/// ```compile_fail
-/// use control_driver::application::{DriverListen, DriverStartupInputs};
-/// # use control_runtime_secrets::SecretString;
-/// # use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-/// let inputs = DriverStartupInputs::new(
-///     SecretString::from("postgres"),
-///     SecretString::from("runtime"),
-///     DriverListen::Tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
-///     8,
-/// );
-/// let _database_url = inputs.database_url;
-/// ```
-pub struct StartupSecretsCannotEscape;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -921,14 +756,6 @@ mod tests {
             ),
             Err(DriverListenConfigurationError::InvalidUnixSocket)
         );
-    }
-
-    #[test]
-    fn startup_error_display_is_bounded() {
-        let error = DriverStartupError::Runtime(RuntimeConstructionError::Authentication);
-        let rendered = format!("{error:?} {error}");
-        assert!(!rendered.contains("database_url"));
-        assert!(!rendered.contains("credential"));
     }
 
     #[test]
