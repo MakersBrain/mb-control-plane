@@ -68,6 +68,11 @@ Current measured state:
   (`refactor(api): remove internal gtin test facade`); the source test now
   exercises `control_api::internal::valid_gtin14` directly, leaving no root
   wrapper around that package-owned validation primitive.
+- Worker startup adapter ownership is tightened at `e2945f8`
+  (`refactor: move worker startup adapters into package`): privacy capability
+  construction and PostgreSQL store connection/error mapping now live in
+  `control-worker`; `src/bin/control-worker.rs` retains only process-level
+  environment, telemetry, tracing-hook, and shutdown composition.
 - Platform read-route ownership is now complete for the overview, workshop list,
   and workshop-detail endpoints: `control-api` owns their least-capability
   state, durable authorization revalidation, handlers, route metadata, and
