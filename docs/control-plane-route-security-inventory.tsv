@@ -33,8 +33,8 @@ public	POST	/v1/platform/privacy/legal-holds/{id}/release	Platform(ReviewPrivacy
 public	POST	/v1/platform/releases/{id}/preflight	Platform(OperateFleet)	platform::release_preflight
 public	POST	/v1/platform/releases/{id}/adopt	Platform(OperateFleet)	platform::release_adopt
 public	POST	/v1/platform/releases/{id}/retry-failed-tenants	Platform(OperateFleet)	platform::release_retry_failed
-public	POST	/v1/privacy/requests	Authenticated	create_privacy_request
-public	POST	/v1/privacy/requests/{id}/export	Authenticated	consume_privacy_export
+public	POST	/v1/privacy/requests	Authenticated	control_api::platform::create_privacy_request_handler
+public	POST	/v1/privacy/requests/{id}/export	Authenticated	control_api::platform::consume_privacy_export_handler
 public	GET	/v1/workshops	Authenticated	workshops::workshops
 public	POST	/v1/workshops	Authenticated	workshops::create_workshop
 public	GET	/v1/workshops/{id}	Workshop(ViewWorkshop)	workshops::workshop

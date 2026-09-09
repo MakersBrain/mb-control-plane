@@ -259,6 +259,11 @@ Current measured state:
   recovery state, route metadata, authorization-scope bridge contract, and
   bounded error projection. The root recovery handler module is deleted; route
   security inventory and step-up authentication behavior remain covered.
+- The privacy-request HTTP checkpoint is the current working change:
+  authenticated privacy-request creation and export consumption now use
+  `control-api::platform` routers and state. The root governance handler module
+  and duplicate route entries are deleted; package-owned error projection,
+  artifact cleanup, and route inventory remain aligned.
 - The current API platform checkpoint is `b1c47a9` (`refactor: move platform
   adapters into api package`). Platform workshop deletion/reconciliation route
   handlers and the production privacy-export artifact adapter now live in

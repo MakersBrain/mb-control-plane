@@ -733,6 +733,20 @@ const PRIVACY_REQUESTS_ROUTE: crate::router::PublicRouteSpec = crate::router::Pu
     handler: "privacy::requests",
     access: crate::router::RouteAccess::Authenticated,
 };
+const PRIVACY_REQUEST_CREATE_ROUTE: crate::router::PublicRouteSpec =
+    crate::router::PublicRouteSpec {
+        path: "/v1/privacy/requests",
+        method: "post",
+        handler: "control_api::platform::create_privacy_request_handler",
+        access: crate::router::RouteAccess::Authenticated,
+    };
+const PRIVACY_EXPORT_CONSUME_ROUTE: crate::router::PublicRouteSpec =
+    crate::router::PublicRouteSpec {
+        path: "/v1/privacy/requests/{id}/export",
+        method: "post",
+        handler: "control_api::platform::consume_privacy_export_handler",
+        access: crate::router::RouteAccess::Authenticated,
+    };
 const PRIVACY_REQUEST_ROUTE: crate::router::PublicRouteSpec = crate::router::PublicRouteSpec {
     path: "/v1/privacy/requests/{id}",
     method: "get",
@@ -1248,6 +1262,44 @@ where
             post(privacy_legal_hold_release_handler),
         )
         .layer(Extension(state))
+}
+
+/// Builds the authenticated privacy-request creation route.
+pub fn privacy_request_creation_router<S>(state: Arc<PrivacyMutationState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(
+            PRIVACY_REQUEST_CREATE_ROUTE.path,
+            post(create_privacy_request_handler),
+        )
+        .layer(Extension(state))
+}
+
+/// Builds the authenticated privacy-export consumption route.
+pub fn privacy_export_consume_router<S>(state: Arc<PrivacyMutationState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(
+            PRIVACY_EXPORT_CONSUME_ROUTE.path,
+            post(consume_privacy_export_handler),
+        )
+        .layer(Extension(state))
+}
+
+/// Returns the privacy-request creation route metadata.
+#[must_use]
+pub const fn privacy_request_creation_route_spec() -> crate::router::PublicRouteSpec {
+    PRIVACY_REQUEST_CREATE_ROUTE
+}
+
+/// Returns the privacy-export consumption route metadata.
+#[must_use]
+pub const fn privacy_export_consume_route_spec() -> crate::router::PublicRouteSpec {
+    PRIVACY_EXPORT_CONSUME_ROUTE
 }
 
 /// Builds the retention command route.
@@ -3361,6 +3413,81 @@ fn open_claimed_privacy_export(
         filename: claim.filename,
         cleanup_error,
     })
+}
+
+async fn create_privacy_request_handler(
+    Extension(state): Extension<Arc<PrivacyMutationState>>,
+    headers: HeaderMap,
+    Extension(principal): Extension<Principal>,
+    Json(body): Json<CreatePrivacyRequest>,
+) -> Result<(StatusCode, HeaderMap, Json<Value>), PlatformHttpError> {
+    let creation = validate_privacy_request_creation(body)?;
+    authorize_privacy_request_creation(&state.mutations, &principal, &creation).await?;
+    let outcome = create_privacy_request(
+        &state.mutations,
+        &principal,
+        creation,
+        PrivacyRequestCreationCommand {
+            idempotency_key: required_idempotency(&headers)?,
+            request_id: Uuid::new_v4(),
+            correlation_id: Uuid::new_v4(),
+        },
+    )
+    .await?;
+    match outcome {
+        PrivacyRequestCreationReply::Completed { body } => Ok((
+            StatusCode::CREATED,
+            crate::concurrency::etag(&format!("privacy-request-{}", body.id), body.version),
+            Json(serde_json::to_value(body).map_err(|_| PlatformError::StoredContract)?),
+        )),
+        PrivacyRequestCreationReply::InProgress { command_id } => Ok((
+            StatusCode::ACCEPTED,
+            HeaderMap::new(),
+            Json(json!({"command_id": command_id, "in_progress": true})),
+        )),
+    }
+}
+
+async fn consume_privacy_export_handler(
+    Extension(state): Extension<Arc<PrivacyMutationState>>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+) -> Result<Response, PlatformHttpError> {
+    let export = consume_privacy_export(
+        &state.mutations,
+        &principal,
+        id,
+        &crate::privacy_artifacts::FilePrivacyExportArtifacts,
+    )
+    .await?;
+    if let Some(error) = export.cleanup_error {
+        tracing::error!(
+            export_id = %export.export_id,
+            error_class = error.failure_class(),
+            "consumed privacy export artifact cleanup failed"
+        );
+    }
+    let mut response = Response::new(axum::body::Body::from(export.plaintext));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&export.content_type).map_err(|_| PlatformError::StoredContract)?,
+    );
+    response.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&format!("attachment; filename=\"{}\"", export.filename))
+            .map_err(|_| PlatformError::StoredContract)?,
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+        .headers_mut()
+        .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    response.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    Ok(response)
 }
 
 /// Checks step-up evidence and exact release confirmation before header

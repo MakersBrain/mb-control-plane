@@ -300,6 +300,7 @@ fn workshop_id(raw_path: Option<&RawPathParams>) -> ApiResult<Uuid> {
         .map_err(|_| ApiError::Validation("workshop id must be a UUID"))
 }
 
+#[cfg(test)]
 fn guarded_method<S>(
     method: MethodRouter<S>,
     lookup: Arc<dyn RouteAuthorizationLookup>,
@@ -604,15 +605,35 @@ where
         lookup.clone(),
     );
     let assessment_router = route(
-        control_api::platform::privacy_incident_assessment_router::<S>(state),
+        control_api::platform::privacy_incident_assessment_router::<S>(state.clone()),
         assessment.access,
-        lookup,
+        lookup.clone(),
     );
+    let request_creation_router = control_api::platform::privacy_request_creation_router::<S>(
+        state.clone(),
+    )
+    .route_layer(axum::middleware::from_fn_with_state(
+        RouteAuthorization {
+            lookup: lookup.clone(),
+            access: RouteAccess::Authenticated,
+        },
+        enforce_route_access,
+    ));
+    let export_consume_router = control_api::platform::privacy_export_consume_router::<S>(state)
+        .route_layer(axum::middleware::from_fn_with_state(
+            RouteAuthorization {
+                lookup: lookup.clone(),
+                access: RouteAccess::Authenticated,
+            },
+            enforce_route_access,
+        ));
     let _ = (processor, hold, release);
     retention_router
         .merge(review_router)
         .merge(security_router)
         .merge(assessment_router)
+        .merge(request_creation_router)
+        .merge(export_consume_router)
 }
 
 fn release_mutation_router<S>(
@@ -1132,27 +1153,12 @@ where
         ))
 }
 
-macro_rules! route_access {
-    (Public) => {
-        RouteAccess::Public
-    };
-    (VerifiedBearer) => {
-        RouteAccess::VerifiedBearer
-    };
-    (Authenticated) => {
-        RouteAccess::Authenticated
-    };
-    (Workshop($permission:ident)) => {
-        RouteAccess::Workshop(WorkshopPermission::$permission)
-    };
-    (Platform($permission:ident)) => {
-        RouteAccess::Platform(PlatformPermission::$permission)
-    };
-}
-
 macro_rules! public_routes {
-    ($($path:literal => [$($method:ident($handler:path) => $access:ident $(($permission:ident))?),+ $(,)?];)+) => {
-        #[expect(clippy::too_many_arguments, reason = "route composition receives one reviewed state per package-owned route family")]
+    ($($path:literal => [$($method:ident($handler:path) => $access:ident $(($permission:ident))?),+ $(,)?];)*) => {
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "route composition receives one reviewed state per package-owned route family"
+        )]
         pub(super) fn build(
             lookup: Arc<dyn RouteAuthorizationLookup>,
             identity_link: Arc<control_api::identity::IdentityLinkState>,
@@ -1174,7 +1180,11 @@ macro_rules! public_routes {
                 .merge(current_identity_router(lookup.clone()))
                 .merge(identity_link_router(lookup.clone(), identity_link))
                 .merge(operation_router(lookup.clone(), operations))
-                .merge(workshops_router(lookup.clone(), workshops, workshop_origins));
+                .merge(workshops_router(
+                    lookup.clone(),
+                    workshops,
+                    workshop_origins,
+                ));
             let mut router = router.merge(email_domains_router(
                 lookup.clone(),
                 email_domains,
@@ -1193,22 +1203,18 @@ macro_rules! public_routes {
                 webshop,
                 Arc::new(control_api::trace_context::current_trace_context),
             ));
-            let mut router = router.merge(privacy_read_router(lookup.clone(), platform_read.clone()));
+            let mut router =
+                router.merge(privacy_read_router(lookup.clone(), platform_read.clone()));
             router = router.merge(platform_read_router(lookup.clone(), platform_read));
             router = router.merge(platform_mutation_router(lookup.clone(), platform_mutation));
-            router = router.merge(privacy_mutation_router(lookup.clone(), platform_privacy_mutation));
-            router = router.merge(release_mutation_router(lookup.clone(), platform_release_mutation));
-            $(
-                let mut methods = MethodRouter::<Arc<AppState>>::new();
-                $(
-                    methods = methods.merge(guarded_method(
-                        MethodRouter::<Arc<AppState>>::new().$method($handler),
-                        lookup.clone(),
-                        route_access!($access $(($permission))?),
-                    ));
-                )+
-                router = router.route($path, methods);
-            )+
+            router = router.merge(privacy_mutation_router(
+                lookup.clone(),
+                platform_privacy_mutation,
+            ));
+            router = router.merge(release_mutation_router(
+                lookup.clone(),
+                platform_release_mutation,
+            ));
             router
         }
 
@@ -1225,40 +1231,77 @@ macro_rules! public_routes {
             specs.extend(control_api::platform::privacy_mutation_route_specs());
             specs.extend(control_api::platform::release_mutation_route_specs());
             specs.extend([
-                $($(
-                    PublicRouteSpec {
-                    path: $path,
-                    method: stringify!($method),
-                    handler: stringify!($handler),
-                    access: route_access!($access $(($permission))?),
-                    },
-                )+)+
+                control_api::platform::privacy_request_creation_route_spec(),
+                control_api::platform::privacy_export_consume_route_spec(),
             ]);
-            let privacy_export_index = specs.iter().position(|spec| spec.path == "/v1/privacy/requests/{id}/export").expect("privacy export route remains registered") + 1;
+            let privacy_export_index = specs
+                .iter()
+                .position(|spec| spec.path == "/v1/privacy/requests/{id}/export")
+                .expect("privacy export route remains registered")
+                + 1;
             let workshop_index = privacy_export_index;
-            specs.splice(workshop_index..workshop_index, control_api::workshops::route_specs());
-            let email_index = specs.iter().position(|spec| spec.handler == "workshops::enable_module").expect("workshop module-enable route remains registered") + 1;
-            specs.splice(email_index..email_index, control_api::recovery::route_specs());
+            specs.splice(
+                workshop_index..workshop_index,
+                control_api::workshops::route_specs(),
+            );
+            let email_index = specs
+                .iter()
+                .position(|spec| spec.handler == "workshops::enable_module")
+                .expect("workshop module-enable route remains registered")
+                + 1;
+            specs.splice(
+                email_index..email_index,
+                control_api::recovery::route_specs(),
+            );
             specs.splice(email_index..email_index, control_api::smtp::route_specs());
-            specs.splice(email_index..email_index, control_api::email_domains::route_specs());
-            specs.splice(email_index..email_index, control_api::domains::route_specs());
-            let platform_webshop_index = specs.iter().position(|spec| spec.path == "/v1/platform/workshops/{id}/deletion").expect("platform deletion route remains registered");
-            specs.insert(platform_webshop_index, control_api::webshop::route_specs()[0]);
-            let platform_dashboard_index = specs.iter().position(|spec| spec.path == "/v1/platform/workshops/{id}/deletion").expect("platform deletion route remains registered");
-            specs.splice(platform_dashboard_index..platform_dashboard_index, control_api::platform::dashboard_route_specs());
-            let workshop_webshop_index = specs.iter().position(|spec| spec.path == "/v1/workshops/{id}/database").unwrap_or_else(|| specs.iter().position(|spec| spec.handler == "control_api::recovery::database_handler").expect("recovery route remains registered"));
-            specs.splice(workshop_webshop_index..workshop_webshop_index, control_api::carrier_secrets::http::route_specs());
-            specs.splice(workshop_webshop_index..workshop_webshop_index, control_api::webshop::route_specs()[1..].iter().copied());
+            specs.splice(
+                email_index..email_index,
+                control_api::email_domains::route_specs(),
+            );
+            specs.splice(
+                email_index..email_index,
+                control_api::domains::route_specs(),
+            );
+            let platform_webshop_index = specs
+                .iter()
+                .position(|spec| spec.path == "/v1/platform/workshops/{id}/deletion")
+                .expect("platform deletion route remains registered");
+            specs.insert(
+                platform_webshop_index,
+                control_api::webshop::route_specs()[0],
+            );
+            let platform_dashboard_index = specs
+                .iter()
+                .position(|spec| spec.path == "/v1/platform/workshops/{id}/deletion")
+                .expect("platform deletion route remains registered");
+            specs.splice(
+                platform_dashboard_index..platform_dashboard_index,
+                control_api::platform::dashboard_route_specs(),
+            );
+            let workshop_webshop_index = specs
+                .iter()
+                .position(|spec| spec.path == "/v1/workshops/{id}/database")
+                .unwrap_or_else(|| {
+                    specs
+                        .iter()
+                        .position(|spec| spec.handler == "control_api::recovery::database_handler")
+                        .expect("recovery route remains registered")
+                });
+            specs.splice(
+                workshop_webshop_index..workshop_webshop_index,
+                control_api::carrier_secrets::http::route_specs(),
+            );
+            specs.splice(
+                workshop_webshop_index..workshop_webshop_index,
+                control_api::webshop::route_specs()[1..].iter().copied(),
+            );
             specs.extend(control_api::operations::route_specs());
             specs
         }
     };
 }
 
-public_routes! {
-    "/v1/privacy/requests" => [post(create_privacy_request) => Authenticated];
-    "/v1/privacy/requests/{id}/export" => [post(consume_privacy_export) => Authenticated];
-}
+public_routes! {}
 
 macro_rules! internal_routes {
     ($($path:literal => [$method:ident($handler:path) => $access:ident];)+) => {
@@ -1543,7 +1586,7 @@ mod tests {
         let handler_hits = Arc::new(AtomicUsize::new(0));
         let method = guarded_internal_method(
             MethodRouter::<Arc<AtomicUsize>>::new().get(internal_probe),
-            lookup,
+            lookup.clone(),
             access,
         );
         let (route, uri) = if let Some(workshop_id) = requested_workshop {

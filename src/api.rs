@@ -2,14 +2,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{MatchedPath, Path, State};
+#[cfg(test)]
+use axum::extract::Path;
+use axum::extract::{MatchedPath, State};
 use axum::http::Request;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json, Router};
 use opentelemetry::trace::TraceContextExt as _;
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::cors::CorsLayer;
 use tower_http::limit::RequestBodyLimitLayer;
@@ -30,8 +34,6 @@ use control_api::concurrency::{ConcurrencyError, etag};
 use control_api::request_id::{REQUEST_ID_HEADER, RequestId as HttpRequestId, ensure_request_id};
 use control_api::trace_context::remote_trace_context;
 
-pub(crate) mod governance;
-use governance::*;
 pub(crate) mod internal;
 pub(crate) mod platform;
 pub(crate) mod routes;

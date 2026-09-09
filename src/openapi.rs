@@ -12,9 +12,6 @@ use control_api::platform::{
     PrivacyIncidentAssessment, ReleaseLegalHold,
 };
 
-use crate::api::governance::{
-    PlatformRoleGrant, PlatformRoleRevoke, PrivacyDecision, ProcessorTaskAcknowledgement,
-};
 use crate::api::{
     AdoptReleaseBody, CreateWorkshop, DeleteWorkshopBody, InvitationTokenBody, InviteBody,
     RoleBody, TransferBody,
@@ -52,6 +49,9 @@ use control_api::contracts::{
 };
 use control_api::domains::{CustomDomainCreateBody, WebshopDomainResponse};
 use control_api::email_domains::{EmailDomainCreateBody, EmailDomainResponse};
+use control_api::platform::{
+    PlatformRoleGrant, PlatformRoleRevoke, PrivacyDecision, ProcessorTaskAcknowledgement,
+};
 use control_api::recovery::{DuplicateBody, RecoveryPointBody, RestoreBody};
 use control_api::smtp::{WebshopSmtpBody, WebshopSmtpResponse};
 use control_api::webshop::{
