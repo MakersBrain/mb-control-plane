@@ -191,7 +191,7 @@ fn database_url(name: &'static str) -> Result<String, ApiConfigError> {
 }
 
 fn validate_database_url(name: &'static str, value: &str) -> Result<(), ApiConfigError> {
-    let url = Url::parse(&value).map_err(|error| ApiConfigError::Invalid {
+    let url = Url::parse(value).map_err(|error| ApiConfigError::Invalid {
         name,
         reason: format!("must be a PostgreSQL URL: {error}"),
     })?;

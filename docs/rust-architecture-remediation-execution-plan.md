@@ -2373,6 +2373,14 @@ instantiate `control_persistence::api_recovery::RecoveryPersistence` directly
 at each package call site. Recovery tests, workspace check, strict Clippy,
 architecture-ledger, and zero-source-scan checks pass.
 
+API startup-configuration checkpoint (2026-09-09): API environment parsing,
+secret resolution, database-role separation, URL/origin validation, deployment
+socket validation, and privacy-governance checks now live in
+`control_api::config::ApiProcessConfig`. The API binary consumes package-owned
+`ApiBootstrapParts`; the root configuration module is migration-only and the
+root `Config` re-export is gone. Package configuration tests, workspace check,
+strict Clippy, architecture-ledger, and zero-source-scan checks pass.
+
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current
