@@ -22,9 +22,9 @@ use uuid::Uuid;
 use control_driver::application::{
     DriverAdmission, DriverError, DriverLifecycle, DriverServerApplication, DriverTransport,
     ResourceLockRegistry, fleet_reconciliation_inconclusive, prepare_startup_files,
-    readiness_status, runtime_secret_root, safe_component_path, secret_value, secure_directory,
-    tenant_bridge_secret, tenant_key, valid_job_secret_name, valid_resource_key, valid_sha256_hex,
-    validate_digest_pinned_image, validate_hostname, validate_s3_storage_ref,
+    readiness_status, runtime_secret_root, safe_component_path, secret_mount_payload, secret_value,
+    secure_directory, tenant_bridge_secret, tenant_key, valid_job_secret_name, valid_resource_key,
+    valid_sha256_hex, validate_digest_pinned_image, validate_hostname, validate_s3_storage_ref,
     validate_secret_relative_path, validate_storage_ref, write_protected_configuration,
     write_secret,
 };
@@ -2700,31 +2700,6 @@ async fn active_odoo_runtime_container(state: &DriverState) -> Result<String, Dr
             "Odoo runtime container selection is ambiguous",
         )),
     }
-}
-
-fn secret_mount_payload(
-    backend: DriverBackendKind,
-    source: &str,
-    relative: &Path,
-    target: &str,
-) -> Result<Value, DriverError> {
-    let relative = validate_secret_relative_path(relative)
-        .map_err(|error| DriverError::internal(error.to_string()))?;
-    Ok(match backend {
-        DriverBackendKind::Docker => json!({
-            "Type":"volume",
-            "Source":source,
-            "Target":target,
-            "ReadOnly":true,
-            "VolumeOptions":{"Subpath":relative}
-        }),
-        DriverBackendKind::Quadlet => json!({
-            "Type":"bind",
-            "Source":Path::new(source).join(relative),
-            "Target":target,
-            "ReadOnly":true
-        }),
-    })
 }
 
 fn runtime_secret_mount(

@@ -30,6 +30,36 @@ use crate::task_supervision::{
 #[derive(Debug)]
 pub struct DriverError(pub StatusCode, pub String);
 
+/// Builds a read-only Docker or Quadlet secret mount payload.
+///
+/// # Errors
+///
+/// Returns a bounded driver error when the relative secret path is invalid.
+pub fn secret_mount_payload(
+    backend: RuntimeBackendKind,
+    source: &str,
+    relative: &Path,
+    target: &str,
+) -> Result<serde_json::Value, DriverError> {
+    let relative = validate_secret_relative_path(relative)
+        .map_err(|error| DriverError::internal(error.to_string()))?;
+    Ok(match backend {
+        RuntimeBackendKind::Docker => json!({
+            "Type":"volume",
+            "Source":source,
+            "Target":target,
+            "ReadOnly":true,
+            "VolumeOptions":{"Subpath":relative}
+        }),
+        RuntimeBackendKind::Quadlet => json!({
+            "Type":"bind",
+            "Source":Path::new(source).join(relative),
+            "Target":target,
+            "ReadOnly":true
+        }),
+    })
+}
+
 /// Stable wire error code for inconclusive fleet reconciliation.
 pub const FLEET_RECONCILIATION_INCONCLUSIVE_CODE: &str = "release_reconciliation_inconclusive";
 /// Stable wire message for inconclusive fleet reconciliation.
