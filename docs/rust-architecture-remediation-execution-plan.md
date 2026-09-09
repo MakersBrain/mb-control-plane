@@ -1951,6 +1951,9 @@ the current revision after the driver PostgreSQL-policy and API concurrency
 extractions, including release build, package/root tests, doctests, rustdoc,
 and workspace-governance checks.
 
+The strict workspace Clippy gate (`cargo clippy --workspace --all-targets
+--offline -- -D warnings`) also passes at the current revision.
+
 Live-gate note (2026-09-08): the live wrapper currently stops before build
 selection because `REGISTRY` is not configured; the read-only private-package
 `GITHUB_TOKEN` and `REPOSITORY_PREFIX` inputs are absent as well.
