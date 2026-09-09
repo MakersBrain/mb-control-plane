@@ -2443,6 +2443,11 @@ the package-owned relative-path validator enforcing the boundary. Root driver
 orchestration consumes the package helper directly; workspace checks, strict
 Clippy, focused tests, and ledgers pass.
 
+Driver hostname-validation checkpoint (2026-09-09): extraction and validation
+of hostname fields from driver payloads now lives in
+`control_driver::application`; root route orchestration consumes the typed
+helper directly. Focused driver tests and architecture checks pass.
+
 Extraction-broker compatibility checkpoint (2026-09-09): the unused root
 `InvoiceProviderDescriptor` re-export was removed. Broker code now uses the
 canonical `control_contracts::InvoiceProviderCapability` directly; the typed
