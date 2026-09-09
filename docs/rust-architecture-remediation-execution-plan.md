@@ -2445,6 +2445,12 @@ the canonical contracts crate; the only broker-local alias retained is the
 typed `InvoiceJobStatusEnvelope` specialization. Workspace check, strict
 Clippy, architecture-ledger, and zero-source-scan checks pass.
 
+API persistence-export checkpoint (2026-09-09): `control-api::command` and
+`control-api::webshop` no longer re-export persistence command or readiness
+helpers. API implementation and tests import those capabilities from
+`control_persistence` explicitly, removing another compatibility path without
+changing wire behavior. API package tests and doctests pass.
+
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current

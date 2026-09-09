@@ -13,6 +13,8 @@ use control_persistence::api_webshop::{
     WebshopDashboardSnapshot, WebshopMutationInput, WebshopMutationOutcome, WebshopPersistence,
     WebshopWorkflowError,
 };
+#[cfg(test)]
+use control_persistence::api_webshop::completion_is_ready;
 use control_persistence::{PersistenceError, W3cTraceContext};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -154,8 +156,6 @@ pub const fn route_specs() -> [PublicRouteSpec; 5] {
         DEACTIVATE_ROUTE,
     ]
 }
-
-pub use control_persistence::api_webshop::completion_is_ready;
 
 /// One webshop readiness check.
 #[derive(Debug, Serialize, ToSchema)]

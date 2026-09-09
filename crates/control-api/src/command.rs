@@ -1,7 +1,5 @@
 //! Idempotent command request policy and persistence-facing types.
 
-pub use control_persistence::api_commands::*;
-
 /// Bounded validation failures for an idempotency key supplied by a client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum IdempotencyKeyError {
