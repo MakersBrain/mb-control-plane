@@ -9,3 +9,5 @@ pub mod input;
 pub mod inventory_label;
 /// Coupled invoice normalization, provider, and grouping models.
 pub mod invoice;
+/// Bounded PDF page selection and image-to-PDF assembly.
+pub mod pdf;

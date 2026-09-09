@@ -1421,7 +1421,7 @@ fn prepare_group(
         let is_partial_pdf =
             input.media == MediaType::Pdf && source.pages.len() != input.page_count;
         let bytes = if is_partial_pdf && !native_pdf_selection {
-            crate::invoice_pdf::select_pdf_pages(&input.bytes, &source.pages)?
+            control_invoice::pdf::select_pdf_pages(&input.bytes, &source.pages)?
         } else {
             input.bytes.clone()
         };
@@ -1457,7 +1457,7 @@ fn prepare_group(
                 .ok_or_else(|| anyhow::anyhow!("invalid source index"))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let bytes = crate::invoice_pdf::images_to_pdf(&image_bytes)?;
+    let bytes = control_invoice::pdf::images_to_pdf(&image_bytes)?;
     let sha256 = Sha256::digest(&bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))

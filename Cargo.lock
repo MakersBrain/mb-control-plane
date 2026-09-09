@@ -669,6 +669,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "control-domain",
+ "image",
  "lopdf",
  "mailparse",
  "regex",

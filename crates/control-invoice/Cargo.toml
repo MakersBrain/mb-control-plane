@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 async-trait.workspace = true
 control-domain = { path = "../control-domain" }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 rust_decimal = { version = "1", features = ["serde-with-str"] }
 serde.workspace = true
 serde_json.workspace = true

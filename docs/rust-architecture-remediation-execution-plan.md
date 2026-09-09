@@ -2514,6 +2514,11 @@ normalization moved into `control-invoice::inventory_label`; the extraction
 broker imports it directly and root `inventory_label.rs` is deleted. The
 package suite now covers 25 tests, including schema-bound and grounding cases.
 
+Invoice-PDF checkpoint (2026-09-09): bounded PDF page selection and mixed-image
+PDF assembly moved into `control-invoice::pdf`; the invoice CLI imports these
+helpers directly and root `invoice_pdf.rs` is deleted. The package suite now
+covers 28 tests, including deterministic page ordering and size bounds.
+
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current

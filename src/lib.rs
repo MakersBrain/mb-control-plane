@@ -5,7 +5,6 @@ pub mod error_reporting;
 pub mod extraction_broker;
 pub mod integrations;
 pub mod invoice_cli;
-pub mod invoice_pdf;
 pub mod mail_gateway;
 pub mod openapi;
 pub(crate) mod outbound_http;
