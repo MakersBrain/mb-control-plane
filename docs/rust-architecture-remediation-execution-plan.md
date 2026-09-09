@@ -1344,6 +1344,10 @@ The keyed resource-lock registry is now package-owned as
 only the capability handle; lock creation and poisoned-registry handling are
 implemented and tested at the package boundary.
 
+Startup task admission is now represented by the package-owned
+`control_driver::application::DriverAdmission`; root startup authority retains
+only its report and delegates acceptance checks through this capability.
+
 The startup constructor now consumes `rauthy_admin_key` with `mem::take` while
 building the authenticated client, so the retained `DriverState.config` no
 longer contains that credential; the field is now an `Option` that is consumed

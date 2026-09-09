@@ -21,11 +21,13 @@ use url::Url;
 use uuid::Uuid;
 
 use control_domain::IntegrationError;
-use control_driver::application::{DriverListen, DriverTransport, ResourceLockRegistry};
+use control_driver::application::{
+    DriverAdmission, DriverListen, DriverTransport, ResourceLockRegistry,
+};
 use control_driver::host_guard;
 use control_driver::runtime::RuntimeBackendKind as DriverBackendKind;
 use control_driver::task_supervision::{
-    DriverTaskSupervisorConfig, DriverTaskSupervisorHandle, new_driver_task_supervisor,
+    DriverTaskSupervisorConfig, new_driver_task_supervisor,
 };
 use control_odoo_client::{ErasureReplayCommand, OdooClient, TenantBootstrapCommand};
 use control_persistence::{Store, TenantStore};
@@ -475,7 +477,7 @@ struct DriverPersistence {
 #[derive(Clone)]
 struct DriverStartupAuthority {
     report: Arc<RwLock<StartupReport>>,
-    supervisor: DriverTaskSupervisorHandle,
+    admission: DriverAdmission,
 }
 
 #[derive(Clone)]
@@ -657,7 +659,7 @@ pub async fn build_application(
         resource_locks: ResourceLockRegistry::new(),
         startup: DriverStartupAuthority {
             report: Arc::new(RwLock::new(StartupReport::default())),
-            supervisor: task_supervisor,
+            admission: DriverAdmission::new(task_supervisor),
         },
     });
     recover_database_connection_limits(&state)
@@ -681,7 +683,7 @@ async fn ready(State(state): State<Arc<DriverState>>) -> Response {
     let report = state.startup.report.read().await.clone();
     let status = readiness_status(
         report.command_ready(),
-        state.startup.supervisor.is_accepting(),
+        state.startup.admission.is_accepting(),
     );
     (status, Json(report)).into_response()
 }

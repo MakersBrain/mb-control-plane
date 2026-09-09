@@ -309,6 +309,26 @@ pub struct DriverLifecycle {
     _state: Arc<dyn Send + Sync>,
 }
 
+/// Startup admission capability backed by the driver task supervisor.
+#[derive(Clone)]
+pub struct DriverAdmission {
+    supervisor: DriverTaskSupervisorHandle,
+}
+
+impl DriverAdmission {
+    /// Creates an admission capability from the supervisor handle.
+    #[must_use]
+    pub fn new(supervisor: DriverTaskSupervisorHandle) -> Self {
+        Self { supervisor }
+    }
+
+    /// Returns whether startup currently accepts new work.
+    #[must_use]
+    pub fn is_accepting(&self) -> bool {
+        self.supervisor.is_accepting()
+    }
+}
+
 impl DriverLifecycle {
     /// Creates a lifecycle owner for the supplied state and supervisor.
     #[must_use]
