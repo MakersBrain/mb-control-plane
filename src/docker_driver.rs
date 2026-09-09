@@ -330,7 +330,11 @@ impl DockerDriverConfig {
                 if environment == "development" {
                     image
                 } else {
-                    digest_pinned_image("DRIVER_EXTENSION_HELPER_IMAGE", &image)?
+                    validate_digest_pinned_image(&image).map_err(|_| {
+                        anyhow::anyhow!(
+                            "DRIVER_EXTENSION_HELPER_IMAGE must be an exact sha256 digest-pinned image reference"
+                        )
+                    })?
                 }
             },
             postgres_image: required("DRIVER_POSTGRES_IMAGE")?,
@@ -341,7 +345,11 @@ impl DockerDriverConfig {
                     if environment == "development" {
                         Ok(image)
                     } else {
-                        digest_pinned_image("DRIVER_PAPERLESS_IMAGE", &image)
+                        validate_digest_pinned_image(&image).map_err(|_| {
+                            anyhow::anyhow!(
+                                "DRIVER_PAPERLESS_IMAGE must be an exact sha256 digest-pinned image reference"
+                            )
+                        })
                     }
                 })
                 .transpose()?,
@@ -396,12 +404,6 @@ impl DockerDriverConfig {
 
 fn required(name: &'static str) -> anyhow::Result<String> {
     control_runtime_secrets::required_configuration(name).map_err(anyhow::Error::msg)
-}
-
-fn digest_pinned_image(name: &'static str, value: &str) -> anyhow::Result<String> {
-    validate_digest_pinned_image(value).map_err(|_| {
-        anyhow::anyhow!("{name} must be an exact sha256 digest-pinned image reference")
-    })
 }
 
 fn optional(name: &'static str) -> anyhow::Result<Option<String>> {
