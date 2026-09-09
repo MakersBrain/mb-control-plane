@@ -2151,6 +2151,10 @@ primitives. The existing atomic-write and permission tests continue to pass.
 Tenant-secret permission normalization is now package-owned as well; the root
 driver no longer contains the recursive mode/entry validation implementation.
 
+Protected runtime-configuration creation is package-owned too, including
+bounded content validation, no-overwrite semantics, atomic replacement, and
+mode enforcement.
+
 Live-gate note (2026-09-08): the live wrapper currently stops before build
 selection because `REGISTRY` is not configured; the read-only private-package
 `GITHUB_TOKEN` and `REPOSITORY_PREFIX` inputs are absent as well.
