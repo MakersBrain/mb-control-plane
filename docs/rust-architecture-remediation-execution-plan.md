@@ -2329,8 +2329,9 @@ Gateway tests, workspace check, strict Clippy, architecture-ledger, and
 zero-source-scan checks pass.
 
 Extraction-broker configuration checkpoint (2026-09-09): the unused
-`broker_environment` alias was removed. Vision-provider startup now uses the
-single bounded `broker_configuration` accessor directly; broker tests,
+`broker_environment`, `broker_configuration`, and `broker_secret` root shims
+were removed. Broker startup now reads configuration and secret references
+directly through `control-runtime-secrets`; broker tests,
 workspace check, strict Clippy, architecture-ledger, and zero-source-scan
 checks pass.
 
@@ -2340,6 +2341,12 @@ and its tests now pass the root-generated document directly to the package-owned
 TypeScript generator, leaving the root responsible only for document assembly.
 OpenAPI tests, workspace check, strict Clippy, architecture-ledger, and
 zero-source-scan checks pass.
+
+API composition checkpoint (2026-09-09): the root `platform_overview_store`
+constructor alias was removed. API route composition now instantiates the
+package-owned overview store directly at each capability boundary. API tests,
+workspace check, strict Clippy, architecture-ledger, and zero-source-scan
+checks pass.
 
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
