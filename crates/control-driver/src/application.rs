@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use control_domain::IntegrationError;
 use control_runtime_secrets::SecretString;
@@ -29,6 +29,59 @@ use crate::task_supervision::{
 /// Bounded HTTP error projected by driver application handlers.
 #[derive(Debug)]
 pub struct DriverError(pub StatusCode, pub String);
+
+/// Release-operation lease carried by authenticated driver request headers.
+#[derive(Clone)]
+pub struct ControlOperationLease {
+    /// Durable operation identifier.
+    pub id: Uuid,
+    /// Monotonic operation attempt.
+    pub attempt: i32,
+    /// Lease owner identity.
+    pub owner: String,
+}
+
+/// Parses a required release-operation lease from request headers.
+pub fn release_control_operation(
+    headers: &HeaderMap,
+) -> Result<ControlOperationLease, DriverError> {
+    let value = |name: &'static str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| !value.is_empty() && value.len() <= 200)
+            .ok_or_else(|| DriverError::bad("release operation lease headers are required"))
+    };
+    let id = Uuid::parse_str(value("x-control-operation-id")?)
+        .map_err(|_| DriverError::bad("release operation id is invalid"))?;
+    let attempt = value("x-control-operation-attempt")?
+        .parse::<i32>()
+        .ok()
+        .filter(|value| *value > 0)
+        .ok_or_else(|| DriverError::bad("release operation attempt is invalid"))?;
+    Ok(ControlOperationLease {
+        id,
+        attempt,
+        owner: value("x-control-operation-lease-owner")?.to_owned(),
+    })
+}
+
+/// Parses an optional release-operation lease from request headers.
+pub fn optional_control_operation(
+    headers: &HeaderMap,
+) -> Result<Option<ControlOperationLease>, DriverError> {
+    let attempt = headers.get("x-control-operation-attempt");
+    let owner = headers.get("x-control-operation-lease-owner");
+    if attempt.is_none() && owner.is_none() {
+        return Ok(None);
+    }
+    if attempt.is_none() || owner.is_none() {
+        return Err(DriverError::bad(
+            "operation attempt and lease owner headers must be supplied together",
+        ));
+    }
+    release_control_operation(headers).map(Some)
+}
 
 /// Extracts and validates a hostname field from a JSON payload.
 ///

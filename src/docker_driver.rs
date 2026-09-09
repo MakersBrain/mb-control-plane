@@ -20,14 +20,15 @@ use url::Url;
 use uuid::Uuid;
 
 use control_driver::application::{
-    DriverAdmission, DriverError, DriverLifecycle, DriverServerApplication, DriverTransport,
-    ResourceLockRegistry, carrier_secret_path as build_carrier_secret_path,
-    fleet_reconciliation_inconclusive, postgres_ca_mount as build_postgres_ca_mount,
-    prepare_startup_files, readiness_status, release_admission_error, runtime_secret_root,
-    safe_component_path, secret_mount_payload, secret_value, secure_directory,
-    tenant_bridge_secret, tenant_key, valid_job_secret_name, valid_resource_key, valid_sha256_hex,
-    validate_digest_pinned_image, validate_s3_storage_ref, validate_secret_relative_path,
-    validate_storage_ref, validated_hostname, write_protected_configuration, write_secret,
+    ControlOperationLease, DriverAdmission, DriverError, DriverLifecycle, DriverServerApplication,
+    DriverTransport, ResourceLockRegistry, carrier_secret_path as build_carrier_secret_path,
+    fleet_reconciliation_inconclusive, optional_control_operation,
+    postgres_ca_mount as build_postgres_ca_mount, prepare_startup_files, readiness_status,
+    release_admission_error, release_control_operation, runtime_secret_root, safe_component_path,
+    secret_mount_payload, secret_value, secure_directory, tenant_bridge_secret, tenant_key,
+    valid_job_secret_name, valid_resource_key, valid_sha256_hex, validate_digest_pinned_image,
+    validate_s3_storage_ref, validate_secret_relative_path, validate_storage_ref,
+    validated_hostname, write_protected_configuration, write_secret,
 };
 use control_driver::config::{DriverStartupConfig, scrub_postgres_admin_url};
 use control_driver::filesystem::{copy_directory, directory_size, write_job_secret};
@@ -289,13 +290,6 @@ const RELEASE_DRIVER_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
 const RELEASE_DRIVER_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
 const ROUTE_APPLICATION_LEASE_SECONDS: i32 = 1200;
 const RECOVERY_ROUTE_EFFECT_LEASE_SECONDS: i32 = 1200;
-
-#[derive(Clone)]
-struct ControlOperationLease {
-    id: Uuid,
-    attempt: i32,
-    owner: String,
-}
 
 struct ReleaseDriverLease {
     authority: control_persistence::driver_release_operation::Lease,
@@ -862,44 +856,6 @@ fn route_projection_contract(
         digest: digest.to_owned(),
         disposition: disposition.to_owned(),
     }))
-}
-
-fn release_control_operation(headers: &HeaderMap) -> Result<ControlOperationLease, DriverError> {
-    let value = |name: &'static str| {
-        headers
-            .get(name)
-            .and_then(|value| value.to_str().ok())
-            .filter(|value| !value.is_empty() && value.len() <= 200)
-            .ok_or_else(|| DriverError::bad("release operation lease headers are required"))
-    };
-    let id = Uuid::parse_str(value("x-control-operation-id")?)
-        .map_err(|_| DriverError::bad("release operation id is invalid"))?;
-    let attempt = value("x-control-operation-attempt")?
-        .parse::<i32>()
-        .ok()
-        .filter(|value| *value > 0)
-        .ok_or_else(|| DriverError::bad("release operation attempt is invalid"))?;
-    Ok(ControlOperationLease {
-        id,
-        attempt,
-        owner: value("x-control-operation-lease-owner")?.to_owned(),
-    })
-}
-
-fn optional_control_operation(
-    headers: &HeaderMap,
-) -> Result<Option<ControlOperationLease>, DriverError> {
-    let attempt = headers.get("x-control-operation-attempt");
-    let owner = headers.get("x-control-operation-lease-owner");
-    if attempt.is_none() && owner.is_none() {
-        return Ok(None);
-    }
-    if attempt.is_none() || owner.is_none() {
-        return Err(DriverError::bad(
-            "operation attempt and lease owner headers must be supplied together",
-        ));
-    }
-    release_control_operation(headers).map(Some)
 }
 
 async fn validate_control_operation_lease(
