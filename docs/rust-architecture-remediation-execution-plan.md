@@ -1986,6 +1986,10 @@ the current revision after the driver PostgreSQL-policy and API concurrency
 extractions, including release build, package/root tests, doctests, rustdoc,
 and workspace-governance checks.
 
+The same verifier was rerun successfully at revision `ba218d7` after the
+connection-limit and session-draining persistence extractions; the sole prior
+wiremock timeout was transient and passed in focused rerun.
+
 The strict workspace Clippy gate (`cargo clippy --workspace --all-targets
 --offline -- -D warnings`) also passes at the current revision.
 
