@@ -123,16 +123,15 @@ priority.
 
 ### Public root exports
 
-`src/lib.rs` publicly exports 19 modules: `api`, `api_error`,
-`command`, `config`,
-`docker_driver`, `document`, `error_reporting`, `extraction_broker`, `integrations`,
-`inventory_label`, `invoice`, `invoice_cli`, `invoice_input`,
-`invoice_pdf`, `mail_gateway`, `modules`, `openapi`, `startup_config`,
-and `telemetry`.
-It also re-exports `api::app` and `config::Config`. Shutdown reason, signal observation,
-and service-drain supervision now belong to `control-process-runtime`; the
-remaining public root items form the compatibility-facade migration list for
-Wave 8.
+`src/lib.rs` publicly exports the remaining root composition modules: `api`,
+`api_error`, `config`, `docker_driver`, `document`, `error_reporting`,
+`extraction_broker`, `integrations`, `inventory_label`, `invoice`,
+`invoice_cli`, `invoice_input`, `invoice_pdf`, `mail_gateway`, `openapi`,
+`startup_config`, and `telemetry`. The former root `command`, `modules`,
+`api::app`, and `config::Config` compatibility exports have been removed.
+Shutdown reason, signal observation, and service-drain supervision belong to
+`control-process-runtime`; remaining public root items are still the
+compatibility-facade migration list for Wave 8.
 
 ### Application SQL call sites
 
