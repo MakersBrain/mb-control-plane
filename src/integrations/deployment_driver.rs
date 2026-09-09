@@ -4,9 +4,6 @@
 //! only the validated transport and tracing behavior shared by application
 //! adapters.
 
-use std::path::Path;
-use std::time::Duration;
-
 use crate::outbound_http::TraceRequestBuilderExt as _;
 
 /// Concrete deployment-driver transport construction failure.
@@ -18,23 +15,6 @@ pub enum DeploymentDriverTransportError {
     /// Reading the process configuration failed.
     #[error("could not read deployment-driver configuration: {0}")]
     Configuration(String),
-    /// Constructing the reusable HTTP client failed.
-    #[error("could not construct deployment-driver HTTP transport")]
-    Client(#[source] reqwest::Error),
-}
-
-pub fn client(
-    timeout: Duration,
-    socket: Option<&Path>,
-) -> Result<reqwest::Client, DeploymentDriverTransportError> {
-    control_http_client::deployment_driver_client(timeout, socket).map_err(|error| match error {
-        control_http_client::DeploymentDriverClientError::InvalidSocket => {
-            DeploymentDriverTransportError::InvalidSocket
-        }
-        control_http_client::DeploymentDriverClientError::Client(error) => {
-            DeploymentDriverTransportError::Client(error)
-        }
-    })
 }
 
 pub fn configured_socket() -> Result<Option<std::path::PathBuf>, DeploymentDriverTransportError> {
