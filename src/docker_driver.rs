@@ -1537,18 +1537,13 @@ async fn validate_control_operation_lease(
     workshop: Uuid,
     lease: &ControlOperationLease,
 ) -> Result<(), DriverError> {
-    let current = sqlx::query_scalar::<_, bool>(
-        "select exists(
-             select 1 from control.operations
-              where id=$1 and workshop_id=$2 and state='in_flight'
-                and attempt=$3 and leased_by=$4 and lease_expires_at>now()
-         )",
+    let current = control_persistence::driver_postgres::control_operation_lease_current(
+        ledger,
+        lease.id,
+        workshop,
+        lease.attempt,
+        &lease.owner,
     )
-    .bind(lease.id)
-    .bind(workshop)
-    .bind(lease.attempt)
-    .bind(&lease.owner)
-    .fetch_one(ledger)
     .await
     .map_err(DriverError::internal)?;
     if !current {

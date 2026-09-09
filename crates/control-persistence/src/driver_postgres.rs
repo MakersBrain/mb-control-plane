@@ -262,6 +262,30 @@ pub async fn release_fleet_provisioning_fenced(pool: &PgPool) -> Result<bool, Dr
     .map_err(PersistenceError::from)?)
 }
 
+/// Checks that a workshop-scoped control operation lease is still current.
+pub async fn control_operation_lease_current(
+    pool: &PgPool,
+    operation_id: Uuid,
+    workshop_id: Uuid,
+    attempt: i32,
+    owner: &str,
+) -> Result<bool, DriverPostgresError> {
+    Ok(sqlx::query_scalar(
+        "select exists(
+             select 1 from control.operations
+              where id=$1 and workshop_id=$2 and state='in_flight'
+                and attempt=$3 and leased_by=$4 and lease_expires_at>now()
+         )",
+    )
+    .bind(operation_id)
+    .bind(workshop_id)
+    .bind(attempt)
+    .bind(owner)
+    .fetch_one(pool)
+    .await
+    .map_err(PersistenceError::from)?)
+}
+
 /// Ensures that a login role and its owned database exist.
 ///
 /// The return value is `true` only when this call created the role. Existing
