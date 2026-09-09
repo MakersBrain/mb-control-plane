@@ -377,6 +377,11 @@ Current measured state:
   covers all three mutations, lock interleavings, exact durable command/audit/
   trace payloads, replay, stale authority/CAS, no-op paths, and late rollback.
   The final production SQL helpers are deleted from root `src/api.rs`.
+- The latest persistence-boundary checkpoint is the active-runtime-slot
+  extraction. `control_persistence::driver_postgres::active_runtime_slots`
+  now owns the shared-Odoo active-slot query; the root Docker driver retains
+  only URL/container selection and error mapping. This removes the duplicate
+  raw SQL from both runtime lookup paths without changing their wire behavior.
 - The latest dormant-driver cleanup is `b7bf813` (`refactor: remove dormant
   retention coordinators`). Both unregistered root retention coordinators were
   deleted after repository-wide zero-consumer proof; canonical bounded
