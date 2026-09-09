@@ -1477,11 +1477,7 @@ fn validate_digest(value: &str) -> Result<(), DriverError> {
 }
 
 pub(super) fn validate_name(value: &str) -> Result<(), DriverError> {
-    if (1..=128).contains(&value.len())
-        && value.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
-        })
-    {
+    if valid_runtime_name(value) {
         Ok(())
     } else {
         Err(DriverError::internal("unsafe deterministic runtime name"))

@@ -351,6 +351,15 @@ pub fn valid_sha256_hex(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+/// Validates deterministic runtime names used by container and unit records.
+#[must_use]
+pub fn valid_runtime_name(value: &str) -> bool {
+    (1..=128).contains(&value.len())
+        && value.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+        })
+}
+
 /// Returns the runtime-secret directory adjacent to the validated job root.
 #[must_use]
 pub fn runtime_secret_root(job_secret_root: &Path) -> Option<PathBuf> {
@@ -875,6 +884,14 @@ mod tests {
         assert!(!valid_sha256_hex(&"A".repeat(64)));
         assert!(!valid_sha256_hex(&"a".repeat(63)));
         assert!(!valid_sha256_hex(&format!("{}g", "a".repeat(63))));
+    }
+
+    #[test]
+    fn runtime_name_validation_is_bounded_and_closed() {
+        assert!(valid_runtime_name("mb-odoo_green"));
+        assert!(!valid_runtime_name(""));
+        assert!(!valid_runtime_name("MB-odoo"));
+        assert!(!valid_runtime_name(&"a".repeat(129)));
     }
 
     #[test]
