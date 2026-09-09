@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -17,12 +16,12 @@ use sha2::{Digest, Sha256};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, PgPool, Row};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::RwLock;
 use url::Url;
 use uuid::Uuid;
 
 use control_domain::IntegrationError;
-use control_driver::application::{DriverListen, DriverTransport};
+use control_driver::application::{DriverListen, DriverTransport, ResourceLockRegistry};
 use control_driver::host_guard;
 use control_driver::runtime::RuntimeBackendKind as DriverBackendKind;
 use control_driver::task_supervision::{
@@ -486,7 +485,7 @@ struct DriverState {
     persistence: DriverPersistence,
     transport: DriverTransport,
     backend: RuntimeBackend,
-    resource_locks: Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    resource_locks: ResourceLockRegistry,
     startup: DriverStartupAuthority,
 }
 
@@ -655,7 +654,7 @@ pub async fn build_application(
         },
         transport,
         backend,
-        resource_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        resource_locks: ResourceLockRegistry::new(),
         startup: DriverStartupAuthority {
             report: Arc::new(RwLock::new(StartupReport::default())),
             supervisor: task_supervisor,
@@ -2695,16 +2694,10 @@ async fn tenant(
     } else {
         format!("workshop/{workshop}")
     };
-    let resource_lock = {
-        let mut locks = state
-            .resource_locks
-            .lock()
-            .map_err(|_| DriverError::internal("resource lock registry is poisoned"))?;
-        locks
-            .entry(lock_key)
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
-    };
+    let resource_lock = state
+        .resource_locks
+        .lock(lock_key)
+        .map_err(|_| DriverError::internal("resource lock registry is poisoned"))?;
     let _guard = resource_lock.lock().await;
     if let Some(reconciliation) = &initial_release_reconciliation {
         return reconcile_initial_release(&state, &payload, reconciliation)

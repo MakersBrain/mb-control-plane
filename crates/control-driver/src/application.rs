@@ -1,5 +1,6 @@
 //! Driver application construction and listener ownership.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::path::PathBuf;
@@ -13,6 +14,7 @@ use control_runtime_secrets::SecretString;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::net::{TcpListener, UnixListener};
+use tokio::sync::Mutex;
 
 use crate::runtime::RuntimeBackendKind;
 use crate::task_supervision::{
@@ -147,6 +149,37 @@ pub struct DriverTransport {
     pub runtime: DriverRuntimeClient,
     /// Authenticated Rauthy administration client.
     pub rauthy: reqwest::Client,
+}
+
+/// Shared keyed resource locks used to serialize driver effects.
+#[derive(Clone, Default)]
+pub struct ResourceLockRegistry {
+    locks: Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+}
+
+impl ResourceLockRegistry {
+    /// Creates an empty registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the stable lock for a bounded resource key.
+    pub fn lock(&self, key: String) -> Result<Arc<Mutex<()>>, ResourceLockError> {
+        let mut locks = self.locks.lock().map_err(|_| ResourceLockError::Poisoned)?;
+        Ok(locks
+            .entry(key)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone())
+    }
+}
+
+/// Failure while accessing the driver resource-lock registry.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+pub enum ResourceLockError {
+    /// The registry mutex was poisoned by a failed holder.
+    #[error("driver resource lock registry is poisoned")]
+    Poisoned,
 }
 
 /// Bounded Docker Engine client used by driver effects.

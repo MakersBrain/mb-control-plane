@@ -1339,6 +1339,11 @@ the supervised state alive behind an erased capability boundary and exposes
 only begin-draining, admission, and bounded shutdown operations; the root no
 longer defines a duplicate lifecycle implementation.
 
+The keyed resource-lock registry is now package-owned as
+`control_driver::application::ResourceLockRegistry`. Root driver state retains
+only the capability handle; lock creation and poisoned-registry handling are
+implemented and tested at the package boundary.
+
 The startup constructor now consumes `rauthy_admin_key` with `mem::take` while
 building the authenticated client, so the retained `DriverState.config` no
 longer contains that credential; the field is now an `Option` that is consumed
