@@ -10,6 +10,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine;
 use rand::distr::{Alphanumeric, SampleString};
+#[cfg(test)]
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -28,6 +29,9 @@ use control_driver::application::{
     validate_secret_relative_path, validate_storage_ref, validate_tenant_domain,
 };
 use control_driver::host_guard;
+use control_driver::recovery_contracts::{
+    RECOVERY_FORMAT_V2, RecoveryComponent, RecoveryManifest, StoredRecovery,
+};
 use control_driver::runtime::RuntimeBackendKind as DriverBackendKind;
 use control_driver::task_supervision::{DriverTaskSupervisorConfig, new_driver_task_supervisor};
 use control_odoo_client::{ErasureReplayCommand, OdooClient, TenantBootstrapCommand};
@@ -459,43 +463,6 @@ struct DriverState {
 pub type DriverApplication = control_driver::application::DriverServerApplication<DriverLifecycle>;
 
 pub type DriverLifecycle = control_driver::application::DriverLifecycle;
-
-const RECOVERY_FORMAT_V2: &str = "mb-workshop-recovery-v2";
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-struct RecoveryManifest {
-    format: String,
-    recovery_id: Uuid,
-    workshop_id: Uuid,
-    database_ref: String,
-    kind: String,
-    source_release: String,
-    odoo_version: String,
-    paperless_version: Option<String>,
-    paperless_database_ref: Option<String>,
-    created_at_unix: i64,
-    expires_at_unix: Option<i64>,
-    encryption: Option<String>,
-    encryption_key_id: Option<String>,
-    component_scope: Vec<String>,
-    components: Vec<RecoveryComponent>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-struct RecoveryComponent {
-    name: String,
-    path: String,
-    size_bytes: i64,
-    sha256: String,
-    plaintext_sha256: Option<String>,
-}
-
-#[derive(Debug)]
-struct StoredRecovery {
-    storage_ref: String,
-    component_scope: Vec<String>,
-    format_version: String,
-}
 
 pub async fn build_application(
     mut config: DockerDriverConfig,

@@ -12,6 +12,8 @@ pub mod fleet_reconciliation;
 pub mod host_guard;
 /// Physical database identity derivation before privileged provisioning effects.
 pub mod provisioning;
+/// Stable recovery-manifest and storage contracts.
+pub mod recovery_contracts;
 /// Authorized recovery and maintenance orchestration.
 pub mod recovery_orchestration;
 /// Immutable release-overlay generation filesystem typestates.
