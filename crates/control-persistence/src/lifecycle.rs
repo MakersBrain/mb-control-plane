@@ -1,11 +1,27 @@
 //! Durable lifecycle admission and route-projection capabilities.
 
 use control_domain::IntegrationError;
+use sqlx::PgConnection;
 use thiserror::Error;
 use uuid::Uuid;
 
 use crate::route_projection::{self, CommittedRouteProjection};
 use crate::{LeasedOperation, PersistenceError, TenantStore};
+
+/// Counts in-flight invoice operations within an already authenticated tenant transaction.
+pub async fn count_in_flight_invoice_operations(
+    connection: &mut PgConnection,
+    workshop: Uuid,
+) -> Result<i64, PersistenceError> {
+    sqlx::query_scalar(
+        "select count(*) from control.operations
+          where workshop_id=$1 and kind='invoice.capture' and state='in_flight'",
+    )
+    .bind(workshop)
+    .fetch_one(connection)
+    .await
+    .map_err(PersistenceError::from)
+}
 
 /// Closed lifecycle resource target supplied by the worker application.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

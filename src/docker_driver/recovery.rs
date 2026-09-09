@@ -695,13 +695,10 @@ pub(super) async fn drain_workshop_operations(
             .begin(workshop)
             .await
             .map_err(DriverError::internal)?;
-        let active = sqlx::query_scalar::<_, i64>(
-            "select count(*) from control.operations where workshop_id=$1 and kind='invoice.capture' and state='in_flight'",
-        )
-        .bind(workshop)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(DriverError::internal)?;
+        let active =
+            control_persistence::lifecycle::count_in_flight_invoice_operations(&mut *tx, workshop)
+                .await
+                .map_err(DriverError::internal)?;
         tx.commit().await.map_err(DriverError::internal)?;
         if active == 0 {
             return Ok(());
