@@ -460,11 +460,12 @@ Current measured state:
   creation/duplication/overview/download, removed worker
   domain/route/onboarding shims, removed five driver facades, and retired one
   registered lexical source test.
-- The full local Rust architecture verifier passes on the current revision
-  `aa90c44` (including the follow-up production fixes): every static,
-  compile, release-build, unit-test, doctest, rustdoc, strict Clippy, graph,
-  ledger, artifact, CLI, and diff-hygiene gate is green. Focused semantic
-  PostgreSQL gates also pass for the current checkpoints. The rollback,
+- The full local Rust architecture verifier passed at `aa90c44`; after the
+  subsequent worker and driver ownership commits, all static, all-target
+  compile, focused unit, strict Clippy, graph, ledger, artifact, CLI, and
+  diff-hygiene gates have been rerun successfully. A fresh release/full-suite
+  verifier run remains to be completed on the combined revision. Focused
+  semantic PostgreSQL gates also pass for the current checkpoints. The rollback,
   recovery-creation, and recovery-restore PostgreSQL evidence also passed
   against fresh disposable digest-pinned PostgreSQL 17 clusters. Restore
   evidence includes cross-tenant substitution rejection, late-write atomic
