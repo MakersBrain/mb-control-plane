@@ -1226,7 +1226,7 @@ fn validate_frozen_paperless(route: &StagedStartupRoute) -> Result<(), DriverErr
         .get("config_digest")
         .and_then(Value::as_str)
         .ok_or_else(|| contract_error("frozen Paperless runtime digest is missing"))?;
-    if !is_lower_hex_64(config_digest) {
+    if !valid_sha256_hex(config_digest) {
         return Err(contract_error("frozen Paperless runtime digest is invalid"));
     }
     let volumes = object
@@ -1707,26 +1707,19 @@ fn validate_sha256(value: &str, message: &'static str) -> Result<(), DriverError
     let Some(hex) = value.strip_prefix("sha256:") else {
         return Err(contract_error(message));
     };
-    if !is_lower_hex_64(hex) {
+    if !valid_sha256_hex(hex) {
         return Err(contract_error(message));
     }
     Ok(())
 }
 
 fn validate_unprefixed_sha256(value: &str) -> Result<(), DriverError> {
-    if !is_lower_hex_64(value) {
+    if !valid_sha256_hex(value) {
         return Err(contract_error(
             "startup publication request digest is invalid",
         ));
     }
     Ok(())
-}
-
-fn is_lower_hex_64(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn transition(changed: bool, message: &'static str) -> Result<(), DriverError> {
