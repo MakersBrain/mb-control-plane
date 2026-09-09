@@ -1207,18 +1207,19 @@ async fn finish_recovery_maintenance_entry(
     rendered_digest: Option<&str>,
     evidence: Option<&Value>,
 ) -> Result<(), DriverError> {
-    let finished = sqlx::query_scalar::<_, bool>(
-        "select control.finish_workshop_route_maintenance_entry($1,$2,$3,$4,$5,$6,$7,$8)",
+    let finished = control_persistence::driver_postgres::finish_workshop_route_maintenance_entry(
+        &state.persistence.ledger,
+        &control_persistence::driver_postgres::MaintenanceEntryFinishRequest {
+            effect_run_id: lease.effect_run_id,
+            instance_owner: lease.instance_owner,
+            execution_token: lease.execution_token,
+            resource_lease_token: lease.resource_lease_token,
+            fence_token: lease.fence_token,
+            outcome,
+            rendered_digest,
+            evidence,
+        },
     )
-    .bind(lease.effect_run_id)
-    .bind(lease.instance_owner)
-    .bind(lease.execution_token)
-    .bind(lease.resource_lease_token)
-    .bind(lease.fence_token)
-    .bind(outcome)
-    .bind(rendered_digest)
-    .bind(evidence)
-    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     if !finished {
