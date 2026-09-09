@@ -6,44 +6,20 @@ pub(super) async fn ensure_database(
     role: &str,
     password: Option<&str>,
 ) -> Result<bool, DriverError> {
-    if !control_persistence::driver_postgres::safe_identifier(database)
-        || !control_persistence::driver_postgres::safe_identifier(role)
-    {
-        return Err(DriverError::bad("unsafe PostgreSQL identifier"));
-    }
-    let exists: bool = sqlx::query_scalar("select exists(select 1 from pg_roles where rolname=$1)")
-        .bind(role)
-        .fetch_one(pool)
+    control_persistence::driver_postgres::ensure_database_on_pool(pool, database, role, password)
         .await
-        .map_err(DriverError::internal)?;
-    let created = !exists;
-    if created {
-        let password = password.ok_or_else(|| DriverError::bad("database role is missing"))?;
-        if !password.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
-            return Err(DriverError::bad("unsafe generated database password"));
-        }
-        sqlx::query(AssertSqlSafe(format!(
-            "create role \"{role}\" login password '{password}'"
-        )))
-        .execute(pool)
-        .await
-        .map_err(DriverError::internal)?;
-    }
-    let exists: bool =
-        sqlx::query_scalar("select exists(select 1 from pg_database where datname=$1)")
-            .bind(database)
-            .fetch_one(pool)
-            .await
-            .map_err(DriverError::internal)?;
-    if !exists {
-        sqlx::query(AssertSqlSafe(format!(
-            "create database \"{database}\" owner \"{role}\""
-        )))
-        .execute(pool)
-        .await
-        .map_err(DriverError::internal)?;
-    }
-    Ok(created)
+        .map_err(|error| match error {
+            control_persistence::driver_postgres::DriverPostgresError::InvalidIdentifier => {
+                DriverError::bad("unsafe PostgreSQL identifier")
+            }
+            control_persistence::driver_postgres::DriverPostgresError::MissingPassword => {
+                DriverError::bad("database role is missing")
+            }
+            control_persistence::driver_postgres::DriverPostgresError::InvalidPassword => {
+                DriverError::bad("unsafe generated database password")
+            }
+            other => DriverError::internal(other),
+        })
 }
 
 pub(super) async fn replace_database(

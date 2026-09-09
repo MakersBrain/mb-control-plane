@@ -248,11 +248,21 @@ pub async fn ensure_database(
     role: &str,
     password: Option<&str>,
 ) -> Result<bool, DriverPostgresError> {
+    ensure_database_on_pool(store.pool(), database, role, password).await
+}
+
+/// Ensures a login role and owned database through an administrative pool.
+pub async fn ensure_database_on_pool(
+    pool: &PgPool,
+    database: &str,
+    role: &str,
+    password: Option<&str>,
+) -> Result<bool, DriverPostgresError> {
     validate_database_and_owner(database, role)?;
     let role_exists: bool =
         sqlx::query_scalar("select exists(select 1 from pg_roles where rolname=$1)")
             .bind(role)
-            .fetch_one(store.pool())
+            .fetch_one(pool)
             .await
             .map_err(PersistenceError::from)?;
     let role_created = !role_exists;
@@ -264,7 +274,7 @@ pub async fn ensure_database(
         sqlx::query(AssertSqlSafe(format!(
             "create role \"{role}\" login password '{password}'"
         )))
-        .execute(store.pool())
+        .execute(pool)
         .await
         .map_err(PersistenceError::from)?;
     }
@@ -272,14 +282,14 @@ pub async fn ensure_database(
     let database_exists: bool =
         sqlx::query_scalar("select exists(select 1 from pg_database where datname=$1)")
             .bind(database)
-            .fetch_one(store.pool())
+            .fetch_one(pool)
             .await
             .map_err(PersistenceError::from)?;
     if !database_exists {
         sqlx::query(AssertSqlSafe(format!(
             "create database \"{database}\" owner \"{role}\""
         )))
-        .execute(store.pool())
+        .execute(pool)
         .await
         .map_err(PersistenceError::from)?;
     }
