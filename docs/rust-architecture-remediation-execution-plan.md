@@ -394,6 +394,10 @@ Current measured state:
   reconciliation finalization`). Initial release reconciliation finalization
   now uses a typed persistence capability; root code retains tracing and
   fail-closed fence-loss handling.
+- The next recovery checkpoint is `1651ea8` (`refactor(persistence): own
+  maintenance exit finalization`). Recovery maintenance-exit completion now
+  uses a typed, documented persistence request; root orchestration retains
+  only outcome handling and tracing.
 - The latest dormant-driver cleanup is `b7bf813` (`refactor: remove dormant
   retention coordinators`). Both unregistered root retention coordinators were
   deleted after repository-wide zero-consumer proof; canonical bounded
