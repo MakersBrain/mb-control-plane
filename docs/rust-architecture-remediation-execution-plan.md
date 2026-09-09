@@ -2452,6 +2452,11 @@ Driver PostgreSQL-CA checkpoint (2026-09-09): optional PostgreSQL CA bind-mount
 construction now lives in `control_driver::application`; the root driver only
 supplies configured state and retains no duplicate path or mount policy.
 
+Driver carrier-secret-path checkpoint (2026-09-09): bounded carrier-secret
+identifier parsing and on-disk path derivation now live in
+`control_driver::application`; root carrier handlers retain only persistence
+and filesystem effects.
+
 Extraction-broker compatibility checkpoint (2026-09-09): the unused root
 `InvoiceProviderDescriptor` re-export was removed. Broker code now uses the
 canonical `control_contracts::InvoiceProviderCapability` directly; the typed
