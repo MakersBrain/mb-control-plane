@@ -23,11 +23,11 @@ use control_driver::application::{
     DriverAdmission, DriverError, DriverLifecycle, DriverServerApplication, DriverTransport,
     ResourceLockRegistry, carrier_secret_path as build_carrier_secret_path,
     fleet_reconciliation_inconclusive, postgres_ca_mount as build_postgres_ca_mount,
-    prepare_startup_files, readiness_status, runtime_secret_root, safe_component_path,
-    secret_mount_payload, secret_value, secure_directory, tenant_bridge_secret, tenant_key,
-    valid_job_secret_name, valid_resource_key, valid_sha256_hex, validate_digest_pinned_image,
-    validate_s3_storage_ref, validate_secret_relative_path, validate_storage_ref,
-    validated_hostname, write_protected_configuration, write_secret,
+    prepare_startup_files, readiness_status, release_admission_error, runtime_secret_root,
+    safe_component_path, secret_mount_payload, secret_value, secure_directory,
+    tenant_bridge_secret, tenant_key, valid_job_secret_name, valid_resource_key, valid_sha256_hex,
+    validate_digest_pinned_image, validate_s3_storage_ref, validate_secret_relative_path,
+    validate_storage_ref, validated_hostname, write_protected_configuration, write_secret,
 };
 use control_driver::config::{DriverStartupConfig, scrub_postgres_admin_url};
 use control_driver::filesystem::{copy_directory, directory_size, write_job_secret};
@@ -1022,45 +1022,6 @@ async fn admit_release_driver_operation(
         | "failed"
         | "invalid_fleet" => Err(release_admission_error(row.outcome.as_str())),
         _ => Err(release_admission_error(row.outcome.as_str())),
-    }
-}
-
-fn release_admission_error(outcome: &str) -> DriverError {
-    match outcome {
-        "busy" => DriverError(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "shared release resource is busy".into(),
-        ),
-        "route_busy" => DriverError(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "a workshop route executor is busy".into(),
-        ),
-        "route_uninitialized" => DriverError(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "a workshop route is not initialized".into(),
-        ),
-        "fleet_not_empty" => DriverError(
-            StatusCode::CONFLICT,
-            "initial release preparation requires an empty fleet".into(),
-        ),
-        "quarantined" | "route_quarantined" => DriverError(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "release or workshop route state requires reconciliation".into(),
-        ),
-        "upstream_lease_lost" => DriverError(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "release worker lease is no longer current".into(),
-        ),
-        "digest_conflict" => DriverError(
-            StatusCode::CONFLICT,
-            "release target or idempotency key was reused with different payload".into(),
-        ),
-        "failed" => DriverError(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "release driver operation previously failed".into(),
-        ),
-        "invalid_fleet" => DriverError::bad("release fleet snapshot is not admissible"),
-        _ => DriverError::bad("release lease admission was invalid"),
     }
 }
 

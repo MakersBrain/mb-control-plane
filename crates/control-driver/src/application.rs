@@ -127,6 +127,47 @@ pub fn carrier_secret_path(
     ))
 }
 
+/// Projects a release-admission outcome into its stable driver response.
+#[must_use]
+pub fn release_admission_error(outcome: &str) -> DriverError {
+    match outcome {
+        "busy" => DriverError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "shared release resource is busy".into(),
+        ),
+        "route_busy" => DriverError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a workshop route executor is busy".into(),
+        ),
+        "route_uninitialized" => DriverError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a workshop route is not initialized".into(),
+        ),
+        "fleet_not_empty" => DriverError(
+            StatusCode::CONFLICT,
+            "initial release preparation requires an empty fleet".into(),
+        ),
+        "quarantined" | "route_quarantined" => DriverError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "release or workshop route state requires reconciliation".into(),
+        ),
+        "upstream_lease_lost" => DriverError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "release worker lease is no longer current".into(),
+        ),
+        "digest_conflict" => DriverError(
+            StatusCode::CONFLICT,
+            "release target or idempotency key was reused with different payload".into(),
+        ),
+        "failed" => DriverError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "release driver operation previously failed".into(),
+        ),
+        "invalid_fleet" => DriverError::bad("release fleet snapshot is not admissible"),
+        _ => DriverError::bad("release lease admission was invalid"),
+    }
+}
+
 /// Stable wire error code for inconclusive fleet reconciliation.
 pub const FLEET_RECONCILIATION_INCONCLUSIVE_CODE: &str = "release_reconciliation_inconclusive";
 /// Stable wire message for inconclusive fleet reconciliation.
