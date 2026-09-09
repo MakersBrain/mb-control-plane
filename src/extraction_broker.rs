@@ -1685,8 +1685,8 @@ async fn product_lookup(
 }
 
 fn vision_clients_from_env() -> anyhow::Result<Vec<InventoryVisionClient>> {
-    let primary = broker_environment("BROKER_VISION_PRIMARY")?.unwrap_or_default();
-    let secondary = broker_environment("BROKER_VISION_SECONDARY")?.unwrap_or_default();
+    let primary = broker_configuration("BROKER_VISION_PRIMARY")?.unwrap_or_default();
+    let secondary = broker_configuration("BROKER_VISION_SECONDARY")?.unwrap_or_default();
     if primary.trim().is_empty() && !secondary.trim().is_empty() {
         anyhow::bail!("vision secondary requires a configured primary");
     }
@@ -1737,10 +1737,6 @@ fn vision_client_from_env(provider: VisionProviderKind) -> anyhow::Result<Invent
     let model = control_runtime_secrets::required_configuration(&format!("{prefix}_MODEL"))
         .map_err(anyhow::Error::msg)?;
     InventoryVisionClient::new(provider, &endpoint, &key, &model)
-}
-
-fn broker_environment(name: &str) -> anyhow::Result<Option<String>> {
-    broker_configuration(name)
 }
 
 fn broker_configuration(name: &str) -> anyhow::Result<Option<String>> {
