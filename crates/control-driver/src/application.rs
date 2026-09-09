@@ -3,6 +3,7 @@
 use std::net::SocketAddr;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -15,8 +16,8 @@ use tokio::net::{TcpListener, UnixListener};
 
 use crate::runtime::RuntimeBackendKind;
 use crate::task_supervision::{
-    DriverTaskSupervisorConfig, DriverTaskSupervisorHandle, DriverTaskSupervisorLifecycle,
-    InvalidSupervisorConfig, new_driver_task_supervisor,
+    DrainError, DriverTaskSupervisorConfig, DriverTaskSupervisorHandle,
+    DriverTaskSupervisorLifecycle, InvalidSupervisorConfig, new_driver_task_supervisor,
 };
 
 /// Hashes a bearer credential for secret-free long-lived driver state.
@@ -266,6 +267,43 @@ pub struct DriverApplication<R> {
 pub struct DriverServerApplication<L> {
     router: Router,
     lifecycle: L,
+}
+
+/// Generic lifecycle owner that keeps application state alive while tasks drain.
+#[derive(Clone)]
+pub struct DriverLifecycle {
+    supervisor: Arc<DriverTaskSupervisorLifecycle>,
+    _state: Arc<dyn Send + Sync>,
+}
+
+impl DriverLifecycle {
+    /// Creates a lifecycle owner for the supplied state and supervisor.
+    #[must_use]
+    pub fn new<S: Send + Sync + 'static>(
+        supervisor: DriverTaskSupervisorLifecycle,
+        state: Arc<S>,
+    ) -> Self {
+        Self {
+            supervisor: Arc::new(supervisor),
+            _state: state,
+        }
+    }
+
+    /// Starts graceful draining and rejects new admitted work.
+    pub fn begin_draining(&self) {
+        self.supervisor.begin_draining();
+    }
+
+    /// Returns whether new work is currently admitted.
+    #[must_use]
+    pub fn is_accepting(&self) -> bool {
+        self.supervisor.is_accepting()
+    }
+
+    /// Drains all owned tasks and reports any bounded task failures.
+    pub async fn shutdown(&self) -> Result<(), DrainError> {
+        self.supervisor.drain().await.map(|_| ())
+    }
 }
 
 impl<L> DriverServerApplication<L> {

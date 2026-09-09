@@ -26,8 +26,7 @@ use control_driver::application::{DriverListen, DriverTransport};
 use control_driver::host_guard;
 use control_driver::runtime::RuntimeBackendKind as DriverBackendKind;
 use control_driver::task_supervision::{
-    DriverTaskSupervisorConfig, DriverTaskSupervisorHandle, DriverTaskSupervisorLifecycle,
-    new_driver_task_supervisor,
+    DriverTaskSupervisorConfig, DriverTaskSupervisorHandle, new_driver_task_supervisor,
 };
 use control_odoo_client::{ErasureReplayCommand, OdooClient, TenantBootstrapCommand};
 use control_persistence::{Store, TenantStore};
@@ -494,30 +493,7 @@ struct DriverState {
 /// The HTTP router and the asynchronous work lifecycle that must outlive it.
 pub type DriverApplication = control_driver::application::DriverServerApplication<DriverLifecycle>;
 
-#[derive(Clone)]
-pub struct DriverLifecycle {
-    supervisor: Arc<DriverTaskSupervisorLifecycle>,
-    // The pools and runtime clients must outlive every supervised task.
-    _state: Arc<DriverState>,
-}
-
-impl DriverLifecycle {
-    pub fn begin_draining(&self) {
-        self.supervisor.begin_draining();
-    }
-
-    pub fn is_accepting(&self) -> bool {
-        self.supervisor.is_accepting()
-    }
-
-    pub async fn shutdown(&self) -> anyhow::Result<()> {
-        self.supervisor
-            .drain()
-            .await
-            .map(|_| ())
-            .map_err(|_| anyhow::anyhow!("driver task supervisor did not drain cleanly"))
-    }
-}
+pub type DriverLifecycle = control_driver::application::DriverLifecycle;
 
 const RECOVERY_FORMAT_V2: &str = "mb-workshop-recovery-v2";
 
@@ -698,10 +674,7 @@ pub async fn build_application(
         .with_state(state.clone());
     Ok(DriverApplication::new(
         router,
-        DriverLifecycle {
-            supervisor: Arc::new(task_lifecycle),
-            _state: state.clone(),
-        },
+        DriverLifecycle::new(task_lifecycle, state.clone()),
     ))
 }
 
