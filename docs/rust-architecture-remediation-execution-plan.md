@@ -2147,8 +2147,17 @@ using the existing tenant credential from the mounted client-secret file. The
 configured deployment/bootstrap credential was rejected because this database
 already has a tenant verifier. The compatibility suite intentionally creates a
 fresh workshop/database, so reusing that existing credential would violate its
-isolation contract; a disposable empty Odoo database (or a resettable bridge
-profile) is still required to complete E3.
+isolation contract; this established the disposable bridge profile used by
+the live verification below.
+
+Live bridge verification (2026-09-09): a fresh disposable PostgreSQL database
+was initialized with the real Odoo 19 image and the `mb_control_bridge`,
+`mb_invoice_capture`, and `mb_inventory_capture` addons. Odoo was served on a
+temporary forwarded port with the mounted bootstrap credential, and
+`cargo test --locked -p control-worker --test bridge_compatibility --offline
+-- --ignored --test-threads=1` passed all 8 cases. The temporary Odoo process,
+forwarders, and both uniquely named databases were removed afterward. E3 is
+therefore complete for the reviewed revision.
 
 ## Final verification sequence
 
@@ -2171,7 +2180,7 @@ The final revision must also have successful required CI statuses for Rust
 architecture, PostgreSQL architecture, Odoo bridge, Docker recovery, and release
 dry-run. All statuses must refer to that exact SHA.
 
-Checklist audit (2026-09-09): seven definition-of-complete rows remain open:
+Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the three live external-service gates. All other rows are checked with
 current static, package, or wrapper evidence; no unchecked row is treated as
@@ -2212,7 +2221,7 @@ complete by inference.
   compared cleanly on the current revision).
 - [x] PostgreSQL architecture and aggregate verification suites pass.
 - [ ] Docker recovery suite passes in a live disposable profile.
-- [ ] Odoo bridge compatibility suite passes against the real bridge.
+- [x] Odoo bridge compatibility suite passes against the real bridge.
 - [ ] Release dry-run suite passes in a publishing-free release environment.
 - [x] Workspace formatting, Clippy, unit tests, doctests, rustdoc, release build,
   graph checks, ledgers, and diff hygiene pass at the current revision. The
