@@ -1,0 +1,66 @@
+//! Bounded filesystem leaves used by driver recovery.
+
+use std::path::Path;
+
+/// Recursively copies a recovery directory while rejecting symbolic links.
+///
+/// Directory ownership is applied to every created directory and regular file
+/// when `ownership` is present. Other filesystem object kinds are rejected so
+/// a recovery set cannot smuggle a device or link into the target tree.
+///
+/// # Errors
+///
+/// Returns the underlying filesystem error, or an error when an unsupported
+/// filesystem object is encountered.
+pub fn copy_directory(
+    source: &Path,
+    target: &Path,
+    ownership: Option<(u32, u32)>,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::chown;
+
+    std::fs::create_dir_all(target)?;
+    if !source.exists() {
+        return Ok(());
+    }
+    if let Some((uid, gid)) = ownership {
+        chown(target, Some(uid), Some(gid))?;
+    }
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let destination = target.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_directory(&entry.path(), &destination, ownership)?;
+        } else if file_type.is_file() {
+            std::fs::copy(entry.path(), &destination)?;
+            if let Some((uid, gid)) = ownership {
+                chown(&destination, Some(uid), Some(gid))?;
+            }
+        } else {
+            return Err(std::io::Error::other(
+                "recovery sets do not support symbolic links",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Computes a saturating byte size for a regular-file directory tree.
+///
+/// # Errors
+///
+/// Returns the underlying filesystem error while reading the tree.
+pub fn directory_size(path: &Path) -> std::io::Result<i64> {
+    let mut size = 0_i64;
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let metadata = entry.metadata()?;
+        if metadata.is_dir() {
+            size = size.saturating_add(directory_size(&entry.path())?);
+        } else if metadata.is_file() {
+            size = size.saturating_add(i64::try_from(metadata.len()).unwrap_or(i64::MAX));
+        }
+    }
+    Ok(size)
+}

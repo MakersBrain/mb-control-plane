@@ -8,6 +8,8 @@ pub mod application;
 pub mod config;
 /// Read-only release-executor identity and quiescence orchestration.
 pub mod executor_quiescence;
+/// Bounded recovery filesystem leaves.
+pub mod filesystem;
 /// Observation-only fleet reconciliation policy.
 pub mod fleet_reconciliation;
 /// Cross-process authority for effects on the shared Odoo runtime.

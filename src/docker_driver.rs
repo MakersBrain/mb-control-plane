@@ -29,6 +29,7 @@ use control_driver::application::{
     write_secret,
 };
 use control_driver::config::{DriverStartupConfig, scrub_postgres_admin_url};
+use control_driver::filesystem::{copy_directory, directory_size};
 use control_driver::host_guard;
 use control_driver::recovery_contracts::{
     RECOVERY_FORMAT_V2, RecoveryComponent, RecoveryManifest, S3BackupConfig, StoredRecovery,
@@ -2869,54 +2870,6 @@ fn write_job_secret(directory: &Path, name: &str, value: &str) -> std::io::Resul
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
-}
-
-fn copy_directory(
-    source: &Path,
-    target: &Path,
-    ownership: Option<(u32, u32)>,
-) -> std::io::Result<()> {
-    use std::os::unix::fs::chown;
-
-    std::fs::create_dir_all(target)?;
-    if !source.exists() {
-        return Ok(());
-    }
-    if let Some((uid, gid)) = ownership {
-        chown(target, Some(uid), Some(gid))?;
-    }
-    for entry in std::fs::read_dir(source)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        let destination = target.join(entry.file_name());
-        if file_type.is_dir() {
-            copy_directory(&entry.path(), &destination, ownership)?;
-        } else if file_type.is_file() {
-            std::fs::copy(entry.path(), &destination)?;
-            if let Some((uid, gid)) = ownership {
-                chown(&destination, Some(uid), Some(gid))?;
-            }
-        } else {
-            return Err(std::io::Error::other(
-                "recovery sets do not support symbolic links",
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn directory_size(path: &Path) -> std::io::Result<i64> {
-    let mut size = 0_i64;
-    for entry in std::fs::read_dir(path)? {
-        let entry = entry?;
-        let metadata = entry.metadata()?;
-        if metadata.is_dir() {
-            size = size.saturating_add(directory_size(&entry.path())?);
-        } else if metadata.is_file() {
-            size = size.saturating_add(i64::try_from(metadata.len()).unwrap_or(i64::MAX));
-        }
-    }
-    Ok(size)
 }
 
 #[cfg(test)]
