@@ -1,5 +1,9 @@
 //! Carrier-secret HTTP contracts and durable application orchestration.
 
+/// HTTP handlers and external-effect adapters for carrier-secret workflows.
+#[path = "carrier_http.rs"]
+pub mod http;
+
 use axum::http::StatusCode;
 use control_domain::{WorkshopPermission, WorkshopRole};
 use control_persistence::api_carrier_secrets::{
@@ -142,6 +146,9 @@ pub struct CarrierSecretDeleteResponse {
 /// Bounded carrier-secret application failures.
 #[derive(Debug, Error)]
 pub enum CarrierSecretsError {
+    /// The internal bridge bearer was not accepted.
+    #[error("carrier-secret bridge is unauthenticated")]
+    Unauthenticated,
     /// Route authorization evidence does not authorize this handler.
     #[error("carrier-secret route is forbidden")]
     Forbidden,
@@ -175,6 +182,12 @@ pub enum CarrierSecretsError {
     /// An external effect may have happened but durable completion is unknown.
     #[error("carrier-secret external outcome requires recovery")]
     UnknownOutcome,
+    /// Stable public conflict message from an external provider.
+    #[error("carrier-secret operation conflicted: {0}")]
+    Conflict(&'static str),
+    /// Internal implementation failure safe to project as a bounded error.
+    #[error(transparent)]
+    Internal(#[from] anyhow::Error),
 }
 
 /// Replay or in-progress HTTP result.
@@ -698,6 +711,51 @@ pub async fn clear_cleanup(
     .await?;
     transaction.commit().await?;
     Ok(changed)
+}
+
+impl axum::response::IntoResponse for CarrierSecretsError {
+    fn into_response(self) -> axum::response::Response {
+        let kind = match self {
+            Self::Unauthenticated => crate::error::ApiErrorKind::Unauthenticated,
+            Self::Forbidden | Self::StaleAuthority => crate::error::ApiErrorKind::Forbidden,
+            Self::NotFound => crate::error::ApiErrorKind::NotFound,
+            Self::Validation(message) => crate::error::ApiErrorKind::Validation(message),
+            Self::ProviderDisabled => {
+                crate::error::ApiErrorKind::Conflict("The shipping provider is not enabled")
+            }
+            Self::ServiceUnavailable => crate::error::ApiErrorKind::Conflict(
+                "Odoo carrier configuration is unavailable",
+            ),
+            Self::Conflict(message) => crate::error::ApiErrorKind::Conflict(message),
+            Self::Command(error) => match error {
+                CommandError::InvalidIdempotencyKey => crate::error::ApiErrorKind::Validation(
+                    "Idempotency-Key contains invalid characters",
+                ),
+                CommandError::PayloadMismatch => crate::error::ApiErrorKind::Conflict(
+                    "Idempotency-Key was already used for another request",
+                ),
+                CommandError::Canonicalization => crate::error::ApiErrorKind::Internal(
+                    crate::error::BoundedInternalError::new(["json_contract"], false),
+                ),
+                CommandError::Persistence(_) => crate::error::ApiErrorKind::Internal(
+                    crate::error::BoundedInternalError::new(["database"], false),
+                ),
+            },
+            Self::Persistence(_error) => crate::error::ApiErrorKind::Internal(
+                crate::error::BoundedInternalError::new(["database"], false),
+            ),
+            Self::CarrierPersistence(_) | Self::ContractDrift => crate::error::ApiErrorKind::Internal(
+                crate::error::BoundedInternalError::new(["contract_drift"], false),
+            ),
+            Self::UnknownOutcome => crate::error::ApiErrorKind::Internal(
+                crate::error::BoundedInternalError::new(["unknown_outcome"], false),
+            ),
+            Self::Internal(_) => crate::error::ApiErrorKind::Internal(
+                crate::error::BoundedInternalError::new(["internal"], false),
+            ),
+        };
+        crate::error::into_response(kind)
+    }
 }
 
 #[cfg(test)]

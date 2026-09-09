@@ -12,7 +12,7 @@ use control_api::platform::{
     PrivacyIncidentAssessment, ReleaseLegalHold,
 };
 
-use crate::api::carrier_secrets::{
+use control_api::carrier_secrets::http::{
     CarrierCredentials, CarrierSecretBody, CarrierSecretDeleteResponse, CarrierSecretResponse,
     CarrierTargetResponse,
 };

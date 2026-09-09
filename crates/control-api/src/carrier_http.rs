@@ -1,26 +1,149 @@
-//! Compatibility adapter for package-owned carrier-secret workflows.
+//! HTTP handlers and external-effect adapters for carrier-secret workflows.
 
-use super::*;
-
-use crate::api::routes::WorkshopScope;
-use crate::outbound_http::TraceRequestBuilderExt as _;
-use axum::extract::Extension;
-use control_api::carrier_secrets::{
+use super::{
     CarrierReply, CarrierScope, CarrierSecretsError, CarrierSecretsState, DeletePreparation,
     UpsertPreparation,
 };
-use control_persistence::api_carrier_secrets::{CarrierSecretResolver, ResolveReference};
-use control_persistence::service_instances::ServiceEndpoint;
-
-pub(crate) use control_api::carrier_secrets::{
+pub use super::{
     CarrierCredentials, CarrierSecretBody, CarrierSecretDeleteResponse, CarrierSecretResponse,
     ResolveCarrierSecretBody,
 };
+use super::{clear_cleanup, complete_delete, complete_upsert, prepare_delete, prepare_targets,
+    prepare_upsert, validate};
+use crate::command::validate_idempotency_key;
+use crate::transport::ApiTransportConfig;
+use crate::router::{PublicRouteSpec, RouteAccess};
+use axum::extract::{Extension, Path};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::{Json, Router};
+use control_persistence::{Store, TenantStore};
+use control_persistence::api_carrier_secrets::{CarrierSecretResolver, ResolveReference};
+use control_persistence::service_instances::ServiceEndpoint;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::Duration;
+use uuid::Uuid;
+use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+use std::collections::HashMap;
 
-pub(crate) type CarrierTargetResponse = control_odoo_client::CarrierTarget;
+trait TraceRequestBuilderExt: Sized {
+    fn with_current_trace_context(self) -> Self;
+}
+
+impl TraceRequestBuilderExt for reqwest::RequestBuilder {
+    fn with_current_trace_context(self) -> Self {
+        let mut carrier = HashMap::new();
+        opentelemetry::global::get_text_map_propagator(|propagator| {
+            propagator.inject_context(&tracing::Span::current().context(), &mut carrier);
+        });
+        if let Some(value) = carrier.get("traceparent") {
+            self.header("traceparent", value)
+        } else {
+            self
+        }
+    }
+}
+
+type ApiResult<T> = Result<T, CarrierSecretsError>;
+type ApiError = CarrierSecretsError;
+type AppState = CarrierHttpState;
+type WorkshopScope = CarrierScope;
+
+/// Public Odoo carrier target projection.
+pub type CarrierTargetResponse = control_odoo_client::CarrierTarget;
+
+const LIST_ROUTE: PublicRouteSpec = PublicRouteSpec {
+    path: "/v1/workshops/{id}/carrier-secrets",
+    method: "get",
+    handler: "carrier_secrets::list",
+    access: RouteAccess::Workshop(control_domain::WorkshopPermission::ViewWorkshop),
+};
+const UPSERT_ROUTE: PublicRouteSpec = PublicRouteSpec {
+    path: "/v1/workshops/{id}/carrier-secrets",
+    method: "post",
+    handler: "carrier_secrets::upsert",
+    access: RouteAccess::Workshop(control_domain::WorkshopPermission::ManageModules),
+};
+const TARGETS_ROUTE: PublicRouteSpec = PublicRouteSpec {
+    path: "/v1/workshops/{id}/carrier-targets",
+    method: "get",
+    handler: "carrier_secrets::targets",
+    access: RouteAccess::Workshop(control_domain::WorkshopPermission::ViewWorkshop),
+};
+const DELETE_ROUTE: PublicRouteSpec = PublicRouteSpec {
+    path: "/v1/workshops/{id}/carrier-secrets/{secret_id}",
+    method: "delete",
+    handler: "carrier_secrets::delete",
+    access: RouteAccess::Workshop(control_domain::WorkshopPermission::ManageModules),
+};
+
+/// Builds carrier-secret read routes.
+pub fn read_router<S>(state: Arc<CarrierHttpState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(LIST_ROUTE.path, axum::routing::get(list))
+        .route(TARGETS_ROUTE.path, axum::routing::get(targets))
+        .layer(Extension(state))
+}
+
+/// Builds carrier-secret mutation routes.
+pub fn mutation_router<S>(state: Arc<CarrierHttpState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(UPSERT_ROUTE.path, axum::routing::post(upsert))
+        .route(DELETE_ROUTE.path, axum::routing::delete(delete))
+        .layer(Extension(state))
+}
+
+/// Builds the internal exact carrier-secret resolver route.
+pub fn internal_router<S>(state: Arc<CarrierHttpState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route("/internal/v1/carrier-secrets/resolve", axum::routing::post(resolve))
+        .layer(Extension(state))
+}
+
+/// Returns authoritative carrier-secret route metadata.
+#[must_use]
+pub const fn route_specs() -> [PublicRouteSpec; 4] {
+    [LIST_ROUTE, UPSERT_ROUTE, TARGETS_ROUTE, DELETE_ROUTE]
+}
+
+/// State and external capabilities used by the carrier HTTP routes.
+#[derive(Clone)]
+pub struct CarrierHttpState {
+    application: CarrierSecretsState,
+    store: Store,
+    transport: ApiTransportConfig,
+    request_timeout: Duration,
+}
+
+impl CarrierHttpState {
+    /// Constructs carrier HTTP state from explicit application capabilities.
+    #[must_use]
+    pub fn new(
+        store: Store,
+        tenant_store: TenantStore,
+        transport: ApiTransportConfig,
+        request_timeout: Duration,
+    ) -> Self {
+        Self {
+            application: CarrierSecretsState::new(tenant_store),
+            store,
+            transport,
+            request_timeout,
+        }
+    }
+}
 
 fn application_state(state: &AppState) -> CarrierSecretsState {
-    CarrierSecretsState::new(state.tenant_store.clone())
+    state.application.clone()
 }
 
 fn application_scope(scope: &WorkshopScope) -> CarrierScope {
@@ -35,20 +158,34 @@ fn application_scope(scope: &WorkshopScope) -> CarrierScope {
 
 fn application_error(error: CarrierSecretsError) -> ApiError {
     match error {
-        CarrierSecretsError::Forbidden | CarrierSecretsError::StaleAuthority => ApiError::Forbidden,
-        CarrierSecretsError::NotFound => ApiError::NotFound,
-        CarrierSecretsError::Validation(message) => ApiError::Validation(message),
+        CarrierSecretsError::Unauthenticated => CarrierSecretsError::Unauthenticated,
+        CarrierSecretsError::Forbidden | CarrierSecretsError::StaleAuthority => CarrierSecretsError::Forbidden,
+        CarrierSecretsError::NotFound => CarrierSecretsError::NotFound,
+        CarrierSecretsError::Validation(message) => CarrierSecretsError::Validation(message),
         CarrierSecretsError::ProviderDisabled => {
             ApiError::Conflict("The shipping provider is not enabled")
         }
         CarrierSecretsError::ServiceUnavailable => {
             ApiError::Conflict("Odoo carrier configuration is unavailable")
         }
-        CarrierSecretsError::Command(error) => command_error(error),
+        CarrierSecretsError::Command(error) => match error {
+            control_persistence::api_commands::CommandError::InvalidIdempotencyKey => {
+                CarrierSecretsError::Validation("Idempotency-Key contains invalid characters")
+            }
+            control_persistence::api_commands::CommandError::PayloadMismatch => {
+                CarrierSecretsError::Conflict("Idempotency-Key was already used for another request")
+            }
+            control_persistence::api_commands::CommandError::Canonicalization => {
+                CarrierSecretsError::Internal(anyhow::Error::new(error))
+            }
+            control_persistence::api_commands::CommandError::Persistence(error) => error.into(),
+        },
         CarrierSecretsError::Persistence(error) => error.into(),
         error @ (CarrierSecretsError::CarrierPersistence(_)
         | CarrierSecretsError::ContractDrift
         | CarrierSecretsError::UnknownOutcome) => ApiError::Internal(error.into()),
+        CarrierSecretsError::Conflict(message) => CarrierSecretsError::Conflict(message),
+        CarrierSecretsError::Internal(error) => CarrierSecretsError::Internal(error),
     }
 }
 
@@ -307,21 +444,23 @@ async fn execute_delete_effects(
     Ok(())
 }
 
-pub(super) async fn list(
-    State(state): State<Arc<AppState>>,
+/// Handles the workshop carrier-secret metadata list.
+pub async fn list(
+    Extension(state): Extension<Arc<AppState>>,
     Extension(scope): Extension<WorkshopScope>,
 ) -> ApiResult<Json<Vec<CarrierSecretResponse>>> {
-    control_api::carrier_secrets::list(&application_state(&state), application_scope(&scope))
+    super::list(&application_state(&state), application_scope(&scope))
         .await
         .map(Json)
         .map_err(application_error)
 }
 
-pub(super) async fn targets(
-    State(state): State<Arc<AppState>>,
+/// Handles the workshop carrier target lookup.
+pub async fn targets(
+    Extension(state): Extension<Arc<AppState>>,
     Extension(scope): Extension<WorkshopScope>,
 ) -> ApiResult<Json<Vec<CarrierTargetResponse>>> {
-    let endpoint = control_api::carrier_secrets::prepare_targets(
+    let endpoint = prepare_targets(
         &application_state(&state),
         application_scope(&scope),
     )
@@ -334,14 +473,15 @@ pub(super) async fn targets(
     Ok(Json(targets))
 }
 
-pub(super) async fn upsert(
-    State(state): State<Arc<AppState>>,
+/// Handles carrier credential creation and rotation.
+pub async fn upsert(
+    Extension(state): Extension<Arc<AppState>>,
     Extension(scope): Extension<WorkshopScope>,
     headers: HeaderMap,
     Json(body): Json<CarrierSecretBody>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let client_key = control_api::command::validate_idempotency_key(&headers)?;
-    match control_api::carrier_secrets::prepare_upsert(
+    let client_key = validate_idempotency_key(&headers).map_err(|_| CarrierSecretsError::Validation("Idempotency-Key contains invalid characters"))?;
+    match prepare_upsert(
         &application_state(&state),
         application_scope(&scope),
         client_key,
@@ -372,7 +512,7 @@ pub(super) async fn upsert(
                 delete_storage(&state,workshop,&cleanup_key,pending).await.map_err(|_| {
                     ApiError::Conflict("A previous carrier credential rotation is still awaiting secure cleanup")
                 })?;
-                control_api::carrier_secrets::clear_cleanup(
+                clear_cleanup(
                     &application_state(&state),
                     workshop,
                     secret_id,
@@ -397,7 +537,7 @@ pub(super) async fn upsert(
             )
             .await?;
             let old_reference = existing.as_ref().map(|row| row.secret_ref.clone());
-            let reply = control_api::carrier_secrets::complete_upsert(
+            let reply = complete_upsert(
                 &application_state(&state),
                 application_scope(&scope),
                 prepared,
@@ -416,7 +556,7 @@ pub(super) async fn upsert(
                 {
                     tracing::error!(%workshop,credential_id=%secret_id,"stale carrier credential cleanup failed");
                 } else {
-                    let _ = control_api::carrier_secrets::clear_cleanup(
+                    let _ = clear_cleanup(
                         &application_state(&state),
                         workshop,
                         secret_id,
@@ -431,14 +571,15 @@ pub(super) async fn upsert(
     }
 }
 
-pub(super) async fn delete(
-    State(state): State<Arc<AppState>>,
+/// Handles carrier credential deletion.
+pub async fn delete(
+    Extension(state): Extension<Arc<AppState>>,
     Extension(scope): Extension<WorkshopScope>,
     headers: HeaderMap,
     Path((_workshop, secret_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let client_key = control_api::command::validate_idempotency_key(&headers)?;
-    match control_api::carrier_secrets::prepare_delete(
+    let client_key = validate_idempotency_key(&headers).map_err(|_| CarrierSecretsError::Validation("Idempotency-Key contains invalid characters"))?;
+    match prepare_delete(
         &application_state(&state),
         application_scope(&scope),
         client_key,
@@ -480,7 +621,7 @@ pub(super) async fn delete(
                 )
                 .await?;
             }
-            let reply = control_api::carrier_secrets::complete_delete(
+            let reply = complete_delete(
                 &application_state(&state),
                 application_scope(&scope),
                 prepared,
@@ -493,12 +634,13 @@ pub(super) async fn delete(
     }
 }
 
-pub(super) async fn resolve(
-    State(state): State<Arc<AppState>>,
+/// Handles internal exact carrier credential resolution.
+pub async fn resolve(
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Json(body): Json<ResolveCarrierSecretBody>,
 ) -> ApiResult<(HeaderMap, Json<Value>)> {
-    control_api::internal::authorize_tenant_bridge(
+    crate::internal::authorize_tenant_bridge(
         &control_persistence::api_internal::TenantBridgeCredentialStore::new(state.store.clone()),
         body.workshop_id,
         headers
@@ -511,7 +653,14 @@ pub(super) async fn resolve(
         },
     )
     .await
-    .map_err(ApiError::from)?;
+        .map_err(|error| match error {
+            crate::internal::TenantBridgeAuthorizationError::Unauthenticated => {
+                CarrierSecretsError::Unauthenticated
+            }
+            crate::internal::TenantBridgeAuthorizationError::Persistence(error) => {
+                CarrierSecretsError::Persistence(error)
+            }
+        })?;
     let query = ResolveReference::new(
         body.workshop_id,
         body.company_id,
@@ -535,7 +684,7 @@ pub(super) async fn resolve(
     let valid = serde_json::from_value::<CarrierCredentials>(credentials.clone())
         .ok()
         .is_some_and(|stored| {
-            control_api::carrier_secrets::validate(&CarrierSecretBody {
+            validate(&CarrierSecretBody {
                 provider: body.provider.clone(),
                 environment: body.environment.clone(),
                 company_id: body.company_id,

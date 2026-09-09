@@ -719,6 +719,45 @@ async fn bridge_smtp_scope(mut request: AxumRequest, next: axum::middleware::Nex
     next.run(request).await
 }
 
+async fn bridge_carrier_scope(mut request: AxumRequest, next: axum::middleware::Next) -> Response {
+    let Some(scope) = request.extensions().get::<WorkshopScope>().cloned() else {
+        return ApiError::Internal(anyhow::anyhow!("carrier route authority is missing"))
+            .into_response();
+    };
+    request.extensions_mut().insert(control_api::carrier_secrets::CarrierScope {
+        workshop_id: scope.workshop_id,
+        principal_id: scope.principal_id,
+        role: scope.role,
+        authority_epoch: scope.authority_epoch,
+        permission: scope.permission,
+    });
+    next.run(request).await
+}
+
+fn carrier_secrets_router<S>(
+    lookup: Arc<dyn RouteAuthorizationLookup>,
+    state: Arc<control_api::carrier_secrets::http::CarrierHttpState>,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let [list, upsert, targets, delete] = control_api::carrier_secrets::http::route_specs();
+    let reads = control_api::carrier_secrets::http::read_router::<S>(state.clone())
+        .route_layer(axum::middleware::from_fn(bridge_carrier_scope))
+        .route_layer(axum::middleware::from_fn_with_state(
+            RouteAuthorization { lookup: lookup.clone(), access: list.access },
+            enforce_route_access,
+        ));
+    let mutations = control_api::carrier_secrets::http::mutation_router::<S>(state)
+        .route_layer(axum::middleware::from_fn(bridge_carrier_scope))
+        .route_layer(axum::middleware::from_fn_with_state(
+            RouteAuthorization { lookup, access: upsert.access },
+            enforce_route_access,
+        ));
+    let _ = (targets, delete);
+    reads.merge(mutations)
+}
+
 fn smtp_router<S>(
     lookup: Arc<dyn RouteAuthorizationLookup>,
     state: Arc<control_api::smtp::SmtpState>,
@@ -1067,6 +1106,7 @@ macro_rules! public_routes {
             workshop_origins: control_api::workshops::IntegrationOrigins,
             email_domains: Arc<control_api::email_domains::EmailDomainsState>,
             smtp: Arc<control_api::smtp::SmtpState>,
+            carrier_secrets: Arc<control_api::carrier_secrets::http::CarrierHttpState>,
             domains: Arc<control_api::domains::DomainsState>,
             webshop: Arc<control_api::webshop::WebshopState>,
             platform_read: Arc<control_api::platform::PlatformReadState>,
@@ -1085,6 +1125,7 @@ macro_rules! public_routes {
                 Arc::new(control_api::trace_context::current_trace_context),
             ));
             router = router.merge(smtp_router(lookup.clone(), smtp));
+            router = router.merge(carrier_secrets_router(lookup.clone(), carrier_secrets));
             router = router.merge(domains_router(
                 lookup.clone(),
                 domains,
@@ -1147,7 +1188,8 @@ macro_rules! public_routes {
             specs.insert(platform_webshop_index, control_api::webshop::route_specs()[0]);
             let platform_dashboard_index = specs.iter().position(|spec| spec.path == "/v1/platform/workshops/{id}/deletion").expect("platform deletion route remains registered");
             specs.splice(platform_dashboard_index..platform_dashboard_index, control_api::platform::dashboard_route_specs());
-            let workshop_webshop_index = specs.iter().position(|spec| spec.path == "/v1/workshops/{id}/carrier-secrets").expect("carrier route remains registered");
+            let workshop_webshop_index = specs.iter().position(|spec| spec.path == "/v1/workshops/{id}/database").expect("database route remains registered");
+            specs.splice(workshop_webshop_index..workshop_webshop_index, control_api::carrier_secrets::http::route_specs());
             specs.splice(workshop_webshop_index..workshop_webshop_index, control_api::webshop::route_specs()[1..].iter().copied());
             specs.extend(control_api::operations::route_specs());
             specs
@@ -1158,9 +1200,6 @@ macro_rules! public_routes {
 public_routes! {
     "/v1/privacy/requests" => [post(create_privacy_request) => Authenticated];
     "/v1/privacy/requests/{id}/export" => [post(consume_privacy_export) => Authenticated];
-    "/v1/workshops/{id}/carrier-secrets" => [get(carrier_secrets::list) => Workshop(ViewWorkshop), post(carrier_secrets::upsert) => Workshop(ManageModules)];
-    "/v1/workshops/{id}/carrier-targets" => [get(carrier_secrets::targets) => Workshop(ViewWorkshop)];
-    "/v1/workshops/{id}/carrier-secrets/{secret_id}" => [delete(carrier_secrets::delete) => Workshop(ManageModules)];
     "/v1/workshops/{id}/database" => [get(recovery::database) => Workshop(ViewWorkshop)];
     "/v1/workshops/{id}/database/snapshots" => [post(recovery::create_snapshot) => Workshop(ManageDatabase)];
     "/v1/workshops/{id}/database/backups" => [post(recovery::create_backup) => Workshop(ManageDatabase)];
@@ -1176,6 +1215,7 @@ macro_rules! internal_routes {
             metrics: Arc<control_api::metrics::MetricsState>,
             internal_state: Arc<control_api::internal::InternalState>,
             internal_effects: Arc<dyn control_api::internal::InternalEffects>,
+            carrier_secrets: Arc<control_api::carrier_secrets::http::CarrierHttpState>,
         ) -> Router<Arc<AppState>> {
             let mut router = Router::<Arc<AppState>>::new();
             $(
@@ -1189,6 +1229,7 @@ macro_rules! internal_routes {
                 );
             )+
             router
+                .merge(control_api::carrier_secrets::http::internal_router::<Arc<AppState>>(carrier_secrets))
                 .merge(
                     control_api::internal::webshop_transactional_mail_router::<Arc<AppState>>(
                         internal_state.clone(),
@@ -1279,6 +1320,12 @@ macro_rules! internal_routes {
                 handler: "control_api::internal::product_lookup_handler",
                 access: InternalRouteAccess::TenantBridgePath,
             });
+            specs.push(InternalRouteSpec {
+                path: "/internal/v1/carrier-secrets/resolve",
+                method: "post",
+                handler: "control_api::carrier_secrets::http::resolve",
+                access: InternalRouteAccess::TenantBridgeBody,
+            });
             specs.extend(control_api::metrics::route_specs().map(|route| InternalRouteSpec {
                 path: route.path,
                 method: "get",
@@ -1294,7 +1341,6 @@ internal_routes! {
     "/internal/v1/workshops/{workshop_id}/oidc/verify" => [post(internal::verify_odoo_id_token) => TenantBridgePath];
     "/internal/v1/tenants/{workshop_id}/reconcile" => [post(internal::reconcile_tenant) => InternalService];
     "/internal/v1/entitlements/{workshop_id}/ack" => [post(internal::ack_entitlement) => InternalService];
-    "/internal/v1/carrier-secrets/resolve" => [post(carrier_secrets::resolve) => TenantBridgeBody];
     "/internal/v1/application-releases" => [post(platform::publish_release) => ReleasePublisher];
 }
 
@@ -2316,6 +2362,7 @@ mod tests {
             crate::api::workshop_origins(&state),
             email_domains,
             crate::api::smtp_state(&state),
+            crate::api::carrier_secrets_state(&state),
             domains,
             webshop,
             platform_read,
@@ -2481,6 +2528,7 @@ mod tests {
             crate::api::workshop_origins(&state),
             crate::api::email_domains_state(&state),
             crate::api::smtp_state(&state),
+            crate::api::carrier_secrets_state(&state),
             crate::api::domains_state(&state),
             crate::api::webshop_state(&state),
             crate::api::platform_read_state(&state),
@@ -2508,6 +2556,7 @@ mod tests {
             crate::api::workshop_origins(&state),
             crate::api::email_domains_state(&state),
             crate::api::smtp_state(&state),
+            crate::api::carrier_secrets_state(&state),
             crate::api::domains_state(&state),
             crate::api::webshop_state(&state),
             crate::api::platform_read_state(&state),

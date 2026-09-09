@@ -34,7 +34,6 @@ use control_api::trace_context::remote_trace_context;
 pub(crate) mod governance;
 use control_api::contracts::*;
 use governance::*;
-pub(crate) mod carrier_secrets;
 pub(crate) mod internal;
 pub(crate) mod platform;
 pub(crate) mod recovery;
@@ -225,6 +224,7 @@ fn app_with_route_lookup(
         workshop_origins(&state),
         email_domains_state(&state),
         smtp_state(&state),
+        carrier_secrets_state(&state),
         domains_state(&state),
         webshop_state(&state),
         platform_read_state(&state),
@@ -243,6 +243,7 @@ fn app_with_route_lookup(
             )),
             Arc::new(internal::application_state(&state)),
             internal::effects(state.clone()),
+            carrier_secrets_state(&state),
         ))
         .merge(control_api::router::live_router::<Arc<AppState>>())
         .merge(control_api::router::readiness_router::<Arc<AppState>>(
@@ -344,6 +345,17 @@ fn email_domains_state(state: &AppState) -> Arc<control_api::email_domains::Emai
 fn smtp_state(state: &AppState) -> Arc<control_api::smtp::SmtpState> {
     Arc::new(control_api::smtp::SmtpState::new(
         state.tenant_store.clone(),
+        state.request_timeout,
+    ))
+}
+
+fn carrier_secrets_state(
+    state: &AppState,
+) -> Arc<control_api::carrier_secrets::http::CarrierHttpState> {
+    Arc::new(control_api::carrier_secrets::http::CarrierHttpState::new(
+        state.store.clone(),
+        state.tenant_store.clone(),
+        state.transport.clone(),
         state.request_timeout,
     ))
 }
