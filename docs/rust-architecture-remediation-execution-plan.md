@@ -2148,6 +2148,9 @@ atomic secret writes, stale-job cleanup, and retained-job validation now live
 in `control_driver::application`; root startup only composes these package
 primitives. The existing atomic-write and permission tests continue to pass.
 
+Tenant-secret permission normalization is now package-owned as well; the root
+driver no longer contains the recursive mode/entry validation implementation.
+
 Live-gate note (2026-09-08): the live wrapper currently stops before build
 selection because `REGISTRY` is not configured; the read-only private-package
 `GITHUB_TOKEN` and `REPOSITORY_PREFIX` inputs are absent as well.
