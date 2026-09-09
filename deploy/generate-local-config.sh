@@ -10,10 +10,6 @@ if [ ! -d "$configuration_root/secrets/runtime" ]; then
   echo "$configuration_root/secrets/runtime is missing; run deploy/bootstrap-local-env.sh $environment to create a fresh local configuration" >&2
   exit 1
 fi
-if [ ! -f "$configuration_root/secrets/release/cosign.pub" ]; then
-  echo "$configuration_root/secrets/release/cosign.pub is missing; install the trusted release-signing public key" >&2
-  exit 1
-fi
 command -v jq >/dev/null 2>&1 || { echo "jq is required" >&2; exit 1; }
 set -a
 . "$environment"

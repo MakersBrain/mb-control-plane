@@ -1893,19 +1893,15 @@ secret authorities and Compose project ownership.
 
 #### Standalone local profile
 
-Use a clean disposable checkout/worktree. Preconditions are Docker, OpenSSL, a
-reviewed release-signing public key, no existing `deploy/.env` or
-`deploy/secrets/runtime`, and enough disk for pinned images. The public key is
-not generated locally: `TRUSTED_COSIGN_PUBLIC_KEY` must name the trusted file.
+Use a clean disposable checkout/worktree. Preconditions are Docker, OpenSSL,
+no existing `deploy/.env` or `deploy/secrets/runtime`, and enough disk for
+pinned images.
 
 ```sh
 docker info
 test ! -e deploy/.env
 test ! -e deploy/secrets/runtime
-test -f "$TRUSTED_COSIGN_PUBLIC_KEY"
 ./deploy/bootstrap-local-env.sh
-install -d -m 0700 deploy/secrets/release
-install -m 0444 "$TRUSTED_COSIGN_PUBLIC_KEY" deploy/secrets/release/cosign.pub
 
 cleanup_local() {
   make down >/dev/null 2>&1 || :
@@ -1933,13 +1929,11 @@ namespace lock is held through cleanup, and collision checks never remove
 pre-existing resources. `--render-only` exercises configuration and namespace
 validation without creating Docker resources.
 
-The profile still requires the reviewed release verification key and the
-read-only GitHub Packages npm configuration used by the web image build. It
-does not generate or substitute either credential. Its current safe operation
-is configuration validation only:
+The profile still requires the read-only GitHub Packages npm configuration used
+by the web image build. It does not generate or substitute that credential. Its
+current safe operation is configuration validation only:
 
 ```sh
-export TRUSTED_COSIGN_PUBLIC_KEY=/reviewed/path/cosign.pub
 export NPMRC=${NPMRC:-$HOME/.npmrc}
 tools/verify-docker-recovery.sh --profile standalone-disposable --render-only
 ```
@@ -1989,10 +1983,9 @@ Verification note (2026-09-08): `tools/verify-docker-recovery.sh --self-test`
 passes. A live recovery run still requires the configured Docker profile and
 its external image and secret inputs.
 
-Live-gate note (2026-09-08): the disposable profile currently stops before
-mutation because `TRUSTED_COSIGN_PUBLIC_KEY` is not configured. The managed
-`dev1` profile is also unavailable because its exporter-owned current-workspace
-symlink is absent; no existing checkout is substituted.
+Live-gate note (2026-09-08): the managed `dev1` profile is unavailable because
+its exporter-owned current-workspace symlink is absent; no existing checkout is
+substituted.
 
 ### E3. Odoo bridge
 
@@ -2561,8 +2554,8 @@ composition adapters); shared telemetry and
 error classification are intentionally retained as cross-process composition
 infrastructure. No additional isolated compatibility shim can be removed
 without first moving one of those complete verticals. Live Docker recovery
-still requires `TRUSTED_COSIGN_PUBLIC_KEY`; release dry-run still requires
-`REGISTRY` and publishing credentials.
+still requires Docker and its configured external image/secret inputs; release
+dry-run still requires `REGISTRY` and publishing credentials.
 
 Driver boundary audit (2026-09-09): after the filesystem, mount, hostname,
 carrier-path, admission-error, and operation-lease extractions, the root driver

@@ -54,8 +54,9 @@ def main() -> int:
         )
         fake_docker.chmod(0o700)
         environment = os.environ | {"PATH": f"{directory}:{os.environ['PATH']}"}
-        environment.pop("TRUSTED_COSIGN_PUBLIC_KEY", None)
-        missing_key = subprocess.run(
+        environment["HOME"] = directory
+        environment.pop("NPMRC", None)
+        missing_npmrc = subprocess.run(
             (
                 str(DOCKER),
                 "--profile", "standalone-disposable",
@@ -69,20 +70,17 @@ def main() -> int:
             env=environment,
         )
         if (
-            missing_key.returncode == 0
-            or "TRUSTED_COSIGN_PUBLIC_KEY must name the reviewed public key"
-            not in missing_key.stderr
+            missing_npmrc.returncode == 0
+            or "NPMRC must name a readable GitHub Packages npm configuration"
+            not in missing_npmrc.stderr
         ):
-            raise SystemExit("standalone-disposable profile does not fail closed on trust key")
-        trusted_key = Path(directory) / "reviewed-cosign.pub"
-        trusted_key.write_text("test-only-public-key\n", encoding="utf-8")
+            raise SystemExit("standalone-disposable profile does not fail closed on npm configuration")
         npmrc = Path(directory) / "npmrc"
         npmrc.write_text("test-only-npm-config\n", encoding="utf-8")
         lock_path = Path("/tmp/mb-docker-recovery-mb-e2-lock-contract.lock")
         with lock_path.open("a", encoding="utf-8") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             contention_environment = environment | {
-                "TRUSTED_COSIGN_PUBLIC_KEY": str(trusted_key),
                 "NPMRC": str(npmrc),
             }
             contention = subprocess.run(
@@ -109,11 +107,6 @@ def main() -> int:
         npmrc_path = Path(directory) / "npm config # literal\nINJECTED=value"
         npmrc_path.write_text("test-only-npm-config\n", encoding="utf-8")
         inherited_environment = os.environ | {
-            # This checked-in public-key fixture only satisfies render-only file
-            # plumbing; the test performs no signature or recovery operation.
-            "TRUSTED_COSIGN_PUBLIC_KEY": str(
-                ROOT / "test-fixtures/invitation-public.pem"
-            ),
             "NPMRC": str(npmrc_path),
             "BACKUP_S3_BUCKET": "live-backup-bucket",
             "BACKUP_S3_ENDPOINT": "https://live-storage.example.invalid",

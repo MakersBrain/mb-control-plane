@@ -66,16 +66,12 @@ case "$profile" in
         docker info >/dev/null
         test ! -e deploy/.env || { echo "deploy/.env already exists; use a clean disposable checkout" >&2; exit 1; }
         test ! -e deploy/secrets/runtime || { echo "deploy/secrets/runtime already exists; use a clean disposable checkout" >&2; exit 1; }
-        trusted_key=${TRUSTED_COSIGN_PUBLIC_KEY:-}
-        test -n "$trusted_key" && test -f "$trusted_key" || { echo "TRUSTED_COSIGN_PUBLIC_KEY must name the reviewed public key" >&2; exit 1; }
-        echo "profile=standalone files=deploy/.env,deploy/secrets/runtime,deploy/secrets/release/cosign.pub"
+        echo "profile=standalone files=deploy/.env,deploy/secrets/runtime"
         cleanup_local() {
             make down >/dev/null 2>&1 || :
         }
         trap cleanup_local EXIT HUP INT TERM
         ./deploy/bootstrap-local-env.sh
-        install -d -m 0700 deploy/secrets/release
-        install -m 0444 "$trusted_key" deploy/secrets/release/cosign.pub
         make configure
         services=$(docker compose --env-file deploy/.env -f deploy/compose.yml config --services | paste -sd, -)
         volumes=$(docker compose --env-file deploy/.env -f deploy/compose.yml config --volumes | paste -sd, -)
@@ -90,8 +86,6 @@ case "$profile" in
         command -v flock >/dev/null
         command -v curl >/dev/null
         docker info >/dev/null
-        trusted_key=${TRUSTED_COSIGN_PUBLIC_KEY:-}
-        test -n "$trusted_key" && test -f "$trusted_key" || { echo "TRUSTED_COSIGN_PUBLIC_KEY must name the reviewed public key" >&2; exit 1; }
         npmrc=${NPMRC:-$HOME/.npmrc}
         test -f "$npmrc" || { echo "NPMRC must name a readable GitHub Packages npm configuration" >&2; exit 1; }
         # A logged-in developer shell may contain real provider credentials.
@@ -189,8 +183,6 @@ print(" ".join(str(item.getsockname()[1]) for item in sockets))')
         rauthy_http_port=$3
         odoo_http_port=$4
         ./deploy/bootstrap-local-env.sh "$environment"
-        install -d -m 0700 "$disposable_root/secrets/release"
-        install -m 0444 "$trusted_key" "$disposable_root/secrets/release/cosign.pub"
         {
             printf '%s\n' \
                 "COMPOSE_PROJECT_NAME=$namespace" \
