@@ -1941,15 +1941,14 @@ async fn finish_initial_release_reconciliation(
     outcome: &str,
     response: Option<&Value>,
 ) -> Result<(), DriverError> {
-    let finished = sqlx::query_scalar::<_, bool>(
-        "select control.finish_initial_release_reconciliation($1,$2,$3,$4,$5)",
+    let finished = control_persistence::driver_postgres::finish_initial_release_reconciliation(
+        &state.persistence.ledger,
+        reconciliation.id,
+        reconciliation.instance_owner,
+        reconciliation.execution_token,
+        outcome,
+        response,
     )
-    .bind(reconciliation.id)
-    .bind(reconciliation.instance_owner)
-    .bind(reconciliation.execution_token)
-    .bind(outcome)
-    .bind(response)
-    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     tracing::Span::current().record("reconciliation.finished", finished);

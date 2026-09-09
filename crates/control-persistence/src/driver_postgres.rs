@@ -286,6 +286,29 @@ pub async fn control_operation_lease_current(
     .map_err(PersistenceError::from)?)
 }
 
+/// Finalizes an initial release reconciliation under its exact execution
+/// authority.
+pub async fn finish_initial_release_reconciliation(
+    pool: &PgPool,
+    reconciliation_id: Uuid,
+    instance_owner: Uuid,
+    execution_token: Uuid,
+    outcome: &str,
+    response: Option<&serde_json::Value>,
+) -> Result<bool, DriverPostgresError> {
+    Ok(
+        sqlx::query_scalar("select control.finish_initial_release_reconciliation($1,$2,$3,$4,$5)")
+            .bind(reconciliation_id)
+            .bind(instance_owner)
+            .bind(execution_token)
+            .bind(outcome)
+            .bind(response)
+            .fetch_one(pool)
+            .await
+            .map_err(PersistenceError::from)?,
+    )
+}
+
 /// Ensures that a login role and its owned database exist.
 ///
 /// The return value is `true` only when this call created the role. Existing
