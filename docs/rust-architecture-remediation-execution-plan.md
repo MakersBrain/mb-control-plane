@@ -2432,6 +2432,11 @@ and bounded directory-size calculation now live in
 consumes these package-owned helpers; focused driver tests, formatting, and
 architecture-ledger checks pass.
 
+Driver job-secret checkpoint (2026-09-09): protected job-secret writing,
+including the stricter `pgpass` mode and `odoo.conf` configuration path, now
+lives in `control_driver::filesystem`; the root driver no longer contains this
+filesystem policy.
+
 Extraction-broker compatibility checkpoint (2026-09-09): the unused root
 `InvoiceProviderDescriptor` re-export was removed. Broker code now uses the
 canonical `control_contracts::InvoiceProviderCapability` directly; the typed
