@@ -308,11 +308,7 @@ pub(super) async fn ensure_odoo_break_glass(
                 "GroupAdd":["0"],
                 "ReadonlyRootfs":true,"CapDrop":["ALL"],"Tmpfs":{"/tmp":"rw,noexec,nosuid,size=64m","/var/run/odoo":"rw,noexec,nosuid,size=16m"},
                 "Binds":[format!("{}:/var/lib/odoo",state.config.odoo_volume),format!("{extension_volume}:/opt/mb-extension:ro")],
-                "Mounts":[runtime_secret_mount(
-                    state,
-                    &PathBuf::from("odoo").join(workshop.to_string()),
-                    "/run/mb-odoo-secrets",
-                )?]
+                "Mounts":[secret_mount_payload(state.config.backend, &state.config.runtime_secret_source, &Path::new("runtime").join(PathBuf::from("odoo").join(workshop.to_string())), "/run/mb-odoo-secrets")?]
             }
         }),
         &[("odoo.conf", &super::release::odoo_configuration(state, "odoo", &odoo_postgres_password)?)],
@@ -406,9 +402,10 @@ pub(super) async fn ensure_paperless(
             state.config.control_internal_url
         ),
     ];
-    let mut mounts = vec![runtime_secret_mount(
-        state,
-        &PathBuf::from("paperless").join(workshop.to_string()),
+    let mut mounts = vec![secret_mount_payload(
+        state.config.backend,
+        &state.config.runtime_secret_source,
+        &Path::new("runtime").join(PathBuf::from("paperless").join(workshop.to_string())),
         "/run/mb-secrets",
     )?];
     if let Some(ca_mount) = postgres_ca_mount(state)? {

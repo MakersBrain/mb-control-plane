@@ -1707,10 +1707,16 @@ async fn ensure_release_runtime(
     }
     if !docker_container_exists(state, container).await? {
         let mut mounts = vec![
-            runtime_secret_mount(state, Path::new("releases"), "/run/mb-release-secrets")?,
-            runtime_secret_mount(
-                state,
-                Path::new("odoo-clients"),
+            secret_mount_payload(
+                state.config.backend,
+                &state.config.runtime_secret_source,
+                &Path::new("runtime").join("releases"),
+                "/run/mb-release-secrets",
+            )?,
+            secret_mount_payload(
+                state.config.backend,
+                &state.config.runtime_secret_source,
+                &Path::new("runtime").join("odoo-clients"),
                 "/run/mb-odoo-client-secrets",
             )?,
         ];

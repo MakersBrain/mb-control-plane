@@ -2587,28 +2587,6 @@ async fn active_odoo_runtime_container(state: &DriverState) -> Result<String, Dr
     }
 }
 
-fn runtime_secret_mount(
-    state: &DriverState,
-    relative: &Path,
-    target: &str,
-) -> Result<Value, DriverError> {
-    secret_mount_payload(
-        state.config.backend,
-        &state.config.runtime_secret_source,
-        &Path::new("runtime").join(relative),
-        target,
-    )
-}
-
-fn job_secret_mount(state: &DriverState, job: &str, target: &str) -> Result<Value, DriverError> {
-    secret_mount_payload(
-        state.config.backend,
-        &state.config.runtime_secret_source,
-        &Path::new("jobs").join(job),
-        target,
-    )
-}
-
 fn postgres_ca_mount(state: &DriverState) -> Result<Option<Value>, DriverError> {
     build_postgres_ca_mount(state.config.postgres_ca_source.as_deref())
 }
@@ -2670,7 +2648,12 @@ async fn run_docker_job_with_secrets(
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .ok_or_else(|| DriverError::internal("job Mounts must be an array"))?
-            .push(job_secret_mount(state, &job, "/run/mb-job-secrets")?);
+            .push(secret_mount_payload(
+                state.config.backend,
+                &state.config.runtime_secret_source,
+                &Path::new("jobs").join(&job),
+                "/run/mb-job-secrets",
+            )?);
         if let Some(mount) = postgres_ca_mount(state)? {
             host.get_mut("Mounts")
                 .and_then(Value::as_array_mut)
