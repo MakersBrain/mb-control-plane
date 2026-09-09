@@ -2128,6 +2128,11 @@ retired because it had no production consumers. Complete driver ownership is
 still open while
 `DockerDriverConfig` and `build_application` remain root-owned.
 
+Driver reconciliation-policy checkpoint (2026-09-09): the stable inconclusive
+fleet-reconciliation message, error code, and response constructor now live in
+`control_driver::application`; root route code only invokes the package policy.
+The focused driver package suite remains green.
+
 Live-gate note (2026-09-08): the live wrapper currently stops before build
 selection because `REGISTRY` is not configured; the read-only private-package
 `GITHUB_TOKEN` and `REPOSITORY_PREFIX` inputs are absent as well.
