@@ -469,6 +469,11 @@ Current measured state:
   `control-driver::redis_acl`; the root Docker driver retains only orchestration
   and error projection. The existing ACL policy test now exercises the package
   capability directly, with no compatibility helper remaining in the root.
+- The follow-up driver capability checkpoint is `428b898`
+  (`refactor(driver): move startup report into control-driver`). Startup
+  readiness state, command gating, degradation recording, and low-cardinality
+  resource classification are package-owned; the root retains only the
+  reconciliation orchestration and its process-level state wiring.
 - The latest worker ownership checkpoint is `9736469` (`refactor: move Rauthy
   identity client to worker`). `control-worker` now owns the process-pooled,
   bounded Rauthy transport and observe-before-revoke identity workflow; the
