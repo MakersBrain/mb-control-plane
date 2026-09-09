@@ -203,7 +203,8 @@ pub(super) async fn ensure_odoo_database(
     database_ref: &str,
     tenant_key: &str,
 ) -> Result<(), DriverError> {
-    let bridge_token = super::odoo_bridge_token(state)?;
+    let bridge_token = secret_value(&state.config.odoo_bridge_token_path, 65_536)
+        .map_err(DriverError::internal)?;
     let odoo_postgres_password = super::odoo_postgres_password(state)?;
     let (image, extension_volume) = active_odoo_artifacts(state).await?;
     let container = state

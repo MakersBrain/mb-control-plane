@@ -2836,7 +2836,8 @@ async fn provision(
     // bootstrap is authenticated by the process bootstrap credential. On
     // retries the persisted tenant credential is used directly; an
     // Unauthorized response is never retried with the shared credential.
-    let process_bridge_token = odoo_bridge_token(state)?;
+    let process_bridge_token = secret_value(&state.config.odoo_bridge_token_path, 65_536)
+        .map_err(DriverError::internal)?;
     let bootstrap_token = if tenant_credential_created {
         &process_bridge_token
     } else {
@@ -3109,10 +3110,6 @@ fn custom_hostname_routes(payload: &Value) -> Result<Vec<CustomHostnameRoute>, D
         });
     }
     Ok(result)
-}
-
-fn odoo_bridge_token(state: &DriverState) -> Result<String, DriverError> {
-    secret_value(&state.config.odoo_bridge_token_path, 65_536).map_err(DriverError::internal)
 }
 
 fn odoo_postgres_password(state: &DriverState) -> Result<String, DriverError> {
