@@ -124,11 +124,12 @@ priority.
 ### Public root exports
 
 `src/lib.rs` publicly exports the remaining root composition modules: `api`,
-`api_error`, `config`, `docker_driver`, `document`, `error_reporting`,
+`api_error`, `docker_driver`, `document`, `error_reporting`,
 `extraction_broker`, `integrations`, `inventory_label`, `invoice`,
-`invoice_cli`, `invoice_input`, `invoice_pdf`, `mail_gateway`, `openapi`,
-`startup_config`, and `telemetry`. The former root `command`, `modules`,
-`api::app`, and `config::Config` compatibility exports have been removed.
+`invoice_cli`, `invoice_input`, `invoice_pdf`, `mail_gateway`, `openapi`, and
+`telemetry`. The former root `command`, `modules`, `config`, `startup_config`,
+`api::app`, and `config::Config` compatibility exports have been removed;
+migration and process startup configuration are package-owned.
 Shutdown reason, signal observation, and service-drain supervision belong to
 `control-process-runtime`; remaining public root items are still the
 compatibility-facade migration list for Wave 8.
@@ -160,7 +161,7 @@ docker_driver/startup_publication.rs 15, and 50 across the dedicated
 `*_db.rs` route/release modules; remaining driver helpers contribute 23.
 
 Other composition/integration files: command.rs 2,
-config.rs 2, integrations/azure.rs 1, and mail_gateway.rs 4.
+migration configuration 2, integrations/azure.rs 1, and mail_gateway.rs 4.
 ```
 
 This count includes inline test SQL and query-like helper calls, so it is an
