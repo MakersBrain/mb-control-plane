@@ -4,18 +4,12 @@ use control_api::workshops::WorkshopRequestError;
 pub(crate) use control_api::workshops::{
     CreateWorkshop, InvitationTokenBody, InviteBody, RoleBody, TransferBody,
 };
-use control_persistence::api_workshops as workshop_db;
-
-fn workshop_persistence(state: &AppState) -> workshop_db::WorkshopPersistence {
-    workshop_db::WorkshopPersistence::new(
-        control_persistence::Store::from_existing_pool(state.store.pool().clone()),
-        state.tenant_store.clone(),
-    )
-}
-
 fn workshop_state(state: &AppState) -> control_api::workshops::WorkshopState {
     control_api::workshops::WorkshopState::new(
-        workshop_persistence(state),
+        control_persistence::api_workshops::WorkshopPersistence::new(
+            control_persistence::Store::from_existing_pool(state.store.pool().clone()),
+            state.tenant_store.clone(),
+        ),
         state.tenant_domain.clone(),
         state.invitation_signing_key_id.clone(),
         state.invitation_verifier.clone(),
