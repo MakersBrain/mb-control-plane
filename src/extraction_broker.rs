@@ -26,10 +26,10 @@ use crate::integrations::azure::AzureInvoiceClient;
 use crate::integrations::inventory_vision::{InventoryVisionClient, VisionProviderKind};
 use crate::integrations::openai_document::OpenAiDocumentClient;
 use crate::integrations::product_lookup::UpcItemDbClient;
-use control_contracts::INVOICE_JOB_SCHEMA_VERSION;
-pub use control_contracts::{
-    InvoiceCapabilities, InvoiceJobCreateRequest, InvoiceJobError, InvoiceJobFailureStage,
-    InvoiceJobLimits, InvoiceJobState, InvoiceJobTask, InvoiceProviderCapability,
+use control_contracts::{
+    INVOICE_JOB_SCHEMA_VERSION, InvoiceCapabilities, InvoiceJobCreateRequest, InvoiceJobError,
+    InvoiceJobFailureStage, InvoiceJobLimits, InvoiceJobState, InvoiceJobTask,
+    InvoiceProviderCapability,
 };
 
 /// The broker specializes the wire-neutral envelope to its typed provider result.

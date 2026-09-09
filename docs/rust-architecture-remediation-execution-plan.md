@@ -2438,6 +2438,13 @@ was removed. API startup continues to call the explicit `mb_control_plane::api`
 module, leaving no redundant root-level application forward. Workspace check,
 strict Clippy, architecture-ledger, and zero-source-scan checks pass.
 
+Extraction-broker contract-export checkpoint (2026-09-09): the broker module no
+longer republishes `control_contracts` request, status, capability, or error
+types. Its implementation imports those contracts directly, and callers use
+the canonical contracts crate; the only broker-local alias retained is the
+typed `InvoiceJobStatusEnvelope` specialization. Workspace check, strict
+Clippy, architecture-ledger, and zero-source-scan checks pass.
+
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current
