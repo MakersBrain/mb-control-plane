@@ -1,30 +1,32 @@
 //! HTTP handlers and external-effect adapters for carrier-secret workflows.
 
-use super::{
-    CarrierReply, CarrierScope, CarrierSecretsError, CarrierSecretsState, DeletePreparation,
-    UpsertPreparation,
-};
 pub use super::{
     CarrierCredentials, CarrierSecretBody, CarrierSecretDeleteResponse, CarrierSecretResponse,
     ResolveCarrierSecretBody,
 };
-use super::{clear_cleanup, complete_delete, complete_upsert, prepare_delete, prepare_targets,
-    prepare_upsert, validate};
+use super::{
+    CarrierReply, CarrierScope, CarrierSecretsError, CarrierSecretsState, DeletePreparation,
+    UpsertPreparation,
+};
+use super::{
+    clear_cleanup, complete_delete, complete_upsert, prepare_delete, prepare_targets,
+    prepare_upsert, validate,
+};
 use crate::command::validate_idempotency_key;
-use crate::transport::ApiTransportConfig;
 use crate::router::{PublicRouteSpec, RouteAccess};
+use crate::transport::ApiTransportConfig;
 use axum::extract::{Extension, Path};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::{Json, Router};
-use control_persistence::{Store, TenantStore};
 use control_persistence::api_carrier_secrets::{CarrierSecretResolver, ResolveReference};
 use control_persistence::service_instances::ServiceEndpoint;
+use control_persistence::{Store, TenantStore};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use uuid::Uuid;
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
-use std::collections::HashMap;
+use uuid::Uuid;
 
 trait TraceRequestBuilderExt: Sized {
     fn with_current_trace_context(self) -> Self;
@@ -105,7 +107,10 @@ where
     S: Clone + Send + Sync + 'static,
 {
     Router::new()
-        .route("/internal/v1/carrier-secrets/resolve", axum::routing::post(resolve))
+        .route(
+            "/internal/v1/carrier-secrets/resolve",
+            axum::routing::post(resolve),
+        )
         .layer(Extension(state))
 }
 
@@ -159,7 +164,9 @@ fn application_scope(scope: &WorkshopScope) -> CarrierScope {
 fn application_error(error: CarrierSecretsError) -> ApiError {
     match error {
         CarrierSecretsError::Unauthenticated => CarrierSecretsError::Unauthenticated,
-        CarrierSecretsError::Forbidden | CarrierSecretsError::StaleAuthority => CarrierSecretsError::Forbidden,
+        CarrierSecretsError::Forbidden | CarrierSecretsError::StaleAuthority => {
+            CarrierSecretsError::Forbidden
+        }
         CarrierSecretsError::NotFound => CarrierSecretsError::NotFound,
         CarrierSecretsError::Validation(message) => CarrierSecretsError::Validation(message),
         CarrierSecretsError::ProviderDisabled => {
@@ -173,19 +180,20 @@ fn application_error(error: CarrierSecretsError) -> ApiError {
                 CarrierSecretsError::Validation("Idempotency-Key contains invalid characters")
             }
             control_persistence::api_commands::CommandError::PayloadMismatch => {
-                CarrierSecretsError::Conflict("Idempotency-Key was already used for another request")
+                CarrierSecretsError::Conflict(
+                    "Idempotency-Key was already used for another request",
+                )
             }
             control_persistence::api_commands::CommandError::Canonicalization => {
-                CarrierSecretsError::Internal(anyhow::Error::new(error))
+                CarrierSecretsError::ContractDrift
             }
             control_persistence::api_commands::CommandError::Persistence(error) => error.into(),
         },
         CarrierSecretsError::Persistence(error) => error.into(),
         error @ (CarrierSecretsError::CarrierPersistence(_)
         | CarrierSecretsError::ContractDrift
-        | CarrierSecretsError::UnknownOutcome) => ApiError::Internal(error.into()),
+        | CarrierSecretsError::UnknownOutcome) => error,
         CarrierSecretsError::Conflict(message) => CarrierSecretsError::Conflict(message),
-        CarrierSecretsError::Internal(error) => CarrierSecretsError::Internal(error),
     }
 }
 
@@ -224,7 +232,7 @@ fn odoo(
         endpoint.database_reference.as_deref(),
         timeout,
     )
-    .map_err(|error| ApiError::Internal(anyhow::Error::new(error)))
+    .map_err(|_| ApiError::ServiceUnavailable)
 }
 
 async fn driver(
@@ -252,9 +260,7 @@ async fn driver(
         .await
         .map_err(|_| application_error(CarrierSecretsError::UnknownOutcome))?;
     if !response.status().is_success() {
-        return Err(ApiError::Internal(anyhow::anyhow!(
-            "deployment driver refused carrier secret operation"
-        )));
+        return Err(ApiError::ServiceUnavailable);
     }
     response
         .json::<Value>()
@@ -268,9 +274,7 @@ async fn delete_storage(
     idempotency_key: &str,
     reference: &str,
 ) -> ApiResult<()> {
-    let secret_id = parse_storage_id(reference, workshop).ok_or_else(|| {
-        ApiError::Internal(anyhow::anyhow!("carrier cleanup reference contract drift"))
-    })?;
+    let secret_id = parse_storage_id(reference, workshop).ok_or(ApiError::ContractDrift)?;
     let result = driver(
         state,
         workshop,
@@ -460,12 +464,9 @@ pub async fn targets(
     Extension(state): Extension<Arc<AppState>>,
     Extension(scope): Extension<WorkshopScope>,
 ) -> ApiResult<Json<Vec<CarrierTargetResponse>>> {
-    let endpoint = prepare_targets(
-        &application_state(&state),
-        application_scope(&scope),
-    )
-    .await
-    .map_err(application_error)?;
+    let endpoint = prepare_targets(&application_state(&state), application_scope(&scope))
+        .await
+        .map_err(application_error)?;
     let targets = odoo(&endpoint, state.request_timeout)?
         .carrier_targets()
         .await
@@ -480,7 +481,9 @@ pub async fn upsert(
     headers: HeaderMap,
     Json(body): Json<CarrierSecretBody>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let client_key = validate_idempotency_key(&headers).map_err(|_| CarrierSecretsError::Validation("Idempotency-Key contains invalid characters"))?;
+    let client_key = validate_idempotency_key(&headers).map_err(|_| {
+        CarrierSecretsError::Validation("Idempotency-Key contains invalid characters")
+    })?;
     match prepare_upsert(
         &application_state(&state),
         application_scope(&scope),
@@ -512,17 +515,12 @@ pub async fn upsert(
                 delete_storage(&state,workshop,&cleanup_key,pending).await.map_err(|_| {
                     ApiError::Conflict("A previous carrier credential rotation is still awaiting secure cleanup")
                 })?;
-                clear_cleanup(
-                    &application_state(&state),
-                    workshop,
-                    secret_id,
-                    pending,
-                )
-                .await
-                .map_err(application_error)?;
+                clear_cleanup(&application_state(&state), workshop, secret_id, pending)
+                    .await
+                    .map_err(application_error)?;
             }
-            let credentials = serde_json::to_value(&body.credentials)
-                .map_err(|error| ApiError::Internal(error.into()))?;
+            let credentials =
+                serde_json::to_value(&body.credentials).map_err(|_| ApiError::ContractDrift)?;
             let secret_ref = execute_upsert_effects(
                 &LiveCarrierEffects(&state),
                 UpsertEffectRequest {
@@ -578,7 +576,9 @@ pub async fn delete(
     headers: HeaderMap,
     Path((_workshop, secret_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let client_key = validate_idempotency_key(&headers).map_err(|_| CarrierSecretsError::Validation("Idempotency-Key contains invalid characters"))?;
+    let client_key = validate_idempotency_key(&headers).map_err(|_| {
+        CarrierSecretsError::Validation("Idempotency-Key contains invalid characters")
+    })?;
     match prepare_delete(
         &application_state(&state),
         application_scope(&scope),
@@ -653,14 +653,14 @@ pub async fn resolve(
         },
     )
     .await
-        .map_err(|error| match error {
-            crate::internal::TenantBridgeAuthorizationError::Unauthenticated => {
-                CarrierSecretsError::Unauthenticated
-            }
-            crate::internal::TenantBridgeAuthorizationError::Persistence(error) => {
-                CarrierSecretsError::Persistence(error)
-            }
-        })?;
+    .map_err(|error| match error {
+        crate::internal::TenantBridgeAuthorizationError::Unauthenticated => {
+            CarrierSecretsError::Unauthenticated
+        }
+        crate::internal::TenantBridgeAuthorizationError::Persistence(error) => {
+            CarrierSecretsError::Persistence(error)
+        }
+    })?;
     let query = ResolveReference::new(
         body.workshop_id,
         body.company_id,
@@ -680,7 +680,7 @@ pub async fn resolve(
         .resolve(&reference)
         .map_err(|_| ApiError::NotFound)?;
     let credentials: Value =
-        serde_json::from_str(&serialized).map_err(|error| ApiError::Internal(error.into()))?;
+        serde_json::from_str(&serialized).map_err(|_| ApiError::ContractDrift)?;
     let valid = serde_json::from_value::<CarrierCredentials>(credentials.clone())
         .ok()
         .is_some_and(|stored| {
@@ -694,9 +694,7 @@ pub async fn resolve(
             .is_ok()
         });
     if !valid {
-        return Err(ApiError::Internal(anyhow::anyhow!(
-            "stored carrier secret contract drift"
-        )));
+        return Err(ApiError::ContractDrift);
     }
     Ok(resolved(credentials))
 }
@@ -735,7 +733,7 @@ mod tests {
                 .expect("events")
                 .push(format!("delete:{key}"));
             if self.delete_error {
-                Err(ApiError::Internal(anyhow::anyhow!("delete")))
+                Err(ApiError::UnknownOutcome)
             } else {
                 Ok(())
             }
@@ -886,7 +884,7 @@ mod tests {
             &binding,
         )
         .await;
-        assert!(matches!(result, Err(ApiError::Internal(_))));
+        assert!(matches!(result, Err(ApiError::UnknownOutcome)));
         assert_eq!(
             *effects.events.lock().expect("events"),
             ["unbind", "delete:carrier-secret:delete", "bind"]

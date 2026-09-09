@@ -1,7 +1,6 @@
 //! Carrier-secret HTTP contracts and durable application orchestration.
 
 /// HTTP handlers and external-effect adapters for carrier-secret workflows.
-#[path = "carrier_http.rs"]
 pub mod http;
 
 use axum::http::StatusCode;
@@ -185,9 +184,6 @@ pub enum CarrierSecretsError {
     /// Stable public conflict message from an external provider.
     #[error("carrier-secret operation conflicted: {0}")]
     Conflict(&'static str),
-    /// Internal implementation failure safe to project as a bounded error.
-    #[error(transparent)]
-    Internal(#[from] anyhow::Error),
 }
 
 /// Replay or in-progress HTTP result.
@@ -723,9 +719,9 @@ impl axum::response::IntoResponse for CarrierSecretsError {
             Self::ProviderDisabled => {
                 crate::error::ApiErrorKind::Conflict("The shipping provider is not enabled")
             }
-            Self::ServiceUnavailable => crate::error::ApiErrorKind::Conflict(
-                "Odoo carrier configuration is unavailable",
-            ),
+            Self::ServiceUnavailable => {
+                crate::error::ApiErrorKind::Conflict("Odoo carrier configuration is unavailable")
+            }
             Self::Conflict(message) => crate::error::ApiErrorKind::Conflict(message),
             Self::Command(error) => match error {
                 CommandError::InvalidIdempotencyKey => crate::error::ApiErrorKind::Validation(
@@ -744,14 +740,14 @@ impl axum::response::IntoResponse for CarrierSecretsError {
             Self::Persistence(_error) => crate::error::ApiErrorKind::Internal(
                 crate::error::BoundedInternalError::new(["database"], false),
             ),
-            Self::CarrierPersistence(_) | Self::ContractDrift => crate::error::ApiErrorKind::Internal(
-                crate::error::BoundedInternalError::new(["contract_drift"], false),
-            ),
+            Self::CarrierPersistence(_) | Self::ContractDrift => {
+                crate::error::ApiErrorKind::Internal(crate::error::BoundedInternalError::new(
+                    ["contract_drift"],
+                    false,
+                ))
+            }
             Self::UnknownOutcome => crate::error::ApiErrorKind::Internal(
                 crate::error::BoundedInternalError::new(["unknown_outcome"], false),
-            ),
-            Self::Internal(_) => crate::error::ApiErrorKind::Internal(
-                crate::error::BoundedInternalError::new(["internal"], false),
             ),
         };
         crate::error::into_response(kind)

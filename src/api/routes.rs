@@ -724,13 +724,15 @@ async fn bridge_carrier_scope(mut request: AxumRequest, next: axum::middleware::
         return ApiError::Internal(anyhow::anyhow!("carrier route authority is missing"))
             .into_response();
     };
-    request.extensions_mut().insert(control_api::carrier_secrets::CarrierScope {
-        workshop_id: scope.workshop_id,
-        principal_id: scope.principal_id,
-        role: scope.role,
-        authority_epoch: scope.authority_epoch,
-        permission: scope.permission,
-    });
+    request
+        .extensions_mut()
+        .insert(control_api::carrier_secrets::CarrierScope {
+            workshop_id: scope.workshop_id,
+            principal_id: scope.principal_id,
+            role: scope.role,
+            authority_epoch: scope.authority_epoch,
+            permission: scope.permission,
+        });
     next.run(request).await
 }
 
@@ -745,13 +747,19 @@ where
     let reads = control_api::carrier_secrets::http::read_router::<S>(state.clone())
         .route_layer(axum::middleware::from_fn(bridge_carrier_scope))
         .route_layer(axum::middleware::from_fn_with_state(
-            RouteAuthorization { lookup: lookup.clone(), access: list.access },
+            RouteAuthorization {
+                lookup: lookup.clone(),
+                access: list.access,
+            },
             enforce_route_access,
         ));
     let mutations = control_api::carrier_secrets::http::mutation_router::<S>(state)
         .route_layer(axum::middleware::from_fn(bridge_carrier_scope))
         .route_layer(axum::middleware::from_fn_with_state(
-            RouteAuthorization { lookup, access: upsert.access },
+            RouteAuthorization {
+                lookup,
+                access: upsert.access,
+            },
             enforce_route_access,
         ));
     let _ = (targets, delete);
