@@ -2426,6 +2426,12 @@ Driver application-alias checkpoint (2026-09-09): root `DriverApplication` and
 leaving root code with no forwarding application aliases. Workspace check,
 strict Clippy, architecture-ledger, and zero-source-scan checks pass.
 
+Driver filesystem-helper checkpoint (2026-09-09): recovery directory copying
+and bounded directory-size calculation now live in
+`control_driver::filesystem`. The root driver retains only orchestration and
+consumes these package-owned helpers; focused driver tests, formatting, and
+architecture-ledger checks pass.
+
 Extraction-broker compatibility checkpoint (2026-09-09): the unused root
 `InvoiceProviderDescriptor` re-export was removed. Broker code now uses the
 canonical `control_contracts::InvoiceProviderCapability` directly; the typed
