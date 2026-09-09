@@ -411,6 +411,10 @@ Current measured state:
   maintenance replay lookup`). Completed maintenance responses are now read
   through a package-owned persistence capability before root response
   enrichment.
+- The latest driver persistence checkpoint is `b61e2e1` (`refactor(persistence):
+  own driver operation idempotency`). Legacy driver-operation admission and
+  finalization now live in `control-persistence`; root code retains only
+  replay/status mapping and orchestration.
 - The latest dormant-driver cleanup is `b7bf813` (`refactor: remove dormant
   retention coordinators`). Both unregistered root retention coordinators were
   deleted after repository-wide zero-consumer proof; canonical bounded
