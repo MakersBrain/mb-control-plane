@@ -27,7 +27,7 @@ use control_driver::application::{
     valid_job_secret_name, valid_resource_key, valid_runtime_name, valid_sha256_hex,
     validate_digest_pinned_image, validate_hostname, validate_retained_job_secrets,
     validate_s3_storage_ref, validate_secret_relative_path, validate_storage_ref,
-    validate_tenant_domain, write_secret,
+    validate_tenant_domain, write_protected_configuration, write_secret,
 };
 use control_driver::host_guard;
 use control_driver::recovery_contracts::{
@@ -3127,54 +3127,6 @@ fn odoo_postgres_password(state: &DriverState) -> Result<String, DriverError> {
 
 fn postgres_admin_password(state: &DriverState) -> Result<String, DriverError> {
     secret_value(&state.config.postgres_admin_password_path, 65_536).map_err(DriverError::internal)
-}
-
-fn write_protected_configuration(path: &Path, value: &str) -> std::io::Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    if value.is_empty() || value.len() > 65_536 || value.contains('\0') || !value.ends_with('\n') {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "configuration must be bounded UTF-8 text",
-        ));
-    }
-    let parent = path
-        .parent()
-        .ok_or_else(|| std::io::Error::other("configuration path has no parent"))?;
-    if path.exists() {
-        let metadata = std::fs::symlink_metadata(path)?;
-        if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
-            return Err(std::io::Error::other(
-                "configuration target is not a regular file",
-            ));
-        }
-        if std::fs::read_to_string(path)? == value {
-            return Ok(());
-        }
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "populated runtime configuration cannot be overwritten",
-        ));
-    }
-    let temporary = parent.join(format!(".odoo-config-{}.tmp", Uuid::new_v4()));
-    let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o640)
-            .open(&temporary)?;
-        std::io::Write::write_all(&mut file, value.as_bytes())?;
-        file.sync_all()?;
-        // Docker jobs run as the image's unprivileged user and are explicitly
-        // added to group 0.  Keep the configuration private to root and that
-        // group, matching the other ephemeral job-secret files.
-        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o640))?;
-        std::fs::rename(&temporary, path)?;
-        std::fs::File::open(parent)?.sync_all()
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
 }
 
 async fn active_odoo_runtime_url(state: &DriverState) -> Result<String, DriverError> {

@@ -185,6 +185,53 @@ pub fn validate_retained_job_secrets(root: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Atomically creates protected runtime configuration without overwriting a
+/// populated file with different bytes.
+pub fn write_protected_configuration(path: &Path, value: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    if value.is_empty() || value.len() > 65_536 || value.contains('\0') || !value.ends_with('\n') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "configuration must be bounded UTF-8 text",
+        ));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("configuration path has no parent"))?;
+    if path.exists() {
+        let metadata = std::fs::symlink_metadata(path)?;
+        if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+            return Err(std::io::Error::other(
+                "configuration target is not a regular file",
+            ));
+        }
+        if std::fs::read_to_string(path)? == value {
+            return Ok(());
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "populated runtime configuration cannot be overwritten",
+        ));
+    }
+    let temporary = parent.join(format!(".odoo-config-{}.tmp", Uuid::new_v4()));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o640)
+            .open(&temporary)?;
+        std::io::Write::write_all(&mut file, value.as_bytes())?;
+        file.sync_all()?;
+        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o640))?;
+        std::fs::rename(&temporary, path)?;
+        std::fs::File::open(parent)?.sync_all()
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
 impl DriverError {
     /// Creates a client-side bad-request error.
     pub fn bad(message: impl Into<String>) -> Self {
