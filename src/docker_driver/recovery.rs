@@ -696,7 +696,7 @@ pub(super) async fn drain_workshop_operations(
             .await
             .map_err(DriverError::internal)?;
         let active =
-            control_persistence::lifecycle::count_in_flight_invoice_operations(&mut *tx, workshop)
+            control_persistence::lifecycle::count_in_flight_invoice_operations(&mut tx, workshop)
                 .await
                 .map_err(DriverError::internal)?;
         tx.commit().await.map_err(DriverError::internal)?;
