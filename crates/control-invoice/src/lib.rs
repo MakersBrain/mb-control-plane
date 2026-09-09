@@ -1,6 +1,8 @@
 //! Provider-neutral invoice and classified-document domain models.
 #![forbid(unsafe_code)]
 
+/// HTTP extraction broker application and provider orchestration.
+pub mod broker;
 /// Command-line application for deterministic document extraction.
 pub mod cli;
 /// Classified-document models referenced by invoice pages.

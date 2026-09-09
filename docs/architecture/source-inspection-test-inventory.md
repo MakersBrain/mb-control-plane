@@ -124,11 +124,11 @@ priority.
 ### Public root exports
 
 `src/lib.rs` publicly exports the remaining root composition modules: `api`,
-`api_error`, `docker_driver`, `error_reporting`, `extraction_broker`,
-`mail_gateway`, `openapi`, and `telemetry`.
+`api_error`, `docker_driver`, `error_reporting`, `mail_gateway`, `openapi`,
+and `telemetry`.
 Invoice models, input inspection, inventory-label normalization, and PDF
-assembly, and the `mb-invoice-extract` CLI are now owned by the
-`control-invoice` package.
+assembly, the `mb-invoice-extract` CLI, and the extraction broker are now
+owned by the `control-invoice` package.
 The former root `command`, `modules`, `config`, `startup_config`,
 `api::app`, and `config::Config` compatibility exports have been removed;
 migration and process startup configuration are package-owned.

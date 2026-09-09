@@ -2482,8 +2482,8 @@ root configuration module is deleted and the migration binary imports the
 canonical persistence capability. Persistence tests and workspace checks pass.
 
 Completion-boundary audit (2026-09-09): remaining root implementation is
-limited to coordinated application verticals (`api`, `mail_gateway`, document
-broker/integration processing, and their composition adapters); shared telemetry and
+limited to coordinated application verticals (`api`, `mail_gateway`, and their
+composition adapters); shared telemetry and
 error classification are intentionally retained as cross-process composition
 infrastructure. No additional isolated compatibility shim can be removed
 without first moving one of those complete verticals. Live Docker recovery
@@ -2539,6 +2539,12 @@ classification and request trace propagation. The extraction broker imports
 those package-owned adapters directly; the root integrations module and its
 provider implementations are deleted. The focused `control-invoice` suite
 now passes 50 tests, including the moved provider tests.
+
+Extraction-broker checkpoint (2026-09-09): the HTTP extraction broker,
+provider admission, bounded job lifecycle, and broker source-inspection tests
+now live in `control-invoice::broker`. The document-extraction binary invokes
+the package-owned broker directly; the root broker module is deleted. The
+focused package suite now passes 65 tests.
 
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,

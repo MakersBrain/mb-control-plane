@@ -2,10 +2,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use control_invoice::broker::{BrokerConfig, BrokerState, app_shared, shutdown_invoice_jobs};
 use control_process_runtime::{shutdown_signal, supervise_shutdown};
-use mb_control_plane::extraction_broker::{
-    BrokerConfig, BrokerState, app_shared, shutdown_invoice_jobs,
-};
 
 fn startup_failure(error_class: &'static str) -> ExitCode {
     // The telemetry subscriber is unavailable during early validation. Keep

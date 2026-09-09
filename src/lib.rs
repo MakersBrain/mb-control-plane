@@ -2,7 +2,6 @@ pub mod api;
 pub mod api_error;
 pub mod docker_driver;
 pub mod error_reporting;
-pub mod extraction_broker;
 pub mod mail_gateway;
 pub mod openapi;
 pub(crate) mod outbound_http;
