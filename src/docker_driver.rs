@@ -1154,15 +1154,14 @@ async fn begin_recovery_maintenance(
     state: &DriverState,
     lease: &RecoveryRouteEffectLease,
 ) -> Result<(), DriverError> {
-    let begun = sqlx::query_scalar::<_, bool>(
-        "select control.begin_workshop_route_maintenance($1,$2,$3,$4,$5)",
+    let begun = control_persistence::driver_postgres::begin_workshop_route_maintenance(
+        &state.persistence.ledger,
+        lease.effect_run_id,
+        lease.instance_owner,
+        lease.execution_token,
+        lease.resource_lease_token,
+        lease.fence_token,
     )
-    .bind(lease.effect_run_id)
-    .bind(lease.instance_owner)
-    .bind(lease.execution_token)
-    .bind(lease.resource_lease_token)
-    .bind(lease.fence_token)
-    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     if !begun {

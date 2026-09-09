@@ -351,6 +351,28 @@ pub async fn finish_workshop_route_maintenance_exit(
     .map_err(PersistenceError::from)?)
 }
 
+/// Begins recovery route maintenance under its exact effect lease.
+pub async fn begin_workshop_route_maintenance(
+    pool: &PgPool,
+    effect_run_id: Uuid,
+    instance_owner: Uuid,
+    execution_token: Uuid,
+    resource_lease_token: Uuid,
+    fence_token: i64,
+) -> Result<bool, DriverPostgresError> {
+    Ok(
+        sqlx::query_scalar("select control.begin_workshop_route_maintenance($1,$2,$3,$4,$5)")
+            .bind(effect_run_id)
+            .bind(instance_owner)
+            .bind(execution_token)
+            .bind(resource_lease_token)
+            .bind(fence_token)
+            .fetch_one(pool)
+            .await
+            .map_err(PersistenceError::from)?,
+    )
+}
+
 /// Ensures that a login role and its owned database exist.
 ///
 /// The return value is `true` only when this call created the role. Existing
