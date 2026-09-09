@@ -2390,6 +2390,14 @@ larger `build_application` composition boundary for the next tranche. Driver
 tests, workspace check, strict Clippy, architecture-ledger, and zero-source-scan
 checks pass.
 
+Driver startup-files checkpoint (2026-09-09): filesystem and startup-secret
+preparation was extracted into `control_driver::application::prepare_startup_files`.
+The root driver now delegates secret-file creation, scoped directory checks,
+job-secret cleanup, route/backup roots, and Odoo host-guard preparation to the
+package while retaining database and transport assembly. Driver and root tests,
+workspace check, strict Clippy, architecture-ledger, and zero-source-scan checks
+pass.
+
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current
