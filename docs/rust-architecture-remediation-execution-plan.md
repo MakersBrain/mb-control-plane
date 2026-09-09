@@ -2297,6 +2297,13 @@ variant were removed. Socket configuration and client construction are now
 represented solely by the package-owned transport boundary; the root retains
 only configuration lookup and the active trace adapter.
 
+Driver secret-path checkpoint (2026-09-09): the root
+`validated_secret_relative_path` forwarding helper was removed. Docker, Quadlet,
+and recovery mount paths now invoke the package-owned validator directly while
+preserving the existing bounded driver error projection. Mount-scope tests,
+workspace compilation, strict Clippy, architecture ledgers, and zero-source-
+scan checks pass.
+
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current
