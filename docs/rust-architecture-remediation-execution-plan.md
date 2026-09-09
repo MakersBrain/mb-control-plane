@@ -2448,6 +2448,10 @@ of hostname fields from driver payloads now lives in
 `control_driver::application`; root route orchestration consumes the typed
 helper directly. Focused driver tests and architecture checks pass.
 
+Driver PostgreSQL-CA checkpoint (2026-09-09): optional PostgreSQL CA bind-mount
+construction now lives in `control_driver::application`; the root driver only
+supplies configured state and retains no duplicate path or mount policy.
+
 Extraction-broker compatibility checkpoint (2026-09-09): the unused root
 `InvoiceProviderDescriptor` re-export was removed. Broker code now uses the
 canonical `control_contracts::InvoiceProviderCapability` directly; the typed
