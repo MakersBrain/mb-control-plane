@@ -264,6 +264,104 @@ pub fn secret_value(path: &Path, length: usize) -> std::io::Result<String> {
     Ok(value)
 }
 
+/// Prepares the driver's private startup directories and one-shot secret
+/// files before any runtime application state is retained.
+pub fn prepare_startup_files(
+    config: &mut crate::config::DriverStartupConfig,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(&config.secret_root)?;
+    normalize_secret_permissions(&config.secret_root)?;
+    let bridge_token = config
+        .odoo_bridge_token
+        .take()
+        .ok_or_else(|| std::io::Error::other("driver Odoo bridge token was already consumed"))?;
+    write_secret(&config.odoo_bridge_token_path, &bridge_token)?;
+    let odoo_postgres_password = config.odoo_postgres_password.take().ok_or_else(|| {
+        std::io::Error::other("driver Odoo PostgreSQL password was already consumed")
+    })?;
+    write_secret(&config.odoo_postgres_password_path, &odoo_postgres_password)?;
+    let postgres_admin_password = config.postgres_admin_password.take().ok_or_else(|| {
+        std::io::Error::other("driver PostgreSQL admin password was already consumed")
+    })?;
+    write_secret(
+        &config.postgres_admin_password_path,
+        &postgres_admin_password,
+    )?;
+
+    let expected_odoo_client_root = match config.backend {
+        crate::runtime::RuntimeBackendKind::Docker => PathBuf::from("/run/mb-odoo-client-secrets"),
+        crate::runtime::RuntimeBackendKind::Quadlet => {
+            Path::new(&config.runtime_secret_source).join("runtime/odoo-clients")
+        }
+    };
+    if config.odoo_client_secret_root != expected_odoo_client_root {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "DRIVER_ODOO_CLIENT_SECRET_ROOT must use the isolated Odoo client mount",
+        ));
+    }
+    std::fs::create_dir_all(&config.odoo_client_secret_root)?;
+    normalize_secret_permissions(&config.odoo_client_secret_root)?;
+    if config.backend == crate::runtime::RuntimeBackendKind::Docker {
+        std::os::unix::fs::chown(
+            &config.odoo_client_secret_root,
+            Some(config.odoo_uid),
+            Some(config.odoo_gid),
+        )?;
+    }
+
+    let expected_paperless_client_root = match config.backend {
+        crate::runtime::RuntimeBackendKind::Docker => {
+            PathBuf::from("/run/mb-paperless-client-secrets")
+        }
+        crate::runtime::RuntimeBackendKind::Quadlet => {
+            Path::new(&config.runtime_secret_source).join("runtime/paperless-clients")
+        }
+    };
+    if config.paperless_client_secret_root != expected_paperless_client_root {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "DRIVER_PAPERLESS_CLIENT_SECRET_ROOT must use the isolated Paperless client mount",
+        ));
+    }
+    std::fs::create_dir_all(&config.paperless_client_secret_root)?;
+    normalize_secret_permissions(&config.paperless_client_secret_root)?;
+
+    let expected_job_root = match config.backend {
+        crate::runtime::RuntimeBackendKind::Docker => PathBuf::from("/run/mb-backup-secrets/jobs"),
+        crate::runtime::RuntimeBackendKind::Quadlet => {
+            Path::new(&config.runtime_secret_source).join("jobs")
+        }
+    };
+    if config.job_secret_root != expected_job_root {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "DRIVER_JOB_SECRET_ROOT must use the scoped runtime job-secret directory",
+        ));
+    }
+    secure_directory(&config.job_secret_root)?;
+    if config.backend == crate::runtime::RuntimeBackendKind::Docker {
+        clear_stale_job_secrets(&config.job_secret_root)?;
+    } else {
+        validate_retained_job_secrets(&config.job_secret_root)?;
+    }
+    secure_directory(
+        config
+            .job_secret_root
+            .parent()
+            .ok_or_else(|| std::io::Error::other("validated job-secret root has no parent"))?
+            .join("runtime")
+            .as_path(),
+    )?;
+    std::fs::create_dir_all(&config.route_root)?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&config.route_root, std::fs::Permissions::from_mode(0o750))?;
+    }
+    crate::host_guard::SharedOdooHostGuard::prepare(&config.route_root)?;
+    std::fs::create_dir_all(&config.backup_root)
+}
+
 impl DriverError {
     /// Creates a client-side bad-request error.
     pub fn bad(message: impl Into<String>) -> Self {

@@ -20,13 +20,13 @@ use url::Url;
 use uuid::Uuid;
 
 use control_driver::application::{
-    DriverAdmission, DriverError, DriverTransport, ResourceLockRegistry, clear_stale_job_secrets,
-    fleet_reconciliation_inconclusive, normalize_secret_permissions, readiness_status,
+    DriverAdmission, DriverError, DriverTransport, ResourceLockRegistry,
+    fleet_reconciliation_inconclusive, prepare_startup_files, readiness_status,
     runtime_secret_root, safe_component_path, secret_value, secure_directory, tenant_bridge_secret,
     tenant_key, valid_job_secret_name, valid_resource_key, valid_runtime_name, valid_sha256_hex,
-    validate_digest_pinned_image, validate_hostname, validate_retained_job_secrets,
-    validate_s3_storage_ref, validate_secret_relative_path, validate_storage_ref,
-    write_protected_configuration, write_secret,
+    validate_digest_pinned_image, validate_hostname, validate_s3_storage_ref,
+    validate_secret_relative_path, validate_storage_ref, write_protected_configuration,
+    write_secret,
 };
 use control_driver::host_guard;
 use control_driver::recovery_contracts::{
@@ -60,6 +60,9 @@ use runtime_backend::*;
 use services::*;
 use startup::*;
 
+#[cfg(test)]
+use control_driver::application::{clear_stale_job_secrets, normalize_secret_permissions};
+
 type DockerDriverConfig = control_driver::config::DriverStartupConfig;
 #[derive(Clone)]
 struct DriverStartupAuthority {
@@ -86,81 +89,7 @@ pub type DriverLifecycle = control_driver::application::DriverLifecycle;
 pub async fn build_application(
     mut config: DockerDriverConfig,
 ) -> anyhow::Result<DriverApplication> {
-    std::fs::create_dir_all(&config.secret_root)?;
-    normalize_secret_permissions(&config.secret_root)?;
-    let bridge_token = std::mem::take(&mut config.odoo_bridge_token)
-        .ok_or_else(|| anyhow::anyhow!("driver Odoo bridge token was already consumed"))?;
-    write_secret(&config.odoo_bridge_token_path, &bridge_token)?;
-    drop(bridge_token);
-    let odoo_postgres_password = std::mem::take(&mut config.odoo_postgres_password)
-        .ok_or_else(|| anyhow::anyhow!("driver Odoo PostgreSQL password was already consumed"))?;
-    write_secret(&config.odoo_postgres_password_path, &odoo_postgres_password)?;
-    drop(odoo_postgres_password);
-    let postgres_admin_password = std::mem::take(&mut config.postgres_admin_password)
-        .ok_or_else(|| anyhow::anyhow!("driver PostgreSQL admin password was already consumed"))?;
-    write_secret(
-        &config.postgres_admin_password_path,
-        &postgres_admin_password,
-    )?;
-    drop(postgres_admin_password);
-    let expected_odoo_client_root = match config.backend {
-        DriverBackendKind::Docker => PathBuf::from("/run/mb-odoo-client-secrets"),
-        DriverBackendKind::Quadlet => {
-            Path::new(&config.runtime_secret_source).join("runtime/odoo-clients")
-        }
-    };
-    if config.odoo_client_secret_root != expected_odoo_client_root {
-        anyhow::bail!("DRIVER_ODOO_CLIENT_SECRET_ROOT must use the isolated Odoo client mount");
-    }
-    std::fs::create_dir_all(&config.odoo_client_secret_root)?;
-    normalize_secret_permissions(&config.odoo_client_secret_root)?;
-    if config.backend == DriverBackendKind::Docker {
-        std::os::unix::fs::chown(
-            &config.odoo_client_secret_root,
-            Some(config.odoo_uid),
-            Some(config.odoo_gid),
-        )?;
-    }
-    let expected_paperless_client_root = match config.backend {
-        DriverBackendKind::Docker => PathBuf::from("/run/mb-paperless-client-secrets"),
-        DriverBackendKind::Quadlet => {
-            Path::new(&config.runtime_secret_source).join("runtime/paperless-clients")
-        }
-    };
-    if config.paperless_client_secret_root != expected_paperless_client_root {
-        anyhow::bail!(
-            "DRIVER_PAPERLESS_CLIENT_SECRET_ROOT must use the isolated Paperless client mount"
-        );
-    }
-    std::fs::create_dir_all(&config.paperless_client_secret_root)?;
-    normalize_secret_permissions(&config.paperless_client_secret_root)?;
-    let expected_job_root = match config.backend {
-        DriverBackendKind::Docker => PathBuf::from("/run/mb-backup-secrets/jobs"),
-        DriverBackendKind::Quadlet => Path::new(&config.runtime_secret_source).join("jobs"),
-    };
-    if config.job_secret_root != expected_job_root {
-        anyhow::bail!("DRIVER_JOB_SECRET_ROOT must use the scoped runtime job-secret directory");
-    }
-    secure_directory(&config.job_secret_root)?;
-    if config.backend == DriverBackendKind::Docker {
-        clear_stale_job_secrets(&config.job_secret_root)?;
-    } else {
-        validate_retained_job_secrets(&config.job_secret_root)?;
-    }
-    secure_directory(
-        &config
-            .job_secret_root
-            .parent()
-            .expect("validated job-secret root has a parent")
-            .join("runtime"),
-    )?;
-    std::fs::create_dir_all(&config.route_root)?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&config.route_root, std::fs::Permissions::from_mode(0o750))?;
-    }
-    host_guard::SharedOdooHostGuard::prepare(&config.route_root)?;
-    std::fs::create_dir_all(&config.backup_root)?;
+    prepare_startup_files(&mut config)?;
     let instance_id = Uuid::new_v4();
     let database_url = std::mem::take(&mut config.database_url)
         .ok_or_else(|| anyhow::anyhow!("driver database URL was already consumed"))?;
