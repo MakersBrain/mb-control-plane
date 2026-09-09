@@ -1366,6 +1366,10 @@ API internal-route credentials are now bundled by
 `control_api::authentication::ApiCredentials`; root state retains one opaque
 capability and delegates route-family authorization to package methods.
 
+Driver digest-pinned image policy is now owned by
+`control_driver::application::validate_digest_pinned_image`; the root keeps
+only environment-specific error labeling.
+
 The startup constructor now consumes `rauthy_admin_key` with `mem::take` while
 building the authenticated client, so the retained `DriverState.config` no
 longer contains that credential; the field is now an `Option` that is consumed

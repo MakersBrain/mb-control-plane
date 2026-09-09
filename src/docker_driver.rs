@@ -22,7 +22,8 @@ use uuid::Uuid;
 
 use control_domain::IntegrationError;
 use control_driver::application::{
-    DriverAdmission, DriverListen, DriverTransport, ResourceLockRegistry, validate_tenant_domain,
+    DriverAdmission, DriverListen, DriverTransport, ResourceLockRegistry,
+    validate_digest_pinned_image, validate_tenant_domain,
 };
 use control_driver::host_guard;
 use control_driver::runtime::RuntimeBackendKind as DriverBackendKind;
@@ -399,19 +400,9 @@ fn required(name: &'static str) -> anyhow::Result<String> {
 }
 
 fn digest_pinned_image(name: &'static str, value: &str) -> anyhow::Result<String> {
-    let valid = value
-        .rsplit_once("@sha256:")
-        .is_some_and(|(repository, digest)| {
-            !repository.trim().is_empty()
-                && digest.len() == 64
-                && digest
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        });
-    if !valid {
-        anyhow::bail!("{name} must be an exact sha256 digest-pinned image reference");
-    }
-    Ok(value.to_owned())
+    validate_digest_pinned_image(value).map_err(|_| {
+        anyhow::anyhow!("{name} must be an exact sha256 digest-pinned image reference")
+    })
 }
 
 fn optional(name: &'static str) -> anyhow::Result<Option<String>> {

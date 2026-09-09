@@ -207,6 +207,30 @@ pub enum TenantDomainError {
     Invalid,
 }
 
+/// Validates an exact SHA-256 digest-pinned image reference.
+pub fn validate_digest_pinned_image(value: &str) -> Result<String, DigestImageError> {
+    let valid = value
+        .rsplit_once("@sha256:")
+        .is_some_and(|(repository, digest)| {
+            !repository.trim().is_empty()
+                && digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        });
+    valid
+        .then(|| value.to_owned())
+        .ok_or(DigestImageError::Invalid)
+}
+
+/// Invalid image reference for a non-development driver environment.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+pub enum DigestImageError {
+    /// The image is missing an exact lower-case SHA-256 digest.
+    #[error("driver image must be digest pinned")]
+    Invalid,
+}
+
 /// Bounded Docker Engine client used by driver effects.
 #[derive(Clone)]
 pub struct DriverRuntimeClient {
@@ -594,6 +618,26 @@ mod tests {
         assert_eq!(
             validate_tenant_domain("tenant_example"),
             Err(TenantDomainError::Invalid)
+        );
+    }
+
+    #[test]
+    fn digest_pinned_image_validation_rejects_unpinned_and_uppercase_values() {
+        let digest = "a".repeat(64);
+        assert_eq!(
+            validate_digest_pinned_image(&format!("registry.example/app@sha256:{digest}")),
+            Ok(format!("registry.example/app@sha256:{digest}"))
+        );
+        assert_eq!(
+            validate_digest_pinned_image("registry.example/app:latest"),
+            Err(DigestImageError::Invalid)
+        );
+        assert_eq!(
+            validate_digest_pinned_image(&format!(
+                "registry.example/app@sha256:{}",
+                "A".repeat(64)
+            )),
+            Err(DigestImageError::Invalid)
         );
     }
 }
