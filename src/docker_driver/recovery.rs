@@ -2564,7 +2564,8 @@ async fn backup_paperless(
     let paperless_directory = directory.join("paperless");
     secure_directory(&paperless_directory).map_err(DriverError::internal)?;
     let dump_relative = relative.join("paperless/database.dump");
-    let postgres_admin_password = super::postgres_admin_password(state)?;
+    let postgres_admin_password = secret_value(&state.config.postgres_admin_password_path, 65_536)
+        .map_err(DriverError::internal)?;
     run_postgres_job_as(
         state,
         &state
@@ -2615,7 +2616,8 @@ async fn restore_paperless(
     let compact = tenant_key(workshop);
     let database = format!("pl_{compact}");
     replace_database_owned(state, &database, &database).await?;
-    let postgres_admin_password = super::postgres_admin_password(state)?;
+    let postgres_admin_password = secret_value(&state.config.postgres_admin_password_path, 65_536)
+        .map_err(DriverError::internal)?;
     run_postgres_job_as(
         state,
         &state.config.docker_resource(format!(

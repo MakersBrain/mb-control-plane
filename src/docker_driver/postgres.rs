@@ -67,7 +67,8 @@ pub(super) async fn run_postgres_job(
     container: &str,
     command: Vec<String>,
 ) -> Result<(), DriverError> {
-    let password = super::postgres_admin_password(state)?;
+    let password = secret_value(&state.config.postgres_admin_password_path, 65_536)
+        .map_err(DriverError::internal)?;
     run_postgres_job_as(
         state,
         container,
@@ -108,7 +109,8 @@ pub(super) async fn run_postgres_job_as(
 }
 
 pub(super) fn postgres_admin_pgpass(state: &DriverState) -> Result<String, DriverError> {
-    let password = super::postgres_admin_password(state)?;
+    let password = secret_value(&state.config.postgres_admin_password_path, 65_536)
+        .map_err(DriverError::internal)?;
     Ok(pgpass_line(
         state,
         &state.config.postgres_admin_user,

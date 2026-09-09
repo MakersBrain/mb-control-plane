@@ -3112,14 +3112,6 @@ fn custom_hostname_routes(payload: &Value) -> Result<Vec<CustomHostnameRoute>, D
     Ok(result)
 }
 
-fn odoo_postgres_password(state: &DriverState) -> Result<String, DriverError> {
-    secret_value(&state.config.odoo_postgres_password_path, 65_536).map_err(DriverError::internal)
-}
-
-fn postgres_admin_password(state: &DriverState) -> Result<String, DriverError> {
-    secret_value(&state.config.postgres_admin_password_path, 65_536).map_err(DriverError::internal)
-}
-
 async fn active_odoo_runtime_url(state: &DriverState) -> Result<String, DriverError> {
     if state.config.backend == DriverBackendKind::Docker {
         return Ok(state.config.odoo_base_url.clone());
