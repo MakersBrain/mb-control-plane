@@ -12,6 +12,23 @@ use control_api::router::{PublicRouteSpec, RouteAccess};
 
 use control_domain::{WorkshopPermission, WorkshopRole};
 
+fn platform_error(error: control_api::platform::PlatformError) -> ApiError {
+    match error {
+        control_api::platform::PlatformError::Forbidden => ApiError::Forbidden,
+        control_api::platform::PlatformError::Validation(message) => ApiError::Validation(message),
+        control_api::platform::PlatformError::NotFound => ApiError::NotFound,
+        control_api::platform::PlatformError::Gone(message) => ApiError::Gone(message),
+        control_api::platform::PlatformError::Conflict(message) => ApiError::Conflict(message),
+        control_api::platform::PlatformError::Precondition(message) => {
+            ApiError::Precondition(message)
+        }
+        control_api::platform::PlatformError::PreconditionFailed(message) => {
+            ApiError::PreconditionFailed(message)
+        }
+        error => ApiError::Internal(error.into()),
+    }
+}
+
 /// Workshop authority admitted by the root route middleware.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct WorkshopScope {
@@ -410,7 +427,7 @@ async fn bridge_platform_read_authority(
 ) -> Response {
     let authority = match state.authorize(scope.principal(), scope.permission()).await {
         Ok(authority) => authority,
-        Err(error) => return super::platform::platform_error(error).into_response(),
+        Err(error) => return platform_error(error).into_response(),
     };
     request.extensions_mut().insert(authority);
     next.run(request).await
@@ -424,7 +441,7 @@ async fn bridge_platform_mutation_authority(
 ) -> Response {
     let authority = match state.authorize(scope.principal(), scope.permission()).await {
         Ok(authority) => authority,
-        Err(error) => return super::platform::platform_error(error).into_response(),
+        Err(error) => return platform_error(error).into_response(),
     };
     request.extensions_mut().insert(authority);
     next.run(request).await
@@ -438,7 +455,7 @@ async fn bridge_privacy_mutation_authority(
 ) -> Response {
     let authority = match state.authorize(scope.principal(), scope.permission()).await {
         Ok(authority) => authority,
-        Err(error) => return super::platform::platform_error(error).into_response(),
+        Err(error) => return platform_error(error).into_response(),
     };
     request.extensions_mut().insert(authority);
     next.run(request).await
@@ -452,7 +469,7 @@ async fn bridge_release_mutation_authority(
 ) -> Response {
     let authority = match state.authorize(scope.principal(), scope.permission()).await {
         Ok(authority) => authority,
-        Err(error) => return super::platform::platform_error(error).into_response(),
+        Err(error) => return platform_error(error).into_response(),
     };
     request.extensions_mut().insert(authority);
     next.run(request).await
