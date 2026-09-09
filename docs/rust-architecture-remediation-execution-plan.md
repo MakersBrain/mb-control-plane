@@ -2304,6 +2304,12 @@ preserving the existing bounded driver error projection. Mount-scope tests,
 workspace compilation, strict Clippy, architecture ledgers, and zero-source-
 scan checks pass.
 
+Driver URL-policy checkpoint (2026-09-09): the root `absolute_http_value`
+forwarding helper was removed. Driver startup now calls the package-owned
+absolute-HTTP validator directly for S3 and configured service URLs, retaining
+only the startup-specific environment-variable error labels. Workspace check,
+strict Clippy, architecture-ledger, and zero-source-scan checks pass.
+
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current
