@@ -30,6 +30,12 @@ use crate::task_supervision::{
 #[derive(Debug)]
 pub struct DriverError(pub StatusCode, pub String);
 
+impl From<crate::runtime::RuntimeError> for DriverError {
+    fn from(error: crate::runtime::RuntimeError) -> Self {
+        Self::internal(error.to_string())
+    }
+}
+
 /// Digest-bound route-projection admission contract.
 #[derive(Clone)]
 pub struct RouteProjectionContract {

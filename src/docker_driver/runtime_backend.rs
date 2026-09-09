@@ -7,52 +7,7 @@ use bytes::Bytes;
 use tokio::io::AsyncWriteExt;
 
 use super::*;
-use control_driver::runtime::{
-    append_environment, parse_job_active, unit_container_name,
-    validate_absolute_directory as runtime_validate_absolute_directory,
-    validate_cli_value as runtime_validate_cli_value, validate_digest as runtime_validate_digest,
-    validate_environment as runtime_validate_environment,
-    validate_job_environment as runtime_validate_job_environment,
-    validate_name as runtime_validate_name, validate_name_or_none as runtime_validate_name_or_none,
-    validate_runtime_label as runtime_validate_runtime_label,
-    validate_volume_value as runtime_validate_volume_value,
-};
-
-pub(super) fn validate_name(value: &str) -> Result<(), DriverError> {
-    runtime_validate_name(value).map_err(DriverError::internal)
-}
-
-fn validate_digest(value: &str) -> Result<(), DriverError> {
-    runtime_validate_digest(value).map_err(DriverError::internal)
-}
-
-fn validate_environment(value: &[(String, String)]) -> Result<(), DriverError> {
-    runtime_validate_environment(value).map_err(DriverError::internal)
-}
-
-fn validate_job_environment(key: &str, value: &str) -> Result<(), DriverError> {
-    runtime_validate_job_environment(key, value).map_err(DriverError::internal)
-}
-
-fn validate_runtime_label(key: &str, value: &Value) -> Result<(), DriverError> {
-    runtime_validate_runtime_label(key, value).map_err(DriverError::internal)
-}
-
-fn validate_cli_value(value: &str) -> Result<(), DriverError> {
-    runtime_validate_cli_value(value).map_err(DriverError::internal)
-}
-
-fn validate_name_or_none(value: &str) -> Result<(), DriverError> {
-    runtime_validate_name_or_none(value).map_err(DriverError::internal)
-}
-
-fn validate_volume_value(value: &str) -> Result<(), DriverError> {
-    runtime_validate_volume_value(value).map_err(DriverError::internal)
-}
-
-fn validate_absolute_directory(path: &Path) -> Result<(), DriverError> {
-    runtime_validate_absolute_directory(path).map_err(DriverError::internal)
-}
+use control_driver::runtime::{append_environment, parse_job_active, unit_container_name};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

@@ -37,8 +37,11 @@ use control_driver::host_guard;
 use control_driver::recovery_contracts::{
     RECOVERY_FORMAT_V2, RecoveryComponent, RecoveryManifest, S3BackupConfig, StoredRecovery,
 };
-use control_driver::runtime::RuntimeBackendKind as DriverBackendKind;
-use control_driver::runtime::validate_name;
+use control_driver::runtime::{
+    RuntimeBackendKind as DriverBackendKind, validate_absolute_directory, validate_cli_value,
+    validate_digest, validate_environment, validate_job_environment, validate_name,
+    validate_name_or_none, validate_runtime_label, validate_volume_value,
+};
 use control_driver::startup_report::StartupReport;
 use control_driver::task_supervision::{DriverTaskSupervisorConfig, new_driver_task_supervisor};
 use control_odoo_client::{ErasureReplayCommand, OdooClient, TenantBootstrapCommand};
