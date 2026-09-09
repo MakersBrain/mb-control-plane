@@ -342,6 +342,15 @@ pub fn safe_component_path(value: &str) -> bool {
             .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
 }
 
+/// Validates an exact lower-case, unprefixed SHA-256 hexadecimal digest.
+#[must_use]
+pub fn valid_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 /// Returns the runtime-secret directory adjacent to the validated job root.
 #[must_use]
 pub fn runtime_secret_root(job_secret_root: &Path) -> Option<PathBuf> {
@@ -858,6 +867,14 @@ mod tests {
         assert!(!safe_component_path("/etc/passwd"));
         assert!(!safe_component_path("odoo/file name.enc"));
         assert!(!safe_component_path("odoo/file;touch-pwned.enc"));
+    }
+
+    #[test]
+    fn sha256_hex_validation_is_exact_and_lowercase() {
+        assert!(valid_sha256_hex(&"a".repeat(64)));
+        assert!(!valid_sha256_hex(&"A".repeat(64)));
+        assert!(!valid_sha256_hex(&"a".repeat(63)));
+        assert!(!valid_sha256_hex(&format!("{}g", "a".repeat(63))));
     }
 
     #[test]

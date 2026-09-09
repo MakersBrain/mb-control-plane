@@ -2088,11 +2088,11 @@ async fn restore_remote_recovery_inner(
         if !names.insert(component.name.as_str())
             || !safe_component_path(&component.path)
             || component.size_bytes < 0
-            || !valid_sha256(&component.sha256)
+            || !valid_sha256_hex(&component.sha256)
             || !component
                 .plaintext_sha256
                 .as_deref()
-                .is_some_and(valid_sha256)
+                .is_some_and(valid_sha256_hex)
         {
             return Err(DriverError::bad(
                 "remote recovery component list is invalid",
@@ -2409,11 +2409,11 @@ pub(super) fn verify_recovery_directory(
         if !names.insert(component.name.as_str())
             || !safe_component_path(&component.path)
             || component.size_bytes < 0
-            || !valid_sha256(&component.sha256)
+            || !valid_sha256_hex(&component.sha256)
             || component
                 .plaintext_sha256
                 .as_deref()
-                .is_some_and(|digest| !valid_sha256(digest))
+                .is_some_and(|digest| !valid_sha256_hex(digest))
         {
             return Err(DriverError::bad("recovery component list is invalid"));
         }
@@ -2447,13 +2447,6 @@ fn normalized_scope(scope: &[String]) -> std::collections::BTreeSet<&str> {
     scope.iter().map(String::as_str).collect()
 }
 
-fn valid_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
 pub(super) fn recovery_component(
     name: &str,
     relative: &str,
@@ -2481,7 +2474,7 @@ pub(super) fn encrypted_recovery_component(
         .map_err(DriverError::internal)?
         .trim()
         .to_owned();
-    if !valid_sha256(&plaintext_sha256) {
+    if !valid_sha256_hex(&plaintext_sha256) {
         return Err(DriverError::bad("invalid plaintext recovery checksum"));
     }
     std::fs::remove_file(checksum_path).map_err(DriverError::internal)?;
