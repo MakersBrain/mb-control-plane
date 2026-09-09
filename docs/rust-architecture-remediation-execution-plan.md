@@ -2348,6 +2348,12 @@ package-owned overview store directly at each capability boundary. API tests,
 workspace check, strict Clippy, architecture-ledger, and zero-source-scan
 checks pass.
 
+API mutation-store checkpoint (2026-09-09): the root
+`platform_mutation_store` constructor alias was removed. Platform, governance,
+privacy, and release composition sites now instantiate the package-owned
+mutation store directly. API tests, workspace check, strict Clippy,
+architecture-ledger, and zero-source-scan checks pass.
+
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current
