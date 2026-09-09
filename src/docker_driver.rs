@@ -25,8 +25,8 @@ use control_driver::application::{
     readiness_status, runtime_secret_root, safe_component_path, secret_mount_payload, secret_value,
     secure_directory, tenant_bridge_secret, tenant_key, valid_job_secret_name, valid_resource_key,
     valid_sha256_hex, validate_digest_pinned_image, validate_hostname, validate_s3_storage_ref,
-    validate_secret_relative_path, validate_storage_ref, write_protected_configuration,
-    write_secret,
+    validate_secret_relative_path, validate_storage_ref, validated_hostname,
+    write_protected_configuration, write_secret,
 };
 use control_driver::config::{DriverStartupConfig, scrub_postgres_admin_url};
 use control_driver::filesystem::{copy_directory, directory_size, write_job_secret};
@@ -2322,13 +2322,13 @@ async fn provision(
         }
     })?;
     let database_ref = database_identity.database_ref();
-    let odoo_hostname = hostname(payload, "public_hostname")?;
+    let odoo_hostname = validated_hostname(payload, "public_hostname")?;
     let paperless_enabled = payload
         .get("paperless_enabled")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let paperless_hostname = if paperless_enabled {
-        Some(hostname(payload, "paperless_hostname")?)
+        Some(validated_hostname(payload, "paperless_hostname")?)
     } else {
         None
     };
@@ -2567,7 +2567,7 @@ async fn apply_route_projection(
                 "route projection database identity drifted".into(),
             ));
         }
-        let public_hostname = hostname(payload, "public_hostname")?;
+        let public_hostname = validated_hostname(payload, "public_hostname")?;
         let custom_hostnames = custom_hostname_routes(payload)?;
         let paperless_mode = payload
             .get("paperless_mode")
@@ -2581,7 +2581,7 @@ async fn apply_route_projection(
             {
                 None
             }
-            "read_write" | "read_only" => Some(hostname(payload, "paperless_hostname")?),
+            "read_write" | "read_only" => Some(validated_hostname(payload, "paperless_hostname")?),
             _ => return Err(DriverError::bad("paperless route mode is invalid")),
         };
         let paperless_container = paperless_hostname.as_ref().map(|_| {
@@ -2618,17 +2618,6 @@ async fn apply_route_projection(
     }))
 }
 
-fn hostname<'a>(payload: &'a Value, key: &str) -> Result<&'a str, DriverError> {
-    let value = payload
-        .get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| DriverError::bad(format!("{key} is required")))?;
-    if !validate_hostname(value) {
-        return Err(DriverError::bad(format!("{key} is invalid")));
-    }
-    Ok(value)
-}
-
 fn custom_hostname_routes(payload: &Value) -> Result<Vec<CustomHostnameRoute>, DriverError> {
     let Some(values) = payload.get("custom_hostnames") else {
         return Ok(Vec::new());
@@ -2649,7 +2638,7 @@ fn custom_hostname_routes(payload: &Value) -> Result<Vec<CustomHostnameRoute>, D
                     && object.contains_key("canonical")
             })
             .ok_or_else(|| DriverError::bad("custom hostname route is invalid"))?;
-        let hostname = hostname(value, "hostname")?.to_owned();
+        let hostname = validated_hostname(value, "hostname")?.to_owned();
         let canonical = object
             .get("canonical")
             .and_then(Value::as_bool)
@@ -3327,8 +3316,10 @@ mod tests {
 
     #[test]
     fn public_hostnames_cannot_inject_gateway_configuration() {
-        assert!(hostname(&json!({"host":"atelier.dev1.makersbrain.net"}), "host").is_ok());
-        assert!(hostname(&json!({"host":"atelier; return 200"}), "host").is_err());
+        assert!(
+            validated_hostname(&json!({"host":"atelier.dev1.makersbrain.net"}), "host").is_ok()
+        );
+        assert!(validated_hostname(&json!({"host":"atelier; return 200"}), "host").is_err());
     }
 
     #[test]

@@ -30,6 +30,25 @@ use crate::task_supervision::{
 #[derive(Debug)]
 pub struct DriverError(pub StatusCode, pub String);
 
+/// Extracts and validates a hostname field from a JSON payload.
+///
+/// # Errors
+///
+/// Returns a bounded driver error when the field is absent or invalid.
+pub fn validated_hostname<'a>(
+    payload: &'a serde_json::Value,
+    key: &str,
+) -> Result<&'a str, DriverError> {
+    let value = payload
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| DriverError::bad(format!("{key} is required")))?;
+    if !validate_hostname(value) {
+        return Err(DriverError::bad(format!("{key} is invalid")));
+    }
+    Ok(value)
+}
+
 /// Builds a read-only Docker or Quadlet secret mount payload.
 ///
 /// # Errors
