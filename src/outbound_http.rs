@@ -1,61 +1,7 @@
-use std::sync::OnceLock;
 #[cfg(test)]
 use std::time::Duration;
 
 use reqwest::header::HeaderValue;
-
-#[allow(dead_code)]
-static TENANT_SERVICE_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-
-#[cfg(test)]
-static TENANT_SERVICE_CLIENT_BUILDS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-/// Starts a client builder for adapters that call an external HTTP API.
-///
-/// This profile deliberately rejects redirects so credentials and request
-/// bodies cannot be forwarded to a location chosen by a dependency. It uses
-/// the workspace's Rustls/WebPKI Reqwest features, keeps Reqwest's environment
-/// proxy discovery enabled, and bounds connection establishment separately
-/// from the adapter-owned total request timeout.
-///
-/// Authentication, total timeout, response limits, and retries remain with the
-/// adapter because their safety and latency requirements are provider-specific.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn external_api_builder(user_agent: &'static str) -> reqwest::ClientBuilder {
-    control_http_client::external_api_builder(user_agent)
-}
-
-/// Starts a client builder for credential-bearing calls to a platform-owned
-/// service. Environment proxies are disabled so internal bearer credentials
-/// cannot be routed through a process-global proxy configuration.
-pub(crate) fn internal_service_builder(user_agent: &'static str) -> reqwest::ClientBuilder {
-    control_http_client::internal_service_builder(user_agent)
-}
-
-/// Returns the process-scoped transport pool used by workshop-owned Odoo
-/// bridge adapters. These are platform-owned services carrying tenant
-/// credentials, so the internal-service profile disables ambient proxies.
-///
-/// The pool deliberately has no total request timeout or authentication
-/// defaults. Those values are tenant- and operation-specific, so adapters add
-/// them to every request. Cloning `reqwest::Client` retains the same connection
-/// pool rather than constructing a new transport.
-#[allow(dead_code)]
-pub(crate) fn tenant_service_client() -> anyhow::Result<reqwest::Client> {
-    let client = TENANT_SERVICE_CLIENT.get_or_init(|| {
-        #[cfg(test)]
-        TENANT_SERVICE_CLIENT_BUILDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-
-        internal_service_builder("mb-control-worker")
-            .build()
-            .map_err(|error| error.to_string())
-    });
-    client
-        .as_ref()
-        .cloned()
-        .map_err(|error| anyhow::anyhow!(error.clone()))
-}
 
 /// Adds the current W3C trace context immediately before an outbound request is sent.
 ///
@@ -121,16 +67,6 @@ mod tests {
     use wiremock::matchers::{header, header_regex, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    #[test]
-    fn tenant_service_transports_are_built_once_per_process() {
-        tenant_service_client().expect("first shared tenant-service client");
-        tenant_service_client().expect("second shared tenant-service client");
-        assert_eq!(
-            TENANT_SERVICE_CLIENT_BUILDS.load(std::sync::atomic::Ordering::SeqCst),
-            1
-        );
-    }
-
     #[derive(Clone, Default)]
     struct RecordedEvents(Arc<Mutex<Vec<String>>>);
 
@@ -165,7 +101,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let response = external_api_builder("mb-policy-test")
+        let response = control_http_client::external_api_builder("mb-policy-test")
             .timeout(Duration::from_secs(2))
             .build()
             .expect("external API client")
@@ -233,7 +169,7 @@ mod tests {
             .await;
 
         async {
-            let client = external_api_builder("mb-policy-test")
+            let client = control_http_client::external_api_builder("mb-policy-test")
                 .timeout(Duration::from_secs(2))
                 .build()
                 .unwrap();
