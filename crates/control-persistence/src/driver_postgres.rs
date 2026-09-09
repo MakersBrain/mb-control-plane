@@ -249,6 +249,19 @@ pub async fn active_runtime_slots(pool: &PgPool) -> Result<Vec<String>, DriverPo
     .map_err(PersistenceError::from)?)
 }
 
+/// Reports whether a release-fleet run currently fences tenant provisioning.
+pub async fn release_fleet_provisioning_fenced(pool: &PgPool) -> Result<bool, DriverPostgresError> {
+    Ok(sqlx::query_scalar(
+        "select exists(
+             select 1 from control.release_fleet_runs
+              where state in ('preflighting','preparing','paused','activating')
+         )",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(PersistenceError::from)?)
+}
+
 /// Ensures that a login role and its owned database exist.
 ///
 /// The return value is `true` only when this call created the role. Existing

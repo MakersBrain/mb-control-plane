@@ -2957,10 +2957,9 @@ async fn provision(
     workshop: Uuid,
     payload: &Value,
 ) -> Result<Value, DriverError> {
-    let fleet_fenced = sqlx::query_scalar::<_, bool>(
-        "select exists(select 1 from control.release_fleet_runs where state in ('preflighting','preparing','paused','activating'))",
+    let fleet_fenced = control_persistence::driver_postgres::release_fleet_provisioning_fenced(
+        &state.persistence.ledger,
     )
-    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     if fleet_fenced {
