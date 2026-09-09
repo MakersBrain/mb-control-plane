@@ -185,7 +185,7 @@ fn required_secret(name: &'static str) -> Result<String, ApiConfigError> {
 }
 
 fn database_url(name: &'static str) -> Result<String, ApiConfigError> {
-    let value = required(name)?;
+    let value = required_secret(name)?;
     validate_database_url(name, &value)?;
     Ok(value)
 }
