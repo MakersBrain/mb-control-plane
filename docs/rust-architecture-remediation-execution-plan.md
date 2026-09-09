@@ -2069,6 +2069,12 @@ again after retiring the unused generic driver startup/application draft.
 Static ledgers, release build, all workspace tests and doctests, rustdoc, and
 workspace governance all passed on the cleaned driver boundary.
 
+Verification note (2026-09-09, revision `0c0b3b4`): the full verifier passed
+again after the API idempotency-policy extraction and final driver secret
+loader shim removals. Source scans, unsafe-authority checks, CLI and artifact
+compatibility, release build, all workspace tests and doctests, rustdoc, and
+workspace governance all passed.
+
 The strict workspace Clippy gate (`cargo clippy --workspace --all-targets
 --offline -- -D warnings`) also passes at the current revision.
 
