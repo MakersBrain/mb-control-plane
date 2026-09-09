@@ -146,6 +146,21 @@ pub struct DriverStartupConfig {
     pub public_port: Option<u16>,
 }
 
+/// Removes the administrator password before retaining a PostgreSQL URL in
+/// long-lived driver state.
+pub fn scrub_postgres_admin_url(value: &str) -> Result<String, DriverConfigError> {
+    let mut url = url::Url::parse(value).map_err(|error| DriverConfigError::Invalid {
+        name: "DRIVER_POSTGRES_ADMIN_URL",
+        reason: format!("must be a valid PostgreSQL URL: {error}"),
+    })?;
+    url.set_password(None)
+        .map_err(|_| DriverConfigError::Invalid {
+            name: "DRIVER_POSTGRES_ADMIN_URL",
+            reason: "password could not be removed safely".into(),
+        })?;
+    Ok(url.to_string())
+}
+
 impl DriverStartupConfig {
     /// Loads and validates the complete driver process environment.
     pub fn from_environment() -> Result<Self, DriverConfigError> {
@@ -533,4 +548,17 @@ fn parse_s3(backup_agent_image: Option<&str>) -> Result<Option<S3BackupConfig>, 
         encryption_key_id,
         retention_days,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn postgres_admin_password_is_removed_before_retention() {
+        let scrubbed = scrub_postgres_admin_url("postgresql://admin:secret@postgres/control")
+            .expect("valid administrator URL");
+        assert_eq!(scrubbed, "postgresql://admin@postgres/control");
+        assert!(scrub_postgres_admin_url("not-a-url").is_err());
+    }
 }

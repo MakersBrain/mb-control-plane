@@ -28,6 +28,7 @@ use control_driver::application::{
     validate_secret_relative_path, validate_storage_ref, write_protected_configuration,
     write_secret,
 };
+use control_driver::config::scrub_postgres_admin_url;
 use control_driver::host_guard;
 use control_driver::recovery_contracts::{
     RECOVERY_FORMAT_V2, RecoveryComponent, RecoveryManifest, S3BackupConfig, StoredRecovery,
@@ -105,11 +106,8 @@ pub async fn build_application(
         .max_connections(2)
         .connect_with(postgres_options)
         .await?;
-    let mut retained_admin_url = Url::parse(&postgres_admin_url)?;
-    retained_admin_url
-        .set_password(None)
-        .map_err(|_| anyhow::anyhow!("invalid PostgreSQL admin URL password"))?;
-    config.postgres_admin_url = retained_admin_url.to_string();
+    config.postgres_admin_url =
+        scrub_postgres_admin_url(&postgres_admin_url).map_err(|error| anyhow::anyhow!(error))?;
     drop(postgres_admin_url);
     let rauthy_admin_key = std::mem::take(&mut config.rauthy_admin_key)
         .ok_or_else(|| anyhow::anyhow!("Rauthy admin key was already consumed"))?;
