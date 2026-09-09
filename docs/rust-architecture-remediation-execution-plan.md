@@ -1434,6 +1434,10 @@ Deterministic runtime-name validation is now package-owned by
 `control_driver::application::valid_runtime_name`; the runtime backend keeps
 only its module-specific error projection (`2b3447f`).
 
+Workshop-scoped S3 recovery-reference validation is now package-owned by
+`control_driver::application::validate_s3_storage_ref`; the root recovery
+module retains only its legacy error projection (`b46af48`).
+
 PostgreSQL identifier validation in the live driver now reuses the canonical
 `control_persistence::driver_postgres::safe_identifier` predicate rather than
 maintaining a second grammar (`6fb7f53`).
