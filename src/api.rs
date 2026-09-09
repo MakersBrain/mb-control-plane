@@ -29,6 +29,7 @@ use control_domain::normalize_email;
 use control_persistence::api_commands::CommandError;
 use control_persistence::{Store, TenantStore};
 
+use control_api::concurrency::{ConcurrencyError, etag, expected_version};
 use control_api::request_id::{REQUEST_ID_HEADER, RequestId as HttpRequestId, ensure_request_id};
 use control_api::trace_context::remote_trace_context;
 
@@ -414,30 +415,15 @@ fn command_error(error: CommandError) -> ApiError {
     }
 }
 
-fn expected_version(headers: &HeaderMap, resource_prefix: &str) -> ApiResult<i64> {
-    let value = headers
-        .get(header::IF_MATCH)
-        .and_then(|value| value.to_str().ok())
-        .ok_or(ApiError::Precondition("If-Match is required"))?;
-    let prefix = format!("\"{resource_prefix}-v");
-    value
-        .strip_prefix(&prefix)
-        .and_then(|value| value.strip_suffix('"'))
-        .and_then(|value| value.parse::<i64>().ok())
-        .filter(|version| *version > 0)
-        .ok_or(ApiError::PreconditionFailed(
-            "If-Match does not match this resource",
-        ))
-}
-
-fn etag(resource_prefix: &str, version: i64) -> ApiResult<HeaderMap> {
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::ETAG,
-        HeaderValue::from_str(&format!("\"{resource_prefix}-v{version}\""))
-            .map_err(|error| ApiError::Internal(error.into()))?,
-    );
-    Ok(headers)
+impl From<ConcurrencyError> for ApiError {
+    fn from(error: ConcurrencyError) -> Self {
+        match error {
+            ConcurrencyError::Missing => Self::Precondition("If-Match is required"),
+            ConcurrencyError::Mismatch => {
+                Self::PreconditionFailed("If-Match does not match this resource")
+            }
+        }
+    }
 }
 
 fn internal(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
@@ -494,7 +480,7 @@ mod tests {
     fn version_preconditions_require_an_exact_strong_etag() {
         let mut headers = HeaderMap::new();
         assert!(matches!(
-            expected_version(&headers, "member-a-b"),
+            expected_version(&headers, "member-a-b").map_err(ApiError::from),
             Err(ApiError::Precondition(_))
         ));
         headers.insert(
@@ -502,16 +488,21 @@ mod tests {
             HeaderValue::from_static("W/\"member-a-b-v3\""),
         );
         assert!(matches!(
-            expected_version(&headers, "member-a-b"),
+            expected_version(&headers, "member-a-b").map_err(ApiError::from),
             Err(ApiError::PreconditionFailed(_))
         ));
         headers.insert(
             header::IF_MATCH,
             HeaderValue::from_static("\"member-a-b-v3\""),
         );
-        assert_eq!(expected_version(&headers, "member-a-b").unwrap(), 3);
         assert_eq!(
-            etag("member-a-b", 4).unwrap().get(header::ETAG).unwrap(),
+            expected_version(&headers, "member-a-b")
+                .map_err(ApiError::from)
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            etag("member-a-b", 4).get(header::ETAG).unwrap(),
             "\"member-a-b-v4\""
         );
     }

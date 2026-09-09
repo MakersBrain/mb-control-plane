@@ -43,7 +43,7 @@ pub(super) async fn publish_release(
         })?;
     Ok((
         StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::CREATED),
-        etag(&format!("release-{release_id}"), outcome.version)?,
+        etag(&format!("release-{release_id}"), outcome.version),
         Json(outcome.body),
     ))
 }

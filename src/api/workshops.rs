@@ -104,7 +104,7 @@ pub(super) async fn workshop(
     let row = control_api::workshops::workshop(&workshop_state(&state), authority)
         .await
         .map_err(workshop_error)?;
-    Ok((etag(&format!("workshop-{id}"), row.version)?, Json(row)))
+    Ok((etag(&format!("workshop-{id}"), row.version), Json(row)))
 }
 
 pub(super) async fn integrations(
@@ -172,7 +172,7 @@ pub(super) async fn enable_module(
     .map_err(workshop_error)?;
     Ok((
         result.status,
-        etag(&resource, result.version)?,
+        etag(&resource, result.version),
         Json(result.body),
     ))
 }
@@ -345,7 +345,7 @@ pub(super) async fn member(
         .await
         .map_err(workshop_error)?;
     let prefix = format!("member-{id}-{user_id}");
-    Ok((etag(&prefix, row.version)?, Json(row)))
+    Ok((etag(&prefix, row.version), Json(row)))
 }
 
 pub(super) async fn update_member(
@@ -376,7 +376,7 @@ pub(super) async fn update_member(
     .await
     .map_err(workshop_error)?;
     let version = result.body["version"].as_i64().unwrap_or(expected);
-    Ok((etag(&resource, version)?, Json(result.body)))
+    Ok((etag(&resource, version), Json(result.body)))
 }
 pub(super) async fn remove_member(
     State(state): State<Arc<AppState>>,
@@ -444,7 +444,7 @@ pub(super) async fn create_ownership_transfer(
     .await
     .map_err(workshop_error)?;
     let version = result.body["version"].as_i64().unwrap_or(expected);
-    Ok((result.status, etag(&resource, version)?, Json(result.body)))
+    Ok((result.status, etag(&resource, version), Json(result.body)))
 }
 pub(super) async fn accept_ownership_transfer(
     State(state): State<Arc<AppState>>,
@@ -472,7 +472,7 @@ pub(super) async fn accept_ownership_transfer(
     .await
     .map_err(workshop_error)?;
     let version = result.body["version"].as_i64().unwrap_or(expected);
-    Ok((etag(&resource, version)?, Json(result.body)))
+    Ok((etag(&resource, version), Json(result.body)))
 }
 
 #[cfg(test)]

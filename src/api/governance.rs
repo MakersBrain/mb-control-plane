@@ -32,7 +32,7 @@ pub(super) async fn create_privacy_request(
     .map_err(super::platform::platform_error)?;
     match outcome {
         control_api::platform::PrivacyRequestCreationReply::Completed { body } => {
-            let headers = etag(&format!("privacy-request-{}", body.id), body.version)?;
+            let headers = etag(&format!("privacy-request-{}", body.id), body.version);
             Ok((
                 StatusCode::CREATED,
                 headers,

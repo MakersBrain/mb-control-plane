@@ -11,6 +11,8 @@ pub mod command {
 pub mod authentication;
 /// Carrier credential route contracts and durable orchestration.
 pub mod carrier_secrets;
+/// Strong ETag and optimistic-concurrency request policy.
+pub mod concurrency;
 /// Startup-validated API application configuration.
 pub mod config;
 
