@@ -448,11 +448,11 @@ Current measured state:
   creation/duplication/overview/download, removed worker
   domain/route/onboarding shims, removed five driver facades, and retired one
   registered lexical source test.
-- The last clean full local Rust architecture run passed on exact checkpoint
-  `5e3d2a7`. Every gate passed. Focused compile, strict Clippy, architecture,
-  and semantic PostgreSQL gates also pass for the current checkpoints. A later
-  full-wrapper attempt was discarded because it overlapped an uncommitted
-  worker import edit; it is not evidence for or against a clean revision. The rollback,
+- The full local Rust architecture verifier passes on the current revision
+  `aa90c44` (including the follow-up production fixes): every static,
+  compile, release-build, unit-test, doctest, rustdoc, strict Clippy, graph,
+  ledger, artifact, CLI, and diff-hygiene gate is green. Focused semantic
+  PostgreSQL gates also pass for the current checkpoints. The rollback,
   recovery-creation, and recovery-restore PostgreSQL evidence also passed
   against fresh disposable digest-pinned PostgreSQL 17 clusters. Restore
   evidence includes cross-tenant substitution rejection, late-write atomic
