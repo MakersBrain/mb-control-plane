@@ -21,12 +21,12 @@ use uuid::Uuid;
 
 use control_driver::application::{
     DriverAdmission, DriverError, DriverLifecycle, DriverServerApplication, DriverTransport,
-    ResourceLockRegistry, fleet_reconciliation_inconclusive, prepare_startup_files,
-    readiness_status, runtime_secret_root, safe_component_path, secret_mount_payload, secret_value,
-    secure_directory, tenant_bridge_secret, tenant_key, valid_job_secret_name, valid_resource_key,
-    valid_sha256_hex, validate_digest_pinned_image, validate_hostname, validate_s3_storage_ref,
-    validate_secret_relative_path, validate_storage_ref, validated_hostname,
-    write_protected_configuration, write_secret,
+    ResourceLockRegistry, fleet_reconciliation_inconclusive,
+    postgres_ca_mount as build_postgres_ca_mount, prepare_startup_files, readiness_status,
+    runtime_secret_root, safe_component_path, secret_mount_payload, secret_value, secure_directory,
+    tenant_bridge_secret, tenant_key, valid_job_secret_name, valid_resource_key, valid_sha256_hex,
+    validate_digest_pinned_image, validate_s3_storage_ref, validate_secret_relative_path,
+    validate_storage_ref, validated_hostname, write_protected_configuration, write_secret,
 };
 use control_driver::config::{DriverStartupConfig, scrub_postgres_admin_url};
 use control_driver::filesystem::{copy_directory, directory_size, write_job_secret};
@@ -2714,20 +2714,7 @@ fn job_secret_mount(state: &DriverState, job: &str, target: &str) -> Result<Valu
 }
 
 fn postgres_ca_mount(state: &DriverState) -> Result<Option<Value>, DriverError> {
-    let Some(source) = &state.config.postgres_ca_source else {
-        return Ok(None);
-    };
-    if !source.is_absolute() {
-        return Err(DriverError::internal(
-            "PostgreSQL CA source must be an absolute host path",
-        ));
-    }
-    Ok(Some(json!({
-        "Type":"bind",
-        "Source":source,
-        "Target":"/run/mb-postgres-ca/postgres-ca.crt",
-        "ReadOnly":true
-    })))
+    build_postgres_ca_mount(state.config.postgres_ca_source.as_deref())
 }
 
 async fn run_docker_job(

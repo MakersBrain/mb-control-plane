@@ -611,7 +611,7 @@ fn render_startup_routes(
                                 "tenant route identity was not verified",
                             ));
                         }
-                        let public_hostname = hostname(&projection, "public_hostname")?;
+                        let public_hostname = validated_hostname(&projection, "public_hostname")?;
                         let custom_hostnames = custom_hostname_routes(&projection)?;
                         let paperless_mode = projection
                             .get("paperless_mode")
@@ -628,7 +628,7 @@ fn render_startup_routes(
                                 None
                             }
                             "read_write" | "read_only" => {
-                                Some(hostname(&projection, "paperless_hostname")?)
+                                Some(validated_hostname(&projection, "paperless_hostname")?)
                             }
                             _ => {
                                 return Err(DriverError::internal(

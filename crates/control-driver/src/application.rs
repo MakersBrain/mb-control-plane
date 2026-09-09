@@ -79,6 +79,28 @@ pub fn secret_mount_payload(
     })
 }
 
+/// Builds the optional read-only PostgreSQL CA bind mount.
+///
+/// # Errors
+///
+/// Returns a bounded driver error when the configured source is not absolute.
+pub fn postgres_ca_mount(source: Option<&Path>) -> Result<Option<serde_json::Value>, DriverError> {
+    let Some(source) = source else {
+        return Ok(None);
+    };
+    if !source.is_absolute() {
+        return Err(DriverError::internal(
+            "PostgreSQL CA source must be an absolute host path",
+        ));
+    }
+    Ok(Some(json!({
+        "Type":"bind",
+        "Source":source,
+        "Target":"/run/mb-postgres-ca/postgres-ca.crt",
+        "ReadOnly":true
+    })))
+}
+
 /// Stable wire error code for inconclusive fleet reconciliation.
 pub const FLEET_RECONCILIATION_INCONCLUSIVE_CODE: &str = "release_reconciliation_inconclusive";
 /// Stable wire message for inconclusive fleet reconciliation.

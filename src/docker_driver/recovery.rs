@@ -743,7 +743,7 @@ pub(super) async fn enter_workshop_maintenance(
     if hostnames.is_empty()
         || hostnames
             .iter()
-            .any(|name| hostname(&json!({"host":name}), "host").is_err())
+            .any(|name| validated_hostname(&json!({"host":name}), "host").is_err())
     {
         return Err(DriverError::internal(
             "workshop route contains no safe hostnames",
