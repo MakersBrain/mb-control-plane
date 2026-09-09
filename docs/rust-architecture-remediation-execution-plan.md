@@ -386,6 +386,10 @@ Current measured state:
   own release fleet provisioning fence`). The release-fleet provisioning
   predicate is now package-owned; the root provisioning path retains only the
   conflict response and downstream orchestration.
+- The next persistence-boundary checkpoint is `51f1436` (`refactor(persistence):
+  own driver operation lease check`). The workshop-scoped operation-lease
+  predicate now lives in `control-persistence`; the root driver keeps only
+  fail-closed HTTP mapping.
 - The latest dormant-driver cleanup is `b7bf813` (`refactor: remove dormant
   retention coordinators`). Both unregistered root retention coordinators were
   deleted after repository-wide zero-consumer proof; canonical bounded
