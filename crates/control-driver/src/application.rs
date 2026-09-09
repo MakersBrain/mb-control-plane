@@ -12,7 +12,10 @@ use thiserror::Error;
 use tokio::net::{TcpListener, UnixListener};
 
 use crate::runtime::RuntimeBackendKind;
-use crate::task_supervision::{DriverTaskSupervisor, TaskAdmissionError};
+use crate::task_supervision::{
+    DriverTaskSupervisorConfig, DriverTaskSupervisorHandle, DriverTaskSupervisorLifecycle,
+    InvalidSupervisorConfig, new_driver_task_supervisor,
+};
 
 /// Hashes a bearer credential for secret-free long-lived driver state.
 #[must_use]
@@ -179,7 +182,8 @@ pub struct DriverApplication<R> {
     store: Store,
     runtime: R,
     listener: DriverListener,
-    supervisor: DriverTaskSupervisor,
+    supervisor: DriverTaskSupervisorHandle,
+    _supervisor_lifecycle: DriverTaskSupervisorLifecycle,
 }
 
 /// HTTP router and lifecycle owner composed by a driver binary.
@@ -222,7 +226,7 @@ impl<R> DriverApplication<R> {
 
     /// Clones the lifecycle supervisor used by both driver servers.
     #[must_use]
-    pub fn supervisor(&self) -> DriverTaskSupervisor {
+    pub fn supervisor(&self) -> DriverTaskSupervisorHandle {
         self.supervisor.clone()
     }
 }
@@ -241,7 +245,7 @@ pub enum DriverStartupError {
     Listener(#[source] std::io::Error),
     /// Task-supervisor configuration was invalid.
     #[error("driver task supervision startup failed")]
-    Supervision(#[source] TaskAdmissionError),
+    Supervision(#[source] InvalidSupervisorConfig),
 }
 
 /// Privacy-safe runtime construction failure.
@@ -285,13 +289,17 @@ impl<R> DriverApplication<R> {
             .await
             .map_err(DriverStartupError::Runtime)?;
         let listener = listen.bind().await.map_err(DriverStartupError::Listener)?;
-        let supervisor =
-            DriverTaskSupervisor::new(task_capacity).map_err(DriverStartupError::Supervision)?;
+        let (supervisor, supervisor_lifecycle) =
+            new_driver_task_supervisor(DriverTaskSupervisorConfig {
+                admitted_capacity: task_capacity,
+            })
+            .map_err(DriverStartupError::Supervision)?;
         Ok(Self {
             store,
             runtime,
             listener,
             supervisor,
+            _supervisor_lifecycle: supervisor_lifecycle,
         })
     }
 }

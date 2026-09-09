@@ -25,6 +25,10 @@ use control_domain::IntegrationError;
 use control_driver::application::DriverListen;
 use control_driver::host_guard;
 use control_driver::runtime::RuntimeBackendKind as DriverBackendKind;
+use control_driver::task_supervision::{
+    DriverTaskSupervisorConfig, DriverTaskSupervisorHandle, DriverTaskSupervisorLifecycle,
+    new_driver_task_supervisor,
+};
 use control_odoo_client::{ErasureReplayCommand, OdooClient, TenantBootstrapCommand};
 use control_persistence::{Store, TenantStore};
 
@@ -39,7 +43,6 @@ mod runtime_backend;
 mod services;
 mod startup;
 mod startup_publication;
-mod task_supervisor;
 
 use control_driver::route_projection;
 use control_driver::startup_generation_fs;
@@ -491,7 +494,7 @@ struct DriverPersistence {
 #[derive(Clone)]
 struct DriverStartupAuthority {
     report: Arc<RwLock<StartupReport>>,
-    supervisor: task_supervisor::DriverTaskSupervisorHandle,
+    supervisor: DriverTaskSupervisorHandle,
 }
 
 #[derive(Clone)]
@@ -510,7 +513,7 @@ pub type DriverApplication = control_driver::application::DriverServerApplicatio
 
 #[derive(Clone)]
 pub struct DriverLifecycle {
-    supervisor: Arc<task_supervisor::DriverTaskSupervisorLifecycle>,
+    supervisor: Arc<DriverTaskSupervisorLifecycle>,
     // The pools and runtime clients must outlive every supervised task.
     _state: Arc<DriverState>,
 }
@@ -693,7 +696,7 @@ pub async fn build_application(
             .build()?;
     let backend = RuntimeBackend::from_config(&config)?;
     let (task_supervisor, task_lifecycle) =
-        task_supervisor::new_driver_task_supervisor(task_supervisor::DriverTaskSupervisorConfig {
+        new_driver_task_supervisor(DriverTaskSupervisorConfig {
             admitted_capacity: 32,
         })
         .map_err(|_| anyhow::anyhow!("driver task supervisor configuration was invalid"))?;

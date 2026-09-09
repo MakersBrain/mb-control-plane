@@ -19,10 +19,12 @@ serde_jcs.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 thiserror.workspace = true
+tracing = "0.1"
 tokio.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "time"] }
 
 [lints]
 workspace = true
