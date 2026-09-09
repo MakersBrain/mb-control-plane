@@ -51,6 +51,7 @@ impl DriverError {
 
     /// Projects an integration failure into the stable driver wire contract.
     pub fn integration(error: IntegrationError) -> Self {
+        let error_class = error.failure_class();
         let (status, message) = match error {
             IntegrationError::TooLarge => (
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -72,10 +73,7 @@ impl DriverError {
             ),
         };
         if status.is_server_error() {
-            tracing::error!(
-                error_class = "integration_failure",
-                "privacy processor export failed"
-            );
+            tracing::error!(error_class, "privacy processor export failed");
         }
         Self(status, message.into())
     }
