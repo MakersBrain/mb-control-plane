@@ -1353,6 +1353,11 @@ Tenant-domain canonicalization is also package-owned via
 remain at the binary boundary, while the package owns the validation policy and
 its semantic tests.
 
+The composed driver persistence bundle is now owned by
+`control-persistence::driver_persistence::DriverPersistence`; root startup
+performs only pool construction and capability composition, while the
+persistence package owns the retained store/tenant/admin-pool bundle.
+
 Shared absolute HTTP(S)-URL validation is now centralized in
 `control-http-client::absolute_http_url`; driver configuration retains only the
 variable-name-specific error projection.

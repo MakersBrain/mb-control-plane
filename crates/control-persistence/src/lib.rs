@@ -51,6 +51,8 @@ pub mod driver_executor_quiescence;
 pub mod driver_fleet_reconciliation;
 /// Read-only fleet reconciliation state and fenced completion.
 pub mod driver_fleet_reconciliation_state;
+/// Composed persistence capabilities retained by driver application state.
+pub mod driver_persistence;
 /// Administrative PostgreSQL workflows owned by the deployment driver.
 pub mod driver_postgres;
 /// Read-only Odoo database identity verification for release workflows.

@@ -28,6 +28,7 @@ use control_driver::host_guard;
 use control_driver::runtime::RuntimeBackendKind as DriverBackendKind;
 use control_driver::task_supervision::{DriverTaskSupervisorConfig, new_driver_task_supervisor};
 use control_odoo_client::{ErasureReplayCommand, OdooClient, TenantBootstrapCommand};
+use control_persistence::driver_persistence::DriverPersistence;
 use control_persistence::{Store, TenantStore};
 
 mod docker_client;
@@ -445,14 +446,6 @@ fn driver_tenant_domain() -> anyhow::Result<String> {
 }
 
 #[derive(Clone)]
-struct DriverPersistence {
-    store: Store,
-    ledger: PgPool,
-    tenant_ledger: TenantStore,
-    postgres: PgPool,
-}
-
-#[derive(Clone)]
 struct DriverStartupAuthority {
     report: Arc<RwLock<StartupReport>>,
     admission: DriverAdmission,
@@ -594,8 +587,6 @@ pub async fn build_application(
         .ok_or_else(|| anyhow::anyhow!("driver database URL was already consumed"))?;
     let ledger_store = Store::connect(&database_url).await?;
     drop(database_url);
-    let ledger = ledger_store.pool().clone();
-    let tenant_ledger = ledger_store.worker_tenant_scope();
     let postgres_admin_url = std::mem::take(&mut config.postgres_admin_url);
     let postgres_options = postgres_admin_url
         .parse::<PgConnectOptions>()?
@@ -626,12 +617,7 @@ pub async fn build_application(
     let state = Arc::new(DriverState {
         instance_id,
         config,
-        persistence: DriverPersistence {
-            store: ledger_store,
-            ledger,
-            tenant_ledger,
-            postgres,
-        },
+        persistence: DriverPersistence::new(ledger_store, postgres),
         transport,
         backend,
         resource_locks: ResourceLockRegistry::new(),
