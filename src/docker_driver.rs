@@ -24,7 +24,7 @@ use control_domain::IntegrationError;
 use control_driver::application::{
     DriverAdmission, DriverListen, DriverTransport, ResourceLockRegistry, readiness_status,
     valid_job_secret_name, validate_digest_pinned_image, validate_secret_relative_path,
-    validate_tenant_domain,
+    validate_storage_ref, validate_tenant_domain,
 };
 use control_driver::host_guard;
 use control_driver::runtime::RuntimeBackendKind as DriverBackendKind;
@@ -3283,15 +3283,8 @@ fn tenant_key(workshop: Uuid) -> String {
 }
 
 fn safe_storage_ref(storage_ref: &str, workshop: Uuid) -> Result<PathBuf, DriverError> {
-    let components = storage_ref.split('/').collect::<Vec<_>>();
-    if components.len() != 3
-        || components[0] != "docker-backup"
-        || components[1] != workshop.to_string()
-        || components[2].parse::<Uuid>().is_err()
-    {
-        return Err(DriverError::bad("storage_ref is invalid"));
-    }
-    Ok(components.iter().collect())
+    validate_storage_ref(storage_ref, &workshop)
+        .map_err(|_| DriverError::bad("storage_ref is invalid"))
 }
 
 fn hostname<'a>(payload: &'a Value, key: &str) -> Result<&'a str, DriverError> {

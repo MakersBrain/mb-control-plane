@@ -283,6 +283,30 @@ pub enum SecretPathError {
     Utf8,
 }
 
+/// Validates a workshop-scoped recovery storage reference.
+pub fn validate_storage_ref(
+    storage_ref: &str,
+    workshop: &uuid::Uuid,
+) -> Result<PathBuf, StorageRefError> {
+    let components = storage_ref.split('/').collect::<Vec<_>>();
+    if components.len() != 3
+        || components[0] != "docker-backup"
+        || components[1] != workshop.to_string()
+        || components[2].parse::<uuid::Uuid>().is_err()
+    {
+        return Err(StorageRefError::Invalid);
+    }
+    Ok(components.iter().collect())
+}
+
+/// Invalid workshop-scoped recovery storage reference.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+pub enum StorageRefError {
+    /// The reference does not match the canonical bounded grammar.
+    #[error("storage reference is invalid")]
+    Invalid,
+}
+
 /// Bounded Docker Engine client used by driver effects.
 #[derive(Clone)]
 pub struct DriverRuntimeClient {
@@ -728,6 +752,25 @@ mod tests {
         assert_eq!(
             validate_secret_relative_path(Path::new("")),
             Err(SecretPathError::Invalid)
+        );
+    }
+
+    #[test]
+    fn storage_reference_validation_binds_the_workshop_identity() {
+        let workshop = uuid::Uuid::new_v4();
+        let generation = uuid::Uuid::new_v4();
+        let valid = format!("docker-backup/{workshop}/{generation}");
+        assert_eq!(
+            validate_storage_ref(&valid, &workshop).expect("storage ref"),
+            PathBuf::from(&valid)
+        );
+        assert_eq!(
+            validate_storage_ref(&valid, &uuid::Uuid::new_v4()),
+            Err(StorageRefError::Invalid)
+        );
+        assert_eq!(
+            validate_storage_ref("docker-backup/not-a-workshop/not-a-generation", &workshop),
+            Err(StorageRefError::Invalid)
         );
     }
 }
