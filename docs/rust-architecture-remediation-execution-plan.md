@@ -2476,6 +2476,12 @@ validation, uniqueness, canonical-route enforcement, and hostname validation
 now live in `control_driver::application`; root gateway code only maps the
 package pairs into its rendering type.
 
+Driver root-helper checkpoint (2026-09-09): the final root `docker_driver.rs`
+helper functions were removed; route projection, carrier effects, lease/error
+policies, mount construction, filesystem helpers, and hostname validation are
+all package-owned. The root driver now contains only application composition
+and orchestration.
+
 Driver release-admission checkpoint (2026-09-09): stable HTTP error mapping
 for release-admission outcomes now lives in `control_driver::application`; root
 release orchestration consumes the package-owned projection.
