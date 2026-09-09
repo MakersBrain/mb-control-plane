@@ -1419,6 +1419,10 @@ Recovery component path validation is now package-owned by
 `control_driver::application::safe_component_path`; the root recovery module no
 longer carries a duplicate traversal/injection grammar (`1788fe6`).
 
+The exact lower-case unprefixed SHA-256 hex grammar used by recovery evidence
+is now package-owned by `control_driver::application::valid_sha256_hex`, removing
+the duplicate root predicate (`309c2d6`).
+
 PostgreSQL identifier validation in the live driver now reuses the canonical
 `control_persistence::driver_postgres::safe_identifier` predicate rather than
 maintaining a second grammar (`6fb7f53`).
