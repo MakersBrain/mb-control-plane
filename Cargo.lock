@@ -615,6 +615,7 @@ dependencies = [
  "control-driver-os",
  "control-http-client",
  "control-persistence",
+ "control-process-runtime",
  "control-runtime-secrets",
  "reqwest",
  "serde",

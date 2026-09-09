@@ -14,6 +14,7 @@ control-domain = { path = "../control-domain" }
 control-driver-os = { path = "../control-driver-os" }
 control-http-client = { path = "../control-http-client" }
 control-persistence = { path = "../control-persistence" }
+control-process-runtime = { path = "../control-process-runtime" }
 control-runtime-secrets = { path = "../control-runtime-secrets" }
 reqwest.workspace = true
 serde.workspace = true

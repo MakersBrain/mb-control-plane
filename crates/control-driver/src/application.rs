@@ -533,6 +533,20 @@ pub struct DriverServerApplication<L> {
     lifecycle: L,
 }
 
+/// Failure while serving the driver or draining its admitted tasks.
+#[derive(Debug, Error)]
+pub enum DriverServerError {
+    /// The HTTP server terminated with an I/O error.
+    #[error("driver HTTP server failed")]
+    Http(#[source] std::io::Error),
+    /// An admitted task failed while the driver was draining.
+    #[error("driver task drain failed")]
+    Drain(DrainError),
+    /// The operating-system shutdown signal could not be received.
+    #[error("driver shutdown signal failed")]
+    Shutdown,
+}
+
 /// Generic lifecycle owner that keeps application state alive while tasks drain.
 #[derive(Clone)]
 pub struct DriverLifecycle {
@@ -601,6 +615,58 @@ impl<L> DriverServerApplication<L> {
     pub fn into_parts(self) -> (Router, L) {
         (self.router, self.lifecycle)
     }
+}
+
+/// Serves a composed driver router and drains admitted work on shutdown.
+pub async fn serve_driver(
+    listener: DriverListener,
+    router: Router,
+    lifecycle: DriverLifecycle,
+) -> Result<(), DriverServerError> {
+    let (cancel, cancelled) = tokio::sync::oneshot::channel();
+    let signal_lifecycle = lifecycle.clone();
+    let outcome = match listener {
+        DriverListener::Tcp(listener) => {
+            let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+                let _ = cancelled.await;
+            });
+            control_process_runtime::supervise_shutdown(
+                control_process_runtime::shutdown_signal(),
+                async move { server.await },
+                move || {
+                    signal_lifecycle.begin_draining();
+                    let _ = cancel.send(());
+                },
+            )
+            .await
+        }
+        DriverListener::Unix(listener) => {
+            let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+                let _ = cancelled.await;
+            });
+            control_process_runtime::supervise_shutdown(
+                control_process_runtime::shutdown_signal(),
+                async move { server.await },
+                move || {
+                    signal_lifecycle.begin_draining();
+                    let _ = cancel.send(());
+                },
+            )
+            .await
+        }
+    };
+    lifecycle.begin_draining();
+    let drain = lifecycle.shutdown().await;
+    if let Err(error) = outcome.service {
+        return Err(DriverServerError::Http(error));
+    }
+    if let Err(error) = drain {
+        return Err(DriverServerError::Drain(error));
+    }
+    if outcome.signal_failed() {
+        return Err(DriverServerError::Shutdown);
+    }
+    Ok(())
 }
 
 impl<R> DriverApplication<R> {

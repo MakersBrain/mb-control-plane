@@ -2082,6 +2082,15 @@ package suite remains green (147 unit tests and one environment-gated test).
 Complete worker application ownership remains open until the dedicated binary
 composition package and remaining root process adapters are extracted.
 
+Driver-boundary checkpoint (2026-09-09): `control-driver::application` now
+owns the shared TCP/Unix HTTP serving, shutdown admission fence, and task
+drain sequence through `serve_driver`. The container-driver binary delegates
+both listener modes to this package function and retains only environment,
+telemetry, error projection, and root-specific application construction. The
+driver package compiles cleanly with the workspace; complete driver ownership
+remains open while `DockerDriverConfig` and `build_application` still live in
+the compatibility root.
+
 Live-gate note (2026-09-08): the live wrapper currently stops before build
 selection because `REGISTRY` is not configured; the read-only private-package
 `GITHUB_TOKEN` and `REPOSITORY_PREFIX` inputs are absent as well.
