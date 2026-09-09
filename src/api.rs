@@ -24,7 +24,6 @@ use crate::api_error::ApiError;
 use control_api::authentication::Authenticator;
 use control_api::config::ApiStateConfig;
 use control_api::invitation::InvitationVerifier;
-use control_persistence::api_commands::CommandError;
 use control_persistence::{Store, TenantStore};
 
 use control_api::concurrency::{ConcurrencyError, etag};
@@ -32,11 +31,9 @@ use control_api::request_id::{REQUEST_ID_HEADER, RequestId as HttpRequestId, ens
 use control_api::trace_context::remote_trace_context;
 
 pub(crate) mod governance;
-use control_api::contracts::*;
 use governance::*;
 pub(crate) mod internal;
 pub(crate) mod platform;
-pub(crate) mod recovery;
 pub(crate) mod routes;
 pub(crate) use control_api::platform::DeleteWorkshopBody;
 pub(crate) use control_api::workshops::{
@@ -224,6 +221,7 @@ fn app_with_route_lookup(
         workshop_origins(&state),
         email_domains_state(&state),
         smtp_state(&state),
+        recovery_state(&state),
         carrier_secrets_state(&state),
         domains_state(&state),
         webshop_state(&state),
@@ -349,6 +347,22 @@ fn smtp_state(state: &AppState) -> Arc<control_api::smtp::SmtpState> {
     ))
 }
 
+fn recovery_state(state: &AppState) -> Arc<control_api::recovery::RecoveryState> {
+    let driver = control_api::recovery::BackupDownloadDriver::try_new(
+        state.transport.deployment_driver_client.clone(),
+        &state.transport.deployment_driver_url,
+        &state.transport.deployment_driver_authorization,
+    )
+    .expect("startup validated deployment-driver capability");
+    Arc::new(control_api::recovery::RecoveryState::new(
+        control_persistence::api_recovery::RecoveryPersistence::new(
+            state.store.clone(),
+            state.tenant_store.clone(),
+        ),
+        driver,
+    ))
+}
+
 fn carrier_secrets_state(
     state: &AppState,
 ) -> Arc<control_api::carrier_secrets::http::CarrierHttpState> {
@@ -454,19 +468,6 @@ async fn principal(state: &AppState, headers: &HeaderMap) -> ApiResult<Principal
         )
         .await
         .map_err(Into::into)
-}
-
-fn command_error(error: CommandError) -> ApiError {
-    match error {
-        CommandError::InvalidIdempotencyKey => {
-            ApiError::Validation("Idempotency-Key contains invalid characters")
-        }
-        CommandError::PayloadMismatch => {
-            ApiError::Conflict("Idempotency-Key was already used for another request")
-        }
-        CommandError::Canonicalization => ApiError::Internal(error.into()),
-        CommandError::Persistence(error) => ApiError::from(error),
-    }
 }
 
 impl From<ConcurrencyError> for ApiError {

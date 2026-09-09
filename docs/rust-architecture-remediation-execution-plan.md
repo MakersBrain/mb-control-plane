@@ -253,6 +253,11 @@ Current measured state:
   to API package`). `control-api` owns both operation handlers, least-capability
   state, route metadata, validation, and bounded wire errors; the root handler
   module is deleted with authentication and header precedence preserved.
+- The recovery HTTP checkpoint is now package-owned: `control-api::recovery`
+  owns the six database route handlers, validated deployment-driver capability,
+  recovery state, route metadata, authorization-scope bridge contract, and
+  bounded error projection. The root recovery handler module is deleted; route
+  security inventory and step-up authentication behavior remain covered.
 - The current API platform checkpoint is `b1c47a9` (`refactor: move platform
   adapters into api package`). Platform workshop deletion/reconciliation route
   handlers and the production privacy-export artifact adapter now live in

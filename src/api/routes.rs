@@ -736,6 +736,53 @@ async fn bridge_carrier_scope(mut request: AxumRequest, next: axum::middleware::
     next.run(request).await
 }
 
+async fn bridge_recovery_scope(mut request: AxumRequest, next: axum::middleware::Next) -> Response {
+    let Some(scope) = request.extensions().get::<WorkshopScope>().cloned() else {
+        return ApiError::Internal(anyhow::anyhow!("recovery route authority is missing"))
+            .into_response();
+    };
+    request
+        .extensions_mut()
+        .insert(control_api::recovery::RecoveryScope {
+            workshop_id: scope.workshop_id,
+            principal_id: scope.principal_id,
+            role: scope.role,
+            authority_epoch: scope.authority_epoch,
+            permission: scope.permission,
+        });
+    next.run(request).await
+}
+
+fn recovery_router<S>(
+    lookup: Arc<dyn RouteAuthorizationLookup>,
+    state: Arc<control_api::recovery::RecoveryState>,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let [database, snapshot, _backup, _download, _restore, _duplicate] =
+        control_api::recovery::route_specs();
+    let reads = control_api::recovery::read_router::<S>(state.clone())
+        .route_layer(axum::middleware::from_fn(bridge_recovery_scope))
+        .route_layer(axum::middleware::from_fn_with_state(
+            RouteAuthorization {
+                lookup: lookup.clone(),
+                access: database.access,
+            },
+            enforce_route_access,
+        ));
+    let mutations = control_api::recovery::mutation_router::<S>(state)
+        .route_layer(axum::middleware::from_fn(bridge_recovery_scope))
+        .route_layer(axum::middleware::from_fn_with_state(
+            RouteAuthorization {
+                lookup,
+                access: snapshot.access,
+            },
+            enforce_route_access,
+        ));
+    reads.merge(mutations)
+}
+
 fn carrier_secrets_router<S>(
     lookup: Arc<dyn RouteAuthorizationLookup>,
     state: Arc<control_api::carrier_secrets::http::CarrierHttpState>,
@@ -1114,6 +1161,7 @@ macro_rules! public_routes {
             workshop_origins: control_api::workshops::IntegrationOrigins,
             email_domains: Arc<control_api::email_domains::EmailDomainsState>,
             smtp: Arc<control_api::smtp::SmtpState>,
+            recovery: Arc<control_api::recovery::RecoveryState>,
             carrier_secrets: Arc<control_api::carrier_secrets::http::CarrierHttpState>,
             domains: Arc<control_api::domains::DomainsState>,
             webshop: Arc<control_api::webshop::WebshopState>,
@@ -1133,6 +1181,7 @@ macro_rules! public_routes {
                 Arc::new(control_api::trace_context::current_trace_context),
             ));
             router = router.merge(smtp_router(lookup.clone(), smtp));
+            router = router.merge(recovery_router(lookup.clone(), recovery));
             router = router.merge(carrier_secrets_router(lookup.clone(), carrier_secrets));
             router = router.merge(domains_router(
                 lookup.clone(),
@@ -1188,7 +1237,8 @@ macro_rules! public_routes {
             let privacy_export_index = specs.iter().position(|spec| spec.path == "/v1/privacy/requests/{id}/export").expect("privacy export route remains registered") + 1;
             let workshop_index = privacy_export_index;
             specs.splice(workshop_index..workshop_index, control_api::workshops::route_specs());
-            let email_index = specs.iter().position(|spec| spec.path == "/v1/workshops/{id}/database").expect("database route remains registered");
+            let email_index = specs.iter().position(|spec| spec.handler == "workshops::enable_module").expect("workshop module-enable route remains registered") + 1;
+            specs.splice(email_index..email_index, control_api::recovery::route_specs());
             specs.splice(email_index..email_index, control_api::smtp::route_specs());
             specs.splice(email_index..email_index, control_api::email_domains::route_specs());
             specs.splice(email_index..email_index, control_api::domains::route_specs());
@@ -1196,7 +1246,7 @@ macro_rules! public_routes {
             specs.insert(platform_webshop_index, control_api::webshop::route_specs()[0]);
             let platform_dashboard_index = specs.iter().position(|spec| spec.path == "/v1/platform/workshops/{id}/deletion").expect("platform deletion route remains registered");
             specs.splice(platform_dashboard_index..platform_dashboard_index, control_api::platform::dashboard_route_specs());
-            let workshop_webshop_index = specs.iter().position(|spec| spec.path == "/v1/workshops/{id}/database").expect("database route remains registered");
+            let workshop_webshop_index = specs.iter().position(|spec| spec.path == "/v1/workshops/{id}/database").unwrap_or_else(|| specs.iter().position(|spec| spec.handler == "control_api::recovery::database_handler").expect("recovery route remains registered"));
             specs.splice(workshop_webshop_index..workshop_webshop_index, control_api::carrier_secrets::http::route_specs());
             specs.splice(workshop_webshop_index..workshop_webshop_index, control_api::webshop::route_specs()[1..].iter().copied());
             specs.extend(control_api::operations::route_specs());
@@ -1208,12 +1258,6 @@ macro_rules! public_routes {
 public_routes! {
     "/v1/privacy/requests" => [post(create_privacy_request) => Authenticated];
     "/v1/privacy/requests/{id}/export" => [post(consume_privacy_export) => Authenticated];
-    "/v1/workshops/{id}/database" => [get(recovery::database) => Workshop(ViewWorkshop)];
-    "/v1/workshops/{id}/database/snapshots" => [post(recovery::create_snapshot) => Workshop(ManageDatabase)];
-    "/v1/workshops/{id}/database/backups" => [post(recovery::create_backup) => Workshop(ManageDatabase)];
-    "/v1/workshops/{id}/database/backups/{recovery_id}/download" => [post(recovery::download_backup) => Workshop(ManageDatabase)];
-    "/v1/workshops/{id}/database/restores" => [post(recovery::restore_database) => Workshop(ManageDatabase)];
-    "/v1/workshops/{id}/database/duplicates" => [post(recovery::duplicate_database) => Workshop(ManageDatabase)];
 }
 
 macro_rules! internal_routes {
@@ -2371,6 +2415,7 @@ mod tests {
             crate::api::workshop_origins(&state),
             email_domains,
             crate::api::smtp_state(&state),
+            crate::api::recovery_state(&state),
             crate::api::carrier_secrets_state(&state),
             domains,
             webshop,
@@ -2537,6 +2582,7 @@ mod tests {
             crate::api::workshop_origins(&state),
             crate::api::email_domains_state(&state),
             crate::api::smtp_state(&state),
+            crate::api::recovery_state(&state),
             crate::api::carrier_secrets_state(&state),
             crate::api::domains_state(&state),
             crate::api::webshop_state(&state),
@@ -2565,6 +2611,7 @@ mod tests {
             crate::api::workshop_origins(&state),
             crate::api::email_domains_state(&state),
             crate::api::smtp_state(&state),
+            crate::api::recovery_state(&state),
             crate::api::carrier_secrets_state(&state),
             crate::api::domains_state(&state),
             crate::api::webshop_state(&state),

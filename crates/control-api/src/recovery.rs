@@ -1,6 +1,11 @@
 //! Workshop database-recovery application workflows.
 
-use axum::http::StatusCode;
+use std::sync::Arc;
+
+use axum::extract::Path;
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{get, post};
+use axum::{Extension, Json, Router};
 use control_domain::{WorkshopPermission, WorkshopRole};
 use control_persistence::W3cTraceContext;
 use control_persistence::api_recovery::{
@@ -16,9 +21,12 @@ use url::Url;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::authentication::Principal;
 use crate::contracts::{
     DatabaseResponse, DuplicateDatabaseResponse, PrimaryDatabaseResponse, RecoveryPointResponse,
 };
+use crate::error::{ApiErrorKind, BoundedInternalError};
+use crate::router::{PublicRouteSpec, RouteAccess};
 use crate::timestamp::{TimestampError, format_api_timestamp};
 
 const MAX_BACKUP_DOWNLOAD_RESPONSE_BYTES: usize = 8 * 1024;
@@ -36,6 +44,260 @@ pub struct RecoveryScope {
     pub authority_epoch: i32,
     /// Permission required by the selected route.
     pub permission: WorkshopPermission,
+}
+
+const DATABASE_ROUTE: PublicRouteSpec = PublicRouteSpec {
+    path: "/v1/workshops/{id}/database",
+    method: "get",
+    handler: "control_api::recovery::database_handler",
+    access: RouteAccess::Workshop(WorkshopPermission::ViewWorkshop),
+};
+const SNAPSHOT_ROUTE: PublicRouteSpec = PublicRouteSpec {
+    path: "/v1/workshops/{id}/database/snapshots",
+    method: "post",
+    handler: "control_api::recovery::create_snapshot_handler",
+    access: RouteAccess::Workshop(WorkshopPermission::ManageDatabase),
+};
+const BACKUP_ROUTE: PublicRouteSpec = PublicRouteSpec {
+    path: "/v1/workshops/{id}/database/backups",
+    method: "post",
+    handler: "control_api::recovery::create_backup_handler",
+    access: RouteAccess::Workshop(WorkshopPermission::ManageDatabase),
+};
+const DOWNLOAD_ROUTE: PublicRouteSpec = PublicRouteSpec {
+    path: "/v1/workshops/{id}/database/backups/{recovery_id}/download",
+    method: "post",
+    handler: "control_api::recovery::download_backup_handler",
+    access: RouteAccess::Workshop(WorkshopPermission::ManageDatabase),
+};
+const RESTORE_ROUTE: PublicRouteSpec = PublicRouteSpec {
+    path: "/v1/workshops/{id}/database/restores",
+    method: "post",
+    handler: "control_api::recovery::restore_database_handler",
+    access: RouteAccess::Workshop(WorkshopPermission::ManageDatabase),
+};
+const DUPLICATE_ROUTE: PublicRouteSpec = PublicRouteSpec {
+    path: "/v1/workshops/{id}/database/duplicates",
+    method: "post",
+    handler: "control_api::recovery::duplicate_database_handler",
+    access: RouteAccess::Workshop(WorkshopPermission::ManageDatabase),
+};
+
+/// Least-capability state for database-recovery HTTP handlers.
+#[derive(Clone)]
+pub struct RecoveryState {
+    persistence: RecoveryPersistence,
+    driver: BackupDownloadDriver,
+}
+
+impl RecoveryState {
+    /// Constructs recovery handler state from reviewed persistence and driver capabilities.
+    #[must_use]
+    pub fn new(persistence: RecoveryPersistence, driver: BackupDownloadDriver) -> Self {
+        Self {
+            persistence,
+            driver,
+        }
+    }
+}
+
+/// Builds the package-owned recovery read route.
+pub fn read_router<S>(state: Arc<RecoveryState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(DATABASE_ROUTE.path, get(database_handler))
+        .layer(Extension(state))
+}
+
+/// Builds the package-owned recovery mutation routes.
+pub fn mutation_router<S>(state: Arc<RecoveryState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(SNAPSHOT_ROUTE.path, post(create_snapshot_handler))
+        .route(BACKUP_ROUTE.path, post(create_backup_handler))
+        .route(DOWNLOAD_ROUTE.path, post(download_backup_handler))
+        .route(RESTORE_ROUTE.path, post(restore_database_handler))
+        .route(DUPLICATE_ROUTE.path, post(duplicate_database_handler))
+        .layer(Extension(state))
+}
+
+/// Returns authoritative recovery route and authorization metadata.
+#[must_use]
+pub const fn route_specs() -> [PublicRouteSpec; 6] {
+    [
+        DATABASE_ROUTE,
+        SNAPSHOT_ROUTE,
+        BACKUP_ROUTE,
+        DOWNLOAD_ROUTE,
+        RESTORE_ROUTE,
+        DUPLICATE_ROUTE,
+    ]
+}
+
+fn http_error(error: RecoveryError) -> ApiErrorKind {
+    match error {
+        RecoveryError::Forbidden => ApiErrorKind::Forbidden,
+        RecoveryError::NotFound => ApiErrorKind::NotFound,
+        RecoveryError::Precondition(message) => ApiErrorKind::Precondition(message),
+        RecoveryError::Validation(message) => ApiErrorKind::Validation(message),
+        RecoveryError::Conflict(message) => ApiErrorKind::Conflict(message),
+        RecoveryError::Command(error) => match error {
+            control_persistence::api_commands::CommandError::InvalidIdempotencyKey => {
+                ApiErrorKind::Validation("Idempotency-Key contains invalid characters")
+            }
+            control_persistence::api_commands::CommandError::PayloadMismatch => {
+                ApiErrorKind::Conflict("Idempotency-Key was already used for another request")
+            }
+            control_persistence::api_commands::CommandError::Canonicalization => {
+                internal("json_contract")
+            }
+            control_persistence::api_commands::CommandError::Persistence(_) => internal("database"),
+        },
+        RecoveryError::Persistence(_) => internal("database"),
+        RecoveryError::Timestamp(_) => internal("json_contract"),
+        RecoveryError::DriverConfiguration => internal("url_contract"),
+        RecoveryError::DriverTransport(_) => internal("http_transport"),
+        RecoveryError::DriverResponseTooLarge => internal("document_too_large"),
+        RecoveryError::DriverDecode(_) => internal("json_contract"),
+        RecoveryError::DriverRefused => internal("upstream_unavailable"),
+        RecoveryError::ContractDrift => internal("contract_drift"),
+    }
+}
+
+fn internal(class: &'static str) -> ApiErrorKind {
+    ApiErrorKind::Internal(BoundedInternalError::new([class], false))
+}
+
+impl axum::response::IntoResponse for RecoveryError {
+    fn into_response(self) -> axum::response::Response {
+        crate::error::into_response(http_error(self))
+    }
+}
+
+fn idempotency_key(headers: &HeaderMap) -> Result<&str, RecoveryError> {
+    crate::command::validate_idempotency_key(headers).map_err(|error| match error {
+        crate::command::IdempotencyKeyError::Invalid => {
+            RecoveryError::Validation("Idempotency-Key contains invalid characters")
+        }
+        _ => RecoveryError::Precondition("Idempotency-Key is required"),
+    })
+}
+
+async fn database_handler(
+    Extension(state): Extension<Arc<RecoveryState>>,
+    Extension(scope): Extension<RecoveryScope>,
+) -> Result<Json<DatabaseResponse>, RecoveryError> {
+    database_overview(&state.persistence, scope).await.map(Json)
+}
+
+async fn download_backup_handler(
+    Extension(state): Extension<Arc<RecoveryState>>,
+    Extension(scope): Extension<RecoveryScope>,
+    Path((_workshop, recovery)): Path<(Uuid, Uuid)>,
+) -> Result<Json<Value>, RecoveryError> {
+    download_backup(
+        &state.persistence,
+        &state.driver,
+        scope,
+        recovery,
+        crate::trace_context::current_trace_context(),
+    )
+    .await
+    .map(Json)
+}
+
+async fn create_snapshot_handler(
+    Extension(state): Extension<Arc<RecoveryState>>,
+    Extension(scope): Extension<RecoveryScope>,
+    headers: HeaderMap,
+    Json(body): Json<RecoveryPointBody>,
+) -> Result<(StatusCode, Json<Value>), RecoveryError> {
+    let outcome = create_snapshot(
+        &state.persistence,
+        scope,
+        body,
+        idempotency_key(&headers)?,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        crate::trace_context::current_trace_context(),
+    )
+    .await?;
+    Ok((outcome.status, Json(outcome.body)))
+}
+
+async fn create_backup_handler(
+    Extension(state): Extension<Arc<RecoveryState>>,
+    Extension(scope): Extension<RecoveryScope>,
+    headers: HeaderMap,
+    Json(body): Json<RecoveryPointBody>,
+) -> Result<(StatusCode, Json<Value>), RecoveryError> {
+    let outcome = create_backup(
+        &state.persistence,
+        scope,
+        body,
+        idempotency_key(&headers)?,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        crate::trace_context::current_trace_context(),
+    )
+    .await?;
+    Ok((outcome.status, Json(outcome.body)))
+}
+
+async fn restore_database_handler(
+    Extension(state): Extension<Arc<RecoveryState>>,
+    Extension(scope): Extension<RecoveryScope>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+    Json(body): Json<RestoreBody>,
+) -> Result<(StatusCode, Json<Value>), RecoveryError> {
+    let restore = validate_restore(
+        &state.persistence,
+        scope,
+        principal.recent_strong_authentication,
+        body,
+    )
+    .await?;
+    let outcome = restore_database(
+        &state.persistence,
+        restore,
+        idempotency_key(&headers)?,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        crate::trace_context::current_trace_context(),
+    )
+    .await?;
+    Ok((outcome.status, Json(outcome.body)))
+}
+
+async fn duplicate_database_handler(
+    Extension(state): Extension<Arc<RecoveryState>>,
+    Extension(scope): Extension<RecoveryScope>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+    Json(body): Json<DuplicateBody>,
+) -> Result<(StatusCode, Json<Value>), RecoveryError> {
+    let duplicate = validate_duplicate(
+        &state.persistence,
+        scope,
+        principal.recent_strong_authentication,
+        body,
+    )
+    .await?;
+    let outcome = duplicate_database(
+        &state.persistence,
+        duplicate,
+        idempotency_key(&headers)?,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        crate::trace_context::current_trace_context(),
+    )
+    .await?;
+    Ok((outcome.status, Json(outcome.body)))
 }
 
 /// Request body for scheduling a non-routable database duplicate.
