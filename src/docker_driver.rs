@@ -235,7 +235,9 @@ impl DockerDriverConfig {
             }
             Some(S3BackupConfig {
                 bucket,
-                endpoint: absolute_http_value("BACKUP_S3_ENDPOINT", endpoint)?,
+                endpoint: control_http_client::absolute_http_url(endpoint).map_err(|_| {
+                    anyhow::anyhow!("BACKUP_S3_ENDPOINT must be an absolute HTTP(S) URL")
+                })?,
                 region,
                 writer_access_key_id,
                 writer_secret_access_key,
@@ -418,13 +420,9 @@ fn optional_secret(name: &'static str) -> anyhow::Result<Option<String>> {
         .map_err(anyhow::Error::msg)
 }
 
-fn absolute_http_value(name: &'static str, value: String) -> anyhow::Result<String> {
-    control_http_client::absolute_http_url(value)
-        .map_err(|_| anyhow::anyhow!("{name} must be an absolute HTTP(S) URL"))
-}
-
 fn absolute_http(name: &'static str) -> anyhow::Result<String> {
-    absolute_http_value(name, required(name)?)
+    control_http_client::absolute_http_url(required(name)?)
+        .map_err(|_| anyhow::anyhow!("{name} must be an absolute HTTP(S) URL"))
 }
 
 #[derive(Clone)]
