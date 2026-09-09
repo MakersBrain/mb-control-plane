@@ -2480,6 +2480,15 @@ and privacy-governance configuration moved from root `config.rs` into
 root configuration module is deleted and the migration binary imports the
 canonical persistence capability. Persistence tests and workspace checks pass.
 
+Completion-boundary audit (2026-09-09): remaining root implementation is
+limited to coordinated application verticals (`api`, `mail_gateway`, invoice/
+document processing, and their composition adapters); shared telemetry and
+error classification are intentionally retained as cross-process composition
+infrastructure. No additional isolated compatibility shim can be removed
+without first moving one of those complete verticals. Live Docker recovery
+still requires `TRUSTED_COSIGN_PUBLIC_KEY`; release dry-run still requires
+`REGISTRY` and publishing credentials.
+
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current
