@@ -734,6 +734,109 @@ pub async fn claim_recovery_maintenance_exit(
     })
 }
 
+/// Row returned by recovery maintenance admission.
+pub struct RecoveryMaintenanceAdmissionRecord {
+    /// Durable admission outcome.
+    pub outcome: String,
+    /// Effect-run identity, when acquired.
+    pub effect_run_id: Option<Uuid>,
+    /// Route fence token, when acquired.
+    pub route_fence_token: Option<i64>,
+    /// Route projection, when available.
+    pub projection: Option<serde_json::Value>,
+    /// Stored response, when replaying.
+    pub stored_response: Option<serde_json::Value>,
+    /// Reservation generation, when acquired.
+    pub generation: Option<i64>,
+    /// Reservation projection digest, when acquired.
+    pub projection_digest: Option<String>,
+    /// Reservation disposition, when acquired.
+    pub disposition: Option<String>,
+    /// Maintenance evidence, when acquired.
+    pub maintenance_evidence: Option<serde_json::Value>,
+}
+
+/// Inputs for route-maintenance entry admission.
+pub struct RecoveryMaintenanceAdmissionRequest<'a> {
+    /// Control operation identity.
+    pub operation_id: Uuid,
+    /// Control operation attempt.
+    pub operation_attempt: i32,
+    /// Control operation lease owner.
+    pub operation_owner: &'a str,
+    /// Workshop scope.
+    pub workshop_id: Uuid,
+    /// Idempotency key.
+    pub idempotency_key: &'a str,
+    /// Request digest.
+    pub request_digest: &'a str,
+    /// Process instance identity.
+    pub instance_owner: Uuid,
+    /// Per-attempt execution token.
+    pub execution_token: Uuid,
+    /// Resource lease token.
+    pub resource_lease_token: Uuid,
+    /// Effect lease duration in seconds.
+    pub lease_seconds: i32,
+}
+
+/// Admits route maintenance and loads its reservation evidence.
+pub async fn admit_recovery_maintenance(
+    pool: &PgPool,
+    request: &RecoveryMaintenanceAdmissionRequest<'_>,
+) -> Result<RecoveryMaintenanceAdmissionRecord, DriverPostgresError> {
+    let row = sqlx::query_as::<
+        _,
+        (
+            String,
+            Option<Uuid>,
+            Option<i64>,
+            Option<serde_json::Value>,
+            Option<serde_json::Value>,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+            Option<serde_json::Value>,
+        ),
+    >(
+        "with admitted as (
+             select * from control.admit_workshop_route_maintenance(
+                 $1,$2,$3,$4,'restore',$5,$6,$7,$8,$9,$10))
+         select admitted.outcome,admitted.effect_run_id,admitted.route_fence_token,
+                admitted.projection,admitted.stored_response,
+                reservation.generation,reservation.projection_digest,reservation.disposition,
+                reservation.maintenance_evidence
+           from admitted
+           left join control.workshop_route_effect_reservations reservation
+             on reservation.effect_run_id=admitted.effect_run_id
+            and reservation.workshop_id=$4",
+    )
+    .bind(request.operation_id)
+    .bind(request.operation_attempt)
+    .bind(request.operation_owner)
+    .bind(request.workshop_id)
+    .bind(request.idempotency_key)
+    .bind(request.request_digest)
+    .bind(request.instance_owner)
+    .bind(request.execution_token)
+    .bind(request.resource_lease_token)
+    .bind(request.lease_seconds)
+    .fetch_one(pool)
+    .await
+    .map_err(PersistenceError::from)?;
+    Ok(RecoveryMaintenanceAdmissionRecord {
+        outcome: row.0,
+        effect_run_id: row.1,
+        route_fence_token: row.2,
+        projection: row.3,
+        stored_response: row.4,
+        generation: row.5,
+        projection_digest: row.6,
+        disposition: row.7,
+        maintenance_evidence: row.8,
+    })
+}
+
 /// Ensures that a login role and its owned database exist.
 ///
 /// The return value is `true` only when this call created the role. Existing

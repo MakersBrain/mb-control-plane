@@ -1041,93 +1041,71 @@ async fn admit_recovery_maintenance(
 ) -> Result<RecoveryMaintenanceAdmission, DriverError> {
     let execution_token = Uuid::new_v4();
     let resource_lease_token = Uuid::new_v4();
-    let row = sqlx::query_as::<
-        _,
-        (
-            String,
-            Option<Uuid>,
-            Option<i64>,
-            Option<Value>,
-            Option<Value>,
-            Option<i64>,
-            Option<String>,
-            Option<String>,
-            Option<Value>,
-        ),
-    >(
-        "with admitted as (
-             select * from control.admit_workshop_route_maintenance(
-                 $1,$2,$3,$4,'restore',$5,$6,$7,$8,$9,$10))
-         select admitted.outcome,admitted.effect_run_id,admitted.route_fence_token,
-                admitted.projection,admitted.stored_response,
-                reservation.generation,reservation.projection_digest,reservation.disposition,
-                reservation.maintenance_evidence
-           from admitted
-           left join control.workshop_route_effect_reservations reservation
-             on reservation.effect_run_id=admitted.effect_run_id
-            and reservation.workshop_id=$4",
+    let row = control_persistence::driver_postgres::admit_recovery_maintenance(
+        &state.persistence.ledger,
+        &control_persistence::driver_postgres::RecoveryMaintenanceAdmissionRequest {
+            operation_id: control_operation.id,
+            operation_attempt: control_operation.attempt,
+            operation_owner: &control_operation.owner,
+            workshop_id: workshop,
+            idempotency_key,
+            request_digest,
+            instance_owner: state.instance_id,
+            execution_token,
+            resource_lease_token,
+            lease_seconds: RECOVERY_ROUTE_EFFECT_LEASE_SECONDS,
+        },
     )
-    .bind(control_operation.id)
-    .bind(control_operation.attempt)
-    .bind(&control_operation.owner)
-    .bind(workshop)
-    .bind(idempotency_key)
-    .bind(request_digest)
-    .bind(state.instance_id)
-    .bind(execution_token)
-    .bind(resource_lease_token)
-    .bind(RECOVERY_ROUTE_EFFECT_LEASE_SECONDS)
-    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
-    tracing::Span::current().record("route.admission", row.0.as_str());
-    if let Some(run) = row.1 {
+    tracing::Span::current().record("route.admission", row.outcome.as_str());
+    if let Some(run) = row.effect_run_id {
         tracing::Span::current().record("route.effect_run_id", tracing::field::display(run));
     }
-    match row.0.as_str() {
+    match row.outcome.as_str() {
         "acquired" => Ok(RecoveryMaintenanceAdmission::Acquired(
             RecoveryRouteEffectLease {
                 effect_run_id: row
-                    .1
+                    .effect_run_id
                     .ok_or_else(|| DriverError::internal("recovery route effect run is absent"))?,
                 control_operation,
                 workshop,
                 generation: row
-                    .5
+                    .generation
                     .ok_or_else(|| DriverError::internal("recovery route generation is absent"))?,
                 projection_digest: row
-                    .6
+                    .projection_digest
                     .ok_or_else(|| DriverError::internal("recovery route digest is absent"))?,
                 disposition: row
-                    .7
+                    .disposition
                     .ok_or_else(|| DriverError::internal("recovery route disposition is absent"))?,
                 instance_owner: state.instance_id,
                 execution_token,
                 resource_lease_token,
                 fence_token: row
-                    .2
+                    .route_fence_token
                     .ok_or_else(|| DriverError::internal("recovery route fence is absent"))?,
             },
-            row.3
+            row.projection
                 .ok_or_else(|| DriverError::internal("recovery route projection is absent"))?,
         )),
         "maintenance" => Ok(RecoveryMaintenanceAdmission::Maintenance {
             effect_run_id: row
-                .1
+                .effect_run_id
                 .ok_or_else(|| DriverError::internal("maintenance effect run is absent"))?,
             fence_token: row
-                .2
+                .route_fence_token
                 .ok_or_else(|| DriverError::internal("maintenance fence is absent"))?,
             evidence: row
-                .8
+                .maintenance_evidence
                 .ok_or_else(|| DriverError::internal("maintenance evidence is absent"))?,
         }),
         "replay" => Ok(RecoveryMaintenanceAdmission::Replay {
             effect_run_id: row
-                .1
+                .effect_run_id
                 .ok_or_else(|| DriverError::internal("maintenance replay effect run is absent"))?,
             response: row
-                .4
+                .stored_response
                 .ok_or_else(|| DriverError::internal("maintenance replay response is absent"))?,
         }),
         "fleet_busy"
