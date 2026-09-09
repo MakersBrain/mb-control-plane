@@ -1,6 +1,6 @@
 use std::process::ExitCode;
 
-use control_worker::config::{WorkerConfigError, WorkerStartupInputs, prepare_privacy_crypto};
+use control_worker::config::{WorkerConfigError, WorkerStartupInputs};
 
 async fn construct_runtime(
     inputs: WorkerStartupInputs,
@@ -13,15 +13,7 @@ async fn construct_runtime(
     ),
     WorkerConfigError,
 > {
-    let (database_url, release_id, runtime, queue) = inputs.into_parts();
     let trace_context = std::sync::Arc::new(mb_control_plane::telemetry::current_trace_context);
-    let (config, privacy_inputs) =
-        control_worker::runtime_config::WorkerRuntimeConfig::from_startup_inputs(
-            runtime,
-            release_id.into(),
-            trace_context.clone(),
-        )?;
-    let privacy_crypto = prepare_privacy_crypto(privacy_inputs)?;
     let trace = control_worker::runtime::WorkerTraceHooks::new(
         trace_context,
         mb_control_plane::telemetry::attach_validated_durable_trace_parent,
@@ -29,12 +21,8 @@ async fn construct_runtime(
     );
     let telemetry = mb_control_plane::telemetry::init(service_name)
         .map_err(|_| WorkerConfigError::Telemetry)?;
-    let store = control_worker::runtime::connect_store(database_url).await?;
-    Ok((
-        control_worker::runtime::WorkerRuntime::new(store, config, privacy_crypto, trace),
-        telemetry,
-        queue,
-    ))
+    let (runtime, queue) = control_worker::runtime::from_startup_inputs(inputs, trace).await?;
+    Ok((runtime, telemetry, queue))
 }
 
 fn startup_failure(service: &'static str, error_class: &'static str) -> ExitCode {

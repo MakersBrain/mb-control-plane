@@ -2073,6 +2073,15 @@ the complete-application and compatibility-root rows remain open until the
 remaining root composition is moved and the closed dependency graph is
 verified.
 
+Worker-boundary checkpoint (2026-09-09): `control-worker::runtime` now owns
+construction from validated `WorkerStartupInputs`, including runtime-config
+projection, privacy capability construction, and the persistence connection.
+The root worker binary retains only queue/process selection, telemetry hooks,
+signal/exit composition, and delegation to the package runtime. The worker
+package suite remains green (147 unit tests and one environment-gated test).
+Complete worker application ownership remains open until the dedicated binary
+composition package and remaining root process adapters are extracted.
+
 Live-gate note (2026-09-08): the live wrapper currently stops before build
 selection because `REGISTRY` is not configured; the read-only private-package
 `GITHUB_TOKEN` and `REPOSITORY_PREFIX` inputs are absent as well.

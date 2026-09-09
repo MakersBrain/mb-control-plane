@@ -4,7 +4,7 @@ use std::time::Duration;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::config::WorkerConfigError;
+use crate::config::{WorkerConfigError, WorkerStartupInputs, prepare_privacy_crypto};
 use crate::deployment_driver::{DriverOperationLease, TenantDriverAction, driver_request};
 use crate::operation_policy::OperationExecutionError;
 use crate::runtime_config::{DeploymentDriverConfig, WorkerRuntimeConfig};
@@ -26,6 +26,36 @@ pub async fn connect_store(database_url: Box<str>) -> Result<Store, WorkerConfig
     Store::connect(&database_url)
         .await
         .map_err(|_| WorkerConfigError::DatabaseAdapter)
+}
+
+/// Builds the durable worker application from validated startup inputs.
+///
+/// Process binaries provide only tracing hooks and process-level telemetry;
+/// configuration projection, privacy capability construction, and persistence
+/// connection remain owned by this application package.
+pub async fn from_startup_inputs(
+    inputs: WorkerStartupInputs,
+    trace: WorkerTraceHooks,
+) -> Result<
+    (
+        WorkerRuntime<control_privacy_crypto::PrivacyCrypto>,
+        Box<str>,
+    ),
+    WorkerConfigError,
+> {
+    let (database_url, release_id, runtime, queue) = inputs.into_parts();
+    let trace_context = Arc::clone(&trace.current);
+    let (config, privacy_inputs) = crate::runtime_config::WorkerRuntimeConfig::from_startup_inputs(
+        runtime,
+        release_id.into(),
+        trace_context,
+    )?;
+    let privacy_crypto = prepare_privacy_crypto(privacy_inputs)?;
+    let store = connect_store(database_url).await?;
+    Ok((
+        WorkerRuntime::new(store, config, privacy_crypto, trace),
+        queue,
+    ))
 }
 
 /// Root-supplied tracing operations needed by the package runtime.
