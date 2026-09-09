@@ -2265,6 +2265,13 @@ sites now use the package-owned bounded `secret_value` loader directly while
 retaining the existing internal-error projection. Workspace check, strict
 Clippy, formatting, architecture-ledger, and zero-source-scan checks pass.
 
+Driver database-secret shim checkpoint (2026-09-09): the root
+`odoo_postgres_password` and `postgres_admin_password` forwarding helpers were
+removed. Service, PostgreSQL, and recovery paths now load their configured
+secret files directly through the bounded package-owned loader. Workspace
+check, strict Clippy, formatting, architecture-ledger, and zero-source-scan
+checks pass.
+
 Checklist audit (2026-09-09): five definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current
