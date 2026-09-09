@@ -22,13 +22,13 @@ use uuid::Uuid;
 use control_driver::application::{
     ControlOperationLease, DriverAdmission, DriverError, DriverLifecycle, DriverServerApplication,
     DriverTransport, ResourceLockRegistry, carrier_secret_path as build_carrier_secret_path,
-    fleet_reconciliation_inconclusive, optional_control_operation,
-    postgres_ca_mount as build_postgres_ca_mount, prepare_startup_files, readiness_status,
-    release_admission_error, release_control_operation, runtime_secret_root, safe_component_path,
-    secret_mount_payload, secret_value, secure_directory, tenant_bridge_secret, tenant_key,
-    valid_job_secret_name, valid_resource_key, valid_sha256_hex, validate_digest_pinned_image,
-    validate_s3_storage_ref, validate_secret_relative_path, validate_storage_ref,
-    validated_hostname, write_protected_configuration, write_secret,
+    delete_carrier_secret as delete_carrier_secret_package, fleet_reconciliation_inconclusive,
+    optional_control_operation, postgres_ca_mount as build_postgres_ca_mount,
+    prepare_startup_files, readiness_status, release_admission_error, release_control_operation,
+    runtime_secret_root, safe_component_path, secret_mount_payload, secret_value, secure_directory,
+    tenant_bridge_secret, tenant_key, valid_job_secret_name, valid_resource_key, valid_sha256_hex,
+    validate_digest_pinned_image, validate_s3_storage_ref, validate_secret_relative_path,
+    validate_storage_ref, validated_hostname, write_protected_configuration, write_secret,
 };
 use control_driver::config::{DriverStartupConfig, scrub_postgres_admin_url};
 use control_driver::filesystem::{copy_directory, directory_size, write_job_secret};
@@ -1985,7 +1985,9 @@ async fn tenant(
         "erasure" => apply_restored_erasure(&state, workshop, &payload).await,
         "restrict" => restrict_capability(&state, workshop, &payload).await,
         "carrier-secret" => write_carrier_secret(&state, workshop, &payload),
-        "carrier-secret-delete" => delete_carrier_secret(&state, workshop, &payload),
+        "carrier-secret-delete" => {
+            delete_carrier_secret_package(&state.config.secret_root, workshop, &payload)
+        }
         "route-project" => {
             apply_route_projection(
                 &state,
@@ -2158,28 +2160,6 @@ fn write_carrier_secret(
         "secret_ref": format!("docker/{workshop}/carrier/{id}"),
         "stored": true
     }))
-}
-
-fn delete_carrier_secret(
-    state: &DriverState,
-    workshop: Uuid,
-    payload: &Value,
-) -> Result<Value, DriverError> {
-    if payload
-        .as_object()
-        .is_none_or(|value| value.len() != 1 || !value.contains_key("secret_id"))
-    {
-        return Err(DriverError::bad(
-            "carrier secret deletion payload is invalid",
-        ));
-    }
-    let (id, path) = build_carrier_secret_path(&state.config.secret_root, workshop, payload)?;
-    match std::fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(DriverError::internal(error)),
-    }
-    Ok(json!({"secret_ref": format!("docker/{workshop}/carrier/{id}"), "deleted": true}))
 }
 
 async fn provision(

@@ -180,6 +180,32 @@ pub fn carrier_secret_path(
     ))
 }
 
+/// Deletes a carrier secret idempotently from the driver secret tree.
+pub fn delete_carrier_secret(
+    secret_root: &Path,
+    workshop: Uuid,
+    payload: &serde_json::Value,
+) -> Result<serde_json::Value, DriverError> {
+    if payload
+        .as_object()
+        .is_none_or(|value| value.len() != 1 || !value.contains_key("secret_id"))
+    {
+        return Err(DriverError::bad(
+            "carrier secret deletion payload is invalid",
+        ));
+    }
+    let (id, path) = carrier_secret_path(secret_root, workshop, payload)?;
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(DriverError::internal(error)),
+    }
+    Ok(serde_json::json!({
+        "secret_ref": format!("docker/{workshop}/carrier/{id}"),
+        "deleted": true
+    }))
+}
+
 /// Projects a release-admission outcome into its stable driver response.
 #[must_use]
 pub fn release_admission_error(outcome: &str) -> DriverError {
