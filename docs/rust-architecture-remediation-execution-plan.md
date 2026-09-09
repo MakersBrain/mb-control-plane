@@ -2091,6 +2091,10 @@ driver package compiles cleanly with the workspace; complete driver ownership
 remains open while `DockerDriverConfig` and `build_application` still live in
 the compatibility root.
 
+The Docker-only driver binary now delegates its TCP serving and drain path to
+the same package function; the CLI compatibility checker still passes for all
+12 executable names and fixtures.
+
 Live-gate note (2026-09-08): the live wrapper currently stops before build
 selection because `REGISTRY` is not configured; the read-only private-package
 `GITHUB_TOKEN` and `REPOSITORY_PREFIX` inputs are absent as well.

@@ -1,7 +1,6 @@
 use std::process::ExitCode;
 
-use control_driver::application::{DriverListen, DriverListener};
-use control_process_runtime::{shutdown_signal, supervise_shutdown};
+use control_driver::application::{DriverListen, DriverListener, DriverServerError, serve_driver};
 use mb_control_plane::docker_driver::{DockerDriverConfig, build_application};
 
 fn startup_failure(error_class: &'static str) -> ExitCode {
@@ -35,7 +34,7 @@ async fn main() -> ExitCode {
         }
     };
     let listener = match config.listen.clone().bind().await {
-        Ok(DriverListener::Tcp(listener)) => listener,
+        Ok(DriverListener::Tcp(listener)) => DriverListener::Tcp(listener),
         Ok(DriverListener::Unix(_)) => {
             tracing::error!(
                 error_class = "listen_transport_invalid",
@@ -66,41 +65,28 @@ async fn main() -> ExitCode {
         }
     };
     let (router, lifecycle) = application.into_parts();
-    let (cancel, cancelled) = tokio::sync::oneshot::channel();
-    let signal_lifecycle = lifecycle.clone();
-    let server = axum::serve(listener, router).with_graceful_shutdown(async move {
-        let _ = cancelled.await;
-    });
-    let outcome = supervise_shutdown(shutdown_signal(), async move { server.await }, move || {
-        signal_lifecycle.begin_draining();
-        let _ = cancel.send(());
-    })
-    .await;
-    let signal_failed = outcome.signal_failed();
-    let server_result = outcome.service;
-    lifecycle.begin_draining();
-    let lifecycle_result = lifecycle.shutdown().await;
-    if server_result.is_err() {
-        tracing::error!(
-            error_class = "server_failed",
-            "Docker driver stopped unexpectedly"
-        );
-    }
-    if lifecycle_result.is_err() {
-        tracing::error!(
-            error_class = "driver_task_drain_failed",
-            "Docker driver task drain failed"
-        );
-    }
-    if signal_failed {
-        tracing::error!(
-            error_class = "shutdown_signal_failed",
-            "Docker driver shutdown failed"
-        );
-    }
-    if server_result.is_ok() && lifecycle_result.is_ok() && !signal_failed {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
+    match serve_driver(listener, router, lifecycle).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(DriverServerError::Http(_)) => {
+            tracing::error!(
+                error_class = "server_failed",
+                "Docker driver stopped unexpectedly"
+            );
+            ExitCode::FAILURE
+        }
+        Err(DriverServerError::Drain(_)) => {
+            tracing::error!(
+                error_class = "driver_task_drain_failed",
+                "Docker driver task drain failed"
+            );
+            ExitCode::FAILURE
+        }
+        Err(DriverServerError::Shutdown) => {
+            tracing::error!(
+                error_class = "shutdown_signal_failed",
+                "Docker driver shutdown failed"
+            );
+            ExitCode::FAILURE
+        }
     }
 }
