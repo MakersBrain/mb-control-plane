@@ -2466,6 +2466,11 @@ validation, serialization, protected-directory creation, and secret-file write
 now live in `control_driver::application`; root dispatch retains only the
 package call and response orchestration.
 
+Driver route-projection checkpoint (2026-09-09): digest-bound route projection
+contract parsing and its typed admission contract now live in
+`control_driver::application`; root orchestration consumes the package-owned
+contract directly.
+
 Driver release-admission checkpoint (2026-09-09): stable HTTP error mapping
 for release-admission outcomes now lives in `control_driver::application`; root
 release orchestration consumes the package-owned projection.
