@@ -299,6 +299,18 @@ pub fn validate_storage_ref(
     Ok(components.iter().collect())
 }
 
+/// Validates the bounded hostname grammar used by driver route projections.
+#[must_use]
+pub fn validate_hostname(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 253
+        && !value.starts_with('.')
+        && !value.ends_with('.')
+        && value.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'.')
+        })
+}
+
 /// Invalid workshop-scoped recovery storage reference.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum StorageRefError {
@@ -772,5 +784,13 @@ mod tests {
             validate_storage_ref("docker-backup/not-a-workshop/not-a-generation", &workshop),
             Err(StorageRefError::Invalid)
         );
+    }
+
+    #[test]
+    fn hostname_validation_rejects_injection_and_unbounded_values() {
+        assert!(validate_hostname("atelier.dev1.makersbrain.net"));
+        assert!(!validate_hostname("atelier; return 200"));
+        assert!(!validate_hostname(".hidden.example"));
+        assert!(!validate_hostname(&"a".repeat(254)));
     }
 }

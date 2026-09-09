@@ -23,8 +23,8 @@ use uuid::Uuid;
 use control_domain::IntegrationError;
 use control_driver::application::{
     DriverAdmission, DriverListen, DriverTransport, ResourceLockRegistry, readiness_status,
-    valid_job_secret_name, validate_digest_pinned_image, validate_secret_relative_path,
-    validate_storage_ref, validate_tenant_domain,
+    valid_job_secret_name, validate_digest_pinned_image, validate_hostname,
+    validate_secret_relative_path, validate_storage_ref, validate_tenant_domain,
 };
 use control_driver::host_guard;
 use control_driver::runtime::RuntimeBackendKind as DriverBackendKind;
@@ -3292,14 +3292,7 @@ fn hostname<'a>(payload: &'a Value, key: &str) -> Result<&'a str, DriverError> {
         .get(key)
         .and_then(Value::as_str)
         .ok_or_else(|| DriverError::bad(format!("{key} is required")))?;
-    if value.is_empty()
-        || value.len() > 253
-        || value.starts_with('.')
-        || value.ends_with('.')
-        || !value.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'.')
-        })
-    {
+    if !validate_hostname(value) {
         return Err(DriverError::bad(format!("{key} is invalid")));
     }
     Ok(value)

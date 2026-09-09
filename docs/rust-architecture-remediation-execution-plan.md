@@ -1387,6 +1387,10 @@ Workshop recovery storage-reference validation is now package-owned by
 driver-error projection while the package test binds references to the exact
 workshop identity.
 
+Driver hostname grammar validation is now package-owned by
+`control_driver::application::validate_hostname`; root payload extraction keeps
+only field-specific error projection and borrows the shared predicate.
+
 The startup constructor now consumes `rauthy_admin_key` with `mem::take` while
 building the authenticated client, so the retained `DriverState.config` no
 longer contains that credential; the field is now an `Option` that is consumed
