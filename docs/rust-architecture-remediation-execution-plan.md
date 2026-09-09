@@ -2334,6 +2334,13 @@ single bounded `broker_configuration` accessor directly; broker tests,
 workspace check, strict Clippy, architecture-ledger, and zero-source-scan
 checks pass.
 
+OpenAPI composition checkpoint (2026-09-09): the root
+`openapi::typescript_client` forwarding facade was removed. The OpenAPI binary
+and its tests now pass the root-generated document directly to the package-owned
+TypeScript generator, leaving the root responsible only for document assembly.
+OpenAPI tests, workspace check, strict Clippy, architecture-ledger, and
+zero-source-scan checks pass.
+
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current
