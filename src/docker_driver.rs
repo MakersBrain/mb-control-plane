@@ -1176,19 +1176,20 @@ async fn renew_recovery_route_effect(
     state: &DriverState,
     lease: &RecoveryRouteEffectLease,
 ) -> Result<(), DriverError> {
-    let renewed = sqlx::query_scalar::<_, bool>(
-        "select control.renew_workshop_route_effect($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+    let renewed = control_persistence::driver_postgres::renew_workshop_route_effect(
+        &state.persistence.ledger,
+        &control_persistence::driver_postgres::RouteEffectRenewRequest {
+            effect_run_id: lease.effect_run_id,
+            control_operation_id: lease.control_operation.id,
+            control_operation_attempt: lease.control_operation.attempt,
+            control_operation_owner: &lease.control_operation.owner,
+            instance_owner: lease.instance_owner,
+            execution_token: lease.execution_token,
+            resource_lease_token: lease.resource_lease_token,
+            fence_token: lease.fence_token,
+            lease_seconds: RECOVERY_ROUTE_EFFECT_LEASE_SECONDS,
+        },
     )
-    .bind(lease.effect_run_id)
-    .bind(lease.control_operation.id)
-    .bind(lease.control_operation.attempt)
-    .bind(&lease.control_operation.owner)
-    .bind(lease.instance_owner)
-    .bind(lease.execution_token)
-    .bind(lease.resource_lease_token)
-    .bind(lease.fence_token)
-    .bind(RECOVERY_ROUTE_EFFECT_LEASE_SECONDS)
-    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     if !renewed {

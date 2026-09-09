@@ -373,6 +373,52 @@ pub async fn begin_workshop_route_maintenance(
     )
 }
 
+/// Inputs for renewing a recovery route effect lease.
+pub struct RouteEffectRenewRequest<'a> {
+    /// Effect run being renewed.
+    pub effect_run_id: Uuid,
+    /// Control operation owning the effect.
+    pub control_operation_id: Uuid,
+    /// Current control-operation attempt.
+    pub control_operation_attempt: i32,
+    /// Control-operation lease owner.
+    pub control_operation_owner: &'a str,
+    /// Process instance holding the effect lease.
+    pub instance_owner: Uuid,
+    /// Per-attempt execution token.
+    pub execution_token: Uuid,
+    /// Resource lease token fencing the effect.
+    pub resource_lease_token: Uuid,
+    /// Route fence token.
+    pub fence_token: i64,
+    /// Requested lease duration in seconds.
+    pub lease_seconds: i32,
+}
+
+/// Renews a recovery route effect lease under all authority fences.
+pub async fn renew_workshop_route_effect(
+    pool: &PgPool,
+    request: &RouteEffectRenewRequest<'_>,
+) -> Result<bool, DriverPostgresError> {
+    Ok(
+        sqlx::query_scalar(
+            "select control.renew_workshop_route_effect($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+        )
+        .bind(request.effect_run_id)
+        .bind(request.control_operation_id)
+        .bind(request.control_operation_attempt)
+        .bind(request.control_operation_owner)
+        .bind(request.instance_owner)
+        .bind(request.execution_token)
+        .bind(request.resource_lease_token)
+        .bind(request.fence_token)
+        .bind(request.lease_seconds)
+        .fetch_one(pool)
+        .await
+        .map_err(PersistenceError::from)?,
+    )
+}
+
 /// Ensures that a login role and its owned database exist.
 ///
 /// The return value is `true` only when this call created the role. Existing
