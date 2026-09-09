@@ -419,6 +419,10 @@ Current measured state:
   own fleet reconciliation admission`). PostgreSQL admission and typed row
   decoding now live in `control-persistence`; root code retains identity
   validation, tracing, and public outcome mapping.
+- The next recovery checkpoint is `456a86d` (`refactor(persistence): own
+  maintenance exit claim`). Claim SQL and reservation-row decoding now live in
+  `control-persistence`; root code retains replay/status mapping and lease
+  construction.
 - The latest dormant-driver cleanup is `b7bf813` (`refactor: remove dormant
   retention coordinators`). Both unregistered root retention coordinators were
   deleted after repository-wide zero-consumer proof; canonical bounded
