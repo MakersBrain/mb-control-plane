@@ -2413,6 +2413,13 @@ persistence capability; `control-driver` gains no SQL client dependency. The
 persistence and driver suites, workspace check, strict Clippy,
 architecture-ledger, and zero-source-scan checks pass.
 
+Driver configuration-alias checkpoint (2026-09-09): the root
+`DockerDriverConfig` compatibility alias was removed. Driver binaries and root
+runtime-backend composition now refer directly to
+`control_driver::config::DriverStartupConfig`; only the root application
+assembly and lifecycle aliases remain. Workspace check, strict Clippy,
+architecture-ledger, and zero-source-scan checks pass.
+
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current
