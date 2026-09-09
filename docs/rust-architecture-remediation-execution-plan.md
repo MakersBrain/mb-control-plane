@@ -1438,6 +1438,11 @@ Workshop-scoped S3 recovery-reference validation is now package-owned by
 `control_driver::application::validate_s3_storage_ref`; the root recovery
 module retains only its legacy error projection (`b46af48`).
 
+The administrative PostgreSQL connection-limit mutation now lives in
+`control_persistence::driver_postgres::set_database_connection_limit`; root
+recovery code delegates the SQL effect and keeps only driver error mapping
+(`43cf3a6`).
+
 PostgreSQL identifier validation in the live driver now reuses the canonical
 `control_persistence::driver_postgres::safe_identifier` predicate rather than
 maintaining a second grammar (`6fb7f53`).
