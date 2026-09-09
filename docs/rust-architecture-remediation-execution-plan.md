@@ -1395,6 +1395,11 @@ The compact UUID-to-tenant resource-key mapping is now package-owned by
 `control_driver::application::tenant_key`; all driver submodules reuse the
 canonical 32-character, hyphen-free representation.
 
+The bounded runtime resource-key grammar is now package-owned by
+`control_driver::application::valid_resource_key`; root payload handling keeps
+only the legacy error classification while rejecting traversal, separators,
+and overlong names through the shared predicate (`3cb6d76`).
+
 Runtime-secret-root derivation is now package-owned by
 `control_driver::application::runtime_secret_root`, keeping the adjacent
 `runtime` directory contract in the driver package.
