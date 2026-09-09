@@ -194,11 +194,14 @@ struct ProductLookupRequest {
 
 impl BrokerConfig {
     pub fn from_env() -> anyhow::Result<Self> {
-        let network = broker_network_config_with(broker_configuration)?;
+        let network = broker_network_config_with(|name| {
+            control_runtime_secrets::configuration(name).map_err(anyhow::Error::msg)
+        })?;
         let token =
             control_runtime_secrets::required("BROKER_TOKEN").map_err(anyhow::Error::msg)?;
-        let endpoint = broker_configuration("BROKER_AZURE_ENDPOINT")?.unwrap_or_default();
-        let key = broker_secret("BROKER_AZURE_KEY")?.unwrap_or_default();
+        let endpoint =
+            control_runtime_secrets::configuration("BROKER_AZURE_ENDPOINT")?.unwrap_or_default();
+        let key = control_runtime_secrets::environment("BROKER_AZURE_KEY")?.unwrap_or_default();
         if endpoint.trim().is_empty() != key.trim().is_empty() {
             anyhow::bail!("both Azure endpoint and key must be configured together");
         }
@@ -215,12 +218,16 @@ impl BrokerConfig {
         };
         let vision = vision_clients_from_env()?;
         let openai_document_endpoint =
-            broker_configuration("BROKER_DOCUMENT_OPENAI_ENDPOINT")?.unwrap_or_default();
-        let openai_document_key = broker_secret("BROKER_DOCUMENT_OPENAI_KEY")?.unwrap_or_default();
+            control_runtime_secrets::configuration("BROKER_DOCUMENT_OPENAI_ENDPOINT")?
+                .unwrap_or_default();
+        let openai_document_key =
+            control_runtime_secrets::environment("BROKER_DOCUMENT_OPENAI_KEY")?.unwrap_or_default();
         let openai_document_model =
-            broker_configuration("BROKER_DOCUMENT_OPENAI_MODEL")?.unwrap_or_default();
+            control_runtime_secrets::configuration("BROKER_DOCUMENT_OPENAI_MODEL")?
+                .unwrap_or_default();
         let openai_document_project_id =
-            broker_configuration("BROKER_DOCUMENT_OPENAI_PROJECT_ID")?.unwrap_or_default();
+            control_runtime_secrets::configuration("BROKER_DOCUMENT_OPENAI_PROJECT_ID")?
+                .unwrap_or_default();
         let document_values = [
             openai_document_endpoint.trim(),
             openai_document_key.trim(),
@@ -244,21 +251,23 @@ impl BrokerConfig {
                 &openai_document_project_id,
             )?)
         };
-        let lookup_endpoint =
-            broker_configuration("BROKER_UPCITEMDB_ENDPOINT")?.unwrap_or_default();
+        let lookup_endpoint = control_runtime_secrets::configuration("BROKER_UPCITEMDB_ENDPOINT")?
+            .unwrap_or_default();
         let product_lookup = if lookup_endpoint.trim().is_empty() {
             None
         } else {
-            let lookup_key = broker_secret("BROKER_UPCITEMDB_KEY")?;
+            let lookup_key = control_runtime_secrets::environment("BROKER_UPCITEMDB_KEY")?;
             Some(UpcItemDbClient::new(
                 &lookup_endpoint,
                 lookup_key.as_deref(),
             )?)
         };
-        let invoice_primary = broker_configuration("BROKER_INVOICE_PROVIDER_PRIMARY")?
-            .unwrap_or_else(|| "azure-document-intelligence".into());
+        let invoice_primary =
+            control_runtime_secrets::configuration("BROKER_INVOICE_PROVIDER_PRIMARY")?
+                .unwrap_or_else(|| "azure-document-intelligence".into());
         let invoice_fallbacks =
-            broker_configuration("BROKER_INVOICE_PROVIDER_FALLBACKS")?.unwrap_or_default();
+            control_runtime_secrets::configuration("BROKER_INVOICE_PROVIDER_FALLBACKS")?
+                .unwrap_or_default();
         let mut invoice_provider_policy = vec![invoice_primary];
         invoice_provider_policy.extend(
             invoice_fallbacks
@@ -324,7 +333,7 @@ impl BrokerConfig {
 }
 
 fn bounded_env_u64(name: &str, default: u64, minimum: u64, maximum: u64) -> anyhow::Result<u64> {
-    let value = broker_configuration(name)?
+    let value = control_runtime_secrets::configuration(name)?
         .filter(|value| !value.trim().is_empty())
         .map(|value| value.parse::<u64>())
         .transpose()
@@ -1685,8 +1694,10 @@ async fn product_lookup(
 }
 
 fn vision_clients_from_env() -> anyhow::Result<Vec<InventoryVisionClient>> {
-    let primary = broker_configuration("BROKER_VISION_PRIMARY")?.unwrap_or_default();
-    let secondary = broker_configuration("BROKER_VISION_SECONDARY")?.unwrap_or_default();
+    let primary =
+        control_runtime_secrets::configuration("BROKER_VISION_PRIMARY")?.unwrap_or_default();
+    let secondary =
+        control_runtime_secrets::configuration("BROKER_VISION_SECONDARY")?.unwrap_or_default();
     if primary.trim().is_empty() && !secondary.trim().is_empty() {
         anyhow::bail!("vision secondary requires a configured primary");
     }
@@ -1737,14 +1748,6 @@ fn vision_client_from_env(provider: VisionProviderKind) -> anyhow::Result<Invent
     let model = control_runtime_secrets::required_configuration(&format!("{prefix}_MODEL"))
         .map_err(anyhow::Error::msg)?;
     InventoryVisionClient::new(provider, &endpoint, &key, &model)
-}
-
-fn broker_configuration(name: &str) -> anyhow::Result<Option<String>> {
-    control_runtime_secrets::configuration(name).map_err(anyhow::Error::msg)
-}
-
-fn broker_secret(name: &str) -> anyhow::Result<Option<String>> {
-    control_runtime_secrets::environment(name).map_err(anyhow::Error::msg)
 }
 
 #[cfg(test)]
