@@ -739,7 +739,9 @@ async fn database_access_matches(
     target_role: &str,
     target_password: &str,
 ) -> Result<bool, DriverError> {
-    if !safe_pg_identifier(database) || !safe_pg_identifier(target_role) {
+    if !control_persistence::driver_postgres::safe_identifier(database)
+        || !control_persistence::driver_postgres::safe_identifier(target_role)
+    {
         return Ok(false);
     }
     let acl_matches = database_acl_matches(&state.persistence.postgres, target_role, database)

@@ -1,9 +1,5 @@
 use super::*;
 
-pub(super) fn safe_pg_identifier(value: &str) -> bool {
-    control_persistence::driver_postgres::safe_identifier(value)
-}
-
 pub(super) async fn ensure_database(
     pool: &PgPool,
     database: &str,

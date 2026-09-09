@@ -624,7 +624,7 @@ async fn neutralize_duplicate_carriers(
     state: &DriverState,
     database: &str,
 ) -> Result<(), DriverError> {
-    if !safe_pg_identifier(database) {
+    if !control_persistence::driver_postgres::safe_identifier(database) {
         return Err(DriverError::bad("unsafe duplicate database reference"));
     }
     let sql = "do $neutralize$ begin if to_regclass('public.delivery_carrier') is not null and exists (select 1 from information_schema.columns where table_schema='public' and table_name='delivery_carrier' and column_name='mb_secret_ref') then update public.delivery_carrier set mb_secret_ref=null,mb_subscription_id=null,mb_credential_state='unconfigured',mb_provider_enabled=false,prod_environment=false where mb_provider_code is not null; end if; end $neutralize$;";
@@ -653,7 +653,7 @@ pub(super) async fn set_database_connection_limit(
     database: &str,
     limit: i32,
 ) -> Result<(), DriverError> {
-    if !safe_pg_identifier(database) || limit < -1 {
+    if !control_persistence::driver_postgres::safe_identifier(database) || limit < -1 {
         return Err(DriverError::bad("unsafe PostgreSQL connection limit"));
     }
     sqlx::query(AssertSqlSafe(format!(
@@ -669,7 +669,7 @@ pub(super) async fn drain_database_sessions(
     state: &DriverState,
     database: &str,
 ) -> Result<(), DriverError> {
-    if !safe_pg_identifier(database) {
+    if !control_persistence::driver_postgres::safe_identifier(database) {
         return Err(DriverError::bad("unsafe database reference"));
     }
     sqlx::query("select pg_terminate_backend(pid) from pg_stat_activity where datname=$1 and pid<>pg_backend_pid()")
@@ -1161,7 +1161,7 @@ pub(super) async fn create_recovery_set(
     kind: &str,
     component_scope: &[String],
 ) -> Result<Value, DriverError> {
-    if !safe_pg_identifier(database_ref) {
+    if !control_persistence::driver_postgres::safe_identifier(database_ref) {
         return Err(DriverError::bad("unsafe database reference"));
     }
     if let Some(existing) =
@@ -1343,7 +1343,7 @@ pub(super) async fn restore_recovery_set(
     expected_scope: &[String],
     format_version: &str,
 ) -> Result<(), DriverError> {
-    if !safe_pg_identifier(target_database) {
+    if !control_persistence::driver_postgres::safe_identifier(target_database) {
         return Err(DriverError::bad("unsafe target database reference"));
     }
     if format_version != RECOVERY_FORMAT_V2 {
@@ -1865,7 +1865,7 @@ pub(super) async fn database_pool(
     state: &DriverState,
     database: &str,
 ) -> Result<PgPool, DriverError> {
-    if !safe_pg_identifier(database) {
+    if !control_persistence::driver_postgres::safe_identifier(database) {
         return Err(DriverError::bad("unsafe database validation target"));
     }
     let mut url = Url::parse(&state.config.postgres_admin_url).map_err(DriverError::internal)?;
@@ -1883,7 +1883,9 @@ async fn validate_database_table(
     database: &str,
     table: &str,
 ) -> Result<(), DriverError> {
-    if !safe_pg_identifier(database) || !safe_pg_identifier(table) {
+    if !control_persistence::driver_postgres::safe_identifier(database)
+        || !control_persistence::driver_postgres::safe_identifier(table)
+    {
         return Err(DriverError::bad("unsafe database validation target"));
     }
     let pool = database_pool(state, database).await?;
@@ -2064,7 +2066,7 @@ async fn restore_remote_recovery_inner(
                 .unwrap_or("")
         || manifest.workshop_id != workshop
         || normalized_scope(&manifest.component_scope) != normalized_scope(expected_scope)
-        || !safe_pg_identifier(&manifest.database_ref)
+        || !control_persistence::driver_postgres::safe_identifier(&manifest.database_ref)
         || manifest.odoo_version.trim().is_empty()
         || manifest.encryption.as_deref() != Some("age-x25519")
         || manifest.encryption_key_id.as_deref()

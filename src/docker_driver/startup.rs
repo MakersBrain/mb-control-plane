@@ -594,7 +594,7 @@ fn render_startup_routes(
                             .ok_or_else(|| {
                             DriverError::internal("route database reference is missing")
                         })?;
-                        if !safe_pg_identifier(database_ref)
+                        if !control_persistence::driver_postgres::safe_identifier(database_ref)
                             || projection
                                 .get("database_id")
                                 .and_then(Value::as_str)

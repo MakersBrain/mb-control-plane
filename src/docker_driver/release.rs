@@ -1181,7 +1181,7 @@ async fn ensure_release_runtime_role(
     ),
     DriverError,
 > {
-    if !safe_pg_identifier(role) {
+    if !control_persistence::driver_postgres::safe_identifier(role) {
         return Err(DriverError::bad("unsafe release runtime role"));
     }
     let directory = runtime_secret_root(&state.config.job_secret_root)
