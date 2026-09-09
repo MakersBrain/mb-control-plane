@@ -86,6 +86,11 @@ Current measured state:
   deployment and extraction credentials while constructing validated clients;
   root `AppState::new` retains only composition of stores, identity, and the
   returned capability bundle.
+- API metrics runtime capability ownership is complete at `ac6cfcb`
+  (`move API metrics runtime adapter into package`):
+  `control_api::metrics::AuthenticatorMetricsRuntime` now owns the
+  authenticator-readiness and process-metrics projection, and root composition
+  retains only the package capability constructor call.
 - Platform read-route ownership is now complete for the overview, workshop list,
   and workshop-detail endpoints: `control-api` owns their least-capability
   state, durable authorization revalidation, handlers, route metadata, and
