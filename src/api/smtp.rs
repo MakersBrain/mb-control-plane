@@ -276,7 +276,7 @@ pub(super) async fn configure(
     headers: HeaderMap,
     Json(body): Json<WebshopSmtpBody>,
 ) -> ApiResult<(StatusCode, HeaderMap, Json<WebshopSmtpResponse>)> {
-    let key = idempotency(&headers)?;
+    let key = control_api::command::validate_idempotency_key(&headers)?;
     let application = SmtpState::new(state.tenant_store.clone());
     let preparation =
         control_api::smtp::prepare_configure(&application, application_scope(&scope), key, body)
@@ -298,7 +298,7 @@ pub(super) async fn reset(
     Extension(scope): Extension<WorkshopScope>,
     headers: HeaderMap,
 ) -> ApiResult<(StatusCode, HeaderMap, Json<WebshopSmtpResponse>)> {
-    let key = idempotency(&headers)?;
+    let key = control_api::command::validate_idempotency_key(&headers)?;
     let application = SmtpState::new(state.tenant_store.clone());
     let preparation =
         control_api::smtp::prepare_reset(&application, application_scope(&scope), key)

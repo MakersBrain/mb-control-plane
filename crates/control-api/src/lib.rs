@@ -2,10 +2,8 @@
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
-/// Idempotent command persistence types used by API handlers.
-pub mod command {
-    pub use control_persistence::api_commands::*;
-}
+/// Idempotent command persistence types and request-key policy used by API handlers.
+pub mod command;
 
 /// Bearer-token verification and enabled-identity resolution.
 pub mod authentication;

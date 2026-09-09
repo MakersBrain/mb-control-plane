@@ -2089,6 +2089,12 @@ the complete-application and compatibility-root rows remain open until the
 remaining root composition is moved and the closed dependency graph is
 verified.
 
+API command-policy checkpoint (2026-09-09): bounded `Idempotency-Key`
+validation now lives in `control_api::command::validate_idempotency_key`, with
+typed missing/invalid failures converted at the root HTTP error boundary.
+Mutating route families no longer depend on a root-owned request-policy
+implementation; package and root compilation checks pass after the move.
+
 Worker-boundary checkpoint (2026-09-09): `control-worker::runtime` now owns
 construction from validated `WorkerStartupInputs`, including runtime-config
 projection, privacy capability construction, and the persistence connection.

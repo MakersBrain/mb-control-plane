@@ -16,7 +16,7 @@ pub(super) async fn create_privacy_request(
     control_api::platform::authorize_privacy_request_creation(&store, &who, &creation)
         .await
         .map_err(super::platform::platform_error)?;
-    let client_key = idempotency(&headers)?.to_owned();
+    let client_key = control_api::command::validate_idempotency_key(&headers)?.to_owned();
     let request_id = Uuid::new_v4();
     let outcome = control_api::platform::create_privacy_request(
         &store,

@@ -78,7 +78,7 @@ pub(super) async fn create_workshop(
     Extension(who): Extension<Principal>,
     Json(body): Json<CreateWorkshop>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let key = idempotency(&headers)?;
+    let key = control_api::command::validate_idempotency_key(&headers)?;
     let result = control_api::workshops::create_workshop(
         &workshop_state(&state),
         who.user_id,
@@ -150,7 +150,7 @@ pub(super) async fn enable_module(
     Extension(scope): Extension<WorkshopScope>,
     Path((_, module_key)): Path<(Uuid, String)>,
 ) -> ApiResult<(StatusCode, HeaderMap, Json<Value>)> {
-    let client_key = idempotency(&headers)?.to_owned();
+    let client_key = control_api::command::validate_idempotency_key(&headers)?.to_owned();
     let resource = format!("capability-{}-{module_key}", scope.workshop_id);
     let expected = expected_version(&headers, &resource)?;
     let prepared =
@@ -236,7 +236,7 @@ pub(super) async fn invite(
 fn invite_preflight<'a>(headers: &'a HeaderMap, body: &InviteBody) -> ApiResult<&'a str> {
     body.validate_before_idempotency()
         .map_err(workshop_request_error)?;
-    let key = idempotency(headers)?;
+    let key = control_api::command::validate_idempotency_key(headers)?;
     normalize_email(&body.email).map_err(ApiError::Validation)?;
     Ok(key)
 }
@@ -246,7 +246,7 @@ pub(super) async fn resend_invitation(
     Extension(who): Extension<Principal>,
     Path(id): Path<Uuid>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let key = idempotency(&headers)?;
+    let key = control_api::command::validate_idempotency_key(&headers)?;
     let result = control_api::workshops::resend_invitation(
         &workshop_state(&state),
         who.user_id,
@@ -264,7 +264,7 @@ pub(super) async fn revoke_invitation(
     Extension(who): Extension<Principal>,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
-    let key = idempotency(&headers)?;
+    let key = control_api::command::validate_idempotency_key(&headers)?;
     let result =
         control_api::workshops::revoke_invitation(&workshop_state(&state), who.user_id, id, key)
             .await
@@ -291,7 +291,7 @@ pub(super) async fn accept_invitation(
     Extension(verified): Extension<VerifiedToken>,
     Json(body): Json<InvitationTokenBody>,
 ) -> ApiResult<(StatusCode, HeaderMap, Json<Value>)> {
-    let key = idempotency(&headers)?;
+    let key = control_api::command::validate_idempotency_key(&headers)?;
     let claims = state
         .invitation_verifier
         .verify(&body.token)
@@ -357,7 +357,7 @@ pub(super) async fn update_member(
 ) -> ApiResult<(HeaderMap, Json<Value>)> {
     let resource = format!("member-{}-{user_id}", scope.workshop_id);
     body.validate().map_err(workshop_request_error)?;
-    let key = idempotency(&headers)?;
+    let key = control_api::command::validate_idempotency_key(&headers)?;
     let expected = expected_version(&headers, &resource)?;
     let result = control_api::workshops::update_member(
         &workshop_state(&state),
@@ -385,7 +385,7 @@ pub(super) async fn remove_member(
     Path(MemberPath { user_id }): Path<MemberPath>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let resource = format!("member-{}-{user_id}", scope.workshop_id);
-    let key = idempotency(&headers)?;
+    let key = control_api::command::validate_idempotency_key(&headers)?;
     let expected = expected_version(&headers, &resource)?;
     let result = control_api::workshops::remove_member(
         &workshop_state(&state),
@@ -427,7 +427,7 @@ pub(super) async fn create_ownership_transfer(
     Json(body): Json<TransferBody>,
 ) -> ApiResult<(StatusCode, HeaderMap, Json<Value>)> {
     let resource = format!("workshop-{}", scope.workshop_id);
-    let key = idempotency(&headers)?;
+    let key = control_api::command::validate_idempotency_key(&headers)?;
     let expected = expected_version(&headers, &resource)?;
     let result = control_api::workshops::create_ownership_transfer(
         &workshop_state(&state),
@@ -452,7 +452,7 @@ pub(super) async fn accept_ownership_transfer(
     Extension(who): Extension<Principal>,
     Path(id): Path<Uuid>,
 ) -> ApiResult<(HeaderMap, Json<Value>)> {
-    let key = idempotency(&headers)?;
+    let key = control_api::command::validate_idempotency_key(&headers)?;
     let prepared = control_api::workshops::prepare_ownership_acceptance(
         &workshop_state(&state),
         who.user_id,

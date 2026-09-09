@@ -23,7 +23,7 @@ pub(super) async fn publish_release(
     Json(manifest_value): Json<Value>,
 ) -> ApiResult<(StatusCode, HeaderMap, Json<Value>)> {
     release_publisher(&state, &headers)?;
-    let key = idempotency(&headers)?.to_owned();
+    let key = control_api::command::validate_idempotency_key(&headers)?.to_owned();
     let outcome = control_api::platform::publish_release(
         &platform_mutation_store(&state.store, &state.tenant_store),
         manifest_value,

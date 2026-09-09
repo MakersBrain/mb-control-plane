@@ -61,6 +61,19 @@ impl From<control_persistence::PersistenceError> for ApiError {
     }
 }
 
+impl From<control_api::command::IdempotencyKeyError> for ApiError {
+    fn from(error: control_api::command::IdempotencyKeyError) -> Self {
+        match error {
+            control_api::command::IdempotencyKeyError::Missing => {
+                Self::Precondition("Idempotency-Key is required")
+            }
+            control_api::command::IdempotencyKeyError::Invalid => {
+                Self::Validation("Idempotency-Key contains invalid characters")
+            }
+        }
+    }
+}
+
 impl From<control_api::authentication::AuthenticationError> for ApiError {
     fn from(error: control_api::authentication::AuthenticationError) -> Self {
         match error {

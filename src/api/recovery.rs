@@ -91,7 +91,7 @@ pub(super) async fn create_snapshot(
     headers: HeaderMap,
     Json(body): Json<RecoveryPointBody>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let client_key = idempotency(&headers)?;
+    let client_key = control_api::command::validate_idempotency_key(&headers)?;
     let outcome = control_api::recovery::create_snapshot(
         &recovery_persistence(&state),
         recovery_scope(&scope),
@@ -112,7 +112,7 @@ pub(super) async fn create_backup(
     headers: HeaderMap,
     Json(body): Json<RecoveryPointBody>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let client_key = idempotency(&headers)?;
+    let client_key = control_api::command::validate_idempotency_key(&headers)?;
     let outcome = control_api::recovery::create_backup(
         &recovery_persistence(&state),
         recovery_scope(&scope),
@@ -142,7 +142,7 @@ pub(super) async fn restore_database(
     )
     .await
     .map_err(recovery_error)?;
-    let client_key = idempotency(&headers)?;
+    let client_key = control_api::command::validate_idempotency_key(&headers)?;
     let outcome = control_api::recovery::restore_database(
         &recovery_persistence(&state),
         restore,
@@ -171,7 +171,7 @@ pub(super) async fn duplicate_database(
     )
     .await
     .map_err(recovery_error)?;
-    let client_key = idempotency(&headers)?;
+    let client_key = control_api::command::validate_idempotency_key(&headers)?;
     let outcome = control_api::recovery::duplicate_database(
         &recovery_persistence(&state),
         duplicate,

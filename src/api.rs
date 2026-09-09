@@ -388,20 +388,6 @@ async fn principal(state: &AppState, headers: &HeaderMap) -> ApiResult<Principal
         .map_err(Into::into)
 }
 
-fn idempotency(headers: &HeaderMap) -> ApiResult<&str> {
-    headers
-        .get("idempotency-key")
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|value| {
-            (1..=255).contains(&value.len())
-                && value.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'/' | b'-')
-                })
-        })
-        .ok_or(ApiError::Precondition("Idempotency-Key is required"))
-}
-
 fn command_error(error: CommandError) -> ApiError {
     match error {
         CommandError::InvalidIdempotencyKey => {

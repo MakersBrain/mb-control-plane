@@ -340,7 +340,7 @@ pub(super) async fn upsert(
     headers: HeaderMap,
     Json(body): Json<CarrierSecretBody>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let client_key = idempotency(&headers)?;
+    let client_key = control_api::command::validate_idempotency_key(&headers)?;
     match control_api::carrier_secrets::prepare_upsert(
         &application_state(&state),
         application_scope(&scope),
@@ -437,7 +437,7 @@ pub(super) async fn delete(
     headers: HeaderMap,
     Path((_workshop, secret_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let client_key = idempotency(&headers)?;
+    let client_key = control_api::command::validate_idempotency_key(&headers)?;
     match control_api::carrier_secrets::prepare_delete(
         &application_state(&state),
         application_scope(&scope),
