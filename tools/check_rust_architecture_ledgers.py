@@ -328,13 +328,17 @@ def check_worker_queues() -> None:
         if entry["deployment_driver"] not in {"yes", "no"}:
             raise LedgerError(f"invalid deployment-driver marker: {entry!r}")
 
-    binary = (ROOT / "src" / "bin" / "control-worker.rs").read_text(encoding="utf-8")
-    binary_rows = re.findall(
-        r'"([^"]+)"\s*=>\s*\("([^"]+)",\s*"([^"]+)"\)', binary
+    policy_source = (ROOT / "crates" / "control-worker" / "src" / "queue_policy.rs").read_text(
+        encoding="utf-8"
     )
-    mapping = {queue: (service, process) for queue, service, process in binary_rows}
-    if len(mapping) != len(binary_rows):
-        raise LedgerError("control-worker binary contains duplicate queue match arms")
+    policy_rows = re.findall(
+        r'"([^"]+)"\s*=>\s*Self\s*\{\s*service_name:\s*"([^"]+)",\s*process_name:\s*"([^"]+)"\s*,?\s*\}',
+        policy_source,
+        re.DOTALL,
+    )
+    mapping = {queue: (service, process) for queue, service, process in policy_rows}
+    if len(mapping) != len(policy_rows):
+        raise LedgerError("control-worker policy contains duplicate queue process arms")
     expected_mapping = {
         entry["queue"]: (entry["service_name"], entry["process"])
         for entry in entries

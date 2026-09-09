@@ -9,6 +9,14 @@ use thiserror::Error;
 
 use crate::queue_policy::{self, UnsupportedQueue};
 
+/// Resolves the stable process identity for a worker queue at the package
+/// boundary, keeping queue policy out of process binaries.
+pub fn process_for_queue(
+    queue: &str,
+) -> Result<crate::queue_policy::WorkerProcess, UnsupportedQueue> {
+    crate::queue_policy::WorkerProcess::from_queue(queue)
+}
+
 /// Constructs the optional privacy capability from validated startup inputs.
 ///
 /// This conversion is kept in the worker package so process binaries only

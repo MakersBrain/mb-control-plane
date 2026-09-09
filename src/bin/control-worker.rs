@@ -1,7 +1,6 @@
 use std::process::ExitCode;
 
-use control_worker::config::{WorkerConfigError, WorkerStartupInputs};
-use control_worker::queue_policy::WorkerProcess;
+use control_worker::config::{WorkerConfigError, WorkerStartupInputs, process_for_queue};
 
 async fn construct_runtime(
     inputs: WorkerStartupInputs,
@@ -38,7 +37,7 @@ async fn main() -> ExitCode {
     let Some(queue) = std::env::args().nth(1) else {
         return startup_failure("mb-control-worker", "queue_argument_missing");
     };
-    let process = match WorkerProcess::from_queue(&queue) {
+    let process = match process_for_queue(&queue) {
         Ok(process) => process,
         Err(_) => return startup_failure("mb-control-worker", "queue_argument_invalid"),
     };
