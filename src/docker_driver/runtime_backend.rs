@@ -1060,7 +1060,9 @@ impl QuadletBackend {
         desired_digest: &str,
         start: bool,
     ) -> Result<RuntimeObservation, DriverError> {
-        validate_resource_key(resource_key)?;
+        if !valid_resource_key(resource_key) {
+            return Err(DriverError::internal("invalid closed runtime resource key"));
+        }
         validate_name(unit)?;
         let generation_digest = format!("{:x}", Sha256::digest(source.as_bytes()));
         let candidate = self
@@ -1483,18 +1485,6 @@ pub(super) fn validate_name(value: &str) -> Result<(), DriverError> {
         Ok(())
     } else {
         Err(DriverError::internal("unsafe deterministic runtime name"))
-    }
-}
-
-fn validate_resource_key(value: &str) -> Result<(), DriverError> {
-    if value.len() <= 180
-        && value.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'/' | b'-' | b'_')
-        })
-    {
-        Ok(())
-    } else {
-        Err(DriverError::internal("invalid closed runtime resource key"))
     }
 }
 

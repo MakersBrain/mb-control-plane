@@ -317,6 +317,15 @@ pub fn tenant_key(workshop: uuid::Uuid) -> String {
     workshop.simple().to_string()
 }
 
+/// Validates the closed resource-key grammar used by runtime backends.
+#[must_use]
+pub fn valid_resource_key(value: &str) -> bool {
+    value.len() <= 180
+        && value.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'/' | b'-' | b'_')
+        })
+}
+
 /// Returns the runtime-secret directory adjacent to the validated job root.
 #[must_use]
 pub fn runtime_secret_root(job_secret_root: &Path) -> Option<PathBuf> {
@@ -815,6 +824,14 @@ mod tests {
         assert_eq!(tenant_key(first).len(), 32);
         assert_ne!(tenant_key(first), tenant_key(second));
         assert!(!tenant_key(first).contains('-'));
+    }
+
+    #[test]
+    fn resource_key_validation_is_closed_and_bounded() {
+        assert!(valid_resource_key("workshop/odoo_blue"));
+        assert!(!valid_resource_key("Workshop/odoo"));
+        assert!(!valid_resource_key("workshop/../host"));
+        assert!(!valid_resource_key(&"a".repeat(181)));
     }
 
     #[test]
