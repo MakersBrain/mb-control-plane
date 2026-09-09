@@ -238,6 +238,17 @@ pub async fn terminate_database_sessions_on_pool(
     Ok(())
 }
 
+/// Lists active slots for the shared Odoo runtime in durable order.
+pub async fn active_runtime_slots(pool: &PgPool) -> Result<Vec<String>, DriverPostgresError> {
+    Ok(sqlx::query_scalar(
+        "select slot from control.runtime_release_slots
+          where runtime_key='shared-odoo' and state='active' order by slot",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(PersistenceError::from)?)
+}
+
 /// Ensures that a login role and its owned database exist.
 ///
 /// The return value is `true` only when this call created the role. Existing

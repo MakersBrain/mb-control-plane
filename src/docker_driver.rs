@@ -3537,13 +3537,10 @@ async fn active_odoo_runtime_url(state: &DriverState) -> Result<String, DriverEr
     if state.config.backend == DriverBackendKind::Docker {
         return Ok(state.config.odoo_base_url.clone());
     }
-    let slots = sqlx::query_scalar::<_, String>(
-        "select slot from control.runtime_release_slots
-          where runtime_key='shared-odoo' and state='active' order by slot",
-    )
-    .fetch_all(&state.persistence.ledger)
-    .await
-    .map_err(DriverError::internal)?;
+    let slots =
+        control_persistence::driver_postgres::active_runtime_slots(&state.persistence.ledger)
+            .await
+            .map_err(DriverError::internal)?;
     match slots.as_slice() {
         [slot] if slot == "blue" => Ok("http://127.0.0.1:18069".into()),
         [slot] if slot == "green" => Ok("http://127.0.0.1:18070".into()),
@@ -3553,13 +3550,10 @@ async fn active_odoo_runtime_url(state: &DriverState) -> Result<String, DriverEr
 }
 
 async fn active_odoo_runtime_container(state: &DriverState) -> Result<String, DriverError> {
-    let slots = sqlx::query_scalar::<_, String>(
-        "select slot from control.runtime_release_slots
-          where runtime_key='shared-odoo' and state='active' order by slot",
-    )
-    .fetch_all(&state.persistence.ledger)
-    .await
-    .map_err(DriverError::internal)?;
+    let slots =
+        control_persistence::driver_postgres::active_runtime_slots(&state.persistence.ledger)
+            .await
+            .map_err(DriverError::internal)?;
     match slots.as_slice() {
         [slot] if matches!(slot.as_str(), "blue" | "green") => {
             Ok(state.config.docker_resource(format!("odoo-{slot}")))
