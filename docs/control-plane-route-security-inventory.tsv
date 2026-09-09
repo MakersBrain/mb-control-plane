@@ -85,9 +85,9 @@ public	POST	/v1/operations/{id}/retry	Authenticated	operations::retry_operation
 internal	POST	/internal/v1/paperless/{workshop_id}/events	TenantBridgePath	control_api::internal::paperless_event_handler
 internal	POST	/internal/v1/workshops/{workshop_id}/inventory-captures	TenantBridgePath	control_api::internal::inventory_capture_handler
 internal	POST	/internal/v1/workshops/{workshop_id}/inventory-product-lookups	TenantBridgePath	control_api::internal::product_lookup_handler
-internal	POST	/internal/v1/workshops/{workshop_id}/oidc/verify	TenantBridgePath	internal::verify_odoo_id_token
-internal	POST	/internal/v1/tenants/{workshop_id}/reconcile	InternalService	internal::reconcile_tenant
-internal	POST	/internal/v1/entitlements/{workshop_id}/ack	InternalService	internal::ack_entitlement
+internal	POST	/internal/v1/workshops/{workshop_id}/oidc/verify	TenantBridgePath	control_api::internal::verify_odoo_id_token_handler
+internal	POST	/internal/v1/tenants/{workshop_id}/reconcile	InternalService	control_api::internal::reconcile_tenant_handler
+internal	POST	/internal/v1/entitlements/{workshop_id}/ack	InternalService	control_api::internal::acknowledge_entitlement_handler
 internal	POST	/internal/v1/workshops/{workshop_id}/webshop-mails	TenantBridgePath	control_api::internal::webshop_transactional_mail_handler
 internal	POST	/internal/v1/application-releases	ReleasePublisher	platform::publish_release
 internal	POST	/internal/v1/mail-events	MailEventGateway	control_api::internal::mail_event_handler

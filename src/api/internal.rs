@@ -2,12 +2,9 @@
 
 use super::*;
 use control_api::internal::{
-    EffectFuture, EntitlementAck, InternalEffectError, InternalEffects, InternalError,
-    InternalState, VerifyIdTokenCommand,
+    EffectFuture, InternalEffectError, InternalEffects, InternalState, VerifyIdTokenCommand,
 };
 use control_persistence::api_internal::InternalPersistence;
-
-use super::routes::{InternalRouteAccess, InternalRouteAuthority};
 
 pub(super) fn application_state(state: &AppState) -> InternalState {
     InternalState::new(
@@ -18,24 +15,6 @@ pub(super) fn application_state(state: &AppState) -> InternalState {
         state.tenant_domain.clone(),
         Arc::new(control_api::trace_context::current_trace_context),
     )
-}
-
-fn application_error(error: InternalError) -> ApiError {
-    match error {
-        InternalError::Validation(message) => ApiError::Validation(message),
-        InternalError::Precondition(message) => ApiError::Precondition(message),
-        InternalError::Forbidden => ApiError::Forbidden,
-        InternalError::NotFound => ApiError::NotFound,
-        InternalError::Conflict(message) => ApiError::Conflict(message),
-        InternalError::Effect(InternalEffectError::Unauthorized) => ApiError::Unauthenticated,
-        InternalError::Persistence(control_persistence::PersistenceError::NotFound) => {
-            ApiError::NotFound
-        }
-        error @ (InternalError::Effect(InternalEffectError::Unavailable)
-        | InternalError::ContractDrift
-        | InternalError::UnknownOutcome
-        | InternalError::Persistence(_)) => ApiError::Internal(error.into()),
-    }
 }
 
 pub(super) struct RootInternalEffects(pub(super) Arc<AppState>);
@@ -83,49 +62,4 @@ impl InternalEffects for RootInternalEffects {
                 .map_err(|_| InternalEffectError::Unavailable)
         })
     }
-}
-
-pub(super) async fn verify_odoo_id_token(
-    State(state): State<Arc<AppState>>,
-    Extension(authority): Extension<InternalRouteAuthority>,
-    Path(workshop_id): Path<Uuid>,
-    body: bytes::Bytes,
-) -> ApiResult<Json<control_api::internal::VerifiedIdTokenResponse>> {
-    authority.require(InternalRouteAccess::TenantBridgePath, Some(workshop_id))?;
-    let command =
-        control_api::internal::prepare_id_token(workshop_id, &body).map_err(application_error)?;
-    control_api::internal::dispatch_id_token(&RootInternalEffects(state.clone()), &command)
-        .await
-        .map(Json)
-        .map_err(application_error)
-}
-
-pub(super) async fn reconcile_tenant(
-    State(state): State<Arc<AppState>>,
-    Extension(authority): Extension<InternalRouteAuthority>,
-    Path(workshop_id): Path<Uuid>,
-) -> ApiResult<(StatusCode, Json<Value>)> {
-    authority.require(InternalRouteAccess::InternalService, None)?;
-    let correlation = Uuid::new_v4();
-    let (status, body) = control_api::internal::reconcile_tenant(
-        &application_state(&state),
-        workshop_id,
-        &format!("manual:{correlation}"),
-        control_api::trace_context::current_trace_context(),
-    )
-    .await
-    .map_err(application_error)?;
-    Ok((status, Json(body)))
-}
-
-pub(super) async fn ack_entitlement(
-    State(state): State<Arc<AppState>>,
-    Extension(authority): Extension<InternalRouteAuthority>,
-    Path(workshop_id): Path<Uuid>,
-    Json(body): Json<EntitlementAck>,
-) -> ApiResult<StatusCode> {
-    authority.require(InternalRouteAccess::InternalService, None)?;
-    control_api::internal::acknowledge_entitlement(&application_state(&state), workshop_id, body)
-        .await
-        .map_err(application_error)
 }

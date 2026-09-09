@@ -2390,6 +2390,13 @@ implementation is deleted; composition retains only the package capability
 constructor and authorization bridge. Route-registry, workspace Clippy,
 formatting, architecture-ledger, and zero-source-scan checks pass.
 
+API internal-handler checkpoint (2026-09-09): OIDC verification, tenant
+reconciliation, and entitlement acknowledgement handlers now live in
+`control-api::internal`; the root keeps only the effect adapter and state
+constructor needed for process composition. Internal route metadata points at
+the package handlers, and route-registry, workspace check, architecture-ledger,
+and zero-source-scan checks pass.
+
 API recovery-composition checkpoint (2026-09-09): the single-use root
 `recovery_persistence` constructor helper was removed. Recovery routes now
 instantiate `control_persistence::api_recovery::RecoveryPersistence` directly

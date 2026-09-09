@@ -1237,6 +1237,7 @@ macro_rules! internal_routes {
                 );
             )+
             router
+                .layer(axum::Extension(internal_effects.clone()))
                 .merge(control_api::carrier_secrets::http::internal_router::<Arc<AppState>>(carrier_secrets))
                 .merge(
                     control_api::internal::webshop_transactional_mail_router::<Arc<AppState>>(
@@ -1346,9 +1347,9 @@ macro_rules! internal_routes {
 }
 
 internal_routes! {
-    "/internal/v1/workshops/{workshop_id}/oidc/verify" => [post(internal::verify_odoo_id_token) => TenantBridgePath];
-    "/internal/v1/tenants/{workshop_id}/reconcile" => [post(internal::reconcile_tenant) => InternalService];
-    "/internal/v1/entitlements/{workshop_id}/ack" => [post(internal::ack_entitlement) => InternalService];
+    "/internal/v1/workshops/{workshop_id}/oidc/verify" => [post(control_api::internal::verify_odoo_id_token_handler) => TenantBridgePath];
+    "/internal/v1/tenants/{workshop_id}/reconcile" => [post(control_api::internal::reconcile_tenant_handler) => InternalService];
+    "/internal/v1/entitlements/{workshop_id}/ack" => [post(control_api::internal::acknowledge_entitlement_handler) => InternalService];
     "/internal/v1/application-releases" => [post(platform::publish_release) => ReleasePublisher];
 }
 

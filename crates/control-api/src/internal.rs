@@ -113,6 +113,44 @@ where
         .layer(Extension(effects))
 }
 
+/// Handles Odoo bridge identity-token verification after route middleware has
+/// authenticated the internal request.
+pub async fn verify_odoo_id_token_handler(
+    Extension(effects): Extension<Arc<dyn InternalEffects>>,
+    Path(workshop_id): Path<Uuid>,
+    body: axum::body::Bytes,
+) -> Result<Json<VerifiedIdTokenResponse>, InternalError> {
+    let command = prepare_id_token(workshop_id, &body)?;
+    dispatch_id_token(effects.as_ref(), &command)
+        .await
+        .map(Json)
+}
+
+/// Handles an internal tenant reconciliation request.
+pub async fn reconcile_tenant_handler(
+    Extension(state): Extension<Arc<InternalState>>,
+    Path(workshop_id): Path<Uuid>,
+) -> Result<(StatusCode, Json<Value>), InternalError> {
+    let correlation = Uuid::new_v4();
+    let (status, body) = reconcile_tenant(
+        &state,
+        workshop_id,
+        &format!("manual:{correlation}"),
+        (state.trace)(),
+    )
+    .await?;
+    Ok((status, Json(body)))
+}
+
+/// Handles an internal entitlement acknowledgement request.
+pub async fn acknowledge_entitlement_handler(
+    Extension(state): Extension<Arc<InternalState>>,
+    Path(workshop_id): Path<Uuid>,
+    Json(body): Json<EntitlementAck>,
+) -> Result<StatusCode, InternalError> {
+    acknowledge_entitlement(&state, workshop_id, body).await
+}
+
 async fn paperless_event_handler(
     Extension(state): Extension<Arc<InternalState>>,
     Path(workshop_id): Path<Uuid>,
