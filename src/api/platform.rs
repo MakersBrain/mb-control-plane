@@ -17,40 +17,6 @@ pub(super) fn platform_error(error: control_api::platform::PlatformError) -> Api
     }
 }
 
-pub(super) async fn publish_release(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(manifest_value): Json<Value>,
-) -> ApiResult<(StatusCode, HeaderMap, Json<Value>)> {
-    release_publisher(&state, &headers)?;
-    let key = control_api::command::validate_idempotency_key(&headers)?.to_owned();
-    let outcome = control_api::platform::publish_release(
-        &control_persistence::api_platform::PlatformMutationStore::new(
-            state.store.clone(),
-            state.tenant_store.clone(),
-        ),
-        manifest_value,
-        control_api::platform::ReleasePublicationCommand {
-            idempotency_key: key,
-            correlation_id: Uuid::new_v4(),
-        },
-    )
-    .await
-    .map_err(platform_error)?;
-    let release_id = outcome
-        .body
-        .get("id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            ApiError::Internal(anyhow::anyhow!("release publication omitted its identity"))
-        })?;
-    Ok((
-        StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::CREATED),
-        etag(&format!("release-{release_id}"), outcome.version),
-        Json(outcome.body),
-    ))
-}
-
 pub(crate) use control_api::platform::AdoptReleaseBody;
 
 #[cfg(test)]

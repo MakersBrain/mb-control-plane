@@ -89,8 +89,8 @@ internal	POST	/internal/v1/workshops/{workshop_id}/oidc/verify	TenantBridgePath	
 internal	POST	/internal/v1/tenants/{workshop_id}/reconcile	InternalService	control_api::internal::reconcile_tenant_handler
 internal	POST	/internal/v1/entitlements/{workshop_id}/ack	InternalService	control_api::internal::acknowledge_entitlement_handler
 internal	POST	/internal/v1/workshops/{workshop_id}/webshop-mails	TenantBridgePath	control_api::internal::webshop_transactional_mail_handler
-internal	POST	/internal/v1/application-releases	ReleasePublisher	platform::publish_release
 internal	POST	/internal/v1/mail-events	MailEventGateway	control_api::internal::mail_event_handler
 internal	POST	/internal/v1/carrier-secrets/resolve	TenantBridgeBody	control_api::carrier_secrets::http::resolve
+internal	POST	/internal/v1/application-releases	ReleasePublisher	control_api::platform::publish_release_handler
 internal	GET	/internal/metrics	MetricsReader	metrics::metrics
 internal	GET	/internal/metrics/live	MetricsReader	metrics::live_metrics

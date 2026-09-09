@@ -9,7 +9,7 @@ use axum::http::Request;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::{Extension, Json, Router};
+use axum::{Extension, Router};
 use opentelemetry::trace::TraceContextExt as _;
 use serde_json::Value;
 #[cfg(test)]
@@ -30,7 +30,9 @@ use control_api::config::ApiStateConfig;
 use control_api::invitation::InvitationVerifier;
 use control_persistence::{Store, TenantStore};
 
-use control_api::concurrency::{ConcurrencyError, etag};
+use control_api::concurrency::ConcurrencyError;
+#[cfg(test)]
+use control_api::concurrency::etag;
 use control_api::request_id::{REQUEST_ID_HEADER, RequestId as HttpRequestId, ensure_request_id};
 use control_api::trace_context::remote_trace_context;
 
@@ -244,6 +246,7 @@ fn app_with_route_lookup(
             Arc::new(internal::application_state(&state)),
             internal::effects(state.clone()),
             carrier_secrets_state(&state),
+            platform_release_mutation_state(&state),
         ))
         .merge(control_api::router::live_router::<Arc<AppState>>())
         .merge(control_api::router::readiness_router::<Arc<AppState>>(

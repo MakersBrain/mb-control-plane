@@ -811,6 +811,47 @@ impl ReleaseMutationState {
     }
 }
 
+/// Builds the internal release-publication route.
+pub fn release_publication_router<S>(state: Arc<ReleaseMutationState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(
+            "/internal/v1/application-releases",
+            post(publish_release_handler),
+        )
+        .layer(Extension(state))
+}
+
+/// Publishes one release manifest after internal route middleware has admitted
+/// the release-publisher credential.
+pub async fn publish_release_handler(
+    Extension(state): Extension<Arc<ReleaseMutationState>>,
+    headers: HeaderMap,
+    Json(manifest_value): Json<Value>,
+) -> Result<(StatusCode, HeaderMap, Json<Value>), PlatformHttpError> {
+    let outcome = publish_release(
+        &state.mutations,
+        manifest_value,
+        ReleasePublicationCommand {
+            idempotency_key: required_idempotency(&headers)?,
+            correlation_id: Uuid::new_v4(),
+        },
+    )
+    .await?;
+    let release_id = outcome
+        .body
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or(PlatformError::StoredContract)?;
+    Ok((
+        StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::CREATED),
+        crate::concurrency::etag(&format!("release-{release_id}"), outcome.version),
+        Json(outcome.body),
+    ))
+}
+
 impl PrivacyMutationState {
     /// Constructs the platform privacy mutation application state.
     #[must_use]
@@ -1732,7 +1773,8 @@ fn http_error(error: PlatformError) -> Response {
     crate::error::into_response(kind)
 }
 
-struct PlatformHttpError(Box<Response>);
+/// Bounded HTTP projection for platform workflow failures.
+pub struct PlatformHttpError(Box<Response>);
 
 impl From<PlatformError> for PlatformHttpError {
     fn from(error: PlatformError) -> Self {

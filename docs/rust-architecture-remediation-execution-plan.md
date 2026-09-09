@@ -264,6 +264,11 @@ Current measured state:
   `control-api::platform` routers and state. The root governance handler module
   and duplicate route entries are deleted; package-owned error projection,
   artifact cleanup, and route inventory remain aligned.
+- The internal release-publication checkpoint is now package-owned:
+  `control-api::platform::publish_release_handler` owns manifest validation,
+  idempotency admission, durable publication dispatch, and response projection.
+  The root retains only the release-publisher credential guard and route
+  composition; internal route inventory and strict Clippy checks pass.
 - The current API platform checkpoint is `b1c47a9` (`refactor: move platform
   adapters into api package`). Platform workshop deletion/reconciliation route
   handlers and the production privacy-export artifact adapter now live in

@@ -1,6 +1,8 @@
 use super::*;
 
 use async_trait::async_trait;
+#[cfg(test)]
+use axum::Json;
 use axum::extract::rejection::RawPathParamsRejection;
 use axum::extract::{RawPathParams, Request as AxumRequest};
 use axum::routing::MethodRouter;
@@ -1311,6 +1313,7 @@ macro_rules! internal_routes {
             internal_state: Arc<control_api::internal::InternalState>,
             internal_effects: Arc<dyn control_api::internal::InternalEffects>,
             carrier_secrets: Arc<control_api::carrier_secrets::http::CarrierHttpState>,
+            release_mutation: Arc<control_api::platform::ReleaseMutationState>,
         ) -> Router<Arc<AppState>> {
             let mut router = Router::<Arc<AppState>>::new();
             $(
@@ -1325,6 +1328,16 @@ macro_rules! internal_routes {
             )+
             router
                 .layer(axum::Extension(internal_effects.clone()))
+                .merge(
+                    control_api::platform::release_publication_router::<Arc<AppState>>(release_mutation)
+                        .route_layer(axum::middleware::from_fn_with_state(
+                            InternalRouteAuthorization {
+                                lookup: lookup.clone(),
+                                access: InternalRouteAccess::ReleasePublisher,
+                            },
+                            enforce_internal_route_access,
+                        )),
+                )
                 .merge(control_api::carrier_secrets::http::internal_router::<Arc<AppState>>(carrier_secrets))
                 .merge(
                     control_api::internal::webshop_transactional_mail_router::<Arc<AppState>>(
@@ -1392,7 +1405,7 @@ macro_rules! internal_routes {
                 handler: "control_api::internal::webshop_transactional_mail_handler",
                 access: InternalRouteAccess::TenantBridgePath,
             });
-            specs.insert(5, InternalRouteSpec {
+            specs.insert(4, InternalRouteSpec {
                 path: "/internal/v1/mail-events",
                 method: "post",
                 handler: "control_api::internal::mail_event_handler",
@@ -1422,6 +1435,12 @@ macro_rules! internal_routes {
                 handler: "control_api::carrier_secrets::http::resolve",
                 access: InternalRouteAccess::TenantBridgeBody,
             });
+            specs.push(InternalRouteSpec {
+                path: "/internal/v1/application-releases",
+                method: "post",
+                handler: "control_api::platform::publish_release_handler",
+                access: InternalRouteAccess::ReleasePublisher,
+            });
             specs.extend(control_api::metrics::route_specs().map(|route| InternalRouteSpec {
                 path: route.path,
                 method: "get",
@@ -1437,7 +1456,6 @@ internal_routes! {
     "/internal/v1/workshops/{workshop_id}/oidc/verify" => [post(control_api::internal::verify_odoo_id_token_handler) => TenantBridgePath];
     "/internal/v1/tenants/{workshop_id}/reconcile" => [post(control_api::internal::reconcile_tenant_handler) => InternalService];
     "/internal/v1/entitlements/{workshop_id}/ack" => [post(control_api::internal::acknowledge_entitlement_handler) => InternalService];
-    "/internal/v1/application-releases" => [post(platform::publish_release) => ReleasePublisher];
 }
 
 #[cfg(test)]
