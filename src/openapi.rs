@@ -196,10 +196,6 @@ pub fn document() -> Value {
     control_api::openapi::document(crate::api::routes::specs(), schemas)
 }
 
-pub fn typescript_client() -> String {
-    control_api::openapi::typescript_client(&document())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,7 +336,7 @@ mod tests {
 
     #[test]
     fn generated_client_contains_authoritative_public_response_types() {
-        let client = typescript_client();
+        let client = control_api::openapi::typescript_client(&document());
         for name in [
             "MeResponse",
             "WorkshopSummaryResponse",
