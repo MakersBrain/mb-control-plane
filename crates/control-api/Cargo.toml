@@ -12,6 +12,7 @@ axum = { version = "0.8", features = ["http2", "macros"] }
 base64.workspace = true
 control-domain = { path = "../control-domain" }
 control-extraction-client = { path = "../control-extraction-client" }
+control-http-client = { path = "../control-http-client" }
 control-privacy-crypto = { path = "../control-privacy-crypto" }
 control-runtime-secrets = { path = "../control-runtime-secrets" }
 control-persistence = { path = "../control-persistence" }

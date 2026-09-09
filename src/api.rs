@@ -26,7 +26,6 @@ use control_api::authentication::Authenticator;
 use control_api::config::ApiStateConfig;
 use control_api::invitation::InvitationVerifier;
 use control_domain::normalize_email;
-use control_extraction_client::ExtractionBrokerClient;
 use control_persistence::api_commands::CommandError;
 use control_persistence::{Store, TenantStore};
 
@@ -150,21 +149,14 @@ impl AppState {
         auth: Arc<Authenticator>,
         invitation_verifier: Arc<InvitationVerifier>,
     ) -> anyhow::Result<Self> {
-        let dns_client = control_http_client::dns_client()?;
-        let deployment_driver_client = control_http_client::deployment_driver_client(
-            config.request_timeout,
+        let transport = control_api::transport::ApiTransportConfig::from_startup_inputs(
+            config.deployment_driver_url.clone(),
             config.deployment_driver_socket.as_deref(),
+            config.deployment_driver_token,
+            config.extraction_broker_url.clone(),
+            config.extraction_broker_token,
+            config.request_timeout,
         )?;
-        let extraction_broker_token = config.extraction_broker_token.expose_for_construction();
-        let extraction_broker = ExtractionBrokerClient::try_from_parts(
-            control_http_client::extraction_broker_service_client().map_err(anyhow::Error::msg)?,
-            config.extraction_broker_url.as_str(),
-            &extraction_broker_token,
-            Duration::from_secs(12),
-            Arc::new(control_api::trace_context::current_extraction_trace_context),
-        )?;
-        let deployment_driver_authorization =
-            config.deployment_driver_token.into_authorization_header()?;
         Ok(Self {
             store,
             tenant_store,
@@ -183,13 +175,7 @@ impl AppState {
             request_timeout: config.request_timeout,
             synthetic_data_only: config.synthetic_data_only,
             invitation_signing_key_id: config.invitation_signing_key_id,
-            transport: control_api::transport::ApiTransportConfig::new(
-                dns_client,
-                deployment_driver_client,
-                extraction_broker,
-                config.deployment_driver_url,
-                deployment_driver_authorization,
-            ),
+            transport,
         })
     }
 }

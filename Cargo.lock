@@ -556,6 +556,7 @@ dependencies = [
  "base64 0.22.1",
  "control-domain",
  "control-extraction-client",
+ "control-http-client",
  "control-persistence",
  "control-privacy-crypto",
  "control-runtime-secrets",
