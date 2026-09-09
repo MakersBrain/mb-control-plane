@@ -2586,9 +2586,9 @@ complete by inference.
 - [x] Workspace formatting, Clippy, unit tests, doctests, rustdoc, release build,
   graph checks, ledgers, and diff hygiene pass at the current revision. The
   full repository verifier completed successfully on exact code revision
-  `8ebc8be`
-  after the transport and driver startup extractions; external Docker, Odoo,
-  and release suites remain separately gated on their required environments.
+  `fef8488` after the provider-integration and worker transport extractions;
+  external Docker and release suites remain separately gated on their required
+  environments.
 
 ## Recommended commit sequence
 
