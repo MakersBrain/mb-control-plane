@@ -2366,6 +2366,14 @@ keeping the root limited to wiring root-owned state into the package capability.
 Workshop tests, workspace check, strict Clippy, architecture-ledger, and
 zero-source-scan checks pass.
 
+API workshop HTTP checkpoint (2026-09-09, `2444ade`): all workshop HTTP
+handlers, route metadata, request-header projection, and bounded error
+projection now live in `control-api`. The root `src/api/workshops.rs` handler
+module is deleted; route authorization remains a narrow root composition bridge
+that converts the validated scope into the package-owned scope. Package and
+root route tests, strict Clippy, formatting, architecture-ledger, and
+zero-source-scan checks pass.
+
 API recovery-composition checkpoint (2026-09-09): the single-use root
 `recovery_persistence` constructor helper was removed. Recovery routes now
 instantiate `control_persistence::api_recovery::RecoveryPersistence` directly
