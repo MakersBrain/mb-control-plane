@@ -2133,6 +2133,12 @@ fleet-reconciliation message, error code, and response constructor now live in
 `control_driver::application`; root route code only invokes the package policy.
 The focused driver package suite remains green.
 
+Driver recovery-contract checkpoint (2026-09-09): the versioned recovery
+manifest, component metadata, stored-recovery projection, and format marker now
+live in `control_driver::recovery_contracts`. Root recovery handlers consume
+the package-owned types, removing another compatibility-root data contract;
+driver and root recovery tests remain green.
+
 Live-gate note (2026-09-08): the live wrapper currently stops before build
 selection because `REGISTRY` is not configured; the read-only private-package
 `GITHUB_TOKEN` and `REPOSITORY_PREFIX` inputs are absent as well.

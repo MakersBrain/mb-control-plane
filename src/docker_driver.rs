@@ -10,7 +10,6 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine;
 use rand::distr::{Alphanumeric, SampleString};
-#[cfg(test)]
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
