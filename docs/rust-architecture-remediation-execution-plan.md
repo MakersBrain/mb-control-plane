@@ -2509,6 +2509,11 @@ now also live in `control-invoice::input`. The invoice CLI consumes these
 canonical input capabilities directly; root `invoice_input.rs` is deleted.
 The package suite now covers 22 tests, including the moved input cases.
 
+Inventory-label checkpoint (2026-09-09): provider-neutral inventory-label
+normalization moved into `control-invoice::inventory_label`; the extraction
+broker imports it directly and root `inventory_label.rs` is deleted. The
+package suite now covers 25 tests, including schema-bound and grounding cases.
+
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current

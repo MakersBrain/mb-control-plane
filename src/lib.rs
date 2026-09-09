@@ -4,7 +4,6 @@ pub mod docker_driver;
 pub mod error_reporting;
 pub mod extraction_broker;
 pub mod integrations;
-pub mod inventory_label;
 pub mod invoice_cli;
 pub mod invoice_pdf;
 pub mod mail_gateway;

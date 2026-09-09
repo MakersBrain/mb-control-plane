@@ -5,5 +5,7 @@
 pub mod document;
 /// Bounded invoice source inspection and deterministic grouping inputs.
 pub mod input;
+/// Provider-neutral inventory-label normalization.
+pub mod inventory_label;
 /// Coupled invoice normalization, provider, and grouping models.
 pub mod invoice;

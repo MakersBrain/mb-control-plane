@@ -125,7 +125,7 @@ priority.
 
 `src/lib.rs` publicly exports the remaining root composition modules: `api`,
 `api_error`, `docker_driver`, `error_reporting`, `extraction_broker`,
-`integrations`, `inventory_label`, `invoice_cli`, `invoice_pdf`, `mail_gateway`,
+`integrations`, `invoice_cli`, `invoice_pdf`, `mail_gateway`,
 `openapi`, and `telemetry`. Invoice models and input inspection are
 classified-document models are now owned by the `control-invoice` package.
 The former root `command`, `modules`, `config`, `startup_config`,

@@ -671,6 +671,7 @@ dependencies = [
  "control-domain",
  "lopdf",
  "mailparse",
+ "regex",
  "rust_decimal",
  "serde",
  "serde_json",

@@ -17,6 +17,7 @@ thiserror.workspace = true
 uuid.workspace = true
 lopdf = "0.44"
 mailparse = "0.16"
+regex = "1"
 
 [lints]
 workspace = true

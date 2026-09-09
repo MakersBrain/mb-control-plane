@@ -1549,8 +1549,9 @@ async fn extract(
                 record_provider_failure("azure-document-intelligence", "inventory-ocr", error);
             }
             let result = result.map_err(|_| StatusCode::BAD_GATEWAY)?;
-            let normalized = crate::inventory_label::normalize_azure_read(&result, asset_id)
-                .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            let normalized =
+                control_invoice::inventory_label::normalize_azure_read(&result, asset_id)
+                    .map_err(|_| StatusCode::BAD_GATEWAY)?;
             json!({"provider":"azure-document-intelligence","model":"prebuilt-read","version":state.azure_version.as_str(),
                    "normalized":normalized})
         }
@@ -1635,14 +1636,16 @@ async fn inventory_vision(
             }
             Err(_) => return Err(StatusCode::BAD_GATEWAY),
         };
-        let normalized =
-            match crate::inventory_label::normalize_vision(&analysis.result, &request.ocr_tokens) {
-                Ok(normalized) => normalized,
-                Err(_) => {
-                    last_status = StatusCode::BAD_GATEWAY;
-                    continue;
-                }
-            };
+        let normalized = match control_invoice::inventory_label::normalize_vision(
+            &analysis.result,
+            &request.ocr_tokens,
+        ) {
+            Ok(normalized) => normalized,
+            Err(_) => {
+                last_status = StatusCode::BAD_GATEWAY;
+                continue;
+            }
+        };
         let mut usage = analysis.usage;
         if let Some(object) = usage.as_object_mut() {
             object.insert("latency_ms".into(), json!(analysis.latency_ms));
