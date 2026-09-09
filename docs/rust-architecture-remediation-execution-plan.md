@@ -678,6 +678,10 @@ Execute the remaining work in this order:
    and exactly-once fenced finalization, including durable inconclusive
    finalization on invalid observation identity. Its root facade is deleted;
    runtime transport observation remains.
+   The remaining zero-consumer release-route persistence drafts are now
+   feature-isolated behind `driver-release-route-drafts`; they are absent from
+   the default application graph and compiled only by the explicit all-features
+   audit, preserving a checked path for future proven activation or deletion.
 5. **Retire the 19 source-inspection tests with semantic evidence.** Delete each
    allowlist row in the same commit as its executable PostgreSQL, filesystem,
    recording-port, compile-fail, graph, activation, or deletion proof. Never
