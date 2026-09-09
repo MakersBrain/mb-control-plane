@@ -54,10 +54,7 @@ pub fn resolve_service_secret(reference: &str) -> Result<String, IntegrationErro
 /// Returns a bounded integration failure without exposing paths or secret
 /// material.
 pub fn resolve_service_secret_value(reference: &str) -> Result<String, IntegrationError> {
-    SecretReferenceResolver
-        .resolve(reference)
-        .map(String::from)
-        .map_err(classify)
+    SecretReferenceResolver.resolve(reference).map_err(classify)
 }
 
 fn classify(error: SecretReferenceError) -> IntegrationError {
