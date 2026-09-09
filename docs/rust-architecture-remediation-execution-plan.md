@@ -2374,6 +2374,14 @@ that converts the validated scope into the package-owned scope. Package and
 root route tests, strict Clippy, formatting, architecture-ledger, and
 zero-source-scan checks pass.
 
+API SMTP HTTP checkpoint (2026-09-09, `a585ed3`): SMTP status/configure/reset
+handlers, Odoo provider adaptation, route metadata, request validation, and
+bounded error projection now live in `control-api::smtp`. The root
+`src/api/smtp.rs` compatibility module is deleted; composition retains only
+the package state constructor and authorization scope bridge. SMTP tests,
+route-registry tests, strict Clippy, formatting, architecture-ledger, and
+zero-source-scan checks pass.
+
 API recovery-composition checkpoint (2026-09-09): the single-use root
 `recovery_persistence` constructor helper was removed. Recovery routes now
 instantiate `control_persistence::api_recovery::RecoveryPersistence` directly
