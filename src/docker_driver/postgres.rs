@@ -34,57 +34,32 @@ pub(super) async fn replace_database_owned(
     database: &str,
     owner: &str,
 ) -> Result<(), DriverError> {
-    if !control_persistence::driver_postgres::safe_identifier(database)
-        || !control_persistence::driver_postgres::safe_identifier(owner)
-    {
-        return Err(DriverError::bad("unsafe PostgreSQL identifier"));
-    }
-    sqlx::query(
-        "select pg_terminate_backend(pid) from pg_stat_activity where datname=$1 and pid<>pg_backend_pid()",
+    control_persistence::driver_postgres::replace_database_on_pool(
+        &state.persistence.postgres,
+        database,
+        owner,
     )
-    .bind(database)
-    .execute(&state.persistence.postgres)
     .await
-    .map_err(DriverError::internal)?;
-    let exists: bool =
-        sqlx::query_scalar("select exists(select 1 from pg_database where datname=$1)")
-            .bind(database)
-            .fetch_one(&state.persistence.postgres)
-            .await
-            .map_err(DriverError::internal)?;
-    if exists {
-        sqlx::query(AssertSqlSafe(format!("drop database \"{database}\"")))
-            .execute(&state.persistence.postgres)
-            .await
-            .map_err(DriverError::internal)?;
-    }
-    sqlx::query(AssertSqlSafe(format!(
-        "create database \"{database}\" owner \"{owner}\""
-    )))
-    .execute(&state.persistence.postgres)
-    .await
-    .map_err(DriverError::internal)?;
-    Ok(())
+    .map_err(|error| match error {
+        control_persistence::driver_postgres::DriverPostgresError::InvalidIdentifier => {
+            DriverError::bad("unsafe PostgreSQL identifier")
+        }
+        other => DriverError::internal(other),
+    })
 }
 
 pub(super) async fn drop_database(state: &DriverState, database: &str) -> Result<(), DriverError> {
-    if !control_persistence::driver_postgres::safe_identifier(database) {
-        return Err(DriverError::bad("unsafe PostgreSQL identifier"));
-    }
-    sqlx::query(
-        "select pg_terminate_backend(pid) from pg_stat_activity where datname=$1 and pid<>pg_backend_pid()",
+    control_persistence::driver_postgres::drop_database_on_pool(
+        &state.persistence.postgres,
+        database,
     )
-    .bind(database)
-    .execute(&state.persistence.postgres)
     .await
-    .map_err(DriverError::internal)?;
-    sqlx::query(AssertSqlSafe(format!(
-        "drop database if exists \"{database}\""
-    )))
-    .execute(&state.persistence.postgres)
-    .await
-    .map_err(DriverError::internal)?;
-    Ok(())
+    .map_err(|error| match error {
+        control_persistence::driver_postgres::DriverPostgresError::InvalidIdentifier => {
+            DriverError::bad("unsafe PostgreSQL identifier")
+        }
+        other => DriverError::internal(other),
+    })
 }
 
 pub(super) async fn run_postgres_job(

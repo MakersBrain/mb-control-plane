@@ -302,24 +302,33 @@ pub async fn replace_database(
     database: &str,
     owner: &str,
 ) -> Result<(), DriverPostgresError> {
+    replace_database_on_pool(store.pool(), database, owner).await
+}
+
+/// Replaces a database through an administrative pool.
+pub async fn replace_database_on_pool(
+    pool: &PgPool,
+    database: &str,
+    owner: &str,
+) -> Result<(), DriverPostgresError> {
     validate_database_and_owner(database, owner)?;
-    terminate_database_sessions(store, database).await?;
+    terminate_database_sessions_on_pool(pool, database).await?;
     let exists: bool =
         sqlx::query_scalar("select exists(select 1 from pg_database where datname=$1)")
             .bind(database)
-            .fetch_one(store.pool())
+            .fetch_one(pool)
             .await
             .map_err(PersistenceError::from)?;
     if exists {
         sqlx::query(AssertSqlSafe(format!("drop database \"{database}\"")))
-            .execute(store.pool())
+            .execute(pool)
             .await
             .map_err(PersistenceError::from)?;
     }
     sqlx::query(AssertSqlSafe(format!(
         "create database \"{database}\" owner \"{owner}\""
     )))
-    .execute(store.pool())
+    .execute(pool)
     .await
     .map_err(PersistenceError::from)?;
     Ok(())
@@ -327,14 +336,22 @@ pub async fn replace_database(
 
 /// Drops a database if it exists after terminating its other sessions.
 pub async fn drop_database(store: &Store, database: &str) -> Result<(), DriverPostgresError> {
+    drop_database_on_pool(store.pool(), database).await
+}
+
+/// Drops a database through an administrative pool.
+pub async fn drop_database_on_pool(
+    pool: &PgPool,
+    database: &str,
+) -> Result<(), DriverPostgresError> {
     if !safe_identifier(database) {
         return Err(DriverPostgresError::InvalidIdentifier);
     }
-    terminate_database_sessions(store, database).await?;
+    terminate_database_sessions_on_pool(pool, database).await?;
     sqlx::query(AssertSqlSafe(format!(
         "drop database if exists \"{database}\""
     )))
-    .execute(store.pool())
+    .execute(pool)
     .await
     .map_err(PersistenceError::from)?;
     Ok(())
@@ -344,20 +361,6 @@ fn validate_database_and_owner(database: &str, owner: &str) -> Result<(), Driver
     if !safe_identifier(database) || !safe_identifier(owner) {
         return Err(DriverPostgresError::InvalidIdentifier);
     }
-    Ok(())
-}
-
-async fn terminate_database_sessions(
-    store: &Store,
-    database: &str,
-) -> Result<(), DriverPostgresError> {
-    sqlx::query(
-        "select pg_terminate_backend(pid) from pg_stat_activity where datname=$1 and pid<>pg_backend_pid()",
-    )
-    .bind(database)
-    .execute(store.pool())
-    .await
-    .map_err(PersistenceError::from)?;
     Ok(())
 }
 
