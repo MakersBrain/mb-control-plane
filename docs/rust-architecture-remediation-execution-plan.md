@@ -2182,7 +2182,7 @@ release dry-run wrappers all pass self-validation, and the external-wrapper
 unit suite passes. The PostgreSQL wrapper has additionally passed its complete
 live matrix against a disposable PostgreSQL 17 server; Docker recovery and
 release dry-run live execution remain gated on their required runtime,
-registry, signing-key, and release credentials.
+registry, package-authentication, and release credentials.
 
 Live bridge attempt (2026-09-09): the local Odoo containers were reachable on
 their published HTTP ports, but all eight ignored `control-worker` bridge
