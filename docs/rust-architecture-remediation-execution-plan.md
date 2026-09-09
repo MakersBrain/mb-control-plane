@@ -2115,6 +2115,12 @@ The final revision must also have successful required CI statuses for Rust
 architecture, PostgreSQL architecture, Odoo bridge, Docker recovery, and release
 dry-run. All statuses must refer to that exact SHA.
 
+Checklist audit (2026-09-09): seven definition-of-complete rows remain open:
+the three complete-application ownership rows, compatibility-root elimination,
+and the three live external-service gates. All other rows are checked with
+current static, package, or wrapper evidence; no unchecked row is treated as
+complete by inference.
+
 ## Definition of complete
 
 - [ ] `control-worker` owns its complete application and builds/tests alone.
