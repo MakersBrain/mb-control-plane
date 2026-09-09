@@ -2159,6 +2159,10 @@ Tenant-bridge credential loading and first-use generation are now package-owned
 as `control_driver::application::tenant_bridge_secret`; root startup retains
 only configuration assembly and path selection.
 
+The shared generated-secret loader is package-owned as
+`control_driver::application::secret_value`; absent-file generation and atomic
+persistence no longer have a root implementation.
+
 Live-gate note (2026-09-08): the live wrapper currently stops before build
 selection because `REGISTRY` is not configured; the read-only private-package
 `GITHUB_TOKEN` and `REPOSITORY_PREFIX` inputs are absent as well.
