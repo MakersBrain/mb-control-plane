@@ -2461,6 +2461,11 @@ Driver release-admission checkpoint (2026-09-09): stable HTTP error mapping
 for release-admission outcomes now lives in `control_driver::application`; root
 release orchestration consumes the package-owned projection.
 
+Driver operation-lease checkpoint (2026-09-09): the release operation lease
+contract and required/optional header parsers now live in
+`control_driver::application`; root orchestration consumes package-owned lease
+values. Driver tests and workspace architecture checks pass.
+
 Extraction-broker compatibility checkpoint (2026-09-09): the unused root
 `InvoiceProviderDescriptor` re-export was removed. Broker code now uses the
 canonical `control_contracts::InvoiceProviderCapability` directly; the typed
