@@ -464,8 +464,10 @@ Current measured state:
   subsequent worker and driver ownership commits, all static, all-target
   compile, focused unit, strict Clippy, graph, ledger, artifact, CLI, and
   diff-hygiene gates have been rerun successfully. A fresh release/full-suite
-  verifier run remains to be completed on the combined revision. Focused
-  semantic PostgreSQL gates also pass for the current checkpoints. The rollback,
+  verifier run remains to be completed on the combined revision; the full
+  workspace release build and all package/root test suites pass on the current
+  revision. Focused semantic PostgreSQL gates also pass for the current
+  checkpoints. The rollback,
   recovery-creation, and recovery-restore PostgreSQL evidence also passed
   against fresh disposable digest-pinned PostgreSQL 17 clusters. Restore
   evidence includes cross-tenant substitution rejection, late-write atomic
