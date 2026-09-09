@@ -22,10 +22,10 @@ use uuid::Uuid;
 
 use control_driver::application::{
     DriverAdmission, DriverError, DriverListen, DriverTransport, ResourceLockRegistry,
-    readiness_status, runtime_secret_root, safe_component_path, tenant_key, valid_job_secret_name,
-    valid_resource_key, valid_runtime_name, valid_sha256_hex, validate_digest_pinned_image,
-    validate_hostname, validate_s3_storage_ref, validate_secret_relative_path,
-    validate_storage_ref, validate_tenant_domain,
+    fleet_reconciliation_inconclusive, readiness_status, runtime_secret_root, safe_component_path,
+    tenant_key, valid_job_secret_name, valid_resource_key, valid_runtime_name, valid_sha256_hex,
+    validate_digest_pinned_image, validate_hostname, validate_s3_storage_ref,
+    validate_secret_relative_path, validate_storage_ref, validate_tenant_domain,
 };
 use control_driver::host_guard;
 use control_driver::runtime::RuntimeBackendKind as DriverBackendKind;
@@ -667,16 +667,6 @@ async fn recover_database_connection_limits(state: &DriverState) -> Result<(), D
         tracing::warn!(database_id=%recovery.database_id,"recovered PostgreSQL connection limit left by an interrupted lifecycle operation");
     }
     Ok(())
-}
-
-const FLEET_RECONCILIATION_INCONCLUSIVE_MESSAGE: &str =
-    "fleet release forward observation was inconclusive";
-
-fn fleet_reconciliation_inconclusive() -> DriverError {
-    DriverError(
-        StatusCode::SERVICE_UNAVAILABLE,
-        FLEET_RECONCILIATION_INCONCLUSIVE_MESSAGE.into(),
-    )
 }
 
 #[tracing::instrument(

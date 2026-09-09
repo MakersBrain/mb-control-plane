@@ -28,6 +28,21 @@ use crate::task_supervision::{
 #[derive(Debug)]
 pub struct DriverError(pub StatusCode, pub String);
 
+/// Stable wire error code for inconclusive fleet reconciliation.
+pub const FLEET_RECONCILIATION_INCONCLUSIVE_CODE: &str = "release_reconciliation_inconclusive";
+/// Stable wire message for inconclusive fleet reconciliation.
+pub const FLEET_RECONCILIATION_INCONCLUSIVE_MESSAGE: &str =
+    "fleet release forward observation was inconclusive";
+
+/// Creates the recovery-owned response for an inconclusive fleet observation.
+#[must_use]
+pub fn fleet_reconciliation_inconclusive() -> DriverError {
+    DriverError(
+        StatusCode::SERVICE_UNAVAILABLE,
+        FLEET_RECONCILIATION_INCONCLUSIVE_MESSAGE.into(),
+    )
+}
+
 impl DriverError {
     /// Creates a client-side bad-request error.
     pub fn bad(message: impl Into<String>) -> Self {
@@ -96,9 +111,9 @@ impl IntoResponse for DriverError {
         let mut body = json!({"error": self.1});
         if self.0 == StatusCode::SERVICE_UNAVAILABLE
             && body.get("error").and_then(serde_json::Value::as_str)
-                == Some("fleet release forward observation was inconclusive")
+                == Some(FLEET_RECONCILIATION_INCONCLUSIVE_MESSAGE)
         {
-            body["error_code"] = json!("release_reconciliation_inconclusive");
+            body["error_code"] = json!(FLEET_RECONCILIATION_INCONCLUSIVE_CODE);
         }
         (self.0, axum::Json(body)).into_response()
     }
