@@ -9,6 +9,21 @@ use thiserror::Error;
 
 use crate::queue_policy::{self, UnsupportedQueue};
 
+/// Constructs the optional privacy capability from validated startup inputs.
+///
+/// This conversion is kept in the worker package so process binaries only
+/// select the package-owned startup contract; malformed key material is
+/// projected to the same bounded configuration error as other runtime
+/// capabilities.
+pub fn prepare_privacy_crypto(
+    inputs: Option<PrivacyCryptoInputs>,
+) -> Result<Option<control_privacy_crypto::PrivacyCrypto>, WorkerConfigError> {
+    inputs
+        .map(control_privacy_crypto::PrivacyCrypto::from_inputs)
+        .transpose()
+        .map_err(|_| WorkerConfigError::RuntimeAdapter)
+}
+
 /// A bounded worker startup/configuration failure that never includes values.
 #[derive(Debug, Error)]
 pub enum WorkerConfigError {
@@ -759,6 +774,57 @@ mod tests {
     use tracing::{Event, Metadata, Subscriber};
 
     use super::*;
+
+    const PRIVACY_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    #[test]
+    fn malformed_privacy_key_is_a_bounded_runtime_adapter_failure() {
+        let result = prepare_privacy_crypto(Some(PrivacyCryptoInputs {
+            lookup_key_id: "lookup-v1".into(),
+            lookup_key: "not-a-key".into(),
+            export_key_id: None,
+            export_key: None,
+            export_root: None,
+            retained_export_keys_file: None,
+        }));
+
+        assert!(matches!(result, Err(WorkerConfigError::RuntimeAdapter)));
+    }
+
+    #[test]
+    fn inaccessible_export_root_and_key_ring_are_runtime_adapter_failures() {
+        let root = std::env::temp_dir().join(format!("worker-crypto-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let blocking_file = root.join("not-a-directory");
+        std::fs::write(&blocking_file, b"blocked").unwrap();
+        let missing_ring = root.join("missing-key-ring.json");
+
+        assert!(matches!(
+            prepare_privacy_crypto(Some(crypto_inputs(Some(blocking_file.clone()), None))),
+            Err(WorkerConfigError::RuntimeAdapter)
+        ));
+        assert!(matches!(
+            prepare_privacy_crypto(Some(crypto_inputs(Some(root.clone()), Some(missing_ring)))),
+            Err(WorkerConfigError::RuntimeAdapter)
+        ));
+
+        std::fs::remove_file(blocking_file).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    fn crypto_inputs(
+        export_root: Option<std::path::PathBuf>,
+        retained_export_keys_file: Option<std::path::PathBuf>,
+    ) -> PrivacyCryptoInputs {
+        PrivacyCryptoInputs {
+            lookup_key_id: "lookup-v1".into(),
+            lookup_key: PRIVACY_KEY.into(),
+            export_key_id: Some("export-v1".into()),
+            export_key: Some(PRIVACY_KEY.into()),
+            export_root,
+            retained_export_keys_file,
+        }
+    }
 
     #[derive(Clone, Default)]
     struct Captured(Arc<Mutex<String>>);

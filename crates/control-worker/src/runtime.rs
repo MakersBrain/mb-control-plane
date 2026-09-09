@@ -4,6 +4,7 @@ use std::time::Duration;
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::config::WorkerConfigError;
 use crate::deployment_driver::{DriverOperationLease, TenantDriverAction, driver_request};
 use crate::operation_policy::OperationExecutionError;
 use crate::runtime_config::{DeploymentDriverConfig, WorkerRuntimeConfig};
@@ -16,6 +17,16 @@ use control_paperless_client::PaperlessClient;
 use control_persistence::{LeaseRenewal, LeasedOperation, OperationStoreError, Store, TenantStore};
 use control_privacy_crypto::{ErasureSubjectDecryptor, PrivacyArtifacts};
 use control_process_runtime::shutdown_signal;
+
+/// Opens the worker's durable store from the startup-owned database URL.
+///
+/// The URL is consumed at this boundary and is never retained by the caller;
+/// connection failures remain the package's bounded database adapter error.
+pub async fn connect_store(database_url: Box<str>) -> Result<Store, WorkerConfigError> {
+    Store::connect(&database_url)
+        .await
+        .map_err(|_| WorkerConfigError::DatabaseAdapter)
+}
 
 /// Root-supplied tracing operations needed by the package runtime.
 pub struct WorkerTraceHooks {
