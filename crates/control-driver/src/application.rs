@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::Mutex;
+use uuid::Uuid;
 
 use crate::runtime::RuntimeBackendKind;
 use crate::task_supervision::{
@@ -41,6 +42,80 @@ pub fn fleet_reconciliation_inconclusive() -> DriverError {
         StatusCode::SERVICE_UNAVAILABLE,
         FLEET_RECONCILIATION_INCONCLUSIVE_MESSAGE.into(),
     )
+}
+
+/// Creates a private directory with the driver's standard mode.
+pub fn secure_directory(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o750))
+}
+
+/// Atomically writes one bounded, private, single-line secret value.
+pub fn write_secret(path: &Path, value: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    if value.is_empty()
+        || value.len() > 65_536
+        || value.bytes().any(|byte| matches!(byte, b'\r' | b'\n'))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "secret must be a bounded non-empty single line",
+        ));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("secret path has no parent"))?;
+    let temporary = parent.join(format!(".secret-{}.tmp", Uuid::new_v4()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true).mode(0o640);
+    let result = (|| {
+        let mut file = options.open(&temporary)?;
+        std::io::Write::write_all(&mut file, value.as_bytes())?;
+        file.sync_all()?;
+        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o640))?;
+        std::fs::rename(&temporary, path)?;
+        std::fs::File::open(parent)?.sync_all()
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(temporary);
+    }
+    result
+}
+
+/// Removes all validated per-job secret directories from a disposable root.
+pub fn clear_stale_job_secrets(root: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let valid = name
+            .to_str()
+            .is_some_and(|value| value.len() == 32 && Uuid::parse_str(value).is_ok());
+        if !valid || !entry.file_type()?.is_dir() {
+            return Err(std::io::Error::other(
+                "job-secret root contains an unexpected entry",
+            ));
+        }
+        std::fs::remove_dir_all(entry.path())?;
+    }
+    Ok(())
+}
+
+/// Validates retained per-job secret directories without deleting them.
+pub fn validate_retained_job_secrets(root: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let valid = name
+            .to_str()
+            .is_some_and(|value| value.len() == 32 && Uuid::parse_str(value).is_ok());
+        if !valid || !entry.file_type()?.is_dir() {
+            return Err(std::io::Error::other(
+                "job-secret root contains an unexpected entry",
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl DriverError {

@@ -22,10 +22,11 @@ use uuid::Uuid;
 
 use control_driver::application::{
     DriverAdmission, DriverError, DriverListen, DriverTransport, ResourceLockRegistry,
-    fleet_reconciliation_inconclusive, readiness_status, runtime_secret_root, safe_component_path,
-    tenant_key, valid_job_secret_name, valid_resource_key, valid_runtime_name, valid_sha256_hex,
-    validate_digest_pinned_image, validate_hostname, validate_s3_storage_ref,
-    validate_secret_relative_path, validate_storage_ref, validate_tenant_domain,
+    clear_stale_job_secrets, fleet_reconciliation_inconclusive, readiness_status,
+    runtime_secret_root, safe_component_path, secure_directory, tenant_key, valid_job_secret_name,
+    valid_resource_key, valid_runtime_name, valid_sha256_hex, validate_digest_pinned_image,
+    validate_hostname, validate_retained_job_secrets, validate_s3_storage_ref,
+    validate_secret_relative_path, validate_storage_ref, validate_tenant_domain, write_secret,
 };
 use control_driver::host_guard;
 use control_driver::recovery_contracts::{
@@ -3115,12 +3116,6 @@ fn custom_hostname_routes(payload: &Value) -> Result<Vec<CustomHostnameRoute>, D
     Ok(result)
 }
 
-fn secure_directory(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::create_dir_all(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o750))
-}
-
 fn normalize_secret_permissions(root: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -3187,37 +3182,6 @@ fn normalize_secret_permissions(root: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn write_secret(path: &Path, value: &str) -> std::io::Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    if value.is_empty()
-        || value.len() > 65_536
-        || value.bytes().any(|byte| matches!(byte, b'\r' | b'\n'))
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "secret must be a bounded non-empty single line",
-        ));
-    }
-    let parent = path
-        .parent()
-        .ok_or_else(|| std::io::Error::other("secret path has no parent"))?;
-    let temporary = parent.join(format!(".secret-{}.tmp", Uuid::new_v4()));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true).mode(0o640);
-    let result = (|| {
-        let mut file = options.open(&temporary)?;
-        std::io::Write::write_all(&mut file, value.as_bytes())?;
-        file.sync_all()?;
-        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o640))?;
-        std::fs::rename(&temporary, path)?;
-        std::fs::File::open(parent)?.sync_all()
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(temporary);
-    }
-    result
-}
-
 fn odoo_bridge_token(state: &DriverState) -> Result<String, DriverError> {
     secret_value(&state.config.odoo_bridge_token_path, 65_536).map_err(DriverError::internal)
 }
@@ -3276,39 +3240,6 @@ fn write_protected_configuration(path: &Path, value: &str) -> std::io::Result<()
         let _ = std::fs::remove_file(&temporary);
     }
     result
-}
-
-fn clear_stale_job_secrets(root: &Path) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(root)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let valid = name
-            .to_str()
-            .is_some_and(|value| value.len() == 32 && Uuid::parse_str(value).is_ok());
-        if !valid || !entry.file_type()?.is_dir() {
-            return Err(std::io::Error::other(
-                "job-secret root contains an unexpected entry",
-            ));
-        }
-        std::fs::remove_dir_all(entry.path())?;
-    }
-    Ok(())
-}
-
-fn validate_retained_job_secrets(root: &Path) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(root)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let valid = name
-            .to_str()
-            .is_some_and(|value| value.len() == 32 && Uuid::parse_str(value).is_ok());
-        if !valid || !entry.file_type()?.is_dir() {
-            return Err(std::io::Error::other(
-                "job-secret root contains an unexpected entry",
-            ));
-        }
-    }
-    Ok(())
 }
 
 async fn active_odoo_runtime_url(state: &DriverState) -> Result<String, DriverError> {
