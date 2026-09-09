@@ -3,7 +3,6 @@ use std::process::ExitCode;
 use control_api::authentication::Authenticator;
 use control_api::invitation::InvitationVerifier;
 use control_persistence::{Store, TenantStore};
-use control_process_runtime::{shutdown_signal, supervise_shutdown};
 use mb_control_plane::api::AppState;
 use mb_control_plane::{Config, app};
 
@@ -130,27 +129,21 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let (cancel, cancelled) = tokio::sync::oneshot::channel();
-    let server = axum::serve(listener, app(state)).with_graceful_shutdown(async move {
-        let _ = cancelled.await;
-    });
-    let outcome = supervise_shutdown(shutdown_signal(), async move { server.await }, move || {
-        let _ = cancel.send(());
-    })
-    .await;
-    if outcome.service.is_err() {
-        tracing::error!(
-            error_class = "server_failed",
-            "control API stopped unexpectedly"
-        );
-        return ExitCode::FAILURE;
+    match control_api::server::serve(listener, app(state)).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(control_api::server::ServerError::Http(_)) => {
+            tracing::error!(
+                error_class = "server_failed",
+                "control API stopped unexpectedly"
+            );
+            ExitCode::FAILURE
+        }
+        Err(control_api::server::ServerError::Shutdown) => {
+            tracing::error!(
+                error_class = "shutdown_signal_failed",
+                "control API shutdown failed"
+            );
+            ExitCode::FAILURE
+        }
     }
-    if outcome.signal_failed() {
-        tracing::error!(
-            error_class = "shutdown_signal_failed",
-            "control API shutdown failed"
-        );
-        return ExitCode::FAILURE;
-    }
-    ExitCode::SUCCESS
 }

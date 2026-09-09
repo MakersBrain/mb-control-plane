@@ -2063,6 +2063,16 @@ results provide package-level evidence but do not yet prove that each package
 owns its complete production application; the corresponding definition-of-
 complete boxes remain intentionally open.
 
+Application-boundary checkpoint (2026-09-09): `control-api` now owns the
+typed HTTP server lifecycle and graceful-shutdown supervision in
+`control_api::server`. The root API binary delegates serving and only retains
+process composition, startup validation, telemetry, and exit presentation.
+The package test suite remains green (100 unit tests and 5 doctests). This is
+an incremental extraction toward the dedicated binary-composition boundary;
+the complete-application and compatibility-root rows remain open until the
+remaining root composition is moved and the closed dependency graph is
+verified.
+
 Live-gate note (2026-09-08): the live wrapper currently stops before build
 selection because `REGISTRY` is not configured; the read-only private-package
 `GITHUB_TOKEN` and `REPOSITORY_PREFIX` inputs are absent as well.

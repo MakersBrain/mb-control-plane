@@ -67,3 +67,6 @@ pub mod router;
 
 /// Webshop SMTP configuration workflows and public contracts.
 pub mod smtp;
+
+/// HTTP server lifecycle and graceful shutdown supervision.
+pub mod server;
