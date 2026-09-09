@@ -2113,7 +2113,9 @@ dry-run. All statuses must refer to that exact SHA.
   in test modules and fixtures.
 - [ ] The compatibility root contains no domain, contract, persistence, worker,
   API, or driver implementation.
-- [ ] All twelve binary names and their CLI/deployment behavior are unchanged.
+- [x] All twelve binary names and their CLI/deployment behavior are unchanged;
+  the CLI compatibility checker currently validates all 12 binaries against
+  the five checked-in executable fixtures.
 - [x] All registered Rust-source inspection tests (48 at baseline; 0 remain)
   have semantic replacements or were retired with their dormant implementation.
 - [x] The source checker passes permanently with `--require-zero`.
