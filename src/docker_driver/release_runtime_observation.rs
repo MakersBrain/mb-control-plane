@@ -791,12 +791,7 @@ fn valid_runtime_container(value: &str, target_slot: &str) -> bool {
 }
 
 fn validate_digest(value: &str) -> Result<(), DriverError> {
-    if value.len() == 71
-        && value.starts_with("sha256:")
-        && value[7..]
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
+    if value.strip_prefix("sha256:").is_some_and(valid_sha256_hex) {
         Ok(())
     } else {
         Err(DriverError::internal(

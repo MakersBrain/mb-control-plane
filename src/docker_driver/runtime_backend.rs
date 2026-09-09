@@ -1467,11 +1467,7 @@ fn unit_container_name(source: &str) -> Result<&str, DriverError> {
 
 fn validate_digest(value: &str) -> Result<(), DriverError> {
     let value = value.strip_prefix("sha256:").unwrap_or(value);
-    if value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-    {
+    if valid_sha256_hex(value) {
         Ok(())
     } else {
         Err(DriverError::internal(

@@ -392,15 +392,9 @@ impl ReleaseGatewayGenerationIdentity {
 }
 
 fn validate_sha256_digest(value: &str) -> Result<(), DriverError> {
-    let Some(hex) = value.strip_prefix("sha256:") else {
-        return Err(DriverError::internal(
-            "gateway generation digest is invalid",
-        ));
-    };
-    if hex.len() != 64
-        || !hex
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    if value
+        .strip_prefix("sha256:")
+        .is_none_or(|hex| !valid_sha256_hex(hex))
     {
         return Err(DriverError::internal(
             "gateway generation digest is invalid",
