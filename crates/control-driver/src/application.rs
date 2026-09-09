@@ -326,6 +326,22 @@ pub fn valid_resource_key(value: &str) -> bool {
         })
 }
 
+/// Validates a bounded relative recovery-component path.
+#[must_use]
+pub fn safe_component_path(value: &str) -> bool {
+    let path = Path::new(value);
+    !path.is_absolute()
+        && !path.as_os_str().is_empty()
+        && path
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-'))
+        && path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
+}
+
 /// Returns the runtime-secret directory adjacent to the validated job root.
 #[must_use]
 pub fn runtime_secret_root(job_secret_root: &Path) -> Option<PathBuf> {
@@ -832,6 +848,16 @@ mod tests {
         assert!(!valid_resource_key("Workshop/odoo"));
         assert!(!valid_resource_key("workshop/../host"));
         assert!(!valid_resource_key(&"a".repeat(181)));
+    }
+
+    #[test]
+    fn recovery_component_paths_are_relative_and_injection_safe() {
+        assert!(safe_component_path("paperless/media.tar.zst.enc"));
+        assert!(safe_component_path("./odoo-filestore"));
+        assert!(!safe_component_path("../secrets"));
+        assert!(!safe_component_path("/etc/passwd"));
+        assert!(!safe_component_path("odoo/file name.enc"));
+        assert!(!safe_component_path("odoo/file;touch-pwned.enc"));
     }
 
     #[test]

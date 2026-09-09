@@ -2447,21 +2447,6 @@ fn normalized_scope(scope: &[String]) -> std::collections::BTreeSet<&str> {
     scope.iter().map(String::as_str).collect()
 }
 
-pub(super) fn safe_component_path(path: &str) -> bool {
-    let path = Path::new(path);
-    !path.is_absolute()
-        && !path.as_os_str().is_empty()
-        && path.as_os_str().as_encoded_bytes().iter().all(|value| {
-            value.is_ascii_alphanumeric() || matches!(value, b'/' | b'.' | b'_' | b'-')
-        })
-        && path.components().all(|component| {
-            matches!(
-                component,
-                std::path::Component::Normal(_) | std::path::Component::CurDir
-            )
-        })
-}
-
 fn valid_sha256(value: &str) -> bool {
     value.len() == 64
         && value
