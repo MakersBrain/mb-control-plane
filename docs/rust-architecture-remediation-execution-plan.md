@@ -2184,6 +2184,12 @@ live matrix against a disposable PostgreSQL 17 server; Docker recovery and
 release dry-run live execution remain gated on their required runtime,
 registry, package-authentication, and release credentials.
 
+Verification note (2026-09-09): the Docker recovery wrapper's real
+`standalone-disposable --render-only` profile passes without a Cosign public-key
+input. The full disposable profile intentionally stops before durable recovery
+because it has no S3 or age-recovery authority; a registered managed workspace
+is still required for that gate.
+
 Live bridge attempt (2026-09-09): the local Odoo containers were reachable on
 their published HTTP ports, but all eight ignored `control-worker` bridge
 compatibility cases failed during tenant bootstrap with `NotFound`. The
