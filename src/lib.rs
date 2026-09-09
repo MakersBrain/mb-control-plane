@@ -18,7 +18,6 @@ pub mod startup_config;
 pub mod telemetry;
 
 pub use api::app;
-pub use config::Config;
 
 #[cfg(test)]
 pub(crate) mod test_tracing {

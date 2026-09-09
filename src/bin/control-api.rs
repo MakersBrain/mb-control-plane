@@ -1,10 +1,10 @@
 use std::process::ExitCode;
 
 use control_api::authentication::Authenticator;
+use control_api::config::ApiProcessConfig;
 use control_api::invitation::InvitationVerifier;
 use control_persistence::{Store, TenantStore};
 use mb_control_plane::api::AppState;
-use mb_control_plane::{Config, app};
 
 fn startup_failure(error_class: &'static str) -> ExitCode {
     eprintln!(
@@ -18,8 +18,8 @@ async fn main() -> ExitCode {
     if mb_control_plane::startup_config::validate_process("api").is_err() {
         return startup_failure("startup_contract_invalid");
     }
-    let bootstrap = match Config::from_env() {
-        Ok(config) => config.into_api_bootstrap_parts(),
+    let bootstrap = match ApiProcessConfig::from_environment() {
+        Ok(bootstrap) => bootstrap,
         Err(_) => return startup_failure("configuration_invalid"),
     };
     if control_privacy_crypto::validate_export_configuration().is_err() {
@@ -129,7 +129,7 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match control_api::server::serve(listener, app(state)).await {
+    match control_api::server::serve(listener, mb_control_plane::api::app(state)).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(control_api::server::ServerError::Http(_)) => {
             tracing::error!(

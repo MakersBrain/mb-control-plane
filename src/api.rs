@@ -87,9 +87,46 @@ impl AppState {
         let store = Store::connect(database_url).await?;
         control_persistence::migrate_embedded_registry(&store).await?;
         let tenant_store = TenantStore::connect(database_url).await?;
-        let config = crate::Config::for_api_route_test(database_url.to_owned())
-            .into_api_bootstrap_parts()
-            .state;
+        let config = control_api::config::ApiStateConfig {
+            public_origin: "https://app.example.test"
+                .parse()
+                .expect("test public origin"),
+            cors_origin: "https://app.example.test"
+                .parse()
+                .expect("test CORS origin"),
+            oidc_issuer: "https://identity.example.test"
+                .parse()
+                .expect("test OIDC issuer"),
+            oidc_audience: "control-test".into(),
+            oidc_discovery_url: "https://identity.example.test/.well-known/openid-configuration"
+                .parse()
+                .expect("test OIDC discovery URL"),
+            tenant_domain: "example.test".into(),
+            tenant_public_port: None,
+            internal_token: control_api::config::ApiSecret::from_secret(
+                "internal-test-token".into(),
+            ),
+            metrics_token: control_api::config::ApiSecret::from_secret("metrics-test-token".into()),
+            mail_event_token: control_api::config::ApiSecret::from_secret("mail-test-token".into()),
+            release_publish_token: control_api::config::ApiSecret::from_secret(
+                "release-test-token".into(),
+            ),
+            invitation_verification_keys_file: std::path::PathBuf::from("unused-in-route-test"),
+            invitation_signing_key_id: "test-1".into(),
+            deployment_driver_url: "http://127.0.0.1:9".parse().expect("test driver URL"),
+            deployment_driver_socket: None,
+            deployment_driver_token: control_api::config::ApiSecret::from_secret(
+                "driver-test-token".into(),
+            ),
+            extraction_broker_url: "http://127.0.0.1:9".parse().expect("test extraction URL"),
+            extraction_broker_token: control_api::config::ApiSecret::from_secret(
+                "extraction-test-token".into(),
+            ),
+            allow_self_signup: false,
+            operator_emails: std::collections::HashSet::new(),
+            request_timeout: Duration::from_secs(2),
+            synthetic_data_only: true,
+        };
         let auth = Arc::new(Authenticator::new(
             config.oidc_issuer.clone(),
             config.oidc_audience.clone(),
