@@ -2087,6 +2087,13 @@ its generated routing configuration has no active tenant route. This confirms
 the remaining fault is workspace gateway/database selection, not the Rust
 client contract.
 
+Final endpoint check (2026-09-09): the workspace `shared-odoo` container does
+ not publish host port 8069, while the host-published `mb-odoo-web` instance
+ returns the same database-selection `404`. The live compatibility suite
+ therefore cannot reach the workspace bridge without a generated tenant route
+ or an explicit disposable port-forward; no source change is justified by this
+ environment-only wiring failure.
+
 ## Final verification sequence
 
 Run these commands at the same revision, with no generated or source diff:
