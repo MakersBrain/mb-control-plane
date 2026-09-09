@@ -2080,6 +2080,13 @@ running image therefore does not expose the expected `/mb_control/v1` bridge
 contract; the Odoo addon/image must be installed or corrected before this gate
 can be marked complete.
 
+Follow-up diagnosis (2026-09-09): `mb_control_bridge` is installed in the
+shared Odoo database and mounted in the image, but direct requests have no
+selected tenant database and the published tenant gateway returns `503` because
+its generated routing configuration has no active tenant route. This confirms
+the remaining fault is workspace gateway/database selection, not the Rust
+client contract.
+
 ## Final verification sequence
 
 Run these commands at the same revision, with no generated or source diff:
