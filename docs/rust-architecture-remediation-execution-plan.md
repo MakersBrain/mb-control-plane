@@ -2107,6 +2107,14 @@ The Docker-only driver binary now delegates its TCP serving and drain path to
 the same package function; the CLI compatibility checker still passes for all
 12 executable names and fixtures.
 
+Driver error-boundary checkpoint (2026-09-09): bounded driver HTTP error
+projection, integration classification, response error codes, and generation
+identity adapters now live in `control_driver::application`. The root driver
+retains only route-specific orchestration and concrete runtime composition;
+driver package tests (163 passed, one ignored, 13 doctests) and workspace
+compilation remain green. Complete driver ownership is still open while
+`DockerDriverConfig` and `build_application` remain root-owned.
+
 Live-gate note (2026-09-08): the live wrapper currently stops before build
 selection because `REGISTRY` is not configured; the read-only private-package
 `GITHUB_TOKEN` and `REPOSITORY_PREFIX` inputs are absent as well.
