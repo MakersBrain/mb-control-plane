@@ -419,7 +419,8 @@ async fn observe_release_runtime_inner(
     let runtime_role =
         super::release::release_runtime_role(&request.manifest.odoo_runtime.subject_digest);
     let filesystem = LiveReleaseRuntimeObservationFs {
-        runtime_credential_path: super::driver_runtime_secret_root(state)
+        runtime_credential_path: runtime_secret_root(&state.config.job_secret_root)
+            .expect("validated job-secret root has a parent")
             .join("releases")
             .join(&runtime_role),
         tenant_secret_root: state.config.secret_root.join("docker"),

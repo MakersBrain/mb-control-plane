@@ -2355,7 +2355,8 @@ async fn reconstruct_paperless(
             "Paperless runtime name is not deterministic",
         ));
     }
-    let secret_root = driver_runtime_secret_root(state)
+    let secret_root = runtime_secret_root(&state.config.job_secret_root)
+        .expect("validated job-secret root has a parent")
         .join("paperless")
         .join(workshop.to_string());
     let read = |name: &str| -> Result<String, DriverError> {

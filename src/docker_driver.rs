@@ -3005,7 +3005,8 @@ async fn provision(
         .join("docker")
         .join(workshop.to_string());
     secure_directory(&tenant_secret_dir).map_err(DriverError::internal)?;
-    let odoo_runtime = driver_runtime_secret_root(state)
+    let odoo_runtime = runtime_secret_root(&state.config.job_secret_root)
+        .expect("validated job-secret root has a parent")
         .join("odoo")
         .join(workshop.to_string());
     secure_directory(&odoo_runtime).map_err(DriverError::internal)?;
@@ -3025,7 +3026,9 @@ async fn provision(
         &tenant_bridge_token,
     )
     .map_err(DriverError::internal)?;
-    let runtime_clients = driver_runtime_secret_root(state).join("odoo-clients");
+    let runtime_clients = runtime_secret_root(&state.config.job_secret_root)
+        .expect("validated job-secret root has a parent")
+        .join("odoo-clients");
     secure_directory(&runtime_clients).map_err(DriverError::internal)?;
     write_secret(
         &runtime_clients.join(workshop.to_string()),
@@ -3101,7 +3104,8 @@ async fn provision(
         let paperless_container = state.config.docker_resource(format!("paperless-{compact}"));
         let redis_user = format!("pl_{compact}");
         let redis_prefix = format!("mb:{compact}:");
-        let paperless_runtime = driver_runtime_secret_root(state)
+        let paperless_runtime = runtime_secret_root(&state.config.job_secret_root)
+            .expect("validated job-secret root has a parent")
             .join("paperless")
             .join(workshop.to_string());
         secure_directory(&paperless_runtime).map_err(DriverError::internal)?;
@@ -3526,11 +3530,6 @@ fn validate_retained_job_secrets(root: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
-}
-
-fn driver_runtime_secret_root(state: &DriverState) -> PathBuf {
-    runtime_secret_root(&state.config.job_secret_root)
-        .expect("validated job-secret root has a parent")
 }
 
 async fn active_odoo_runtime_url(state: &DriverState) -> Result<String, DriverError> {

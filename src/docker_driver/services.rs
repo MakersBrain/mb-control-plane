@@ -351,7 +351,8 @@ pub(super) async fn ensure_paperless(
         }
     }
     let providers = json!({"openid_connect":{"APPS":[{"provider_id":"rauthy","name":"MakersBrain","client_id":oidc_client_id,"secret":oidc_secret,"settings":{"server_url":format!("{}/.well-known/openid-configuration",state.config.oidc_issuer),"oauth_pkce_enabled":true,"email_authentication":true}}]}}).to_string();
-    let tenant_secret_dir = driver_runtime_secret_root(state)
+    let tenant_secret_dir = runtime_secret_root(&state.config.job_secret_root)
+        .expect("validated job-secret root has a parent")
         .join("paperless")
         .join(workshop.to_string());
     secure_directory(&tenant_secret_dir).map_err(DriverError::internal)?;

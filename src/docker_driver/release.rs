@@ -1184,7 +1184,9 @@ async fn ensure_release_runtime_role(
     if !safe_pg_identifier(role) {
         return Err(DriverError::bad("unsafe release runtime role"));
     }
-    let directory = driver_runtime_secret_root(state).join("releases");
+    let directory = runtime_secret_root(&state.config.job_secret_root)
+        .expect("validated job-secret root has a parent")
+        .join("releases");
     secure_directory(&directory).map_err(DriverError::internal)?;
     let password_path = directory.join(role);
     let role_observation = control_persistence::driver_release_operation::release_runtime_role(
@@ -1630,7 +1632,9 @@ async fn ensure_release_runtime(
     runtime_password: &str,
     boot_selected: bool,
 ) -> Result<(), DriverError> {
-    let release_secret_directory = driver_runtime_secret_root(state).join("releases");
+    let release_secret_directory = runtime_secret_root(&state.config.job_secret_root)
+        .expect("validated job-secret root has a parent")
+        .join("releases");
     secure_directory(&release_secret_directory).map_err(DriverError::internal)?;
     let configuration_name = format!("{runtime_role}.conf");
     write_protected_configuration(
