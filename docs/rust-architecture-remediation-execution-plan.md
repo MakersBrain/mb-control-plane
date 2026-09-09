@@ -1430,6 +1430,10 @@ reuse that same package predicate while preserving module-specific errors
 Startup-publication digest validation now reuses `valid_sha256_hex` as well;
 its duplicate `is_lower_hex_64` helper was removed (`f201f46`).
 
+Deterministic runtime-name validation is now package-owned by
+`control_driver::application::valid_runtime_name`; the runtime backend keeps
+only its module-specific error projection (`2b3447f`).
+
 PostgreSQL identifier validation in the live driver now reuses the canonical
 `control_persistence::driver_postgres::safe_identifier` predicate rather than
 maintaining a second grammar (`6fb7f53`).
