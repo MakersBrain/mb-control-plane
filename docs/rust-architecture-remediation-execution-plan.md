@@ -423,6 +423,10 @@ Current measured state:
   maintenance exit claim`). Claim SQL and reservation-row decoding now live in
   `control-persistence`; root code retains replay/status mapping and lease
   construction.
+- The follow-up recovery checkpoint is `0b96560` (`refactor(persistence): own
+  recovery maintenance admission`). Entry-admission SQL and all reservation
+  fields now cross a typed persistence boundary; root code retains evidence
+  validation and public outcome mapping.
 - The latest dormant-driver cleanup is `b7bf813` (`refactor: remove dormant
   retention coordinators`). Both unregistered root retention coordinators were
   deleted after repository-wide zero-consumer proof; canonical bounded
