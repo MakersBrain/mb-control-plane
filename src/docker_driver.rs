@@ -373,7 +373,13 @@ impl DockerDriverConfig {
             recovery_secret_source,
             job_secret_root: required("DRIVER_JOB_SECRET_ROOT")?.into(),
             route_root: required("DRIVER_ROUTE_ROOT")?.into(),
-            tenant_domain: driver_tenant_domain()?,
+            tenant_domain: validate_tenant_domain(&required("DRIVER_TENANT_DOMAIN")?).map_err(
+                |_| {
+                    anyhow::anyhow!(
+                        "DRIVER_TENANT_DOMAIN must be a lower-case DNS suffix or localhost"
+                    )
+                },
+            )?,
             gateway_container: required("DRIVER_GATEWAY_CONTAINER")?,
             odoo_base_url: absolute_http("DRIVER_ODOO_BASE_URL")?,
             control_internal_url: absolute_http("DRIVER_CONTROL_INTERNAL_URL")?,
@@ -430,12 +436,6 @@ fn absolute_http_value(name: &'static str, value: String) -> anyhow::Result<Stri
 
 fn absolute_http(name: &'static str) -> anyhow::Result<String> {
     absolute_http_value(name, required(name)?)
-}
-
-fn driver_tenant_domain() -> anyhow::Result<String> {
-    validate_tenant_domain(&required("DRIVER_TENANT_DOMAIN")?).map_err(|_| {
-        anyhow::anyhow!("DRIVER_TENANT_DOMAIN must be a lower-case DNS suffix or localhost")
-    })
 }
 
 #[derive(Clone)]
