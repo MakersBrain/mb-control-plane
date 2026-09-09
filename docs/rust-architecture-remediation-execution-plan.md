@@ -2489,6 +2489,13 @@ without first moving one of those complete verticals. Live Docker recovery
 still requires `TRUSTED_COSIGN_PUBLIC_KEY`; release dry-run still requires
 `REGISTRY` and publishing credentials.
 
+Invoice-domain audit (2026-09-09): the invoice/document model was evaluated
+as the next extraction candidate. `NormalizedInvoice`, provider contracts,
+grouping policy, and classified-document types form one coupled domain graph;
+the existing `control-domain::invoice` module is a separate review policy.
+The migration therefore remains a coordinated domain-module tranche, with no
+compatibility wrapper introduced.
+
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current
