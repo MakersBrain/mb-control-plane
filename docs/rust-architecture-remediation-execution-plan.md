@@ -1415,6 +1415,10 @@ The root driver's `driver_runtime_secret_root` forwarding helper has now been
 removed; all consumers call the package-owned derivation directly and retain
 only their local validated-root handling (`f905b94`).
 
+Recovery component path validation is now package-owned by
+`control_driver::application::safe_component_path`; the root recovery module no
+longer carries a duplicate traversal/injection grammar (`1788fe6`).
+
 PostgreSQL identifier validation in the live driver now reuses the canonical
 `control_persistence::driver_postgres::safe_identifier` predicate rather than
 maintaining a second grammar (`6fb7f53`).
