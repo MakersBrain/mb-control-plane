@@ -4,8 +4,6 @@
 //! only the validated transport and tracing behavior shared by application
 //! adapters.
 
-use crate::outbound_http::TraceRequestBuilderExt as _;
-
 /// Concrete deployment-driver transport construction failure.
 #[derive(Debug, thiserror::Error)]
 pub enum DeploymentDriverTransportError {
@@ -29,10 +27,7 @@ pub fn configured_socket() -> Result<Option<std::path::PathBuf>, DeploymentDrive
 }
 
 /// Adds request-local trace context to an authenticated deployment-driver call.
-///
-/// The client can use a Unix socket, but the request still crosses the durable
-/// control-plane/driver boundary and is safe to correlate. Docker Engine API
-/// requests use a different client and deliberately do not receive this header.
 pub fn traced(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    use crate::outbound_http::TraceRequestBuilderExt as _;
     request.with_current_trace_context()
 }
