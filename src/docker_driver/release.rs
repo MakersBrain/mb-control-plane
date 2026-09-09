@@ -1720,7 +1720,8 @@ async fn ensure_release_runtime(
                 "/run/mb-odoo-client-secrets",
             )?,
         ];
-        if let Some(ca_mount) = postgres_ca_mount(state)? {
+        if let Some(ca_mount) = build_postgres_ca_mount(state.config.postgres_ca_source.as_deref())?
+        {
             mounts.push(ca_mount);
         }
         docker_create_container(

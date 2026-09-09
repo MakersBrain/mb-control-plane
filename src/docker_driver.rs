@@ -2587,10 +2587,6 @@ async fn active_odoo_runtime_container(state: &DriverState) -> Result<String, Dr
     }
 }
 
-fn postgres_ca_mount(state: &DriverState) -> Result<Option<Value>, DriverError> {
-    build_postgres_ca_mount(state.config.postgres_ca_source.as_deref())
-}
-
 async fn run_docker_job(
     state: &DriverState,
     container: &str,
@@ -2654,7 +2650,7 @@ async fn run_docker_job_with_secrets(
                 &Path::new("jobs").join(&job),
                 "/run/mb-job-secrets",
             )?);
-        if let Some(mount) = postgres_ca_mount(state)? {
+        if let Some(mount) = build_postgres_ca_mount(state.config.postgres_ca_source.as_deref())? {
             host.get_mut("Mounts")
                 .and_then(Value::as_array_mut)
                 .expect("Mounts was validated above")

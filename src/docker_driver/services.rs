@@ -408,7 +408,7 @@ pub(super) async fn ensure_paperless(
         &Path::new("runtime").join(PathBuf::from("paperless").join(workshop.to_string())),
         "/run/mb-secrets",
     )?];
-    if let Some(ca_mount) = postgres_ca_mount(state)? {
+    if let Some(ca_mount) = build_postgres_ca_mount(state.config.postgres_ca_source.as_deref())? {
         environment.push(
             "PAPERLESS_DB_OPTIONS=sslmode=verify-full,sslrootcert=/run/mb-postgres-ca/postgres-ca.crt"
                 .into(),
