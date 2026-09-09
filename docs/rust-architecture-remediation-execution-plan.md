@@ -1188,32 +1188,24 @@ Standalone package verification (2026-09-08): `control-api` builds and its 97
 unit tests plus doctests pass. Its database-backed integration targets remain
 correctly ignored until `CONTROL_TEST_ADMIN_URL` is configured.
 
-The startup-facade tranche is intentionally staged behind a transport
-preparatory change. `AppState::new` still constructs the DNS, deployment-driver,
-and extraction-broker clients through root-only transport and telemetry
-helpers. The next implementation must first place shared HTTP-builder policy
-in a package-neutral capability, introduce a validated `ApiTransportConfig`,
-and expose a trace-context provider at the API boundary. Only then can client
-construction move into `control-api` without duplicating policy or creating an
-application-to-root dependency cycle.
+The startup-facade tranche is now implemented: shared HTTP-builder policy,
+validated transport inputs, and trace-context conversion are package-owned, and
+the root composes API clients through public package constructors.
 
 The first preparatory step is complete at the current checkpoint: the new
 `control-http-client` foundational package owns the bounded external and
 internal Reqwest builder policy, and existing root adapters consume it directly.
-The typed `ApiTransportConfig` is now implemented at `bb73cc1`: API state
-consumes one package-owned bundle for the validated DNS, deployment-driver,
-and extraction-broker capabilities. The deployment-driver constructor is now
-package-neutral: Unix-socket validation and bounded client construction live
-in `control-http-client`. The remaining startup work is moving DNS and
-extraction-broker construction, plus the trace provider, behind that boundary.
-DNS client construction is now package-owned by `control-http-client`, and the
-extraction-broker singleton is package-owned there as well. The remaining
-startup work is moving the request-time trace provider behind a named boundary;
-the client pool's once-per-process invariant is now preserved by the
-foundational package.
+The typed `ApiTransportConfig` consumes one package-owned bundle for the
+validated DNS, deployment-driver, and extraction-broker capabilities. The
+deployment-driver constructor is package-neutral: Unix-socket validation and
+bounded client construction live in `control-http-client`.
+DNS client construction is package-owned by `control-http-client`, and the
+extraction-broker singleton is package-owned there as well. The client pool's
+once-per-process invariant is preserved by the foundational package.
 The provider conversion is now centralized in the telemetry boundary and all
 extraction-client callers consume it directly, removing the former outbound
-HTTP compatibility helper.
+HTTP compatibility helper. The transport and metrics startup boundaries were
+completed in commits `568c225` and `ac6cfcb`.
 The foundational transport package now has independent profile and socket
 validation tests, keeping its redirect, proxy, and listener invariants
 verified outside the compatibility root.
