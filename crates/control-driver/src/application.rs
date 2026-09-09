@@ -182,6 +182,31 @@ pub enum ResourceLockError {
     Poisoned,
 }
 
+/// Validates and canonicalizes the driver's tenant DNS suffix.
+pub fn validate_tenant_domain(value: &str) -> Result<String, TenantDomainError> {
+    let value = value.trim().to_ascii_lowercase();
+    if value.len() > 253
+        || (!value.contains('.') && value != "localhost")
+        || value.contains("..")
+        || value.starts_with('.')
+        || value.ends_with('.')
+        || !value.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'.')
+        })
+    {
+        return Err(TenantDomainError::Invalid);
+    }
+    Ok(value)
+}
+
+/// Invalid tenant-domain configuration.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+pub enum TenantDomainError {
+    /// The value is not a bounded lower-case DNS suffix or localhost.
+    #[error("driver tenant domain is invalid")]
+    Invalid,
+}
+
 /// Bounded Docker Engine client used by driver effects.
 #[derive(Clone)]
 pub struct DriverRuntimeClient {
@@ -550,5 +575,25 @@ mod tests {
         let other = registry.lock("workshop/b".to_owned()).expect("lock");
         assert!(Arc::ptr_eq(&first, &repeat));
         assert!(!Arc::ptr_eq(&first, &other));
+    }
+
+    #[test]
+    fn tenant_domain_validation_is_canonical_and_fail_closed() {
+        assert_eq!(
+            validate_tenant_domain(" Tenant.Example "),
+            Ok("tenant.example".to_owned())
+        );
+        assert_eq!(
+            validate_tenant_domain("localhost"),
+            Ok("localhost".to_owned())
+        );
+        assert_eq!(
+            validate_tenant_domain("tenant..example"),
+            Err(TenantDomainError::Invalid)
+        );
+        assert_eq!(
+            validate_tenant_domain("tenant_example"),
+            Err(TenantDomainError::Invalid)
+        );
     }
 }

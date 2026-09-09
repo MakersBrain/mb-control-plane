@@ -1348,6 +1348,11 @@ Startup task admission is now represented by the package-owned
 `control_driver::application::DriverAdmission`; root startup authority retains
 only its report and delegates acceptance checks through this capability.
 
+Tenant-domain canonicalization is also package-owned via
+`validate_tenant_domain`; environment lookup and process-level error wording
+remain at the binary boundary, while the package owns the validation policy and
+its semantic tests.
+
 The startup constructor now consumes `rauthy_admin_key` with `mem::take` while
 building the authenticated client, so the retained `DriverState.config` no
 longer contains that credential; the field is now an `Option` that is consumed

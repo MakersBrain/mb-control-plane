@@ -22,13 +22,11 @@ use uuid::Uuid;
 
 use control_domain::IntegrationError;
 use control_driver::application::{
-    DriverAdmission, DriverListen, DriverTransport, ResourceLockRegistry,
+    DriverAdmission, DriverListen, DriverTransport, ResourceLockRegistry, validate_tenant_domain,
 };
 use control_driver::host_guard;
 use control_driver::runtime::RuntimeBackendKind as DriverBackendKind;
-use control_driver::task_supervision::{
-    DriverTaskSupervisorConfig, new_driver_task_supervisor,
-};
+use control_driver::task_supervision::{DriverTaskSupervisorConfig, new_driver_task_supervisor};
 use control_odoo_client::{ErasureReplayCommand, OdooClient, TenantBootstrapCommand};
 use control_persistence::{Store, TenantStore};
 
@@ -449,21 +447,9 @@ fn absolute_http(name: &'static str) -> anyhow::Result<String> {
 }
 
 fn driver_tenant_domain() -> anyhow::Result<String> {
-    let value = required("DRIVER_TENANT_DOMAIN")?
-        .trim()
-        .to_ascii_lowercase();
-    if value.len() > 253
-        || (!value.contains('.') && value != "localhost")
-        || value.contains("..")
-        || value.starts_with('.')
-        || value.ends_with('.')
-        || !value.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'.')
-        })
-    {
-        anyhow::bail!("DRIVER_TENANT_DOMAIN must be a lower-case DNS suffix or localhost");
-    }
-    Ok(value)
+    validate_tenant_domain(&required("DRIVER_TENANT_DOMAIN")?).map_err(|_| {
+        anyhow::anyhow!("DRIVER_TENANT_DOMAIN must be a lower-case DNS suffix or localhost")
+    })
 }
 
 #[derive(Clone)]
