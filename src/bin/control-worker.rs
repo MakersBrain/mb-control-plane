@@ -43,7 +43,7 @@ async fn main() -> ExitCode {
     };
     let service_name = process.service_name;
     let process = process.process_name;
-    if mb_control_plane::startup_config::validate_process(process).is_err() {
+    if control_process_runtime::startup_config::validate_process(process).is_err() {
         return startup_failure(service_name, "startup_contract_invalid");
     }
     let startup_inputs = match WorkerStartupInputs::from_environment(&queue) {

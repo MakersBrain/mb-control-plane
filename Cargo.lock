@@ -733,9 +733,14 @@ dependencies = [
 name = "control-process-runtime"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "control-runtime-secrets",
+ "serde",
+ "serde_json",
  "thiserror 2.0.19",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]

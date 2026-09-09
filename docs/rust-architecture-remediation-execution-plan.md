@@ -2467,6 +2467,13 @@ errors. The root backend keeps only thin error-projection adapters, while
 Docker-client and observation modules consume the package-owned name policy.
 Workspace check and strict Clippy pass after the extraction.
 
+Process startup-contract checkpoint (2026-09-09): required-environment,
+placeholder-secret, production PostgreSQL TLS, and privacy-key separation
+validation moved from the root `startup_config` module into
+`control_process_runtime::startup_config`. All process binaries now call the
+package-owned validator, and the root module is deleted. Workspace check and
+package tests pass offline.
+
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current

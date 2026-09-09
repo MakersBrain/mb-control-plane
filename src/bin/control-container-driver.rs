@@ -47,7 +47,7 @@ async fn serve_application(
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    if mb_control_plane::startup_config::validate_process("docker_driver").is_err() {
+    if control_process_runtime::startup_config::validate_process("docker_driver").is_err() {
         return startup_failure("startup_contract_invalid");
     }
     let config = match DriverStartupConfig::from_environment() {

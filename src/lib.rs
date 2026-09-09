@@ -14,7 +14,6 @@ pub mod invoice_pdf;
 pub mod mail_gateway;
 pub mod openapi;
 pub(crate) mod outbound_http;
-pub mod startup_config;
 pub mod telemetry;
 
 #[cfg(test)]

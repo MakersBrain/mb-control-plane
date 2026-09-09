@@ -2,6 +2,9 @@
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
+/// Startup environment contract validation shared by process binaries.
+pub mod startup_config;
+
 /// The operating-system event that requested an orderly process shutdown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShutdownReason {

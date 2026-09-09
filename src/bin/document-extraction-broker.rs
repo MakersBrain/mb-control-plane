@@ -18,7 +18,9 @@ fn startup_failure(error_class: &'static str) -> ExitCode {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    if mb_control_plane::startup_config::validate_process("document_extraction_broker").is_err() {
+    if control_process_runtime::startup_config::validate_process("document_extraction_broker")
+        .is_err()
+    {
         return startup_failure("startup_contract_invalid");
     }
     let config = match BrokerConfig::from_env() {
