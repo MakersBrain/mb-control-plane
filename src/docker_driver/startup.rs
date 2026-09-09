@@ -3,6 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::*;
 
 use crate::outbound_http::TraceRequestBuilderExt as _;
+#[cfg(test)]
+use control_driver::startup_report::safe_resource_class as safe_startup_resource_class;
 
 static ODOO_READINESS_HTTP: std::sync::OnceLock<Result<reqwest::Client, String>> =
     std::sync::OnceLock::new();
@@ -41,45 +43,6 @@ pub(super) fn odoo_readiness_request(
         request.timeout(timeout)
     } else {
         request
-    }
-}
-
-#[derive(Clone, Debug, Default, Serialize)]
-pub(super) struct StartupReport {
-    pub backend_ready: bool,
-    pub routes_authoritative: bool,
-    pub routes_opened: usize,
-    pub degraded_resources: Vec<String>,
-    pub unknown_resources: Vec<String>,
-}
-
-impl StartupReport {
-    pub(super) fn command_ready(&self) -> bool {
-        self.backend_ready && self.routes_authoritative
-    }
-
-    fn degraded(&mut self, resource: impl Into<String>, error_class: &'static str) {
-        let resource = resource.into();
-        let resource_class = safe_startup_resource_class(&resource);
-        tracing::error!(
-            resource_class,
-            error_class,
-            "startup reconciliation left a managed resource degraded"
-        );
-        self.degraded_resources.push(resource);
-    }
-}
-
-fn safe_startup_resource_class(resource: &str) -> &'static str {
-    match resource.split(':').next() {
-        Some("runtime-backend") => "runtime_backend",
-        Some("driver-ledger") => "driver_ledger",
-        Some("odoo-slot") => "odoo_slot",
-        Some("paperless-fence") => "paperless_fence",
-        Some("paperless") => "paperless",
-        Some("odoo-tenant") => "odoo_tenant",
-        Some("gateway") => "gateway",
-        _ => "unknown",
     }
 }
 

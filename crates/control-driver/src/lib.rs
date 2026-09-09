@@ -42,6 +42,8 @@ pub mod runtime;
 pub mod startup_generation_fs;
 /// Capability-driven deployment-driver startup publication orchestration.
 pub mod startup_orchestration;
+/// Startup reconciliation health reporting.
+pub mod startup_report;
 /// Structured driver task supervision.
 #[allow(missing_docs)]
 pub mod task_supervision;

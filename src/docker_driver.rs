@@ -39,6 +39,7 @@ use control_driver::recovery_contracts::{
 };
 use control_driver::runtime::RuntimeBackendKind as DriverBackendKind;
 use control_driver::runtime::validate_name;
+use control_driver::startup_report::StartupReport;
 use control_driver::task_supervision::{DriverTaskSupervisorConfig, new_driver_task_supervisor};
 use control_odoo_client::{ErasureReplayCommand, OdooClient, TenantBootstrapCommand};
 use control_persistence::driver_persistence::DriverPersistence;
@@ -64,7 +65,6 @@ use postgres::*;
 use recovery::*;
 use runtime_backend::*;
 use services::*;
-use startup::*;
 
 #[cfg(test)]
 use control_driver::application::{clear_stale_job_secrets, normalize_secret_permissions};
