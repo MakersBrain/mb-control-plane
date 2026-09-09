@@ -309,6 +309,48 @@ pub async fn finish_initial_release_reconciliation(
     )
 }
 
+/// Inputs for recovery maintenance-exit finalization.
+pub struct MaintenanceExitFinishRequest<'a> {
+    /// Effect run being finalized.
+    pub effect_run_id: Uuid,
+    /// Process instance holding the effect lease.
+    pub instance_owner: Uuid,
+    /// Per-attempt execution token.
+    pub execution_token: Uuid,
+    /// Resource lease token fencing the mutation.
+    pub resource_lease_token: Uuid,
+    /// Route fence token.
+    pub fence_token: i64,
+    /// Durable outcome vocabulary value.
+    pub outcome: &'a str,
+    /// Canonical rendered projection digest, when available.
+    pub rendered_digest: Option<&'a str>,
+    /// Structured maintenance evidence, when available.
+    pub evidence: Option<&'a serde_json::Value>,
+}
+
+/// Finalizes a recovery maintenance exit under its exact effect lease.
+pub async fn finish_workshop_route_maintenance_exit(
+    pool: &PgPool,
+    request: &MaintenanceExitFinishRequest<'_>,
+) -> Result<bool, DriverPostgresError> {
+    Ok(sqlx::query_scalar(
+        "select control.finish_workshop_route_maintenance_exit($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+    )
+    .bind(request.effect_run_id)
+    .bind(request.instance_owner)
+    .bind(request.execution_token)
+    .bind(request.resource_lease_token)
+    .bind(request.fence_token)
+    .bind(request.outcome)
+    .bind(request.rendered_digest)
+    .bind(request.evidence)
+    .bind(Option::<&str>::None)
+    .fetch_one(pool)
+    .await
+    .map_err(PersistenceError::from)?)
+}
+
 /// Ensures that a login role and its owned database exist.
 ///
 /// The return value is `true` only when this call created the role. Existing
