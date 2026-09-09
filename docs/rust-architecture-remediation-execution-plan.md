@@ -2457,6 +2457,10 @@ identifier parsing and on-disk path derivation now live in
 `control_driver::application`; root carrier handlers retain only persistence
 and filesystem effects.
 
+Driver carrier-secret-deletion checkpoint (2026-09-09): idempotent carrier
+secret deletion now lives in `control_driver::application`; the root driver
+dispatches directly to the package-owned effect handler.
+
 Driver release-admission checkpoint (2026-09-09): stable HTTP error mapping
 for release-admission outcomes now lives in `control_driver::application`; root
 release orchestration consumes the package-owned projection.
