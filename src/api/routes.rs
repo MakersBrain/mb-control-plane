@@ -702,6 +702,53 @@ async fn bridge_workshop_scope(mut request: AxumRequest, next: axum::middleware:
     next.run(request).await
 }
 
+async fn bridge_smtp_scope(mut request: AxumRequest, next: axum::middleware::Next) -> Response {
+    let Some(scope) = request.extensions().get::<WorkshopScope>().cloned() else {
+        return ApiError::Internal(anyhow::anyhow!("SMTP route authority is missing"))
+            .into_response();
+    };
+    request
+        .extensions_mut()
+        .insert(control_api::smtp::SmtpScope {
+            workshop_id: scope.workshop_id,
+            principal_id: scope.principal_id,
+            role: scope.role,
+            authority_epoch: scope.authority_epoch,
+            permission: scope.permission,
+        });
+    next.run(request).await
+}
+
+fn smtp_router<S>(
+    lookup: Arc<dyn RouteAuthorizationLookup>,
+    state: Arc<control_api::smtp::SmtpState>,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let [read, configure, _reset] = control_api::smtp::route_specs();
+    let bridge = axum::middleware::from_fn(bridge_smtp_scope);
+    let reads = control_api::smtp::read_router::<S>(state.clone())
+        .route_layer(bridge.clone())
+        .route_layer(axum::middleware::from_fn_with_state(
+            RouteAuthorization {
+                lookup: lookup.clone(),
+                access: read.access,
+            },
+            enforce_route_access,
+        ));
+    let mutations = control_api::smtp::mutation_router::<S>(state)
+        .route_layer(bridge)
+        .route_layer(axum::middleware::from_fn_with_state(
+            RouteAuthorization {
+                lookup,
+                access: configure.access,
+            },
+            enforce_route_access,
+        ));
+    reads.merge(mutations)
+}
+
 fn workshops_router<S>(
     lookup: Arc<dyn RouteAuthorizationLookup>,
     state: Arc<control_api::workshops::WorkshopState>,
@@ -1019,6 +1066,7 @@ macro_rules! public_routes {
             workshops: Arc<control_api::workshops::WorkshopState>,
             workshop_origins: control_api::workshops::IntegrationOrigins,
             email_domains: Arc<control_api::email_domains::EmailDomainsState>,
+            smtp: Arc<control_api::smtp::SmtpState>,
             domains: Arc<control_api::domains::DomainsState>,
             webshop: Arc<control_api::webshop::WebshopState>,
             platform_read: Arc<control_api::platform::PlatformReadState>,
@@ -1036,6 +1084,7 @@ macro_rules! public_routes {
                 email_domains,
                 Arc::new(control_api::trace_context::current_trace_context),
             ));
+            router = router.merge(smtp_router(lookup.clone(), smtp));
             router = router.merge(domains_router(
                 lookup.clone(),
                 domains,
@@ -1090,7 +1139,8 @@ macro_rules! public_routes {
             let privacy_export_index = specs.iter().position(|spec| spec.path == "/v1/privacy/requests/{id}/export").expect("privacy export route remains registered") + 1;
             let workshop_index = privacy_export_index;
             specs.splice(workshop_index..workshop_index, control_api::workshops::route_specs());
-            let email_index = specs.iter().position(|spec| spec.path == "/v1/workshops/{id}/email/smtp").expect("SMTP route remains registered");
+            let email_index = specs.iter().position(|spec| spec.path == "/v1/workshops/{id}/database").expect("database route remains registered");
+            specs.splice(email_index..email_index, control_api::smtp::route_specs());
             specs.splice(email_index..email_index, control_api::email_domains::route_specs());
             specs.splice(email_index..email_index, control_api::domains::route_specs());
             let platform_webshop_index = specs.iter().position(|spec| spec.path == "/v1/platform/workshops/{id}/deletion").expect("platform deletion route remains registered");
@@ -1111,7 +1161,6 @@ public_routes! {
     "/v1/workshops/{id}/carrier-secrets" => [get(carrier_secrets::list) => Workshop(ViewWorkshop), post(carrier_secrets::upsert) => Workshop(ManageModules)];
     "/v1/workshops/{id}/carrier-targets" => [get(carrier_secrets::targets) => Workshop(ViewWorkshop)];
     "/v1/workshops/{id}/carrier-secrets/{secret_id}" => [delete(carrier_secrets::delete) => Workshop(ManageModules)];
-    "/v1/workshops/{id}/email/smtp" => [get(smtp::get) => Workshop(ViewWorkshop), post(smtp::configure) => Workshop(ManageModules), delete(smtp::reset) => Workshop(ManageModules)];
     "/v1/workshops/{id}/database" => [get(recovery::database) => Workshop(ViewWorkshop)];
     "/v1/workshops/{id}/database/snapshots" => [post(recovery::create_snapshot) => Workshop(ManageDatabase)];
     "/v1/workshops/{id}/database/backups" => [post(recovery::create_backup) => Workshop(ManageDatabase)];
@@ -2266,6 +2315,7 @@ mod tests {
             crate::api::workshop_state(&state),
             crate::api::workshop_origins(&state),
             email_domains,
+            crate::api::smtp_state(&state),
             domains,
             webshop,
             platform_read,
@@ -2430,6 +2480,7 @@ mod tests {
             crate::api::workshop_state(&state),
             crate::api::workshop_origins(&state),
             crate::api::email_domains_state(&state),
+            crate::api::smtp_state(&state),
             crate::api::domains_state(&state),
             crate::api::webshop_state(&state),
             crate::api::platform_read_state(&state),
@@ -2456,6 +2507,7 @@ mod tests {
             crate::api::workshop_state(&state),
             crate::api::workshop_origins(&state),
             crate::api::email_domains_state(&state),
+            crate::api::smtp_state(&state),
             crate::api::domains_state(&state),
             crate::api::webshop_state(&state),
             crate::api::platform_read_state(&state),

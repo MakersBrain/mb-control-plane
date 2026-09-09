@@ -95,7 +95,7 @@ async fn fixture() -> (Store, SmtpState, SmtpScope, i32) {
         authority_epoch: 1,
         permission: WorkshopPermission::ManageModules,
     };
-    let state = SmtpState::new(store.worker_tenant_scope());
+    let state = SmtpState::new(store.worker_tenant_scope(), Duration::from_secs(20));
     (store, state, scope, registry_version)
 }
 
@@ -605,3 +605,4 @@ async fn completion_rolls_back_audit_and_state_and_never_persists_a_password() {
     .await
     .unwrap();
 }
+use std::time::Duration;

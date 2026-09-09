@@ -557,6 +557,7 @@ dependencies = [
  "control-domain",
  "control-extraction-client",
  "control-http-client",
+ "control-odoo-client",
  "control-persistence",
  "control-privacy-crypto",
  "control-process-runtime",

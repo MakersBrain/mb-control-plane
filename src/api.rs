@@ -39,7 +39,6 @@ pub(crate) mod internal;
 pub(crate) mod platform;
 pub(crate) mod recovery;
 pub(crate) mod routes;
-pub(crate) mod smtp;
 pub(crate) use control_api::platform::DeleteWorkshopBody;
 pub(crate) use control_api::workshops::{
     CreateWorkshop, InvitationTokenBody, InviteBody, RoleBody, TransferBody,
@@ -225,6 +224,7 @@ fn app_with_route_lookup(
         workshop_state(&state),
         workshop_origins(&state),
         email_domains_state(&state),
+        smtp_state(&state),
         domains_state(&state),
         webshop_state(&state),
         platform_read_state(&state),
@@ -338,6 +338,13 @@ fn email_domains_state(state: &AppState) -> Arc<control_api::email_domains::Emai
     Arc::new(control_api::email_domains::EmailDomainsState::new(
         state.tenant_store.clone(),
         state.tenant_domain.clone(),
+    ))
+}
+
+fn smtp_state(state: &AppState) -> Arc<control_api::smtp::SmtpState> {
+    Arc::new(control_api::smtp::SmtpState::new(
+        state.tenant_store.clone(),
+        state.request_timeout,
     ))
 }
 

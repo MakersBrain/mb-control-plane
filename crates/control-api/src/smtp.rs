@@ -1,6 +1,12 @@
 //! Webshop SMTP contracts and replay-safe application orchestration.
 
-use axum::http::StatusCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Extension, Json, Router};
 use control_domain::{WorkshopPermission, WorkshopRole, normalize_email};
 use control_persistence::api_commands::{
     CommandAdmission, CommandError, CommandTransaction as _, NewCommand,
@@ -17,18 +23,71 @@ use url::Host;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::error::{ApiErrorKind, BoundedInternalError};
+use crate::router::{PublicRouteSpec, RouteAccess};
+
+const GET_ROUTE: PublicRouteSpec = PublicRouteSpec {
+    path: "/v1/workshops/{id}/email/smtp",
+    method: "get",
+    handler: "smtp::get",
+    access: RouteAccess::Workshop(WorkshopPermission::ViewWorkshop),
+};
+const CONFIGURE_ROUTE: PublicRouteSpec = PublicRouteSpec {
+    path: "/v1/workshops/{id}/email/smtp",
+    method: "post",
+    handler: "smtp::configure",
+    access: RouteAccess::Workshop(WorkshopPermission::ManageModules),
+};
+const RESET_ROUTE: PublicRouteSpec = PublicRouteSpec {
+    path: "/v1/workshops/{id}/email/smtp",
+    method: "delete",
+    handler: "smtp::reset",
+    access: RouteAccess::Workshop(WorkshopPermission::ManageModules),
+};
+
 /// Least-capability application state for SMTP handlers.
 #[derive(Clone)]
 pub struct SmtpState {
     tenant_store: TenantStore,
+    request_timeout: Duration,
 }
 
 impl SmtpState {
     /// Constructs SMTP application state from a tenant-scoped store factory.
     #[must_use]
-    pub fn new(tenant_store: TenantStore) -> Self {
-        Self { tenant_store }
+    pub fn new(tenant_store: TenantStore, request_timeout: Duration) -> Self {
+        Self {
+            tenant_store,
+            request_timeout,
+        }
     }
+}
+
+/// Builds the package-owned SMTP status route.
+pub fn read_router<S>(state: Arc<SmtpState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(GET_ROUTE.path, get(get_handler))
+        .layer(Extension(state))
+}
+
+/// Builds the package-owned SMTP mutation routes.
+pub fn mutation_router<S>(state: Arc<SmtpState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(CONFIGURE_ROUTE.path, post(configure_handler))
+        .route(RESET_ROUTE.path, delete(reset_handler))
+        .layer(Extension(state))
+}
+
+/// Returns authoritative SMTP route and authorization metadata.
+#[must_use]
+pub const fn route_specs() -> [PublicRouteSpec; 3] {
+    [GET_ROUTE, CONFIGURE_ROUTE, RESET_ROUTE]
 }
 
 /// Authorization evidence inserted by workshop route middleware.
@@ -497,6 +556,314 @@ async fn finalize_mutation(
         status: StatusCode::OK,
         body: response,
     })
+}
+
+fn application_error(error: SmtpError) -> ApiErrorKind {
+    match error {
+        SmtpError::Forbidden | SmtpError::StaleAuthority => ApiErrorKind::Forbidden,
+        SmtpError::NotFound => ApiErrorKind::NotFound,
+        SmtpError::WebshopDisabled => ApiErrorKind::Conflict("The webshop module is not enabled"),
+        SmtpError::ServiceUnavailable => {
+            ApiErrorKind::Conflict("Odoo SMTP configuration is unavailable")
+        }
+        SmtpError::Validation(message) => ApiErrorKind::Validation(message),
+        SmtpError::Command(error) => match error {
+            CommandError::InvalidIdempotencyKey => {
+                ApiErrorKind::Validation("Idempotency-Key contains invalid characters")
+            }
+            CommandError::PayloadMismatch => {
+                ApiErrorKind::Conflict("Idempotency-Key was already used for another request")
+            }
+            CommandError::Canonicalization => internal("json_contract"),
+            CommandError::Persistence(_) => internal("database"),
+        },
+        SmtpError::Persistence(_) => internal("database"),
+        SmtpError::Prepared(_) => internal("contract_drift"),
+        SmtpError::Serialization(_) => internal("json_contract"),
+        SmtpError::ContractDrift => internal("contract_drift"),
+        SmtpError::UnknownOutcome => internal("unknown_outcome"),
+    }
+}
+
+fn internal(class: &'static str) -> ApiErrorKind {
+    ApiErrorKind::Internal(BoundedInternalError::new([class], false))
+}
+
+impl IntoResponse for SmtpError {
+    fn into_response(self) -> Response {
+        crate::error::into_response(application_error(self))
+    }
+}
+
+fn provider_error(error: control_domain::IntegrationError, message: &'static str) -> SmtpError {
+    if error == control_domain::IntegrationError::UnknownOutcome {
+        SmtpError::UnknownOutcome
+    } else {
+        let _ = message;
+        SmtpError::ServiceUnavailable
+    }
+}
+
+fn odoo(
+    endpoint: ServiceEndpoint,
+    timeout: Duration,
+) -> Result<control_odoo_client::OdooClient, SmtpError> {
+    let token = control_runtime_secrets::SecretReferenceResolver
+        .resolve(&endpoint.secret_reference)
+        .map_err(|_| SmtpError::ServiceUnavailable)?;
+    control_odoo_client::OdooClient::new(
+        &endpoint.base_url,
+        &token,
+        endpoint.database_reference.as_deref(),
+        timeout,
+    )
+    .map_err(|_| SmtpError::ContractDrift)
+}
+
+fn response(status: control_odoo_client::WebshopSmtpStatus) -> WebshopSmtpResponse {
+    WebshopSmtpResponse {
+        transport: status.transport,
+        configured: status.configured,
+        host: status.host,
+        port: status.port,
+        encryption: status.encryption,
+        username: status.username,
+        from_email: status.from_email,
+        password_configured: status.password_configured,
+    }
+}
+
+#[async_trait::async_trait]
+trait SmtpProvider: Sync {
+    async fn configure(
+        &self,
+        endpoint: ServiceEndpoint,
+        command: ConfigureSmtpCommand,
+    ) -> Result<WebshopSmtpResponse, SmtpError>;
+
+    async fn reset(
+        &self,
+        endpoint: ServiceEndpoint,
+        command: ResetSmtpCommand,
+    ) -> Result<WebshopSmtpResponse, SmtpError>;
+}
+
+struct OdooSmtpProvider(Duration);
+
+#[async_trait::async_trait]
+impl SmtpProvider for OdooSmtpProvider {
+    async fn configure(
+        &self,
+        endpoint: ServiceEndpoint,
+        command: ConfigureSmtpCommand,
+    ) -> Result<WebshopSmtpResponse, SmtpError> {
+        odoo(endpoint, self.0)?
+            .configure_webshop_smtp(&control_odoo_client::WebshopSmtpConfigureCommand {
+                operation_key: command.operation_key,
+                workshop_id: command.workshop_id,
+                host: command.host,
+                port: command.port,
+                encryption: command.encryption,
+                username: command.username,
+                password: command.password,
+                from_email: command.from_email,
+            })
+            .await
+            .map(response)
+            .map_err(|error| provider_error(error, "The SMTP connection test failed"))
+    }
+
+    async fn reset(
+        &self,
+        endpoint: ServiceEndpoint,
+        command: ResetSmtpCommand,
+    ) -> Result<WebshopSmtpResponse, SmtpError> {
+        odoo(endpoint, self.0)?
+            .reset_webshop_smtp(&control_odoo_client::WebshopSmtpResetCommand {
+                operation_key: command.operation_key,
+                workshop_id: command.workshop_id,
+            })
+            .await
+            .map(response)
+            .map_err(|error| provider_error(error, "Odoo SMTP configuration is unavailable"))
+    }
+}
+
+enum AdapterPreparation<P, C> {
+    Replay(SmtpReply),
+    New(P, ServiceEndpoint, C),
+    Reconcile(P, ServiceEndpoint, C),
+}
+
+impl From<ConfigurePreparation> for AdapterPreparation<PreparedSmtpCommand, ConfigureSmtpCommand> {
+    fn from(value: ConfigurePreparation) -> Self {
+        match value {
+            ConfigurePreparation::Replay(reply) => Self::Replay(reply),
+            ConfigurePreparation::New {
+                prepared,
+                endpoint,
+                command,
+            } => Self::New(prepared, endpoint, command),
+            ConfigurePreparation::Reconcile {
+                prepared,
+                endpoint,
+                command,
+            } => Self::Reconcile(prepared, endpoint, command),
+        }
+    }
+}
+
+impl From<ResetPreparation> for AdapterPreparation<PreparedSmtpCommand, ResetSmtpCommand> {
+    fn from(value: ResetPreparation) -> Self {
+        match value {
+            ResetPreparation::Replay(reply) => Self::Replay(reply),
+            ResetPreparation::New {
+                prepared,
+                endpoint,
+                command,
+            } => Self::New(prepared, endpoint, command),
+            ResetPreparation::Reconcile {
+                prepared,
+                endpoint,
+                command,
+            } => Self::Reconcile(prepared, endpoint, command),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+trait SmtpCompletion<P>: Sync {
+    async fn complete(
+        &self,
+        prepared: P,
+        body: WebshopSmtpResponse,
+    ) -> Result<SmtpReply, SmtpError>;
+}
+
+struct ApplicationCompletion<'a> {
+    state: &'a SmtpState,
+    scope: SmtpScope,
+}
+
+#[async_trait::async_trait]
+impl SmtpCompletion<PreparedSmtpCommand> for ApplicationCompletion<'_> {
+    async fn complete(
+        &self,
+        prepared: PreparedSmtpCommand,
+        body: WebshopSmtpResponse,
+    ) -> Result<SmtpReply, SmtpError> {
+        complete_mutation(self.state, self.scope, prepared, body).await
+    }
+}
+
+async fn execute_configure<P: Send>(
+    preparation: AdapterPreparation<P, ConfigureSmtpCommand>,
+    provider: &impl SmtpProvider,
+    completion: &impl SmtpCompletion<P>,
+) -> Result<(StatusCode, HeaderMap, Json<WebshopSmtpResponse>), SmtpError> {
+    let (prepared, endpoint, command) = match preparation {
+        AdapterPreparation::Replay(reply) => return Ok(no_store(reply)),
+        AdapterPreparation::New(prepared, endpoint, command)
+        | AdapterPreparation::Reconcile(prepared, endpoint, command) => {
+            (prepared, endpoint, command)
+        }
+    };
+    let body = provider.configure(endpoint, command).await?;
+    completion.complete(prepared, body).await.map(no_store)
+}
+
+async fn execute_reset<P: Send>(
+    preparation: AdapterPreparation<P, ResetSmtpCommand>,
+    provider: &impl SmtpProvider,
+    completion: &impl SmtpCompletion<P>,
+) -> Result<(StatusCode, HeaderMap, Json<WebshopSmtpResponse>), SmtpError> {
+    let (prepared, endpoint, command) = match preparation {
+        AdapterPreparation::Replay(reply) => return Ok(no_store(reply)),
+        AdapterPreparation::New(prepared, endpoint, command)
+        | AdapterPreparation::Reconcile(prepared, endpoint, command) => {
+            (prepared, endpoint, command)
+        }
+    };
+    let body = provider.reset(endpoint, command).await?;
+    completion.complete(prepared, body).await.map(no_store)
+}
+
+fn no_store(reply: SmtpReply) -> (StatusCode, HeaderMap, Json<WebshopSmtpResponse>) {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    (reply.status, headers, Json(reply.body))
+}
+
+async fn get_handler(
+    Extension(state): Extension<Arc<SmtpState>>,
+    Extension(scope): Extension<SmtpScope>,
+) -> Result<(HeaderMap, Json<WebshopSmtpResponse>), SmtpError> {
+    let endpoint = prepare_status(&state, scope).await?;
+    let status = odoo(endpoint, state.request_timeout)?
+        .webshop_smtp_status(&control_odoo_client::WebshopSmtpStatusCommand {
+            workshop_id: scope.workshop_id,
+        })
+        .await
+        .map(response)
+        .map_err(|error| provider_error(error, "Odoo SMTP configuration is unavailable"))?;
+    let (_, headers, body) = no_store(SmtpReply {
+        status: StatusCode::OK,
+        body: status,
+    });
+    Ok((headers, body))
+}
+
+async fn configure_handler(
+    Extension(state): Extension<Arc<SmtpState>>,
+    Extension(scope): Extension<SmtpScope>,
+    headers: HeaderMap,
+    Json(body): Json<WebshopSmtpBody>,
+) -> Result<(StatusCode, HeaderMap, Json<WebshopSmtpResponse>), SmtpError> {
+    let key = http_idempotency_key(&headers)?;
+    let preparation = prepare_configure(&state, scope, key, body).await?;
+    execute_configure(
+        preparation.into(),
+        &OdooSmtpProvider(state.request_timeout),
+        &ApplicationCompletion {
+            state: &state,
+            scope,
+        },
+    )
+    .await
+}
+
+async fn reset_handler(
+    Extension(state): Extension<Arc<SmtpState>>,
+    Extension(scope): Extension<SmtpScope>,
+    headers: HeaderMap,
+) -> Result<(StatusCode, HeaderMap, Json<WebshopSmtpResponse>), SmtpError> {
+    let key = http_idempotency_key(&headers)?;
+    let preparation = prepare_reset(&state, scope, key).await?;
+    execute_reset(
+        preparation.into(),
+        &OdooSmtpProvider(state.request_timeout),
+        &ApplicationCompletion {
+            state: &state,
+            scope,
+        },
+    )
+    .await
+}
+
+fn http_idempotency_key(headers: &HeaderMap) -> Result<&str, SmtpError> {
+    headers
+        .get("idempotency-key")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| {
+            (1..=255).contains(&value.len())
+                && value.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'/' | b'-')
+                })
+        })
+        .ok_or(SmtpError::Validation(
+            "Idempotency-Key contains invalid characters",
+        ))
 }
 
 #[cfg(test)]

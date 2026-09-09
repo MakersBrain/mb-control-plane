@@ -13,6 +13,7 @@ base64.workspace = true
 control-domain = { path = "../control-domain" }
 control-extraction-client = { path = "../control-extraction-client" }
 control-http-client = { path = "../control-http-client" }
+control-odoo-client = { path = "../control-odoo-client" }
 control-privacy-crypto = { path = "../control-privacy-crypto" }
 control-runtime-secrets = { path = "../control-runtime-secrets" }
 control-persistence = { path = "../control-persistence" }
