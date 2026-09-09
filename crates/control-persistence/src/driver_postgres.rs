@@ -568,6 +568,87 @@ pub async fn finish_driver_operation(
         == 1)
 }
 
+/// Row returned by fleet-release reconciliation admission.
+pub struct FleetReconciliationAdmissionRecord {
+    /// Durable admission outcome.
+    pub outcome: String,
+    /// Reconciliation identity, when acquired.
+    pub reconciliation_id: Option<Uuid>,
+    /// Driver-operation identity, when acquired.
+    pub driver_operation_id: Option<Uuid>,
+    /// Original release fence, when acquired.
+    pub original_fence_token: Option<i64>,
+    /// Activation identity payload, when acquired.
+    pub activation_identity: Option<serde_json::Value>,
+    /// Stored response, when replaying.
+    pub stored_response: Option<serde_json::Value>,
+}
+
+/// Inputs for fleet-release reconciliation admission.
+pub struct FleetReconciliationAdmissionRequest<'a> {
+    /// Control operation identity.
+    pub operation_id: Uuid,
+    /// Control operation attempt.
+    pub operation_attempt: i32,
+    /// Control operation lease owner.
+    pub operation_owner: &'a str,
+    /// Idempotency key.
+    pub idempotency_key: &'a str,
+    /// Release target key.
+    pub target_key: &'a str,
+    /// Fleet run identity.
+    pub fleet_run_id: Uuid,
+    /// Request digest.
+    pub request_digest: &'a str,
+    /// Process instance identity.
+    pub instance_owner: Uuid,
+    /// Reconciliation execution token.
+    pub execution_token: Uuid,
+}
+
+/// Admits or replays a fleet-release reconciliation through PostgreSQL.
+pub async fn admit_fleet_release_reconciliation(
+    pool: &PgPool,
+    request: &FleetReconciliationAdmissionRequest<'_>,
+) -> Result<FleetReconciliationAdmissionRecord, DriverPostgresError> {
+    let row = sqlx::query_as::<
+        _,
+        (
+            String,
+            Option<Uuid>,
+            Option<Uuid>,
+            Option<i64>,
+            Option<serde_json::Value>,
+            Option<serde_json::Value>,
+        ),
+    >(
+        "select outcome,reconciliation_id,driver_operation_id,
+                original_fence_token,activation_identity,stored_response
+         from control.admit_fleet_release_reconciliation(
+            $1,$2,$3,$4,$5,$6,$7,$8,$9,600)",
+    )
+    .bind(request.operation_id)
+    .bind(request.operation_attempt)
+    .bind(request.operation_owner)
+    .bind(request.idempotency_key)
+    .bind(request.target_key)
+    .bind(request.fleet_run_id)
+    .bind(request.request_digest)
+    .bind(request.instance_owner)
+    .bind(request.execution_token)
+    .fetch_one(pool)
+    .await
+    .map_err(PersistenceError::from)?;
+    Ok(FleetReconciliationAdmissionRecord {
+        outcome: row.0,
+        reconciliation_id: row.1,
+        driver_operation_id: row.2,
+        original_fence_token: row.3,
+        activation_identity: row.4,
+        stored_response: row.5,
+    })
+}
+
 /// Ensures that a login role and its owned database exist.
 ///
 /// The return value is `true` only when this call created the role. Existing

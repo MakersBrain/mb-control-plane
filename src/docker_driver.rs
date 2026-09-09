@@ -1713,44 +1713,32 @@ async fn admit_fleet_release_reconciliation(
         .fleet_run_id()
         .ok_or_else(|| DriverError::internal("fleet reconciliation target is absent"))?;
     let execution_token = Uuid::new_v4();
-    let row = sqlx::query_as::<
-        _,
-        (
-            String,
-            Option<Uuid>,
-            Option<Uuid>,
-            Option<i64>,
-            Option<Value>,
-            Option<Value>,
-        ),
-    >(
-        "select outcome,reconciliation_id,driver_operation_id,
-                original_fence_token,activation_identity,stored_response
-         from control.admit_fleet_release_reconciliation(
-            $1,$2,$3,$4,$5,$6,$7,$8,$9,600)",
+    let row = control_persistence::driver_postgres::admit_fleet_release_reconciliation(
+        &state.persistence.ledger,
+        &control_persistence::driver_postgres::FleetReconciliationAdmissionRequest {
+            operation_id: operation.id,
+            operation_attempt: operation.attempt,
+            operation_owner: &operation.owner,
+            idempotency_key,
+            target_key: target.target_key(),
+            fleet_run_id,
+            request_digest,
+            instance_owner: state.instance_id,
+            execution_token,
+        },
     )
-    .bind(operation.id)
-    .bind(operation.attempt)
-    .bind(&operation.owner)
-    .bind(idempotency_key)
-    .bind(target.target_key())
-    .bind(fleet_run_id)
-    .bind(request_digest)
-    .bind(state.instance_id)
-    .bind(execution_token)
-    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
-    tracing::Span::current().record("reconciliation.outcome", row.0.as_str());
-    if let Some(driver_operation_id) = row.2 {
+    tracing::Span::current().record("reconciliation.outcome", row.outcome.as_str());
+    if let Some(driver_operation_id) = row.driver_operation_id {
         tracing::Span::current().record(
             "driver_operation_id",
             tracing::field::display(driver_operation_id),
         );
     }
-    match row.0.as_str() {
+    match row.outcome.as_str() {
         "acquired" => {
-            let identity = row.4.ok_or_else(|| {
+            let identity = row.activation_identity.ok_or_else(|| {
                 DriverError::internal("fleet reconciliation activation identity is absent")
             })?;
             if identity
@@ -1803,13 +1791,13 @@ async fn admit_fleet_release_reconciliation(
             }
             Ok(ReleaseDriverAdmission::ReconcileFleet(
                 FleetReleaseReconciliation {
-                    id: row.1.ok_or_else(|| {
+                    id: row.reconciliation_id.ok_or_else(|| {
                         DriverError::internal("fleet release reconciliation id is absent")
                     })?,
-                    driver_operation_id: row.2.ok_or_else(|| {
+                    driver_operation_id: row.driver_operation_id.ok_or_else(|| {
                         DriverError::internal("reconciled fleet driver operation id is absent")
                     })?,
-                    original_fence_token: row.3.ok_or_else(|| {
+                    original_fence_token: row.original_fence_token.ok_or_else(|| {
                         DriverError::internal("reconciled fleet fence token is absent")
                     })?,
                     original_instance_owner,
@@ -1819,9 +1807,11 @@ async fn admit_fleet_release_reconciliation(
                 },
             ))
         }
-        "replay" => Ok(ReleaseDriverAdmission::Replay(row.5.ok_or_else(|| {
-            DriverError::internal("fleet reconciliation replay response is absent")
-        })?)),
+        "replay" => Ok(ReleaseDriverAdmission::Replay(
+            row.stored_response.ok_or_else(|| {
+                DriverError::internal("fleet reconciliation replay response is absent")
+            })?,
+        )),
         "busy" => Err(fleet_reconciliation_inconclusive()),
         "activation_identity_absent"
         | "fleet_state_mismatch"
