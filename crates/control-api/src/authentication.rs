@@ -68,6 +68,57 @@ impl BearerCredential {
     }
 }
 
+/// Process-scoped credentials for the API's internal route families.
+#[derive(Clone)]
+pub struct ApiCredentials {
+    internal: BearerCredential,
+    metrics: BearerCredential,
+    mail_events: BearerCredential,
+    release_publish: BearerCredential,
+}
+
+impl ApiCredentials {
+    /// Bundles already-resolved credentials without exposing their bytes.
+    #[must_use]
+    pub fn new(
+        internal: BearerCredential,
+        metrics: BearerCredential,
+        mail_events: BearerCredential,
+        release_publish: BearerCredential,
+    ) -> Self {
+        Self {
+            internal,
+            metrics,
+            mail_events,
+            release_publish,
+        }
+    }
+
+    /// Authorizes the internal service route family.
+    #[must_use]
+    pub fn internal_authorizes(&self, headers: &HeaderMap) -> bool {
+        self.internal.authorizes(headers)
+    }
+
+    /// Authorizes the metrics route family.
+    #[must_use]
+    pub fn metrics_authorizes(&self, headers: &HeaderMap) -> bool {
+        self.metrics.authorizes(headers)
+    }
+
+    /// Authorizes the mail-event route family.
+    #[must_use]
+    pub fn mail_events_authorizes(&self, headers: &HeaderMap) -> bool {
+        self.mail_events.authorizes(headers)
+    }
+
+    /// Authorizes the release-publication route family.
+    #[must_use]
+    pub fn release_publish_authorizes(&self, headers: &HeaderMap) -> bool {
+        self.release_publish.authorizes(headers)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 /// Enabled control-plane identity established from a verified bearer token.
 pub struct Principal {
@@ -716,8 +767,9 @@ mod tests {
     use url::Url;
 
     use super::{
-        Authenticator, VerificationKey, WorkshopMembershipError, constant_time_equal, oidc_at_hash,
-        project_workshop_route_membership, recent_strong_authentication,
+        ApiCredentials, Authenticator, BearerCredential, VerificationKey, WorkshopMembershipError,
+        constant_time_equal, oidc_at_hash, project_workshop_route_membership,
+        recent_strong_authentication,
     };
     use control_domain::WorkshopRole;
     use uuid::Uuid;
@@ -736,6 +788,25 @@ mod tests {
             HeaderValue::from_static("bearer metrics-only-secret"),
         );
         assert!(!super::exact_bearer(&headers, b"metrics-only-secret"));
+    }
+
+    #[test]
+    fn api_credentials_keep_route_families_separate() {
+        let credentials = ApiCredentials::new(
+            BearerCredential::from_bytes(b"internal".to_vec().into_boxed_slice()),
+            BearerCredential::from_bytes(b"metrics".to_vec().into_boxed_slice()),
+            BearerCredential::from_bytes(b"mail".to_vec().into_boxed_slice()),
+            BearerCredential::from_bytes(b"release".to_vec().into_boxed_slice()),
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer metrics"),
+        );
+        assert!(credentials.metrics_authorizes(&headers));
+        assert!(!credentials.internal_authorizes(&headers));
+        assert!(!credentials.mail_events_authorizes(&headers));
+        assert!(!credentials.release_publish_authorizes(&headers));
     }
 
     #[test]

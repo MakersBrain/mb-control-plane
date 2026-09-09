@@ -64,10 +64,7 @@ pub struct AppState {
     cors_origin: url::Url,
     tenant_domain: String,
     tenant_public_port: Option<u16>,
-    internal_credential: control_api::authentication::BearerCredential,
-    metrics_credential: control_api::authentication::BearerCredential,
-    mail_event_credential: control_api::authentication::BearerCredential,
-    release_publish_credential: control_api::authentication::BearerCredential,
+    credentials: control_api::authentication::ApiCredentials,
     operator_emails: std::collections::HashSet<String>,
     allow_self_signup: bool,
     request_timeout: Duration,
@@ -150,10 +147,12 @@ impl AppState {
             cors_origin: config.cors_origin,
             tenant_domain: config.tenant_domain,
             tenant_public_port: config.tenant_public_port,
-            internal_credential: config.internal_token.into_bearer_credential(),
-            metrics_credential: config.metrics_token.into_bearer_credential(),
-            mail_event_credential: config.mail_event_token.into_bearer_credential(),
-            release_publish_credential: config.release_publish_token.into_bearer_credential(),
+            credentials: control_api::authentication::ApiCredentials::new(
+                config.internal_token.into_bearer_credential(),
+                config.metrics_token.into_bearer_credential(),
+                config.mail_event_token.into_bearer_credential(),
+                config.release_publish_token.into_bearer_credential(),
+            ),
             operator_emails: config.operator_emails,
             allow_self_signup: config.allow_self_signup,
             request_timeout: config.request_timeout,
@@ -442,28 +441,28 @@ fn etag(resource_prefix: &str, version: i64) -> ApiResult<HeaderMap> {
 }
 
 fn internal(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
-    if !state.internal_credential.authorizes(headers) {
+    if !state.credentials.internal_authorizes(headers) {
         return Err(ApiError::Unauthenticated);
     }
     Ok(())
 }
 
 fn metrics_reader(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
-    if !state.metrics_credential.authorizes(headers) {
+    if !state.credentials.metrics_authorizes(headers) {
         return Err(ApiError::Unauthenticated);
     }
     Ok(())
 }
 
 fn mail_event_gateway(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
-    if !state.mail_event_credential.authorizes(headers) {
+    if !state.credentials.mail_events_authorizes(headers) {
         return Err(ApiError::Unauthenticated);
     }
     Ok(())
 }
 
 fn release_publisher(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
-    if !state.release_publish_credential.authorizes(headers) {
+    if !state.credentials.release_publish_authorizes(headers) {
         return Err(ApiError::Unauthenticated);
     }
     Ok(())
