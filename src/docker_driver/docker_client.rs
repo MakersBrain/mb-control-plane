@@ -452,7 +452,7 @@ fn parse_workspace_runtime_page(
             .filter(|value| !value.is_empty())
             .filter(|value| !value.starts_with('/'))
             .ok_or_else(|| DriverError::internal("workspace runtime name is invalid"))?;
-        validate_name(name)?;
+        validate_name(name).map_err(DriverError::internal)?;
         names.push(name.to_owned());
         next_cursor = Some(id.to_owned());
     }

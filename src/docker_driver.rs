@@ -34,6 +34,7 @@ use control_driver::recovery_contracts::{
     RECOVERY_FORMAT_V2, RecoveryComponent, RecoveryManifest, S3BackupConfig, StoredRecovery,
 };
 use control_driver::runtime::RuntimeBackendKind as DriverBackendKind;
+use control_driver::runtime::validate_name;
 use control_driver::task_supervision::{DriverTaskSupervisorConfig, new_driver_task_supervisor};
 use control_odoo_client::{ErasureReplayCommand, OdooClient, TenantBootstrapCommand};
 use control_persistence::driver_persistence::DriverPersistence;
