@@ -2460,6 +2460,13 @@ converts the package's typed runtime errors at that boundary. The extracted
 helpers have focused fail-closed tests, and the control-driver package plus
 root application test suites pass offline.
 
+Driver runtime-validation checkpoint (2026-09-09): deterministic runtime-name,
+digest, environment, volume, CLI-value, label, and absolute-directory
+validation now also lives in `control-driver::runtime` with typed fail-closed
+errors. The root backend keeps only thin error-projection adapters, while
+Docker-client and observation modules consume the package-owned name policy.
+Workspace check and strict Clippy pass after the extraction.
+
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current

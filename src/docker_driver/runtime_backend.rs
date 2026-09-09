@@ -6,7 +6,52 @@ use std::process::Stdio;
 use bytes::Bytes;
 
 use super::*;
-use control_driver::runtime::{append_environment, parse_job_active, unit_container_name};
+use control_driver::runtime::{
+    append_environment, parse_job_active, unit_container_name,
+    validate_absolute_directory as runtime_validate_absolute_directory,
+    validate_cli_value as runtime_validate_cli_value, validate_digest as runtime_validate_digest,
+    validate_environment as runtime_validate_environment,
+    validate_job_environment as runtime_validate_job_environment,
+    validate_name as runtime_validate_name, validate_name_or_none as runtime_validate_name_or_none,
+    validate_runtime_label as runtime_validate_runtime_label,
+    validate_volume_value as runtime_validate_volume_value,
+};
+
+pub(super) fn validate_name(value: &str) -> Result<(), DriverError> {
+    runtime_validate_name(value).map_err(DriverError::internal)
+}
+
+fn validate_digest(value: &str) -> Result<(), DriverError> {
+    runtime_validate_digest(value).map_err(DriverError::internal)
+}
+
+fn validate_environment(value: &[(String, String)]) -> Result<(), DriverError> {
+    runtime_validate_environment(value).map_err(DriverError::internal)
+}
+
+fn validate_job_environment(key: &str, value: &str) -> Result<(), DriverError> {
+    runtime_validate_job_environment(key, value).map_err(DriverError::internal)
+}
+
+fn validate_runtime_label(key: &str, value: &Value) -> Result<(), DriverError> {
+    runtime_validate_runtime_label(key, value).map_err(DriverError::internal)
+}
+
+fn validate_cli_value(value: &str) -> Result<(), DriverError> {
+    runtime_validate_cli_value(value).map_err(DriverError::internal)
+}
+
+fn validate_name_or_none(value: &str) -> Result<(), DriverError> {
+    runtime_validate_name_or_none(value).map_err(DriverError::internal)
+}
+
+fn validate_volume_value(value: &str) -> Result<(), DriverError> {
+    runtime_validate_volume_value(value).map_err(DriverError::internal)
+}
+
+fn validate_absolute_directory(path: &Path) -> Result<(), DriverError> {
+    runtime_validate_absolute_directory(path).map_err(DriverError::internal)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1431,205 +1476,6 @@ impl QuadletBackend {
             )));
         }
         Ok(output.stdout)
-    }
-}
-
-fn validate_digest(value: &str) -> Result<(), DriverError> {
-    let value = value.strip_prefix("sha256:").unwrap_or(value);
-    if valid_sha256_hex(value) {
-        Ok(())
-    } else {
-        Err(DriverError::internal(
-            "invalid desired configuration digest",
-        ))
-    }
-}
-
-pub(super) fn validate_name(value: &str) -> Result<(), DriverError> {
-    if valid_runtime_name(value) {
-        Ok(())
-    } else {
-        Err(DriverError::internal("unsafe deterministic runtime name"))
-    }
-}
-
-fn validate_environment(environment: &[(String, String)]) -> Result<(), DriverError> {
-    const ALLOWED: &[&str] = &[
-        "HOST",
-        "PORT",
-        "USER",
-        "ODOO_RC",
-        "PYTHONPATH",
-        "MB_CONTROL_API_URL",
-        "MB_CONTROL_BRIDGE_TOKEN_FILE",
-        "MB_ODOO_CLIENT_TOKEN_ROOT",
-        "MB_CARRIER_CONTROL_TOKEN_ROOT",
-        "PGSSLMODE",
-        "PGSSLROOTCERT",
-        "PAPERLESS_REDIS_FILE",
-        "PAPERLESS_REDIS_PREFIX",
-        "PAPERLESS_DBENGINE",
-        "PAPERLESS_DBHOST",
-        "PAPERLESS_DBPORT",
-        "PAPERLESS_DBNAME",
-        "PAPERLESS_DBUSER",
-        "PAPERLESS_DBPASS_FILE",
-        "PAPERLESS_SECRET_KEY_FILE",
-        "PAPERLESS_URL",
-        "PAPERLESS_TIME_ZONE",
-        "PAPERLESS_OCR_LANGUAGE",
-        "PAPERLESS_APPS",
-        "PAPERLESS_SOCIALACCOUNT_PROVIDERS_FILE",
-        "PAPERLESS_DISABLE_REGULAR_LOGIN",
-        "PAPERLESS_REDIRECT_LOGIN_TO_SSO",
-        "PAPERLESS_SOCIAL_AUTO_SIGNUP",
-        "PAPERLESS_ADMIN_USER",
-        "PAPERLESS_ADMIN_PASSWORD_FILE",
-        "PAPERLESS_POST_CONSUME_SCRIPT",
-        "PAPERLESS_WEBHOOK_SECRET_FILE",
-        "MAKERSBRAIN_WORKSHOP_ID",
-        "MAKERSBRAIN_CONTROL_URL",
-        "PAPERLESS_DB_OPTIONS",
-    ];
-    if environment.iter().all(|(key, value)| {
-        ALLOWED.contains(&key.as_str())
-            && value.len() <= 4096
-            && !value
-                .chars()
-                .any(|character| matches!(character, '\n' | '\r' | '\0'))
-    }) {
-        Ok(())
-    } else {
-        Err(DriverError::internal(
-            "runtime environment is outside the closed schema",
-        ))
-    }
-}
-
-fn validate_job_environment(key: &str, value: &str) -> Result<(), DriverError> {
-    const ALLOWED: &[&str] = &[
-        "AGE_IDENTITY",
-        "ARCHIVE_KEY",
-        "AWS_DEFAULT_REGION",
-        "BACKUP_PREFIX",
-        "COMPLETE_KEY",
-        "MANIFEST_KEY",
-        "MB_BREAK_GLASS_PASSWORD_FILE",
-        "MB_CONTROL_BRIDGE_TOKEN_FILE",
-        "MB_ODOO_DATABASE",
-        "ODOO_DATABASE",
-        "ODOO_GID",
-        "ODOO_RC",
-        "ODOO_TEMPORARY",
-        "ODOO_UID",
-        "PAPERLESS_DATABASE",
-        "PAPERLESS_OWNER",
-        "PAPERLESS_TEMPORARY",
-        "PAPERLESS_UID",
-        "PGHOST",
-        "PGAPPNAME",
-        "PGPASSFILE",
-        "PGPORT",
-        "PGSSLROOTCERT",
-        "PGSSLMODE",
-        "PGUSER",
-        "PORT",
-        "PYTHONPATH",
-        "S3_BUCKET",
-        "S3_ENDPOINT",
-        "S3_PREFIX",
-        "USER",
-    ];
-    if ALLOWED.contains(&key)
-        && value.len() <= 16 * 1024
-        && !value
-            .chars()
-            .any(|character| matches!(character, '\n' | '\r' | '\0'))
-    {
-        Ok(())
-    } else {
-        Err(DriverError::internal(
-            "job environment is outside the closed schema",
-        ))
-    }
-}
-
-fn validate_runtime_label(key: &str, value: &Value) -> Result<(), DriverError> {
-    const ALLOWED: &[&str] = &[
-        "mb.database",
-        "mb.driver-fence",
-        "mb.driver-operation",
-        "mb.fleet-run",
-        "mb.payload",
-        "mb.release-adoption",
-        "mb.workshop",
-    ];
-    let value = value
-        .as_str()
-        .ok_or_else(|| DriverError::internal("runtime label must be a string"))?;
-    if !ALLOWED.contains(&key)
-        || value.is_empty()
-        || value.len() > 128
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-    {
-        return Err(DriverError::internal(
-            "runtime label is outside the closed schema",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_cli_value(value: &str) -> Result<(), DriverError> {
-    if value.len() <= 256 * 1024 && !value.contains('\0') {
-        Ok(())
-    } else {
-        Err(DriverError::internal("unsafe runtime argument"))
-    }
-}
-
-fn validate_name_or_none(value: &str) -> Result<(), DriverError> {
-    if value == "none" {
-        Ok(())
-    } else {
-        validate_name(value)
-    }
-}
-
-fn validate_volume_value(value: &str) -> Result<(), DriverError> {
-    validate_cli_value(value)?;
-    let mut parts = value.split(':');
-    let source = parts
-        .next()
-        .ok_or_else(|| DriverError::internal("job volume source is required"))?;
-    let target = parts
-        .next()
-        .ok_or_else(|| DriverError::internal("job volume target is required"))?;
-    if source.starts_with('/') {
-        validate_absolute_directory(Path::new(source))?;
-    } else {
-        validate_name(source)?;
-    }
-    validate_absolute_directory(Path::new(target))?;
-    if parts.any(|flags| !matches!(flags, "ro" | "rw" | "z" | "Z")) {
-        return Err(DriverError::internal("invalid job volume flags"));
-    }
-    Ok(())
-}
-
-fn validate_absolute_directory(path: &Path) -> Result<(), DriverError> {
-    if path.is_absolute()
-        && path.components().all(|component| {
-            matches!(
-                component,
-                Component::RootDir | Component::Normal(_) | Component::CurDir
-            )
-        })
-    {
-        Ok(())
-    } else {
-        Err(DriverError::internal("unsafe runtime directory"))
     }
 }
 

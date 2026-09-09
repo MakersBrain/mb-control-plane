@@ -1,8 +1,9 @@
 //! Runtime backend selection and bounded Docker Engine protocol client.
 
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
+use serde_json::Value;
 use thiserror::Error;
 
 const MAXIMUM_DOCKER_RESPONSE: usize = 1024 * 1024;
@@ -176,6 +177,9 @@ pub enum RuntimeError {
     /// Runtime command output did not contain an unambiguous state or identity.
     #[error("runtime command output is invalid")]
     InvalidOutput,
+    /// Runtime input violated the closed backend schema.
+    #[error("runtime input is invalid")]
+    InvalidInput,
 }
 
 /// Parses the bounded systemd state used for transient runtime jobs.
@@ -228,6 +232,200 @@ pub fn append_environment(source: &mut String, environment: &[(String, String)])
 
 fn systemd_escape(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Validates a deterministic runtime name.
+pub fn validate_name(value: &str) -> Result<(), RuntimeError> {
+    if crate::application::valid_runtime_name(value) {
+        Ok(())
+    } else {
+        Err(RuntimeError::InvalidInput)
+    }
+}
+
+/// Validates a lower-case SHA-256 digest, with an optional `sha256:` prefix.
+pub fn validate_digest(value: &str) -> Result<(), RuntimeError> {
+    let value = value.strip_prefix("sha256:").unwrap_or(value);
+    if crate::application::valid_sha256_hex(value) {
+        Ok(())
+    } else {
+        Err(RuntimeError::InvalidInput)
+    }
+}
+
+/// Validates the closed environment schema for persistent runtime units.
+pub fn validate_environment(environment: &[(String, String)]) -> Result<(), RuntimeError> {
+    const ALLOWED: &[&str] = &[
+        "HOST",
+        "PORT",
+        "USER",
+        "ODOO_RC",
+        "PYTHONPATH",
+        "MB_CONTROL_API_URL",
+        "MB_CONTROL_BRIDGE_TOKEN_FILE",
+        "MB_ODOO_CLIENT_TOKEN_ROOT",
+        "MB_CARRIER_CONTROL_TOKEN_ROOT",
+        "PGSSLMODE",
+        "PGSSLROOTCERT",
+        "PAPERLESS_REDIS_FILE",
+        "PAPERLESS_REDIS_PREFIX",
+        "PAPERLESS_DBENGINE",
+        "PAPERLESS_DBHOST",
+        "PAPERLESS_DBPORT",
+        "PAPERLESS_DBNAME",
+        "PAPERLESS_DBUSER",
+        "PAPERLESS_DBPASS_FILE",
+        "PAPERLESS_SECRET_KEY_FILE",
+        "PAPERLESS_URL",
+        "PAPERLESS_TIME_ZONE",
+        "PAPERLESS_OCR_LANGUAGE",
+        "PAPERLESS_APPS",
+        "PAPERLESS_SOCIALACCOUNT_PROVIDERS_FILE",
+        "PAPERLESS_DISABLE_REGULAR_LOGIN",
+        "PAPERLESS_REDIRECT_LOGIN_TO_SSO",
+        "PAPERLESS_SOCIAL_AUTO_SIGNUP",
+        "PAPERLESS_ADMIN_USER",
+        "PAPERLESS_ADMIN_PASSWORD_FILE",
+        "PAPERLESS_POST_CONSUME_SCRIPT",
+        "PAPERLESS_WEBHOOK_SECRET_FILE",
+        "MAKERSBRAIN_WORKSHOP_ID",
+        "MAKERSBRAIN_CONTROL_URL",
+        "PAPERLESS_DB_OPTIONS",
+    ];
+    if environment.iter().all(|(key, value)| {
+        ALLOWED.contains(&key.as_str())
+            && value.len() <= 4096
+            && !value
+                .chars()
+                .any(|character| matches!(character, '\n' | '\r' | '\0'))
+    }) {
+        Ok(())
+    } else {
+        Err(RuntimeError::InvalidInput)
+    }
+}
+
+/// Validates one environment assignment for a transient runtime job.
+pub fn validate_job_environment(key: &str, value: &str) -> Result<(), RuntimeError> {
+    const ALLOWED: &[&str] = &[
+        "AGE_IDENTITY",
+        "ARCHIVE_KEY",
+        "AWS_DEFAULT_REGION",
+        "BACKUP_PREFIX",
+        "COMPLETE_KEY",
+        "MANIFEST_KEY",
+        "MB_BREAK_GLASS_PASSWORD_FILE",
+        "MB_CONTROL_BRIDGE_TOKEN_FILE",
+        "MB_ODOO_DATABASE",
+        "ODOO_DATABASE",
+        "ODOO_GID",
+        "ODOO_RC",
+        "ODOO_TEMPORARY",
+        "ODOO_UID",
+        "PAPERLESS_DATABASE",
+        "PAPERLESS_OWNER",
+        "PAPERLESS_TEMPORARY",
+        "PAPERLESS_UID",
+        "PGHOST",
+        "PGAPPNAME",
+        "PGPASSFILE",
+        "PGPORT",
+        "PGSSLROOTCERT",
+        "PGSSLMODE",
+        "PGUSER",
+        "PORT",
+        "PYTHONPATH",
+        "S3_BUCKET",
+        "S3_ENDPOINT",
+        "S3_PREFIX",
+        "USER",
+    ];
+    if ALLOWED.contains(&key)
+        && value.len() <= 16 * 1024
+        && !value
+            .chars()
+            .any(|character| matches!(character, '\n' | '\r' | '\0'))
+    {
+        Ok(())
+    } else {
+        Err(RuntimeError::InvalidInput)
+    }
+}
+
+/// Validates one transient runtime label against its closed schema.
+pub fn validate_runtime_label(key: &str, value: &Value) -> Result<(), RuntimeError> {
+    const ALLOWED: &[&str] = &[
+        "mb.database",
+        "mb.driver-fence",
+        "mb.driver-operation",
+        "mb.fleet-run",
+        "mb.payload",
+        "mb.release-adoption",
+        "mb.workshop",
+    ];
+    let value = value.as_str().ok_or(RuntimeError::InvalidInput)?;
+    if !ALLOWED.contains(&key)
+        || value.is_empty()
+        || value.len() > 128
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return Err(RuntimeError::InvalidInput);
+    }
+    Ok(())
+}
+
+/// Validates a bounded command-line value.
+pub fn validate_cli_value(value: &str) -> Result<(), RuntimeError> {
+    if value.len() <= 256 * 1024 && !value.contains('\0') {
+        Ok(())
+    } else {
+        Err(RuntimeError::InvalidInput)
+    }
+}
+
+/// Validates either a deterministic runtime name or the special `none` network.
+pub fn validate_name_or_none(value: &str) -> Result<(), RuntimeError> {
+    if value == "none" {
+        Ok(())
+    } else {
+        validate_name(value)
+    }
+}
+
+/// Validates a Podman volume mapping and its optional flags.
+pub fn validate_volume_value(value: &str) -> Result<(), RuntimeError> {
+    validate_cli_value(value)?;
+    let mut parts = value.split(':');
+    let source = parts.next().ok_or(RuntimeError::InvalidInput)?;
+    let target = parts.next().ok_or(RuntimeError::InvalidInput)?;
+    if source.starts_with('/') {
+        validate_absolute_directory(Path::new(source))?;
+    } else {
+        validate_name(source)?;
+    }
+    validate_absolute_directory(Path::new(target))?;
+    if parts.any(|flags| !matches!(flags, "ro" | "rw" | "z" | "Z")) {
+        return Err(RuntimeError::InvalidInput);
+    }
+    Ok(())
+}
+
+/// Validates an absolute path that contains no parent traversal components.
+pub fn validate_absolute_directory(path: &Path) -> Result<(), RuntimeError> {
+    if path.is_absolute()
+        && path.components().all(|component| {
+            matches!(
+                component,
+                Component::RootDir | Component::Normal(_) | Component::CurDir
+            )
+        })
+    {
+        Ok(())
+    } else {
+        Err(RuntimeError::InvalidInput)
+    }
 }
 
 #[cfg(test)]

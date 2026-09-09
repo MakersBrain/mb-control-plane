@@ -1,5 +1,5 @@
 use std::future::Future;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,10 +23,10 @@ use control_driver::application::{
     DriverAdmission, DriverError, DriverLifecycle, DriverServerApplication, DriverTransport,
     ResourceLockRegistry, fleet_reconciliation_inconclusive, prepare_startup_files,
     readiness_status, runtime_secret_root, safe_component_path, secret_value, secure_directory,
-    tenant_bridge_secret, tenant_key, valid_job_secret_name, valid_resource_key,
-    valid_runtime_name, valid_sha256_hex, validate_digest_pinned_image, validate_hostname,
-    validate_s3_storage_ref, validate_secret_relative_path, validate_storage_ref,
-    write_protected_configuration, write_secret,
+    tenant_bridge_secret, tenant_key, valid_job_secret_name, valid_resource_key, valid_sha256_hex,
+    validate_digest_pinned_image, validate_hostname, validate_s3_storage_ref,
+    validate_secret_relative_path, validate_storage_ref, write_protected_configuration,
+    write_secret,
 };
 use control_driver::config::{DriverStartupConfig, scrub_postgres_admin_url};
 use control_driver::host_guard;
