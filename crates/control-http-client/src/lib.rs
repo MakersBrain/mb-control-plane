@@ -28,6 +28,23 @@ pub fn internal_service_builder(user_agent: &'static str) -> reqwest::ClientBuil
     bounded_builder(user_agent).no_proxy()
 }
 
+/// Validates and canonicalizes an absolute HTTP(S) URL.
+pub fn absolute_http_url(value: String) -> Result<String, UrlValidationError> {
+    let parsed = url::Url::parse(&value).map_err(|_| UrlValidationError::Invalid)?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(UrlValidationError::Invalid);
+    }
+    Ok(value.trim_end_matches('/').to_owned())
+}
+
+/// Invalid or unsupported HTTP URL configuration.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+pub enum UrlValidationError {
+    /// The URL is malformed, lacks a host, or uses another scheme.
+    #[error("absolute HTTP(S) URL is invalid")]
+    Invalid,
+}
+
 /// Failure while constructing a deployment-driver transport.
 #[derive(Debug, Error)]
 pub enum DeploymentDriverClientError {
@@ -95,5 +112,21 @@ mod tests {
             deployment_driver_client(Duration::from_secs(1), Some(Path::new("relative.sock"))),
             Err(DeploymentDriverClientError::InvalidSocket)
         ));
+    }
+
+    #[test]
+    fn absolute_http_url_normalizes_only_supported_origins() {
+        assert_eq!(
+            absolute_http_url("https://example.test///".to_owned()),
+            Ok("https://example.test".to_owned())
+        );
+        assert_eq!(
+            absolute_http_url("ftp://example.test".to_owned()),
+            Err(UrlValidationError::Invalid)
+        );
+        assert_eq!(
+            absolute_http_url("/relative".to_owned()),
+            Err(UrlValidationError::Invalid)
+        );
     }
 }

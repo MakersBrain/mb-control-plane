@@ -430,20 +430,12 @@ fn optional_secret(name: &'static str) -> anyhow::Result<Option<String>> {
 }
 
 fn absolute_http_value(name: &'static str, value: String) -> anyhow::Result<String> {
-    let url = Url::parse(&value)?;
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-        anyhow::bail!("{name} must be an absolute HTTP(S) URL");
-    }
-    Ok(value.trim_end_matches('/').to_owned())
+    control_http_client::absolute_http_url(value)
+        .map_err(|_| anyhow::anyhow!("{name} must be an absolute HTTP(S) URL"))
 }
 
 fn absolute_http(name: &'static str) -> anyhow::Result<String> {
-    let value = required(name)?;
-    let url = Url::parse(&value)?;
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-        anyhow::bail!("{name} must be an absolute HTTP(S) URL");
-    }
-    Ok(value.trim_end_matches('/').to_owned())
+    absolute_http_value(name, required(name)?)
 }
 
 fn driver_tenant_domain() -> anyhow::Result<String> {
