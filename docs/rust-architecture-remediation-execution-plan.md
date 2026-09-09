@@ -1908,9 +1908,12 @@ dry-run. All statuses must refer to that exact SHA.
 - [ ] Docker recovery suite passes in a live disposable profile.
 - [ ] Odoo bridge compatibility suite passes against the real bridge.
 - [ ] Release dry-run suite passes in a publishing-free release environment.
-- [x] Workspace formatting, Clippy, unit tests, doctests, rustdoc, release build,
-  graph checks, ledgers, and diff hygiene pass at the same revision (the
-  repository verifier completed successfully on the current revision).
+- [ ] Workspace formatting, Clippy, unit tests, doctests, rustdoc, release build,
+  graph checks, ledgers, and diff hygiene pass for the extracted slices. The
+  full repository verifier completed successfully at `aa90c44`; subsequent
+  transport and driver commits have passed the equivalent static, build, and
+  focused package/root test gates. A fresh combined verifier run remains before
+  this checkbox can be treated as final.
 
 ## Recommended commit sequence
 
