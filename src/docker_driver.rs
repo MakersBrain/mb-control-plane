@@ -21,8 +21,9 @@ use uuid::Uuid;
 
 use control_driver::application::{
     ControlOperationLease, DriverAdmission, DriverError, DriverLifecycle, DriverServerApplication,
-    DriverTransport, ResourceLockRegistry, delete_carrier_secret as delete_carrier_secret_package,
-    fleet_reconciliation_inconclusive, optional_control_operation,
+    DriverTransport, ResourceLockRegistry, RouteProjectionContract,
+    delete_carrier_secret as delete_carrier_secret_package, fleet_reconciliation_inconclusive,
+    optional_control_operation, parse_route_projection_contract,
     postgres_ca_mount as build_postgres_ca_mount, prepare_startup_files, readiness_status,
     release_admission_error, release_control_operation, runtime_secret_root, safe_component_path,
     secret_mount_payload, secret_value, secure_directory, tenant_bridge_secret, tenant_key,
@@ -369,13 +370,6 @@ impl ReleaseTarget {
             Self::Fleet { .. } => "fleet",
         }
     }
-}
-
-#[derive(Clone)]
-struct RouteProjectionContract {
-    generation: i64,
-    digest: String,
-    disposition: String,
 }
 
 struct RouteApplicationLease {
@@ -807,56 +801,6 @@ async fn exit_recovery_route_maintenance(
             Err(error)
         }
     }
-}
-
-fn route_projection_contract(
-    payload: &Value,
-) -> Result<Option<RouteProjectionContract>, DriverError> {
-    let generation = payload.get("route_generation");
-    let digest = payload.get("route_projection_digest");
-    if generation.is_none() && digest.is_none() {
-        return Ok(None);
-    }
-    let generation = generation
-        .and_then(Value::as_i64)
-        .filter(|value| *value > 0)
-        .ok_or_else(|| DriverError::bad("route projection generation is invalid"))?;
-    let digest = digest
-        .and_then(Value::as_str)
-        .filter(|value| {
-            value.len() == 71
-                && value.starts_with("sha256:")
-                && value[7..]
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        })
-        .ok_or_else(|| DriverError::bad("route projection digest is invalid"))?;
-    let disposition = match payload.get("route_disposition") {
-        None => "present",
-        Some(Value::String(value)) if matches!(value.as_str(), "present" | "absent") => value,
-        _ => return Err(DriverError::bad("route projection disposition is invalid")),
-    };
-    let mut projection = payload.clone();
-    let object = projection
-        .as_object_mut()
-        .ok_or_else(|| DriverError::bad("route projection must be an object"))?;
-    object.remove("route_generation");
-    object.remove("route_projection_digest");
-    object.remove("route_disposition");
-    let canonical = serde_jcs::to_vec(&projection)
-        .map_err(|_| DriverError::bad("route projection is not canonicalizable"))?;
-    let computed = format!("sha256:{:x}", Sha256::digest(canonical));
-    if computed != digest {
-        return Err(DriverError(
-            StatusCode::CONFLICT,
-            "route projection digest does not match its payload".into(),
-        ));
-    }
-    Ok(Some(RouteProjectionContract {
-        generation,
-        digest: digest.to_owned(),
-        disposition: disposition.to_owned(),
-    }))
 }
 
 async fn validate_control_operation_lease(
@@ -1816,7 +1760,7 @@ async fn tenant(
         let control_operation = tenant_control_operation
             .clone()
             .ok_or_else(|| DriverError::bad("route projection lease headers are required"))?;
-        let projection = route_projection_contract(&payload)?
+        let projection = parse_route_projection_contract(&payload)?
             .ok_or_else(|| DriverError::bad("route projection authority is required"))?;
         match admit_route_application(
             &state,
@@ -2333,7 +2277,7 @@ async fn apply_route_projection(
     payload: &Value,
     lease: &RouteApplicationLease,
 ) -> Result<Value, DriverError> {
-    let contract = route_projection_contract(payload)?
+    let contract = parse_route_projection_contract(payload)?
         .ok_or_else(|| DriverError::bad("route projection authority is required"))?;
     if contract.generation != lease.generation || contract.digest != lease.projection_digest {
         return Err(DriverError(
@@ -2734,7 +2678,7 @@ mod tests {
     #[test]
     fn route_projection_authority_is_complete_and_payload_bound() {
         let payload = route_projection_payload();
-        let contract = route_projection_contract(&payload).unwrap().unwrap();
+        let contract = parse_route_projection_contract(&payload).unwrap().unwrap();
         assert_eq!(contract.generation, 7);
         assert_eq!(contract.disposition, "present");
 
@@ -2743,11 +2687,11 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("route_projection_digest");
-        assert!(route_projection_contract(&missing_digest).is_err());
+        assert!(parse_route_projection_contract(&missing_digest).is_err());
 
         let mut changed = payload;
         changed["public_hostname"] = json!("other.example.test");
-        let error = route_projection_contract(&changed).err().unwrap();
+        let error = parse_route_projection_contract(&changed).err().unwrap();
         assert_eq!(error.0, StatusCode::CONFLICT);
 
         let mut tombstone = json!({
@@ -2765,7 +2709,9 @@ mod tests {
         tombstone["route_generation"] = json!(8);
         tombstone["route_projection_digest"] = json!(digest);
         tombstone["route_disposition"] = json!("absent");
-        let contract = route_projection_contract(&tombstone).unwrap().unwrap();
+        let contract = parse_route_projection_contract(&tombstone)
+            .unwrap()
+            .unwrap();
         assert_eq!(contract.generation, 8);
         assert_eq!(contract.disposition, "absent");
     }

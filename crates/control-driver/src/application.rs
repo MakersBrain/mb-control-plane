@@ -30,6 +30,68 @@ use crate::task_supervision::{
 #[derive(Debug)]
 pub struct DriverError(pub StatusCode, pub String);
 
+/// Digest-bound route-projection admission contract.
+#[derive(Clone)]
+pub struct RouteProjectionContract {
+    /// Positive route generation number.
+    pub generation: i64,
+    /// SHA-256 digest of the canonical projection payload.
+    pub digest: String,
+    /// Route disposition (`present` or `absent`).
+    pub disposition: String,
+}
+
+/// Parses and verifies an optional digest-bound route projection contract.
+pub fn parse_route_projection_contract(
+    payload: &Value,
+) -> Result<Option<RouteProjectionContract>, DriverError> {
+    let generation = payload.get("route_generation");
+    let digest = payload.get("route_projection_digest");
+    if generation.is_none() && digest.is_none() {
+        return Ok(None);
+    }
+    let generation = generation
+        .and_then(Value::as_i64)
+        .filter(|value| *value > 0)
+        .ok_or_else(|| DriverError::bad("route projection generation is invalid"))?;
+    let digest = digest
+        .and_then(Value::as_str)
+        .filter(|value| {
+            value.len() == 71
+                && value.starts_with("sha256:")
+                && value[7..]
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        })
+        .ok_or_else(|| DriverError::bad("route projection digest is invalid"))?;
+    let disposition = match payload.get("route_disposition") {
+        None => "present",
+        Some(Value::String(value)) if matches!(value.as_str(), "present" | "absent") => value,
+        _ => return Err(DriverError::bad("route projection disposition is invalid")),
+    };
+    let mut projection = payload.clone();
+    let object = projection
+        .as_object_mut()
+        .ok_or_else(|| DriverError::bad("route projection must be an object"))?;
+    object.remove("route_generation");
+    object.remove("route_projection_digest");
+    object.remove("route_disposition");
+    let canonical = serde_jcs::to_vec(&projection)
+        .map_err(|_| DriverError::bad("route projection is not canonicalizable"))?;
+    let computed = format!("sha256:{:x}", Sha256::digest(canonical));
+    if computed != digest {
+        return Err(DriverError(
+            StatusCode::CONFLICT,
+            "route projection digest does not match its payload".into(),
+        ));
+    }
+    Ok(Some(RouteProjectionContract {
+        generation,
+        digest: digest.to_owned(),
+        disposition: disposition.to_owned(),
+    }))
+}
+
 /// Release-operation lease carried by authenticated driver request headers.
 #[derive(Clone)]
 pub struct ControlOperationLease {
