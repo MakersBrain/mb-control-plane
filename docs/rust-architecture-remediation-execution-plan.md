@@ -2471,6 +2471,11 @@ contract parsing and its typed admission contract now live in
 `control_driver::application`; root orchestration consumes the package-owned
 contract directly.
 
+Driver custom-hostname checkpoint (2026-09-09): bounded custom-hostname array
+validation, uniqueness, canonical-route enforcement, and hostname validation
+now live in `control_driver::application`; root gateway code only maps the
+package pairs into its rendering type.
+
 Driver release-admission checkpoint (2026-09-09): stable HTTP error mapping
 for release-admission outcomes now lives in `control_driver::application`; root
 release orchestration consumes the package-owned projection.
