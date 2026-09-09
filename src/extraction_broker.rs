@@ -32,8 +32,6 @@ pub use control_contracts::{
     InvoiceJobLimits, InvoiceJobState, InvoiceJobTask, InvoiceProviderCapability,
 };
 
-/// Compatibility name retained for existing broker consumers.
-pub use control_contracts::InvoiceProviderCapability as InvoiceProviderDescriptor;
 /// The broker specializes the wire-neutral envelope to its typed provider result.
 pub type InvoiceJobStatusEnvelope =
     control_contracts::InvoiceJobStatusEnvelope<crate::invoice::ProviderInvoiceResult>;
@@ -568,8 +566,8 @@ fn broker_route_label(path: &str) -> &'static str {
 
 fn public_provider_descriptor(
     descriptor: &crate::invoice::InvoiceProviderDescriptor,
-) -> InvoiceProviderDescriptor {
-    InvoiceProviderDescriptor {
+) -> InvoiceProviderCapability {
+    InvoiceProviderCapability {
         id: descriptor.id.to_string(),
         model: descriptor.model.clone(),
         version: descriptor.adapter_version.clone(),
