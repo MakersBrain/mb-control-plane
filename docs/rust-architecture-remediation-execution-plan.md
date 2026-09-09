@@ -2354,6 +2354,12 @@ privacy, and release composition sites now instantiate the package-owned
 mutation store directly. API tests, workspace check, strict Clippy,
 architecture-ledger, and zero-source-scan checks pass.
 
+API composition verification checkpoint (2026-09-09): the direct mutation-store
+construction was validated across all API route modules after removing the root
+alias. The API route test set and workspace governance checks remain green; the
+remaining small state constructors are retained where they combine root-owned
+configuration with package capabilities rather than duplicate package policy.
+
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current
