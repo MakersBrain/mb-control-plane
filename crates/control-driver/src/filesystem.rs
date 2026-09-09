@@ -64,3 +64,22 @@ pub fn directory_size(path: &Path) -> std::io::Result<i64> {
     }
     Ok(size)
 }
+
+/// Writes a job secret using the driver's protected-file policy.
+///
+/// # Errors
+///
+/// Returns the underlying filesystem error while creating or updating the
+/// secret file.
+pub fn write_job_secret(directory: &Path, name: &str, value: &str) -> std::io::Result<()> {
+    if name == "odoo.conf" {
+        return crate::application::write_protected_configuration(&directory.join(name), value);
+    }
+    let path = directory.join(name);
+    crate::application::write_secret(&path, value)?;
+    if name == "pgpass" {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}

@@ -29,7 +29,7 @@ use control_driver::application::{
     write_secret,
 };
 use control_driver::config::{DriverStartupConfig, scrub_postgres_admin_url};
-use control_driver::filesystem::{copy_directory, directory_size};
+use control_driver::filesystem::{copy_directory, directory_size, write_job_secret};
 use control_driver::host_guard;
 use control_driver::recovery_contracts::{
     RECOVERY_FORMAT_V2, RecoveryComponent, RecoveryManifest, S3BackupConfig, StoredRecovery,
@@ -2855,21 +2855,6 @@ async fn run_docker_job_with_secrets(
         (Err(error), Ok(())) => Err(error),
         (_, Err(error)) => Err(error),
     }
-}
-
-fn write_job_secret(directory: &Path, name: &str, value: &str) -> std::io::Result<()> {
-    if name == "odoo.conf" {
-        return write_protected_configuration(&directory.join(name), value);
-    }
-    let path = directory.join(name);
-    write_secret(&path, value)?;
-    if name == "pgpass" {
-        use std::os::unix::fs::PermissionsExt;
-        // libpq rejects password files readable by any group, including the
-        // explicitly granted job-secret group.
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
