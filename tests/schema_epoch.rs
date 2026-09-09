@@ -5094,10 +5094,7 @@ async fn old_epoch_ledger_fails_closed_without_modification() {
     let error = control_persistence::migrate_embedded_registry(&store)
         .await
         .expect_err("old epoch must fail closed");
-    assert!(matches!(
-        error.downcast_ref::<MigrationError>(),
-        Some(MigrationError::EmbeddedMigration)
-    ));
+    assert!(matches!(error, MigrationError::EmbeddedMigration));
     let ledger =
         sqlx::query_as::<_, (i64, Vec<u8>)>("select version,checksum from public._sqlx_migrations")
             .fetch_all(store.pool())
