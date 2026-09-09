@@ -2461,6 +2461,11 @@ Driver carrier-secret-deletion checkpoint (2026-09-09): idempotent carrier
 secret deletion now lives in `control_driver::application`; the root driver
 dispatches directly to the package-owned effect handler.
 
+Driver carrier-secret-write checkpoint (2026-09-09): carrier credential
+validation, serialization, protected-directory creation, and secret-file write
+now live in `control_driver::application`; root dispatch retains only the
+package call and response orchestration.
+
 Driver release-admission checkpoint (2026-09-09): stable HTTP error mapping
 for release-admission outcomes now lives in `control_driver::application`; root
 release orchestration consumes the package-owned projection.
