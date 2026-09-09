@@ -3,8 +3,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::*;
 
 use crate::outbound_http::TraceRequestBuilderExt as _;
-#[cfg(test)]
-use control_driver::startup_report::safe_resource_class as safe_startup_resource_class;
 
 static ODOO_READINESS_HTTP: std::sync::OnceLock<Result<reqwest::Client, String>> =
     std::sync::OnceLock::new();
@@ -2568,31 +2566,6 @@ mod tests {
         assert!(
             STARTUP_ROUTE_HEARTBEAT_INTERVAL * 3
                 < Duration::from_secs(ROUTE_APPLICATION_LEASE_SECONDS as u64)
-        );
-    }
-
-    #[test]
-    fn readiness_requires_backend_and_authoritative_route_rebuild() {
-        let mut report = StartupReport {
-            backend_ready: true,
-            ..StartupReport::default()
-        };
-        assert!(!report.command_ready());
-        report.routes_authoritative = true;
-        assert!(report.command_ready());
-        report.backend_ready = false;
-        assert!(!report.command_ready());
-    }
-
-    #[test]
-    fn startup_log_resource_classes_are_closed_and_low_cardinality() {
-        assert_eq!(
-            safe_startup_resource_class("odoo-tenant:00000000-0000-0000-0000-000000000001"),
-            "odoo_tenant"
-        );
-        assert_eq!(
-            safe_startup_resource_class("private-workshop.example.test:/run/secrets/token"),
-            "unknown"
         );
     }
 

@@ -51,3 +51,30 @@ pub fn safe_resource_class(resource: &str) -> &'static str {
         _ => "unknown",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readiness_requires_backend_and_authoritative_routes() {
+        let mut report = StartupReport {
+            backend_ready: true,
+            ..StartupReport::default()
+        };
+        assert!(!report.command_ready());
+        report.routes_authoritative = true;
+        assert!(report.command_ready());
+        report.backend_ready = false;
+        assert!(!report.command_ready());
+    }
+
+    #[test]
+    fn resource_classes_are_closed_and_low_cardinality() {
+        assert_eq!(safe_resource_class("odoo-tenant:example"), "odoo_tenant");
+        assert_eq!(
+            safe_resource_class("private-workshop.example:/run/token"),
+            "unknown"
+        );
+    }
+}
