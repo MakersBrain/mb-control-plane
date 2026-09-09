@@ -478,6 +478,10 @@ Current measured state:
   report proofs with package`): readiness and telemetry-class invariants now
   execute in `control-driver`, leaving the root startup module with only its
   orchestration-specific tests.
+- The runtime-validation cleanup is `aebfc31` (`refactor(driver): remove
+  runtime validation compatibility helpers`). Root Docker runtime code now
+  imports the package validators directly; `DriverError` owns the package
+  runtime-error projection, and eight forwarding helpers were deleted.
 - The latest worker ownership checkpoint is `9736469` (`refactor: move Rauthy
   identity client to worker`). `control-worker` now owns the process-pooled,
   bounded Rauthy transport and observe-before-revoke identity workflow; the
