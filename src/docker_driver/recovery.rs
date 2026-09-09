@@ -653,16 +653,18 @@ pub(super) async fn set_database_connection_limit(
     database: &str,
     limit: i32,
 ) -> Result<(), DriverError> {
-    if !control_persistence::driver_postgres::safe_identifier(database) || limit < -1 {
-        return Err(DriverError::bad("unsafe PostgreSQL connection limit"));
-    }
-    sqlx::query(AssertSqlSafe(format!(
-        "alter database \"{database}\" connection limit {limit}"
-    )))
-    .execute(&state.persistence.postgres)
+    control_persistence::driver_postgres::set_database_connection_limit(
+        &state.persistence.postgres,
+        database,
+        limit,
+    )
     .await
-    .map_err(DriverError::internal)?;
-    Ok(())
+    .map_err(|error| match error {
+        control_persistence::driver_postgres::DriverPostgresError::InvalidIdentifier => {
+            DriverError::bad("unsafe PostgreSQL connection limit")
+        }
+        other => DriverError::internal(other),
+    })
 }
 
 pub(super) async fn drain_database_sessions(

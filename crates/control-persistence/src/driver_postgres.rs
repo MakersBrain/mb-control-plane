@@ -201,6 +201,24 @@ pub fn safe_identifier(value: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
+/// Sets a database connection limit after validating the physical identifier.
+pub async fn set_database_connection_limit(
+    pool: &PgPool,
+    database: &str,
+    limit: i32,
+) -> Result<(), DriverPostgresError> {
+    if !safe_identifier(database) || limit < -1 {
+        return Err(DriverPostgresError::InvalidIdentifier);
+    }
+    sqlx::query(AssertSqlSafe(format!(
+        "alter database \"{database}\" connection limit {limit}"
+    )))
+    .execute(pool)
+    .await
+    .map_err(PersistenceError::from)?;
+    Ok(())
+}
+
 /// Ensures that a login role and its owned database exist.
 ///
 /// The return value is `true` only when this call created the role. Existing
