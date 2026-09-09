@@ -2471,6 +2471,10 @@ now call the package-owned `secret_mount_payload` directly from release,
 service, and job orchestration paths. The root runtime/job mount wrappers were
 deleted; workspace checks, strict Clippy, focused tests, and ledgers pass.
 
+Driver PostgreSQL-CA wrapper checkpoint (2026-09-09): release, service, and
+job orchestration now call the package-owned PostgreSQL CA mount policy
+directly; the final root wrapper was deleted.
+
 Extraction-broker compatibility checkpoint (2026-09-09): the unused root
 `InvoiceProviderDescriptor` re-export was removed. Broker code now uses the
 canonical `control_contracts::InvoiceProviderCapability` directly; the typed
