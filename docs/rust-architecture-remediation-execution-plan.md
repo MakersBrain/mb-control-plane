@@ -1455,6 +1455,11 @@ Administrative database replacement and drop now use the corresponding
 pool-backed persistence capabilities; the root PostgreSQL module no longer
 contains duplicate create/replace/drop SQL (`2b4c400`).
 
+The tenant-scoped invoice-operation drain count now runs through
+`control_persistence::lifecycle::count_in_flight_invoice_operations` on the
+authenticated transaction; root recovery retains only the polling orchestration
+(`dac9f42`).
+
 PostgreSQL identifier validation in the live driver now reuses the canonical
 `control_persistence::driver_postgres::safe_identifier` predicate rather than
 maintaining a second grammar (`6fb7f53`).
