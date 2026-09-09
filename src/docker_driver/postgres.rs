@@ -1,12 +1,18 @@
 use super::*;
 
+pub(super) fn safe_pg_identifier(value: &str) -> bool {
+    control_persistence::driver_postgres::safe_identifier(value)
+}
+
 pub(super) async fn ensure_database(
     pool: &PgPool,
     database: &str,
     role: &str,
     password: Option<&str>,
 ) -> Result<bool, DriverError> {
-    if !safe_pg_identifier(database) || !safe_pg_identifier(role) {
+    if !control_persistence::driver_postgres::safe_identifier(database)
+        || !control_persistence::driver_postgres::safe_identifier(role)
+    {
         return Err(DriverError::bad("unsafe PostgreSQL identifier"));
     }
     let exists: bool = sqlx::query_scalar("select exists(select 1 from pg_roles where rolname=$1)")
@@ -44,14 +50,6 @@ pub(super) async fn ensure_database(
     Ok(created)
 }
 
-pub(super) fn safe_pg_identifier(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 63
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
-}
-
 pub(super) async fn replace_database(
     state: &DriverState,
     database: &str,
@@ -64,7 +62,9 @@ pub(super) async fn replace_database_owned(
     database: &str,
     owner: &str,
 ) -> Result<(), DriverError> {
-    if !safe_pg_identifier(database) || !safe_pg_identifier(owner) {
+    if !control_persistence::driver_postgres::safe_identifier(database)
+        || !control_persistence::driver_postgres::safe_identifier(owner)
+    {
         return Err(DriverError::bad("unsafe PostgreSQL identifier"));
     }
     sqlx::query(
@@ -96,7 +96,7 @@ pub(super) async fn replace_database_owned(
 }
 
 pub(super) async fn drop_database(state: &DriverState, database: &str) -> Result<(), DriverError> {
-    if !safe_pg_identifier(database) {
+    if !control_persistence::driver_postgres::safe_identifier(database) {
         return Err(DriverError::bad("unsafe PostgreSQL identifier"));
     }
     sqlx::query(
@@ -138,7 +138,7 @@ pub(super) async fn run_postgres_job_as(
     password: &str,
     command: Vec<String>,
 ) -> Result<(), DriverError> {
-    if !safe_pg_identifier(username) {
+    if !control_persistence::driver_postgres::safe_identifier(username) {
         return Err(DriverError::bad("unsafe PostgreSQL job credential"));
     }
     let pgpass = pgpass_line(state, username, password);
