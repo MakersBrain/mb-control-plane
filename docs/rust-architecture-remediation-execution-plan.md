@@ -415,6 +415,10 @@ Current measured state:
   own driver operation idempotency`). Legacy driver-operation admission and
   finalization now live in `control-persistence`; root code retains only
   replay/status mapping and orchestration.
+- The follow-up release-reconciliation checkpoint is `92da43b` (`refactor(persistence):
+  own fleet reconciliation admission`). PostgreSQL admission and typed row
+  decoding now live in `control-persistence`; root code retains identity
+  validation, tracing, and public outcome mapping.
 - The latest dormant-driver cleanup is `b7bf813` (`refactor: remove dormant
   retention coordinators`). Both unregistered root retention coordinators were
   deleted after repository-wide zero-consumer proof; canonical bounded
