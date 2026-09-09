@@ -1,6 +1,7 @@
 use std::process::ExitCode;
 
 use control_worker::config::{WorkerConfigError, WorkerStartupInputs};
+use control_worker::queue_policy::WorkerProcess;
 
 async fn construct_runtime(
     inputs: WorkerStartupInputs,
@@ -37,18 +38,12 @@ async fn main() -> ExitCode {
     let Some(queue) = std::env::args().nth(1) else {
         return startup_failure("mb-control-worker", "queue_argument_missing");
     };
-    let (service_name, process) = match queue.as_str() {
-        "tenant-provisioning" => ("mb-worker-provisioning", "provisioning_worker"),
-        "membership-provisioning" => ("mb-worker-membership", "membership_worker"),
-        "invoice-capture" => ("mb-worker-invoice", "invoice_worker"),
-        "inventory-capture" => ("mb-worker-inventory", "inventory_worker"),
-        "email-delivery" => ("mb-worker-email", "email_worker"),
-        "tenant-reconciliation" => ("mb-worker-reconciliation", "reconciliation_worker"),
-        "tenant-lifecycle" => ("mb-worker-lifecycle", "lifecycle_worker"),
-        "release-adoption" => ("mb-worker-release", "release_worker"),
-        "privacy-operations" => ("mb-worker-privacy", "privacy_worker"),
-        _ => return startup_failure("mb-control-worker", "queue_argument_invalid"),
+    let process = match WorkerProcess::from_queue(&queue) {
+        Ok(process) => process,
+        Err(_) => return startup_failure("mb-control-worker", "queue_argument_invalid"),
     };
+    let service_name = process.service_name;
+    let process = process.process_name;
     if mb_control_plane::startup_config::validate_process(process).is_err() {
         return startup_failure(service_name, "startup_contract_invalid");
     }

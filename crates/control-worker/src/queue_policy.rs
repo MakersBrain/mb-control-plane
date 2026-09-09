@@ -20,6 +20,66 @@ pub const WORKER_QUEUES: [&str; 9] = [
 #[error("worker queue is unsupported")]
 pub struct UnsupportedQueue;
 
+/// Process identity selected by a validated worker queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkerProcess {
+    /// Stable service name used for telemetry and operator diagnostics.
+    pub service_name: &'static str,
+    /// Startup-contract process key used by configuration validation.
+    pub process_name: &'static str,
+}
+
+impl WorkerProcess {
+    /// Resolves the stable process identity for `queue`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UnsupportedQueue`] when the queue is outside the closed
+    /// worker dispatch set.
+    pub fn from_queue(queue: &str) -> Result<Self, UnsupportedQueue> {
+        let process = match queue {
+            "tenant-provisioning" => Self {
+                service_name: "mb-worker-provisioning",
+                process_name: "provisioning_worker",
+            },
+            "membership-provisioning" => Self {
+                service_name: "mb-worker-membership",
+                process_name: "membership_worker",
+            },
+            "invoice-capture" => Self {
+                service_name: "mb-worker-invoice",
+                process_name: "invoice_worker",
+            },
+            "inventory-capture" => Self {
+                service_name: "mb-worker-inventory",
+                process_name: "inventory_worker",
+            },
+            "email-delivery" => Self {
+                service_name: "mb-worker-email",
+                process_name: "email_worker",
+            },
+            "tenant-reconciliation" => Self {
+                service_name: "mb-worker-reconciliation",
+                process_name: "reconciliation_worker",
+            },
+            "tenant-lifecycle" => Self {
+                service_name: "mb-worker-lifecycle",
+                process_name: "lifecycle_worker",
+            },
+            "release-adoption" => Self {
+                service_name: "mb-worker-release",
+                process_name: "release_worker",
+            },
+            "privacy-operations" => Self {
+                service_name: "mb-worker-privacy",
+                process_name: "privacy_worker",
+            },
+            _ => return Err(UnsupportedQueue),
+        };
+        Ok(process)
+    }
+}
+
 /// Validates that a queue belongs to the closed worker dispatch set.
 pub fn validate_queue(queue: &str) -> Result<(), UnsupportedQueue> {
     WORKER_QUEUES
@@ -334,5 +394,16 @@ mod tests {
                 queue == "tenant-reconciliation"
             );
         }
+    }
+
+    #[test]
+    fn process_identity_is_closed_and_stable() {
+        let process = WorkerProcess::from_queue("release-adoption").unwrap();
+        assert_eq!(process.service_name, "mb-worker-release");
+        assert_eq!(process.process_name, "release_worker");
+        assert_eq!(
+            WorkerProcess::from_queue("unknown-queue"),
+            Err(UnsupportedQueue)
+        );
     }
 }
