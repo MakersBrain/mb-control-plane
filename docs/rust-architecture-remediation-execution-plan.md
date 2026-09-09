@@ -1434,6 +1434,9 @@ PostgreSQL identifier validation in the live driver now reuses the canonical
 `control_persistence::driver_postgres::safe_identifier` predicate rather than
 maintaining a second grammar (`6fb7f53`).
 
+The final root `safe_pg_identifier` forwarding shim has now been removed;
+driver submodules call the persistence predicate directly (`33e7546`).
+
 The startup constructor now consumes `rauthy_admin_key` with `mem::take` while
 building the authenticated client, so the retained `DriverState.config` no
 longer contains that credential; the field is now an `Option` that is consumed
