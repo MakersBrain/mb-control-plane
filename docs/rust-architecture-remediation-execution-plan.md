@@ -1366,6 +1366,10 @@ API internal-route credentials are now bundled by
 `control_api::authentication::ApiCredentials`; root state retains one opaque
 capability and delegates route-family authorization to package methods.
 
+The API's strong ETag emission and exact `If-Match` parsing are now owned by
+`control_api::concurrency`, removing duplicate optimistic-concurrency header
+policy from the compatibility root (`744f8c7`).
+
 Driver digest-pinned image policy is now owned by
 `control_driver::application::validate_digest_pinned_image`; the root keeps
 only environment-specific error labeling.
