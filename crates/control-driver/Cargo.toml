@@ -17,6 +17,7 @@ control-persistence = { path = "../control-persistence" }
 control-process-runtime = { path = "../control-process-runtime" }
 control-runtime-secrets = { path = "../control-runtime-secrets" }
 reqwest.workspace = true
+rand.workspace = true
 serde.workspace = true
 serde_jcs.workspace = true
 serde_json.workspace = true

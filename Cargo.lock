@@ -617,6 +617,7 @@ dependencies = [
  "control-persistence",
  "control-process-runtime",
  "control-runtime-secrets",
+ "rand 0.9.5",
  "reqwest",
  "serde",
  "serde_jcs",

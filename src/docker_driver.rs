@@ -23,11 +23,11 @@ use uuid::Uuid;
 use control_driver::application::{
     DriverAdmission, DriverError, DriverListen, DriverTransport, ResourceLockRegistry,
     clear_stale_job_secrets, fleet_reconciliation_inconclusive, normalize_secret_permissions,
-    readiness_status, runtime_secret_root, safe_component_path, secure_directory, tenant_key,
-    valid_job_secret_name, valid_resource_key, valid_runtime_name, valid_sha256_hex,
-    validate_digest_pinned_image, validate_hostname, validate_retained_job_secrets,
-    validate_s3_storage_ref, validate_secret_relative_path, validate_storage_ref,
-    validate_tenant_domain, write_protected_configuration, write_secret,
+    readiness_status, runtime_secret_root, safe_component_path, secure_directory,
+    tenant_bridge_secret, tenant_key, valid_job_secret_name, valid_resource_key,
+    valid_runtime_name, valid_sha256_hex, validate_digest_pinned_image, validate_hostname,
+    validate_retained_job_secrets, validate_s3_storage_ref, validate_secret_relative_path,
+    validate_storage_ref, validate_tenant_domain, write_protected_configuration, write_secret,
 };
 use control_driver::host_guard;
 use control_driver::recovery_contracts::{
@@ -3240,24 +3240,6 @@ fn secret_value(path: &Path, length: usize) -> std::io::Result<String> {
     let value = Alphanumeric.sample_string(&mut rand::rng(), length);
     write_secret(path, &value)?;
     Ok(value)
-}
-
-fn tenant_bridge_secret(path: &Path) -> std::io::Result<(String, bool)> {
-    if path.exists() {
-        let value = std::fs::read_to_string(path)?.trim().to_owned();
-        if (48..=128).contains(&value.len())
-            && value.bytes().all(|byte| byte.is_ascii_alphanumeric())
-        {
-            return Ok((value, false));
-        }
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "tenant bridge credential has an invalid format",
-        ));
-    }
-    let value = Alphanumeric.sample_string(&mut rand::rng(), 64);
-    write_secret(path, &value)?;
-    Ok((value, true))
 }
 
 async fn run_docker_job(

@@ -13,6 +13,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use control_domain::IntegrationError;
 use control_runtime_secrets::SecretString;
+use rand::distr::{Alphanumeric, SampleString};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -230,6 +231,26 @@ pub fn write_protected_configuration(path: &Path, value: &str) -> std::io::Resul
         let _ = std::fs::remove_file(&temporary);
     }
     result
+}
+
+/// Reads and validates a tenant bridge credential, generating one only when
+/// the scoped credential file does not yet exist.
+pub fn tenant_bridge_secret(path: &Path) -> std::io::Result<(String, bool)> {
+    if path.exists() {
+        let value = std::fs::read_to_string(path)?.trim().to_owned();
+        if (48..=128).contains(&value.len())
+            && value.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        {
+            return Ok((value, false));
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "tenant bridge credential has an invalid format",
+        ));
+    }
+    let value = Alphanumeric.sample_string(&mut rand::rng(), 64);
+    write_secret(path, &value)?;
+    Ok((value, true))
 }
 
 impl DriverError {
