@@ -311,6 +311,12 @@ pub fn validate_hostname(value: &str) -> bool {
         })
 }
 
+/// Renders the canonical compact tenant resource key.
+#[must_use]
+pub fn tenant_key(workshop: uuid::Uuid) -> String {
+    workshop.simple().to_string()
+}
+
 /// Invalid workshop-scoped recovery storage reference.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum StorageRefError {
@@ -792,5 +798,14 @@ mod tests {
         assert!(!validate_hostname("atelier; return 200"));
         assert!(!validate_hostname(".hidden.example"));
         assert!(!validate_hostname(&"a".repeat(254)));
+    }
+
+    #[test]
+    fn tenant_key_is_compact_and_stable() {
+        let first = uuid::Uuid::new_v4();
+        let second = uuid::Uuid::new_v4();
+        assert_eq!(tenant_key(first).len(), 32);
+        assert_ne!(tenant_key(first), tenant_key(second));
+        assert!(!tenant_key(first).contains('-'));
     }
 }

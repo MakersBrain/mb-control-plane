@@ -23,7 +23,7 @@ use uuid::Uuid;
 use control_domain::IntegrationError;
 use control_driver::application::{
     DriverAdmission, DriverListen, DriverTransport, ResourceLockRegistry, readiness_status,
-    valid_job_secret_name, validate_digest_pinned_image, validate_hostname,
+    tenant_key, valid_job_secret_name, validate_digest_pinned_image, validate_hostname,
     validate_secret_relative_path, validate_storage_ref, validate_tenant_domain,
 };
 use control_driver::host_guard;
@@ -3276,10 +3276,6 @@ async fn apply_route_projection(
             "route_fence_token":lease.authority.fence_token()
         }
     }))
-}
-
-fn tenant_key(workshop: Uuid) -> String {
-    workshop.simple().to_string()
 }
 
 fn safe_storage_ref(storage_ref: &str, workshop: Uuid) -> Result<PathBuf, DriverError> {
