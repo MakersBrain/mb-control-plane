@@ -1395,6 +1395,9 @@ Driver hostname grammar validation is now package-owned by
 `control_driver::application::validate_hostname`; root payload extraction keeps
 only field-specific error projection and borrows the shared predicate.
 
+Startup tenant-domain loading now calls the package validator directly; the
+root-only `driver_tenant_domain` forwarding helper was removed (`a7686be`).
+
 The compact UUID-to-tenant resource-key mapping is now package-owned by
 `control_driver::application::tenant_key`; all driver submodules reuse the
 canonical 32-character, hyphen-free representation.
