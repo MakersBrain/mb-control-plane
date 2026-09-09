@@ -73,6 +73,13 @@ Current measured state:
   construction and PostgreSQL store connection/error mapping now live in
   `control-worker`; `src/bin/control-worker.rs` retains only process-level
   environment, telemetry, tracing-hook, and shutdown composition.
+- Driver task-supervision ownership is complete at `140bafd`
+  (`refactor(driver): move task supervision into control-driver`): the full
+  admission, drain, cleanup-capability, bounded-tracing, and failure
+  aggregation implementation and tests now live in
+  `control-driver::task_supervision`; `src/docker_driver/task_supervisor.rs`
+  and its root module edge are deleted, while both driver binaries retain
+  their existing lifecycle behavior.
 - Platform read-route ownership is now complete for the overview, workshop list,
   and workshop-detail endpoints: `control-api` owns their least-capability
   state, durable authorization revalidation, handlers, route metadata, and

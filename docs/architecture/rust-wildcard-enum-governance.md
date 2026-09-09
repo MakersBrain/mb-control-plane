@@ -12,7 +12,7 @@ are:
 - `crates/control-driver/src/route_generation_fs.rs:188`,
   `crates/control-driver/src/route_set_generation_fs.rs:2363`;
 - `src/docker_driver/startup.rs:1026`,
-  `startup_publication.rs:1104,1414`, and `task_supervisor.rs:68`;
+  `startup_publication.rs:1104,1414`;
 - `src/docker_driver.rs:842`, `src/extraction_broker.rs:1286,1678`,
   `src/integrations/azure.rs:313`,
   `src/integrations/inventory_vision.rs:81`, and
