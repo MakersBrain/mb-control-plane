@@ -1,30 +1,5 @@
 use std::process::ExitCode;
 
-use control_worker::config::{WorkerConfigError, WorkerStartupInputs, process_for_queue};
-
-async fn construct_runtime(
-    inputs: WorkerStartupInputs,
-    service_name: &'static str,
-) -> Result<
-    (
-        control_worker::runtime::WorkerRuntime<control_privacy_crypto::PrivacyCrypto>,
-        mb_control_plane::telemetry::TelemetryGuard,
-        Box<str>,
-    ),
-    WorkerConfigError,
-> {
-    let trace_context = std::sync::Arc::new(mb_control_plane::telemetry::current_trace_context);
-    let trace = control_worker::runtime::WorkerTraceHooks::new(
-        trace_context,
-        mb_control_plane::telemetry::attach_validated_durable_trace_parent,
-        control_worker::deployment_driver::traced,
-    );
-    let telemetry = mb_control_plane::telemetry::init(service_name)
-        .map_err(|_| WorkerConfigError::Telemetry)?;
-    let (runtime, queue) = control_worker::runtime::from_startup_inputs(inputs, trace).await?;
-    Ok((runtime, telemetry, queue))
-}
-
 fn startup_failure(service: &'static str, error_class: &'static str) -> ExitCode {
     eprintln!(
         "{{\"level\":\"ERROR\",\"service\":\"{service}\",\"error_class\":\"{error_class}\",\"message\":\"process startup failed\"}}"
@@ -34,44 +9,20 @@ fn startup_failure(service: &'static str, error_class: &'static str) -> ExitCode
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let Some(queue) = std::env::args().nth(1) else {
-        return startup_failure("mb-control-worker", "queue_argument_missing");
-    };
-    let process = match process_for_queue(&queue) {
-        Ok(process) => process,
-        Err(_) => return startup_failure("mb-control-worker", "queue_argument_invalid"),
-    };
-    let service_name = process.service_name;
-    let process = process.process_name;
-    if control_process_runtime::startup_config::validate_process(process).is_err() {
-        return startup_failure(service_name, "startup_contract_invalid");
-    }
-    let startup_inputs = match WorkerStartupInputs::from_environment(&queue) {
-        Ok(inputs) => inputs,
-        Err(_) => return startup_failure(service_name, "configuration_invalid"),
-    };
-    let (runtime, _telemetry, validated_queue) =
-        match construct_runtime(startup_inputs, service_name).await {
-            Ok(application) => application,
-            Err(WorkerConfigError::RuntimeAdapter) => {
-                return startup_failure(service_name, "configuration_invalid");
-            }
-            Err(WorkerConfigError::Telemetry) => {
-                return startup_failure(service_name, "telemetry_initialization_failed");
-            }
-            Err(error) => {
-                tracing::error!(
-                    error_class = mb_control_plane::error_reporting::safe_error_class(&error),
-                    "worker database connection failed"
-                );
-                return ExitCode::FAILURE;
-            }
-        };
-    if control_worker::runtime::run_and_report(&runtime, &validated_queue)
-        .await
-        .is_err()
+    let trace_context = std::sync::Arc::new(mb_control_plane::telemetry::current_trace_context);
+    let trace = control_worker::runtime::WorkerTraceHooks::new(
+        trace_context,
+        mb_control_plane::telemetry::attach_validated_durable_trace_parent,
+        control_worker::deployment_driver::traced,
+    );
+    match control_worker::runtime::run_process(
+        std::env::args().nth(1),
+        trace,
+        mb_control_plane::telemetry::init,
+    )
+    .await
     {
-        return ExitCode::FAILURE;
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => startup_failure(error.service_name(), error.error_class()),
     }
-    ExitCode::SUCCESS
 }

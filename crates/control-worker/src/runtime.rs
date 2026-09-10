@@ -17,6 +17,7 @@ use control_paperless_client::PaperlessClient;
 use control_persistence::{LeaseRenewal, LeasedOperation, OperationStoreError, Store, TenantStore};
 use control_privacy_crypto::{ErasureSubjectDecryptor, PrivacyArtifacts};
 use control_process_runtime::shutdown_signal;
+use thiserror::Error;
 
 /// Opens the worker's durable store from the startup-owned database URL.
 ///
@@ -56,6 +57,151 @@ pub async fn from_startup_inputs(
         WorkerRuntime::new(store, config, privacy_crypto, trace),
         queue,
     ))
+}
+
+/// Bounded process-level worker startup or runtime failure.
+///
+/// The process binary uses this value only to select its exit status and
+/// stable, non-sensitive diagnostic class.  Configuration and runtime
+/// details never cross the package boundary.
+#[derive(Debug, Error)]
+pub enum WorkerProcessError {
+    /// The worker queue argument was omitted.
+    #[error("worker queue argument is missing")]
+    QueueArgumentMissing,
+    /// The worker queue is outside the closed dispatch set.
+    #[error("worker queue argument is invalid")]
+    QueueArgumentInvalid,
+    /// The queue's process identity violates the startup contract.
+    #[error("worker startup contract is invalid")]
+    StartupContractInvalid {
+        /// Service name selected from the validated queue.
+        service_name: &'static str,
+    },
+    /// Startup configuration could not be resolved or validated.
+    #[error("worker configuration is invalid")]
+    Configuration {
+        /// Service name selected from the validated queue.
+        service_name: &'static str,
+    },
+    /// Worker telemetry could not be initialized.
+    #[error("worker telemetry initialization failed")]
+    Telemetry {
+        /// Service name selected from the validated queue.
+        service_name: &'static str,
+    },
+    /// The worker database adapter could not connect.
+    #[error("worker database connection failed")]
+    Database {
+        /// Service name selected from the validated queue.
+        service_name: &'static str,
+    },
+    /// The supervised worker stopped with a bounded runtime failure.
+    #[error("worker runtime failed")]
+    Runtime {
+        /// Service name selected from the validated queue.
+        service_name: &'static str,
+        #[source]
+        /// Underlying bounded runtime failure.
+        error: crate::runner::WorkerRunError,
+    },
+}
+
+impl WorkerProcessError {
+    /// Returns the stable service name for process-boundary diagnostics.
+    #[must_use]
+    pub fn service_name(&self) -> &'static str {
+        match self {
+            Self::QueueArgumentMissing | Self::QueueArgumentInvalid => "mb-control-worker",
+            Self::StartupContractInvalid { service_name }
+            | Self::Configuration { service_name }
+            | Self::Telemetry { service_name }
+            | Self::Database { service_name }
+            | Self::Runtime { service_name, .. } => service_name,
+        }
+    }
+
+    /// Returns the stable diagnostic class for this failure.
+    #[must_use]
+    pub fn error_class(&self) -> &'static str {
+        match self {
+            Self::QueueArgumentMissing => "queue_argument_missing",
+            Self::QueueArgumentInvalid => "queue_argument_invalid",
+            Self::StartupContractInvalid { .. } => "startup_contract_invalid",
+            Self::Configuration { .. } => "configuration_invalid",
+            Self::Telemetry { .. } => "telemetry_initialization_failed",
+            Self::Database { .. } => "database",
+            Self::Runtime { error, .. } => match error {
+                crate::runner::WorkerRunError::Persistence => "database",
+                crate::runner::WorkerRunError::RegistrationLost => "worker_registration_lost",
+                crate::runner::WorkerRunError::ShutdownSignal => "shutdown_signal_failed",
+            },
+        }
+    }
+}
+
+/// Runs the complete worker application from its process argument.
+///
+/// Queue validation precedes all I/O.  Configuration is then resolved,
+/// telemetry initialized, and the package-owned runtime constructed before
+/// the supervised loop begins.  The telemetry guard is held for the entire
+/// runtime by this function, while the process binary supplies only the
+/// initializer and tracing capabilities.
+pub async fn run_process<T, E, F>(
+    queue: Option<String>,
+    trace: WorkerTraceHooks,
+    initialize_telemetry: F,
+) -> Result<(), WorkerProcessError>
+where
+    F: FnOnce(&'static str) -> Result<T, E>,
+{
+    let Some(queue) = queue else {
+        return Err(WorkerProcessError::QueueArgumentMissing);
+    };
+    let process = crate::config::process_for_queue(&queue)
+        .map_err(|_| WorkerProcessError::QueueArgumentInvalid)?;
+    if control_process_runtime::startup_config::validate_process(process.process_name).is_err() {
+        return Err(WorkerProcessError::StartupContractInvalid {
+            service_name: process.service_name,
+        });
+    }
+    let startup_inputs = crate::config::WorkerStartupInputs::from_environment(&queue).map_err(
+        |error| match error {
+            crate::config::WorkerConfigError::DatabaseAdapter => WorkerProcessError::Database {
+                service_name: process.service_name,
+            },
+            crate::config::WorkerConfigError::Telemetry => WorkerProcessError::Telemetry {
+                service_name: process.service_name,
+            },
+            _ => WorkerProcessError::Configuration {
+                service_name: process.service_name,
+            },
+        },
+    )?;
+    let _telemetry =
+        initialize_telemetry(process.service_name).map_err(|_| WorkerProcessError::Telemetry {
+            service_name: process.service_name,
+        })?;
+    let (runtime, validated_queue) =
+        from_startup_inputs(startup_inputs, trace)
+            .await
+            .map_err(|error| match error {
+                WorkerConfigError::DatabaseAdapter => WorkerProcessError::Database {
+                    service_name: process.service_name,
+                },
+                WorkerConfigError::Telemetry => WorkerProcessError::Telemetry {
+                    service_name: process.service_name,
+                },
+                _ => WorkerProcessError::Configuration {
+                    service_name: process.service_name,
+                },
+            })?;
+    run_and_report(&runtime, &validated_queue)
+        .await
+        .map_err(|error| WorkerProcessError::Runtime {
+            service_name: process.service_name,
+            error,
+        })
 }
 
 /// Root-supplied tracing operations needed by the package runtime.
@@ -863,4 +1009,40 @@ fn extraction_broker(
     config
         .extraction_broker()
         .ok_or(IntegrationError::ContractDrift)
+}
+
+#[cfg(test)]
+mod process_tests {
+    use super::WorkerProcessError;
+    use crate::runner::WorkerRunError;
+
+    #[test]
+    fn process_boundary_errors_keep_service_and_class_stable() {
+        let cases = [
+            (
+                WorkerProcessError::QueueArgumentMissing,
+                "mb-control-worker",
+                "queue_argument_missing",
+            ),
+            (
+                WorkerProcessError::Configuration {
+                    service_name: "mb-worker-invoice",
+                },
+                "mb-worker-invoice",
+                "configuration_invalid",
+            ),
+            (
+                WorkerProcessError::Runtime {
+                    service_name: "mb-worker-release",
+                    error: WorkerRunError::RegistrationLost,
+                },
+                "mb-worker-release",
+                "worker_registration_lost",
+            ),
+        ];
+        for (error, service, class) in cases {
+            assert_eq!(error.service_name(), service);
+            assert_eq!(error.error_class(), class);
+        }
+    }
 }
