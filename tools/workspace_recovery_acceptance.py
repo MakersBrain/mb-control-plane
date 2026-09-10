@@ -539,13 +539,14 @@ insert into control.workshops(id,slug,display_name,country_code,time_zone)
 insert into control.memberships(workshop_id,user_id,role) values('{tenant}','{owner}','owner');
 insert into control.odoo_databases(id,workshop_id,kind,database_ref,public_hostname,label,routable)
  values('{database}','{tenant}','primary','{database_ref}','{host}','Primary fixture',true);
-"""
+    """
     psql(workspace, seed)
     response = driver(
         workspace,
         tenant,
         "provision",
         {
+            "database_id": str(database),
             "database_ref": database_ref,
             "public_hostname": host,
             "paperless_enabled": True,

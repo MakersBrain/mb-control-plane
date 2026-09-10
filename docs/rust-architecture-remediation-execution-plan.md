@@ -2634,7 +2634,7 @@ configuration owner. The
 root configuration module is deleted and the migration binary imports the
 canonical persistence capability. Persistence tests and workspace checks pass.
 
-Dev1 recovery-wiring checkpoint (2026-09-09): the workspace Compose overlay now
+Dev1 recovery-wiring checkpoint (2026-09-10): the workspace Compose overlay now
 mounts the host recovery-secret directory at the container-only path expected
 by the driver, and the workspace configuration test scans the canonical
 `control-driver` package validators. S3 credentials and the age recipient are
@@ -2643,8 +2643,12 @@ recorder now binds each component to its recovery point workshop, and the
 wrapper prepares the managed fixture before running the flow. A first managed
 run reached backup successfully; a subsequent run exposed a stale
 `route_initialization_required` fixture, which was removed with the exact
-synthetic-workspace purge. The next live-gate attempt requires a fresh
-Infisical export for `dev1` before the clean workspace can be recreated.
+synthetic-workspace purge. Migration `0050` now disables forced RLS only while
+backfilling and installing its composite foreign keys, then restores the
+force boundary; the migration digest ledger is updated accordingly. Infisical
+export and migration startup now succeed, but a clean database still needs an
+initial route-set startup baseline before the driver can become authoritative;
+the live recovery row therefore remains open pending that bootstrap fixture.
 
 Completion-boundary audit (2026-09-09): remaining root implementation is
 limited to coordinated application verticals (`api`, `mail_gateway`, and their

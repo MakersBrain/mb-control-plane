@@ -5,6 +5,11 @@
 alter table control.email_delivery_events
     add column workshop_id uuid;
 
+-- The migration owner must backfill from the protected outbox before the
+-- composite tenant key is installed.  FORCE RLS otherwise applies the
+-- session's empty tenant context even to this one-shot migration.
+alter table control.outbox no force row level security;
+
 update control.email_delivery_events event
    set workshop_id = outbox.workshop_id
   from control.outbox outbox
@@ -26,6 +31,8 @@ alter table control.email_suppressions
         foreign key (source_event_id, workshop_id)
         references control.email_delivery_events(event_id, workshop_id)
         on delete restrict;
+
+alter table control.outbox force row level security;
 
 create or replace function control.record_transactional_outbox_delivery_event(
     p_event_id uuid,
