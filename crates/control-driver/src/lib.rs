@@ -18,6 +18,9 @@ pub mod host_guard;
 pub mod oidc;
 /// Physical database identity derivation before privileged provisioning effects.
 pub mod provisioning;
+/// Quadlet runtime backend and immutable unit publication.
+#[allow(missing_docs)]
+pub mod quadlet;
 /// Stable recovery-manifest and storage contracts.
 pub mod recovery_contracts;
 /// Authorized recovery and maintenance orchestration.

@@ -1,3 +1,5 @@
+//! Quadlet runtime backend and immutable unit publication.
+
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::os::unix::fs::symlink;
@@ -6,25 +8,39 @@ use std::process::Stdio;
 use bytes::Bytes;
 use tokio::io::AsyncWriteExt;
 
-use super::*;
-use control_driver::runtime::{append_environment, parse_job_active, unit_container_name};
+use crate::application::{DriverError, valid_resource_key, validate_digest_pinned_image};
+use crate::runtime::{
+    RuntimeBackendConfig, append_environment, parse_job_active, unit_container_name,
+    validate_absolute_directory, validate_cli_value, validate_digest, validate_environment,
+    validate_job_environment, validate_name, validate_name_or_none, validate_runtime_label,
+    validate_volume_value,
+};
+use serde::Serialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use uuid::Uuid;
+
+/// Maximum number of runtime resources returned by one inventory page.
+pub const WORKSPACE_RUNTIME_PAGE_LIMIT: usize = 100;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum RuntimeState {
+pub enum RuntimeState {
     Running,
     Stopped,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum RuntimeHealth {
+pub enum RuntimeHealth {
     Healthy,
     Unknown,
 }
 
 #[derive(Clone, Debug, Serialize)]
-pub(super) struct RuntimeObservation {
+pub struct RuntimeObservation {
     pub resource_key: String,
     pub desired_digest: String,
     pub observed_digest: Option<String>,
@@ -35,7 +51,7 @@ pub(super) struct RuntimeObservation {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct PaperlessDesired {
+pub struct PaperlessDesired {
     pub workshop: Uuid,
     pub container_name: String,
     pub image: String,
@@ -47,7 +63,7 @@ pub(super) struct PaperlessDesired {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct OdooSlotDesired {
+pub struct OdooSlotDesired {
     pub slot: String,
     pub container_name: String,
     pub image: String,
@@ -63,13 +79,13 @@ pub(super) struct OdooSlotDesired {
 }
 
 #[derive(Clone)]
-pub(super) enum RuntimeBackend {
+pub enum RuntimeBackend {
     Docker,
     Quadlet(QuadletBackend),
 }
 
 #[derive(Clone)]
-pub(super) struct QuadletBackend {
+pub struct QuadletBackend {
     root: PathBuf,
     runtime_dir: PathBuf,
     grant_root: PathBuf,
@@ -77,28 +93,23 @@ pub(super) struct QuadletBackend {
 }
 
 impl RuntimeBackend {
-    pub(super) fn from_config(config: &DriverStartupConfig) -> anyhow::Result<Self> {
-        match config.backend.resolve(
-            config.quadlet_root.clone(),
-            config.systemd_runtime_dir.clone(),
-            config.image_grant_root.clone(),
-            config.allow_raw_podman_migration,
-        )? {
-            control_driver::runtime::RuntimeBackendConfig::Docker => Ok(Self::Docker),
-            control_driver::runtime::RuntimeBackendConfig::Quadlet(quadlet) => {
-                Ok(Self::Quadlet(QuadletBackend {
-                    root: quadlet.root,
-                    runtime_dir: quadlet.runtime_dir,
-                    grant_root: quadlet.grant_root,
-                    allow_raw_migration: quadlet.allow_raw_podman_migration,
-                }))
-            }
+    pub fn from_config(
+        config: &RuntimeBackendConfig,
+    ) -> Result<Self, crate::runtime::RuntimeBackendConfigError> {
+        match config {
+            RuntimeBackendConfig::Docker => Ok(Self::Docker),
+            RuntimeBackendConfig::Quadlet(quadlet) => Ok(Self::Quadlet(QuadletBackend {
+                root: quadlet.root.clone(),
+                runtime_dir: quadlet.runtime_dir.clone(),
+                grant_root: quadlet.grant_root.clone(),
+                allow_raw_migration: quadlet.allow_raw_podman_migration,
+            })),
         }
     }
 }
 
 impl QuadletBackend {
-    pub(super) async fn create_archive_container(
+    pub async fn create_archive_container(
         &self,
         name: &str,
         body: &Value,
@@ -179,7 +190,7 @@ impl QuadletBackend {
         Ok(())
     }
 
-    pub(super) async fn get_archive(
+    pub async fn get_archive(
         &self,
         container: &str,
         path: &str,
@@ -198,7 +209,7 @@ impl QuadletBackend {
         Ok(Bytes::from(output))
     }
 
-    pub(super) async fn put_archive(
+    pub async fn put_archive(
         &self,
         container: &str,
         path: &str,
@@ -216,13 +227,13 @@ impl QuadletBackend {
         Ok(())
     }
 
-    pub(super) async fn container_exists(&self, name: &str) -> Result<bool, DriverError> {
+    pub async fn container_exists(&self, name: &str) -> Result<bool, DriverError> {
         validate_name(name)?;
         self.command_success("podman", ["container", "exists", name])
             .await
     }
 
-    pub(super) async fn delete_container(&self, name: &str) -> Result<(), DriverError> {
+    pub async fn delete_container(&self, name: &str) -> Result<(), DriverError> {
         validate_name(name)?;
         if self.job_active(name).await? {
             return Err(DriverError::internal(
@@ -236,7 +247,7 @@ impl QuadletBackend {
         Ok(())
     }
 
-    pub(super) async fn inspect_container(&self, name: &str) -> Result<Value, DriverError> {
+    pub async fn inspect_container(&self, name: &str) -> Result<Value, DriverError> {
         validate_name(name)?;
         let output = self.command("podman", ["inspect", name], None).await?;
         let mut values: Vec<Value> =
@@ -246,24 +257,24 @@ impl QuadletBackend {
             .ok_or_else(|| DriverError::internal("runtime container inspection is empty"))
     }
 
-    pub(super) async fn start_container(&self, name: &str) -> Result<(), DriverError> {
+    pub async fn start_container(&self, name: &str) -> Result<(), DriverError> {
         let unit = self.unit_for_container(name)?;
         self.set_state(&unit, RuntimeState::Running).await
     }
 
-    pub(super) async fn stop_container(&self, name: &str) -> Result<(), DriverError> {
+    pub async fn stop_container(&self, name: &str) -> Result<(), DriverError> {
         let unit = self.unit_for_container(name)?;
         self.set_state(&unit, RuntimeState::Stopped).await
     }
 
-    pub(super) async fn remove_persistent_container(&self, name: &str) -> Result<(), DriverError> {
+    pub async fn remove_persistent_container(&self, name: &str) -> Result<(), DriverError> {
         let (unit, path) = self.unit_path_for_container(name)?;
         self.set_state(&unit, RuntimeState::Stopped).await?;
         std::fs::remove_file(path).map_err(DriverError::internal)?;
         self.systemctl(["daemon-reload"]).await
     }
 
-    pub(super) async fn set_container_boot_selected(
+    pub async fn set_container_boot_selected(
         &self,
         container: &str,
         selected: bool,
@@ -306,10 +317,7 @@ impl QuadletBackend {
         Ok(())
     }
 
-    pub(super) async fn container_boot_selected(
-        &self,
-        container: &str,
-    ) -> Result<bool, DriverError> {
+    pub async fn container_boot_selected(&self, container: &str) -> Result<bool, DriverError> {
         let unit = self.unit_for_container(container)?;
         self.command_success("systemctl", ["--user", "is-enabled", &unit])
             .await
@@ -351,7 +359,7 @@ impl QuadletBackend {
         ))
     }
 
-    pub(super) async fn image_inspect(&self, image: &str) -> Result<Value, DriverError> {
+    pub async fn image_inspect(&self, image: &str) -> Result<Value, DriverError> {
         validate_digest_pinned_image(image)
             .map(|_| ())
             .map_err(|error| DriverError::internal(error.to_string()))?;
@@ -372,17 +380,17 @@ impl QuadletBackend {
         Ok(inspect)
     }
 
-    pub(super) async fn assert_image_present(&self, image: &str) -> Result<(), DriverError> {
+    pub async fn assert_image_present(&self, image: &str) -> Result<(), DriverError> {
         self.image_inspect(image).await.map(|_| ())
     }
 
-    pub(super) async fn volume_exists(&self, name: &str) -> Result<bool, DriverError> {
+    pub async fn volume_exists(&self, name: &str) -> Result<bool, DriverError> {
         validate_name(name)?;
         self.command_success("podman", ["volume", "exists", name])
             .await
     }
 
-    pub(super) async fn create_extension_volume(
+    pub async fn create_extension_volume(
         &self,
         name: &str,
         manifest: &str,
@@ -410,7 +418,7 @@ impl QuadletBackend {
         Ok(())
     }
 
-    pub(super) async fn delete_volume(&self, name: &str) -> Result<bool, DriverError> {
+    pub async fn delete_volume(&self, name: &str) -> Result<bool, DriverError> {
         validate_name(name)?;
         if !self.volume_exists(name).await? {
             return Ok(false);
@@ -419,7 +427,7 @@ impl QuadletBackend {
         Ok(true)
     }
 
-    pub(super) async fn ensure_volume(&self, name: &str) -> Result<(), DriverError> {
+    pub async fn ensure_volume(&self, name: &str) -> Result<(), DriverError> {
         validate_name(name)?;
         let exists = self
             .command("podman", ["volume", "exists", name], None)
@@ -441,7 +449,7 @@ impl QuadletBackend {
         Ok(())
     }
 
-    pub(super) async fn run_job(&self, container: &str, body: &Value) -> Result<(), DriverError> {
+    pub async fn run_job(&self, container: &str, body: &Value) -> Result<(), DriverError> {
         validate_name(container)?;
         let object = body
             .as_object()
@@ -665,12 +673,12 @@ impl QuadletBackend {
         result.map(|_| ())
     }
 
-    pub(super) fn workspace_resource_page(
+    pub fn workspace_resource_page(
         &self,
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<String>, DriverError> {
-        if !(1..=docker_client::WORKSPACE_RUNTIME_PAGE_LIMIT).contains(&limit) {
+        if !(1..=WORKSPACE_RUNTIME_PAGE_LIMIT).contains(&limit) {
             return Err(DriverError::internal(
                 "workspace runtime page request is invalid",
             ));
@@ -728,7 +736,7 @@ impl QuadletBackend {
         Ok(resources.into_iter().collect())
     }
 
-    pub(super) fn workspace_resource_exists(&self, unit: &str) -> Result<bool, DriverError> {
+    pub fn workspace_resource_exists(&self, unit: &str) -> Result<bool, DriverError> {
         validate_name(unit)?;
         let category = if unit.starts_with("mb-paperless-") {
             "paperless"
@@ -763,15 +771,13 @@ impl QuadletBackend {
         }
     }
 
-    pub(super) fn workspace_resources(&self) -> Result<Vec<String>, DriverError> {
+    pub fn workspace_resources(&self) -> Result<Vec<String>, DriverError> {
         let mut resources = Vec::new();
         let mut after = None;
         loop {
-            let page = self.workspace_resource_page(
-                after.as_deref(),
-                docker_client::WORKSPACE_RUNTIME_PAGE_LIMIT,
-            )?;
-            let full = page.len() == docker_client::WORKSPACE_RUNTIME_PAGE_LIMIT;
+            let page =
+                self.workspace_resource_page(after.as_deref(), WORKSPACE_RUNTIME_PAGE_LIMIT)?;
+            let full = page.len() == WORKSPACE_RUNTIME_PAGE_LIMIT;
             if full && page.last() == after.as_ref() {
                 return Err(DriverError::internal(
                     "workspace runtime cursor did not advance",
@@ -785,7 +791,7 @@ impl QuadletBackend {
         }
     }
 
-    pub(super) async fn reconcile_persistent_unit(
+    pub async fn reconcile_persistent_unit(
         &self,
         category: &str,
         unit: &str,
@@ -853,7 +859,7 @@ impl QuadletBackend {
         })
     }
 
-    pub(super) async fn reload_gateway(
+    pub async fn reload_gateway(
         &self,
         container: &str,
         expected_digest: &str,
@@ -875,7 +881,7 @@ impl QuadletBackend {
         })
     }
 
-    pub(super) async fn observe_gateway_generation(
+    pub async fn observe_gateway_generation(
         &self,
         container: &str,
         endpoint: &str,
@@ -896,7 +902,7 @@ impl QuadletBackend {
         Ok(output.into_bytes())
     }
 
-    pub(super) async fn set_odoo_boot_selected(
+    pub async fn set_odoo_boot_selected(
         &self,
         slot: &str,
         selected: bool,
@@ -941,7 +947,7 @@ impl QuadletBackend {
         Ok(())
     }
 
-    pub(super) async fn ensure_paperless(
+    pub async fn ensure_paperless(
         &self,
         desired: &PaperlessDesired,
     ) -> Result<RuntimeObservation, DriverError> {
@@ -985,7 +991,7 @@ impl QuadletBackend {
         .await
     }
 
-    pub(super) async fn ensure_odoo_slot(
+    pub async fn ensure_odoo_slot(
         &self,
         desired: &OdooSlotDesired,
     ) -> Result<RuntimeObservation, DriverError> {
@@ -1053,11 +1059,7 @@ impl QuadletBackend {
         .await
     }
 
-    pub(super) async fn set_state(
-        &self,
-        unit: &str,
-        state: RuntimeState,
-    ) -> Result<(), DriverError> {
+    pub async fn set_state(&self, unit: &str, state: RuntimeState) -> Result<(), DriverError> {
         validate_name(unit)?;
         match state {
             RuntimeState::Running => self.systemctl(["start", &format!("{unit}.service")]).await,
@@ -1349,7 +1351,7 @@ impl QuadletBackend {
         Ok(status.success())
     }
 
-    pub(super) async fn job_active(&self, container: &str) -> Result<bool, DriverError> {
+    pub async fn job_active(&self, container: &str) -> Result<bool, DriverError> {
         validate_name(container)?;
         let output = self
             .command(
@@ -1367,7 +1369,7 @@ impl QuadletBackend {
         parse_job_active(&output).map_err(|error| DriverError::internal(error.to_string()))
     }
 
-    pub(super) async fn inspect_job(&self, container: &str) -> Result<Option<Value>, DriverError> {
+    pub async fn inspect_job(&self, container: &str) -> Result<Option<Value>, DriverError> {
         validate_name(container)?;
         if self.container_exists(container).await? {
             // If the object disappears between these calls, inspection fails

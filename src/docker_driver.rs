@@ -26,8 +26,8 @@ use control_driver::application::{
     payload_uuid, postgres_ca_mount as build_postgres_ca_mount, prepare_startup_files,
     readiness_status, release_admission_error, release_control_operation, runtime_secret_root,
     safe_component_path, secret_mount_payload, secret_value, secure_directory,
-    tenant_bridge_secret, tenant_key, valid_job_secret_name, valid_resource_key, valid_sha256_hex,
-    validate_digest_pinned_image, validate_s3_storage_ref, validate_secret_relative_path,
+    tenant_bridge_secret, tenant_key, valid_job_secret_name, valid_sha256_hex,
+    validate_s3_storage_ref, validate_secret_relative_path,
     validate_storage_ref, validated_hostname, write_carrier_secret as write_carrier_secret_package,
     write_protected_configuration, write_secret,
 };
@@ -38,9 +38,7 @@ use control_driver::recovery_contracts::{
     RECOVERY_FORMAT_V2, RecoveryComponent, RecoveryManifest, S3BackupConfig, StoredRecovery,
 };
 use control_driver::runtime::{
-    RuntimeBackendKind as DriverBackendKind, validate_absolute_directory, validate_cli_value,
-    validate_digest, validate_environment, validate_job_environment, validate_name,
-    validate_name_or_none, validate_runtime_label, validate_volume_value,
+    RuntimeBackendKind as DriverBackendKind, validate_name,
 };
 use control_driver::startup_report::StartupReport;
 use control_driver::task_supervision::{DriverTaskSupervisorConfig, new_driver_task_supervisor};
@@ -55,18 +53,19 @@ mod privacy;
 mod recovery;
 mod release;
 mod release_runtime_observation;
-mod runtime_backend;
 mod services;
 mod startup;
 mod startup_publication;
 
+use control_driver::quadlet::{
+    OdooSlotDesired, PaperlessDesired, RuntimeBackend, RuntimeState,
+};
 use control_driver::route_projection;
 use control_driver::startup_generation_fs;
 use docker_client::*;
 use gateway::*;
 use postgres::*;
 use recovery::*;
-use runtime_backend::*;
 use services::*;
 
 #[cfg(test)]
@@ -113,7 +112,13 @@ pub async fn build_application(
     let transport =
         DriverTransport::construct(config.runtime_socket.as_deref(), rauthy_admin_key.into())
             .map_err(|error| anyhow::anyhow!(error))?;
-    let backend = RuntimeBackend::from_config(&config)?;
+    let backend_config = config.backend.resolve(
+        config.quadlet_root.clone(),
+        config.systemd_runtime_dir.clone(),
+        config.image_grant_root.clone(),
+        config.allow_raw_podman_migration,
+    )?;
+    let backend = RuntimeBackend::from_config(&backend_config)?;
     let (task_supervisor, task_lifecycle) =
         new_driver_task_supervisor(DriverTaskSupervisorConfig {
             admitted_capacity: 32,
