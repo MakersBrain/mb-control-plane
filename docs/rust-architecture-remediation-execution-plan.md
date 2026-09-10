@@ -2723,6 +2723,17 @@ now live in `control-invoice::broker`. The document-extraction binary invokes
 the package-owned broker directly; the root broker module is deleted. The
 focused package suite now passes 65 tests.
 
+Application-vertical checkpoint (2026-09-10): the complete mail gateway
+implementation and its fourteen tests now live in the dedicated
+`control-mail-gateway` package; the binary is reduced to process composition.
+The worker package now owns queue/process validation, startup ordering,
+telemetry lifetime, runtime construction, and bounded process error projection;
+the root worker binary retains only tracing capability wiring and exit-code
+projection. The API package now owns the typed public OpenAPI schema registry;
+root OpenAPI code retains route/document composition. These moves reduce root
+implementation while preserving the remaining full-application ownership
+boundaries called out below.
+
 Checklist audit (2026-09-09): six definition-of-complete rows remain open:
 the three complete-application ownership rows, compatibility-root elimination,
 and the two live Docker/release gates. All other rows are checked with current
