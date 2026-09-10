@@ -14,9 +14,16 @@ bytes = "1"
 control-domain = { path = "../control-domain" }
 control-driver-os = { path = "../control-driver-os" }
 control-http-client = { path = "../control-http-client" }
-control-persistence = { path = "../control-persistence" }
+control-extraction-client = { path = "../control-extraction-client" }
+control-odoo-client = { path = "../control-odoo-client" }
+control-paperless-client = { path = "../control-paperless-client" }
+control-privacy-crypto = { path = "../control-privacy-crypto" }
+control-persistence = { path = "../control-persistence", features = ["driver-route-set-drafts"] }
 control-process-runtime = { path = "../control-process-runtime" }
 control-runtime-secrets = { path = "../control-runtime-secrets" }
+opentelemetry = "0.32"
+sqlx.workspace = true
+futures-util.workspace = true
 reqwest.workspace = true
 rand.workspace = true
 serde.workspace = true
@@ -25,12 +32,15 @@ serde_json.workspace = true
 sha2 = "0.10"
 thiserror.workspace = true
 tracing = "0.1"
+tracing-opentelemetry = "0.33"
+time.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 url.workspace = true
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "time"] }
+wiremock = "0.6"
 
 [lints]
 workspace = true

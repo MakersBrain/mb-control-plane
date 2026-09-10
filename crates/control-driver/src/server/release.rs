@@ -2,9 +2,9 @@ use super::*;
 
 use async_trait::async_trait;
 
+use crate::executor_quiescence::{ReleaseExecutorBinding, ReleaseExecutorIdentity};
 use crate::outbound_http::TraceRequestBuilderExt as _;
-use control_driver::executor_quiescence::{ReleaseExecutorBinding, ReleaseExecutorIdentity};
-use control_driver::release_orchestration::{
+use crate::release_orchestration::{
     ReleaseRouteCandidate, ReleaseRoutePublicationError, ReleaseRoutePublicationPort,
 };
 
@@ -119,7 +119,7 @@ pub(super) async fn release_fleet(
     renew_release_driver_lease(state, lease).await?;
     let extension_volume = materialize_extension(state, &manifest, &lease.authority).await?;
     let (runtime_platform, extension_platform, pair_qualification) =
-        control_driver::release_orchestration::selected_release_platform(&manifest)
+        crate::release_orchestration::selected_release_platform(&manifest)
             .map_err(|error| DriverError::bad(error.to_string()))?;
 
     let active_slot = control_persistence::driver_release_operation::active_runtime_slot(
@@ -581,8 +581,8 @@ async fn prepare_initial_release(
     payload: &Value,
     lease: &ReleaseDriverLease,
 ) -> Result<Value, DriverError> {
-    if control_driver::release_orchestration::validate_target_snapshot(
-        control_driver::release_orchestration::ReleaseTarget::Initial,
+    if crate::release_orchestration::validate_target_snapshot(
+        crate::release_orchestration::ReleaseTarget::Initial,
         lease.reserved_workshops.is_empty(),
     )
     .is_err()
@@ -655,7 +655,7 @@ async fn prepare_initial_release(
     )
     .await?;
     let (runtime_platform, extension_platform, pair_qualification) =
-        control_driver::release_orchestration::selected_release_platform(&manifest)
+        crate::release_orchestration::selected_release_platform(&manifest)
             .map_err(|error| DriverError::bad(error.to_string()))?;
     if let Some(prepared) = control_persistence::driver_release_operation::prepared_initial_runtime(
         &state.persistence.store,
@@ -936,9 +936,8 @@ async fn materialize_extension(
     authority: &control_persistence::driver_release_operation::Lease,
 ) -> Result<String, DriverError> {
     const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
-    let (runtime, extension, _) =
-        control_driver::release_orchestration::selected_release_platform(manifest)
-            .map_err(|error| DriverError::bad(error.to_string()))?;
+    let (runtime, extension, _) = crate::release_orchestration::selected_release_platform(manifest)
+        .map_err(|error| DriverError::bad(error.to_string()))?;
     docker_pull_image(state, &manifest.odoo_runtime.deployment_ref).await?;
     docker_pull_image(state, &manifest.extension_bundle.oci_ref).await?;
     if state.config.extension_helper_image.contains("@sha256:") {
@@ -1936,7 +1935,7 @@ async fn activate_release_routes(
         selected: &selected,
         generation_path: &generation_path,
     };
-    control_driver::release_orchestration::publish_release_routes(
+    crate::release_orchestration::publish_release_routes(
         &mut effects,
         &replacements,
         generation.as_bytes(),

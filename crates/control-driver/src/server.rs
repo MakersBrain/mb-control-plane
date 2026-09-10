@@ -18,7 +18,7 @@ use tokio::sync::RwLock;
 use url::Url;
 use uuid::Uuid;
 
-use control_driver::application::{
+use crate::application::{
     ControlOperationLease, DriverAdmission, DriverError, DriverLifecycle, DriverServerApplication,
     DriverTransport, ResourceLockRegistry, RouteProjectionContract,
     delete_carrier_secret as delete_carrier_secret_package, fleet_reconciliation_inconclusive,
@@ -27,21 +27,19 @@ use control_driver::application::{
     readiness_status, release_admission_error, release_control_operation, runtime_secret_root,
     safe_component_path, secret_mount_payload, secret_value, secure_directory,
     tenant_bridge_secret, tenant_key, valid_job_secret_name, valid_sha256_hex,
-    validate_s3_storage_ref, validate_secret_relative_path,
-    validate_storage_ref, validated_hostname, write_carrier_secret as write_carrier_secret_package,
+    validate_s3_storage_ref, validate_secret_relative_path, validate_storage_ref,
+    validated_hostname, write_carrier_secret as write_carrier_secret_package,
     write_protected_configuration, write_secret,
 };
-use control_driver::config::{DriverStartupConfig, scrub_postgres_admin_url};
-use control_driver::filesystem::{copy_directory, directory_size, write_job_secret};
-use control_driver::host_guard;
-use control_driver::recovery_contracts::{
+use crate::config::{DriverStartupConfig, scrub_postgres_admin_url};
+use crate::filesystem::{copy_directory, directory_size, write_job_secret};
+use crate::host_guard;
+use crate::recovery_contracts::{
     RECOVERY_FORMAT_V2, RecoveryComponent, RecoveryManifest, S3BackupConfig, StoredRecovery,
 };
-use control_driver::runtime::{
-    RuntimeBackendKind as DriverBackendKind, validate_name,
-};
-use control_driver::startup_report::StartupReport;
-use control_driver::task_supervision::{DriverTaskSupervisorConfig, new_driver_task_supervisor};
+use crate::runtime::{RuntimeBackendKind as DriverBackendKind, validate_name};
+use crate::startup_report::StartupReport;
+use crate::task_supervision::{DriverTaskSupervisorConfig, new_driver_task_supervisor};
 use control_odoo_client::{ErasureReplayCommand, OdooClient, TenantBootstrapCommand};
 use control_persistence::driver_persistence::DriverPersistence;
 use control_persistence::{Store, TenantStore};
@@ -57,11 +55,9 @@ mod services;
 mod startup;
 mod startup_publication;
 
-use control_driver::quadlet::{
-    OdooSlotDesired, PaperlessDesired, RuntimeBackend, RuntimeState,
-};
-use control_driver::route_projection;
-use control_driver::startup_generation_fs;
+use crate::quadlet::{OdooSlotDesired, PaperlessDesired, RuntimeBackend, RuntimeState};
+use crate::route_projection;
+use crate::startup_generation_fs;
 use docker_client::*;
 use gateway::*;
 use postgres::*;
@@ -69,7 +65,7 @@ use recovery::*;
 use services::*;
 
 #[cfg(test)]
-use control_driver::application::{clear_stale_job_secrets, normalize_secret_permissions};
+use crate::application::{clear_stale_job_secrets, normalize_secret_permissions};
 
 #[derive(Clone)]
 struct DriverStartupAuthority {
@@ -88,42 +84,50 @@ struct DriverState {
     startup: DriverStartupAuthority,
 }
 
+/// Builds the authenticated deployment-driver HTTP application.
+///
+/// Startup consumes one-shot credentials, restores interrupted database
+/// limits, reconciles runtime state, and returns the router with its drain
+/// lifecycle. Errors are projected into the bounded driver error contract.
 pub async fn build_application(
     mut config: DriverStartupConfig,
-) -> anyhow::Result<DriverServerApplication<DriverLifecycle>> {
-    prepare_startup_files(&mut config)?;
+) -> Result<DriverServerApplication<DriverLifecycle>, DriverError> {
+    prepare_startup_files(&mut config).map_err(DriverError::internal)?;
     let instance_id = Uuid::new_v4();
     let database_url = std::mem::take(&mut config.database_url)
-        .ok_or_else(|| anyhow::anyhow!("driver database URL was already consumed"))?;
+        .ok_or_else(|| DriverError::internal("driver database URL was already consumed"))?;
     let postgres_admin_url = std::mem::take(&mut config.postgres_admin_url);
     let persistence = DriverPersistence::connect(
         &database_url,
         &postgres_admin_url,
-        &control_driver::executor_quiescence::driver_postgres_application_name(instance_id),
+        &crate::executor_quiescence::driver_postgres_application_name(instance_id),
     )
     .await
-    .map_err(|error| anyhow::anyhow!(error))?;
+    .map_err(DriverError::internal)?;
     drop(database_url);
     config.postgres_admin_url =
-        scrub_postgres_admin_url(&postgres_admin_url).map_err(|error| anyhow::anyhow!(error))?;
+        scrub_postgres_admin_url(&postgres_admin_url).map_err(DriverError::internal)?;
     drop(postgres_admin_url);
     let rauthy_admin_key = std::mem::take(&mut config.rauthy_admin_key)
-        .ok_or_else(|| anyhow::anyhow!("Rauthy admin key was already consumed"))?;
+        .ok_or_else(|| DriverError::internal("Rauthy admin key was already consumed"))?;
     let transport =
         DriverTransport::construct(config.runtime_socket.as_deref(), rauthy_admin_key.into())
-            .map_err(|error| anyhow::anyhow!(error))?;
-    let backend_config = config.backend.resolve(
-        config.quadlet_root.clone(),
-        config.systemd_runtime_dir.clone(),
-        config.image_grant_root.clone(),
-        config.allow_raw_podman_migration,
-    )?;
-    let backend = RuntimeBackend::from_config(&backend_config)?;
+            .map_err(DriverError::internal)?;
+    let backend_config = config
+        .backend
+        .resolve(
+            config.quadlet_root.clone(),
+            config.systemd_runtime_dir.clone(),
+            config.image_grant_root.clone(),
+            config.allow_raw_podman_migration,
+        )
+        .map_err(DriverError::internal)?;
+    let backend = RuntimeBackend::from_config(&backend_config).map_err(DriverError::internal)?;
     let (task_supervisor, task_lifecycle) =
         new_driver_task_supervisor(DriverTaskSupervisorConfig {
             admitted_capacity: 32,
         })
-        .map_err(|_| anyhow::anyhow!("driver task supervisor configuration was invalid"))?;
+        .map_err(|_| DriverError::internal("driver task supervisor configuration was invalid"))?;
     let state = Arc::new(DriverState {
         instance_id,
         config,
@@ -138,7 +142,7 @@ pub async fn build_application(
     });
     recover_database_connection_limits(&state)
         .await
-        .map_err(|error| anyhow::anyhow!(error.1))?;
+        .map_err(|error| DriverError::internal(error.1))?;
     let startup_report = startup::reconcile(&state).await;
     *state.startup.report.write().await = startup_report;
     let router = Router::new()
@@ -200,7 +204,7 @@ async fn reconcile_fleet_release(
     payload: &Value,
     reconciliation: &FleetReleaseReconciliation,
 ) -> Result<Value, DriverError> {
-    use control_driver::fleet_reconciliation::{
+    use crate::fleet_reconciliation::{
         FleetGatewayClaim, FleetObservationError, FleetReconciliationClaim,
         FleetReconciliationError,
     };
@@ -228,7 +232,7 @@ async fn reconcile_fleet_release(
         ),
     );
     let store = Store::from_existing_pool(state.persistence.ledger.clone());
-    match control_driver::fleet_reconciliation::reconcile_fleet_release(
+    match crate::fleet_reconciliation::reconcile_fleet_release(
         &release_runtime_observation::LiveFleetRuntimeObservation::new(state),
         &store,
         payload,
@@ -1382,9 +1386,9 @@ async fn monitor_release_driver_lease(
 async fn finish_release_driver_operation(
     state: &DriverState,
     lease: &ReleaseDriverLease,
-    completion: control_driver::release_orchestration::ReleaseDriverCompletion<'_>,
+    completion: crate::release_orchestration::ReleaseDriverCompletion<'_>,
 ) -> Result<(), DriverError> {
-    let durable = control_driver::release_orchestration::finalize_release_dispatch(completion);
+    let durable = crate::release_orchestration::finalize_release_dispatch(completion);
     let finished = match durable.response() {
         Some(response) => {
             control_persistence::driver_release_operation::finish_succeeded(
@@ -1705,9 +1709,7 @@ async fn tenant(
     if !headers
         .get("authorization")
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            control_driver::application::bearer_matches(value, &state.config.token_digest)
-        })
+        .is_some_and(|value| crate::application::bearer_matches(value, &state.config.token_digest))
     {
         return Err(DriverError(StatusCode::UNAUTHORIZED, "unauthorized".into()));
     }
@@ -1976,9 +1978,7 @@ async fn tenant(
                 finish_release_driver_operation(
                     &state,
                     lease,
-                    control_driver::release_orchestration::ReleaseDriverCompletion::Succeeded(
-                        &value,
-                    ),
+                    crate::release_orchestration::ReleaseDriverCompletion::Succeeded(&value),
                 )
                 .await?;
             } else {
@@ -2018,7 +2018,7 @@ async fn tenant(
                 finish_release_driver_operation(
                     &state,
                     lease,
-                    control_driver::release_orchestration::ReleaseDriverCompletion::DispatchUncertain,
+                    crate::release_orchestration::ReleaseDriverCompletion::DispatchUncertain,
                 )
                 .await?;
             } else if error.0.is_client_error() {
@@ -2070,20 +2070,20 @@ async fn provision(
     }
     let release_id = active_platform_release(state).await?;
     let database_id = payload_uuid(payload, "database_id")?;
-    let database_identity = control_driver::provisioning::resolve_physical_database_identity(
+    let database_identity = crate::provisioning::resolve_physical_database_identity(
         &state.persistence.store,
         workshop,
         database_id,
     )
     .await
     .map_err(|error| match error {
-        control_driver::provisioning::PhysicalDatabaseIdentityError::Lookup(error) => {
+        crate::provisioning::PhysicalDatabaseIdentityError::Lookup(error) => {
             DriverError::internal(error)
         }
-        control_driver::provisioning::PhysicalDatabaseIdentityError::NotFound => {
+        crate::provisioning::PhysicalDatabaseIdentityError::NotFound => {
             DriverError(StatusCode::NOT_FOUND, "database not found".into())
         }
-        control_driver::provisioning::PhysicalDatabaseIdentityError::Invalid => {
+        crate::provisioning::PhysicalDatabaseIdentityError::Invalid => {
             DriverError::internal("durable physical database identity is invalid")
         }
     })?;
@@ -3258,7 +3258,7 @@ mod tests {
 
     #[test]
     fn paperless_redis_acl_excludes_shared_service_administration() {
-        let rules = control_driver::redis_acl::acl_arguments("tenant", "password", "mb:tenant:");
+        let rules = crate::redis_acl::acl_arguments("tenant", "password", "mb:tenant:");
         let position = |rule: &str| {
             rules
                 .iter()
@@ -3420,24 +3420,24 @@ mod tests {
 
     #[test]
     fn bearer_digest_authentication_is_exact_and_scheme_sensitive() {
-        let digest = control_driver::application::bearer_digest(b"driver-secret");
-        assert!(control_driver::application::bearer_matches(
+        let digest = crate::application::bearer_digest(b"driver-secret");
+        assert!(crate::application::bearer_matches(
             "Bearer driver-secret",
             &digest
         ));
-        assert!(!control_driver::application::bearer_matches(
+        assert!(!crate::application::bearer_matches(
             "bearer driver-secret",
             &digest
         ));
-        assert!(!control_driver::application::bearer_matches(
+        assert!(!crate::application::bearer_matches(
             "Bearer driver-secret ",
             &digest
         ));
-        assert!(!control_driver::application::bearer_matches(
+        assert!(!crate::application::bearer_matches(
             "Bearer other-secret",
             &digest
         ));
-        assert!(!control_driver::application::bearer_matches(
+        assert!(!crate::application::bearer_matches(
             "Bearer driver-secret\n",
             &digest
         ));
@@ -3445,7 +3445,7 @@ mod tests {
 
     #[test]
     fn bearer_digest_has_fixed_size_and_does_not_retain_plaintext() {
-        let digest = control_driver::application::bearer_digest(b"driver-secret");
+        let digest = crate::application::bearer_digest(b"driver-secret");
         assert_eq!(digest.len(), 32);
         assert_ne!(digest, [0; 32]);
     }

@@ -6,8 +6,8 @@ use async_trait::async_trait;
 struct RauthyOidcTransport<'a>(&'a reqwest::Client);
 
 #[async_trait]
-impl control_driver::oidc::OidcTransport for RauthyOidcTransport<'_> {
-    async fn get(&self, url: &str) -> Result<control_driver::oidc::OidcResponse, String> {
+impl crate::oidc::OidcTransport for RauthyOidcTransport<'_> {
+    async fn get(&self, url: &str) -> Result<crate::oidc::OidcResponse, String> {
         let response = self
             .0
             .get(url)
@@ -15,7 +15,7 @@ impl control_driver::oidc::OidcTransport for RauthyOidcTransport<'_> {
             .send()
             .await
             .map_err(|error| error.to_string())?;
-        Ok(control_driver::oidc::OidcResponse {
+        Ok(crate::oidc::OidcResponse {
             status: response.status().as_u16(),
             body: response
                 .bytes()
@@ -25,11 +25,7 @@ impl control_driver::oidc::OidcTransport for RauthyOidcTransport<'_> {
         })
     }
 
-    async fn post_json(
-        &self,
-        url: &str,
-        body: Value,
-    ) -> Result<control_driver::oidc::OidcResponse, String> {
+    async fn post_json(&self, url: &str, body: Value) -> Result<crate::oidc::OidcResponse, String> {
         let response = self
             .0
             .post(url)
@@ -38,7 +34,7 @@ impl control_driver::oidc::OidcTransport for RauthyOidcTransport<'_> {
             .send()
             .await
             .map_err(|error| error.to_string())?;
-        Ok(control_driver::oidc::OidcResponse {
+        Ok(crate::oidc::OidcResponse {
             status: response.status().as_u16(),
             body: response
                 .bytes()
@@ -48,11 +44,7 @@ impl control_driver::oidc::OidcTransport for RauthyOidcTransport<'_> {
         })
     }
 
-    async fn put_json(
-        &self,
-        url: &str,
-        body: Value,
-    ) -> Result<control_driver::oidc::OidcResponse, String> {
+    async fn put_json(&self, url: &str, body: Value) -> Result<crate::oidc::OidcResponse, String> {
         let response = self
             .0
             .put(url)
@@ -61,7 +53,7 @@ impl control_driver::oidc::OidcTransport for RauthyOidcTransport<'_> {
             .send()
             .await
             .map_err(|error| error.to_string())?;
-        Ok(control_driver::oidc::OidcResponse {
+        Ok(crate::oidc::OidcResponse {
             status: response.status().as_u16(),
             body: response
                 .bytes()
@@ -78,7 +70,7 @@ pub(super) async fn ensure_redis_acl(
     password: &str,
     prefix: &str,
 ) -> Result<(), DriverError> {
-    control_driver::redis_acl::ensure_acl(address, username, password, prefix)
+    crate::redis_acl::ensure_acl(address, username, password, prefix)
         .await
         .map_err(|error| DriverError::internal(error.to_string()))
 }
@@ -91,7 +83,7 @@ pub(super) async fn ensure_oidc_clients(
 ) -> Result<(String, Option<(String, String)>), DriverError> {
     let odoo_origin = state.config.public_origin(odoo_hostname);
     let paperless_origin = paperless_hostname.map(|hostname| state.config.public_origin(hostname));
-    control_driver::oidc::ensure_clients(
+    crate::oidc::ensure_clients(
         &RauthyOidcTransport(&state.transport.rauthy),
         &state.config.rauthy_admin_url,
         tenant_key,

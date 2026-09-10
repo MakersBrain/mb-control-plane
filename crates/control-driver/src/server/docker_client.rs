@@ -1010,7 +1010,7 @@ mod tests {
 
     #[test]
     fn docker_runtime_uses_the_supported_engine_api() {
-        let runtime = control_driver::application::DriverRuntimeClient {
+        let runtime = crate::application::DriverRuntimeClient {
             client: reqwest::Client::new(),
         };
         assert_eq!(runtime.endpoint("/info"), "http://localhost/v1.47/info");

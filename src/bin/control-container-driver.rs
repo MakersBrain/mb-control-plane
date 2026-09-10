@@ -5,7 +5,7 @@ use control_driver::application::{
     serve_driver,
 };
 use control_driver::config::DriverStartupConfig;
-use mb_control_plane::docker_driver::build_application;
+use control_driver::server::build_application;
 
 fn startup_failure(error_class: &'static str) -> ExitCode {
     eprintln!(
@@ -65,11 +65,8 @@ async fn main() -> ExitCode {
     let application = match build_application(config).await {
         Ok(application) => application,
         Err(error) => {
-            let (error_classes, error_chain_truncated) =
-                mb_control_plane::error_reporting::safe_anyhow_chain(&error);
             tracing::error!(
-                ?error_classes,
-                error_chain_truncated,
+                error_class = error.safe_class(),
                 "container driver state initialization failed"
             );
             return ExitCode::FAILURE;

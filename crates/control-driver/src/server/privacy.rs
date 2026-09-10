@@ -151,9 +151,7 @@ async fn export_snapshot(
                     &base_url,
                     token,
                     Duration::from_secs(120),
-                    std::sync::Arc::new(
-                        control_api::trace_context::current_extraction_trace_context,
-                    ),
+                    std::sync::Arc::new(crate::trace_context::current_extraction_trace_context),
                 )
                 .map_err(DriverError::internal)?;
                 paperless = Some(
@@ -205,7 +203,7 @@ pub(super) async fn export(
         .get("authorization")
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| {
-            control_driver::application::bearer_matches(value, &state.config.privacy_token_digest)
+            crate::application::bearer_matches(value, &state.config.privacy_token_digest)
         })
     {
         return Err(DriverError(StatusCode::UNAUTHORIZED, "unauthorized".into()));

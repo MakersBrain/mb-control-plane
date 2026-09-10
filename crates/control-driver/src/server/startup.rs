@@ -132,7 +132,7 @@ fn unknown_resources(
         .collect()
 }
 
-pub(super) fn install_fail_closed_routes(route_root: &Path) -> anyhow::Result<usize> {
+pub(super) fn install_fail_closed_routes(route_root: &Path) -> std::io::Result<usize> {
     let mut removed = 0;
     for entry in std::fs::read_dir(route_root)? {
         let entry = entry?;
@@ -1490,7 +1490,7 @@ async fn staged_startup_heartbeat(
     }
 }
 
-type PostSealStartupFailure = control_driver::route_set_orchestration::SealedRouteSetFailure<
+type PostSealStartupFailure = crate::route_set_orchestration::SealedRouteSetFailure<
     startup_generation_fs::PriorSelector,
     startup_generation_fs::StartupGeneration<startup_generation_fs::Sealed>,
     Box<startup_generation_fs::RecoveryRequired>,
@@ -1735,7 +1735,7 @@ async fn execute_staged_startup_publication(
         // It moves the handle before polling either commit-ambiguous database
         // write and retains forward-recovery ownership on every failure.
         recovery_required = true;
-        let published = match control_driver::route_set_orchestration::publish_sealed_route_set(
+        let published = match crate::route_set_orchestration::publish_sealed_route_set(
             prior.clone(),
             sealed_generation.take().ok_or_else(|| {
                 DriverError::internal("sealed startup generation state is unavailable")
@@ -1951,12 +1951,9 @@ async fn reconcile_legacy(state: &DriverState) -> StartupReport {
     .await
     {
         Ok(value) => value,
-        Err(error) => {
+        Err(_error) => {
             report.backend_ready = false;
-            report.degraded(
-                "driver-ledger",
-                crate::error_reporting::safe_error_class(&error),
-            );
+            report.degraded("driver-ledger", "deployment_backend");
             return report;
         }
     };

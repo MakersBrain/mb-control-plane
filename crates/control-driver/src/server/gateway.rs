@@ -1,12 +1,12 @@
 use super::*;
 use std::path::{Component, PathBuf};
 
-pub(super) use control_driver::route_generation_fs::{
+pub(super) use crate::route_generation_fs::{
     GatewayGenerationIdentity, ReleaseOverlayGenerationIdentity, ReleaseTargetSlot,
     RouteSetGenerationIdentity,
 };
 #[cfg(test)]
-use control_driver::route_generation_fs::{
+use crate::route_generation_fs::{
     ReleaseOverlayKind, RouteSetPublicationKind, RunningRouteWorkerIdentity,
 };
 
@@ -82,19 +82,17 @@ pub(super) fn selected_route_root(route_root: &Path) -> Result<PathBuf, DriverEr
 /// Parse the exact canonical Nginx snippet stored by a startup generation.
 #[cfg(test)]
 fn parse_gateway_generation_config(bytes: &[u8]) -> Result<GatewayGenerationIdentity, DriverError> {
-    control_driver::route_generation_fs::parse_gateway_generation_config(bytes)
-        .map_err(DriverError::from)
+    crate::route_generation_fs::parse_gateway_generation_config(bytes).map_err(DriverError::from)
 }
 
 #[cfg(test)]
 fn parse_gateway_generation(bytes: &[u8]) -> Result<GatewayGenerationIdentity, DriverError> {
-    control_driver::route_generation_fs::parse_gateway_generation(bytes).map_err(DriverError::from)
+    crate::route_generation_fs::parse_gateway_generation(bytes).map_err(DriverError::from)
 }
 
 #[cfg(test)]
 fn gateway_generation_config(identity: &GatewayGenerationIdentity) -> Result<String, DriverError> {
-    control_driver::route_generation_fs::gateway_generation_config(identity)
-        .map_err(DriverError::from)
+    crate::route_generation_fs::gateway_generation_config(identity).map_err(DriverError::from)
 }
 
 /// Observe the generation from the running Nginx worker through a loopback-only
@@ -155,7 +153,7 @@ pub(super) async fn observe_running_gateway_generation_identity(
                 .await?
         }
     };
-    control_driver::route_generation_fs::parse_gateway_generation(&bytes).map_err(DriverError::from)
+    crate::route_generation_fs::parse_gateway_generation(&bytes).map_err(DriverError::from)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -173,7 +171,7 @@ pub(super) struct ReleaseGatewayGenerationIdentity {
 pub(super) fn release_overlay_generation_config(
     identity: &ReleaseOverlayGenerationIdentity,
 ) -> Result<String, DriverError> {
-    control_driver::route_generation_fs::release_overlay_generation_config(identity)
+    crate::route_generation_fs::release_overlay_generation_config(identity)
         .map_err(DriverError::from)
 }
 
@@ -181,15 +179,14 @@ pub(super) fn release_overlay_generation_config(
 fn parse_release_overlay_generation_config(
     bytes: &[u8],
 ) -> Result<ReleaseOverlayGenerationIdentity, DriverError> {
-    control_driver::route_generation_fs::parse_release_overlay_generation_config(bytes)
+    crate::route_generation_fs::parse_release_overlay_generation_config(bytes)
         .map_err(DriverError::from)
 }
 
 fn parse_release_overlay_generation(
     bytes: &[u8],
 ) -> Result<ReleaseOverlayGenerationIdentity, DriverError> {
-    control_driver::route_generation_fs::parse_release_overlay_generation(bytes)
-        .map_err(DriverError::from)
+    crate::route_generation_fs::parse_release_overlay_generation(bytes).map_err(DriverError::from)
 }
 
 fn release_overlay_observation_matches(
@@ -255,21 +252,18 @@ pub(super) async fn observe_running_release_overlay_generation(
 pub(super) fn route_set_generation_config(
     identity: &RouteSetGenerationIdentity,
 ) -> Result<String, DriverError> {
-    control_driver::route_generation_fs::route_set_generation_config(identity)
-        .map_err(DriverError::from)
+    crate::route_generation_fs::route_set_generation_config(identity).map_err(DriverError::from)
 }
 
 #[allow(dead_code)] // consumed when immutable normal route publication is wired
 pub(super) fn parse_route_set_generation_config(
     bytes: &[u8],
 ) -> Result<RouteSetGenerationIdentity, DriverError> {
-    control_driver::route_generation_fs::parse_route_set_generation_config(bytes)
-        .map_err(DriverError::from)
+    crate::route_generation_fs::parse_route_set_generation_config(bytes).map_err(DriverError::from)
 }
 
 fn parse_route_set_generation(bytes: &[u8]) -> Result<RouteSetGenerationIdentity, DriverError> {
-    control_driver::route_generation_fs::parse_route_set_generation(bytes)
-        .map_err(DriverError::from)
+    crate::route_generation_fs::parse_route_set_generation(bytes).map_err(DriverError::from)
 }
 
 fn route_set_observation_matches(bytes: &[u8], expected: &RouteSetGenerationIdentity) -> bool {
@@ -333,7 +327,7 @@ pub(super) async fn observe_running_route_set_generation(
 fn running_route_worker_identity_config(
     identity: &RunningRouteWorkerIdentity,
 ) -> Result<String, DriverError> {
-    control_driver::route_generation_fs::running_route_worker_identity_config(identity)
+    crate::route_generation_fs::running_route_worker_identity_config(identity)
         .map_err(DriverError::from)
 }
 
@@ -341,7 +335,7 @@ fn running_route_worker_identity_config(
 fn parse_running_route_worker_identity(
     bytes: &[u8],
 ) -> Result<RunningRouteWorkerIdentity, DriverError> {
-    control_driver::route_generation_fs::parse_running_route_worker_identity(bytes)
+    crate::route_generation_fs::parse_running_route_worker_identity(bytes)
         .map_err(DriverError::from)
 }
 
@@ -676,7 +670,7 @@ pub(super) async fn restrict_capability(
 
 #[cfg(test)]
 mod tests {
-    use control_driver::route_generation_fs::ROUTE_SET_GENERATION_FILE;
+    use crate::route_generation_fs::ROUTE_SET_GENERATION_FILE;
 
     use super::*;
 
@@ -775,16 +769,15 @@ mod tests {
         let route_set = route_set_generation('a');
         assert_eq!(
             gateway_generation_config(&startup).unwrap(),
-            control_driver::route_generation_fs::gateway_generation_config(&startup).unwrap()
+            crate::route_generation_fs::gateway_generation_config(&startup).unwrap()
         );
         assert_eq!(
             release_overlay_generation_config(&overlay).unwrap(),
-            control_driver::route_generation_fs::release_overlay_generation_config(&overlay)
-                .unwrap()
+            crate::route_generation_fs::release_overlay_generation_config(&overlay).unwrap()
         );
         assert_eq!(
             route_set_generation_config(&route_set).unwrap(),
-            control_driver::route_generation_fs::route_set_generation_config(&route_set).unwrap()
+            crate::route_generation_fs::route_set_generation_config(&route_set).unwrap()
         );
         for config in [
             gateway_generation_config(&startup).unwrap(),
@@ -1220,10 +1213,8 @@ mod tests {
                     .output()
                     .unwrap();
                 if output.status.success() {
-                    return control_driver::route_generation_fs::parse_gateway_generation(
-                        &output.stdout,
-                    )
-                    .unwrap();
+                    return crate::route_generation_fs::parse_gateway_generation(&output.stdout)
+                        .unwrap();
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }

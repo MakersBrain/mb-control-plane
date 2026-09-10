@@ -8,14 +8,14 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use async_trait::async_trait;
-use control_driver::executor_quiescence::{
+use crate::executor_quiescence::{
     ExecutorObservationError, ExecutorRuntimeObservationPort, ReleaseExecutorFleetState,
     ReleaseExecutorObservationTarget, observe_release_executor_fleet_quiescence,
 };
-use control_driver::fleet_reconciliation::{
+use crate::fleet_reconciliation::{
     FleetObservationError, FleetRuntimeObservation, FleetRuntimeObservationPort,
 };
+use async_trait::async_trait;
 use control_persistence::driver_release_runtime_observation::{
     ObservedTenant, TenantRequest, connected_identity, database_acl_matches, retained_slot, tenants,
 };
@@ -436,7 +436,7 @@ async fn observe_release_runtime_with_fs<F: ReleaseRuntimeObservationFsPort>(
     filesystem: &F,
 ) -> Result<VerifiedReleaseRuntimeObservation, DriverError> {
     let (runtime_platform, extension_platform, pair) =
-        control_driver::release_orchestration::selected_release_platform(request.manifest)
+        crate::release_orchestration::selected_release_platform(request.manifest)
             .map_err(|error| DriverError::bad(error.to_string()))?;
     let target_slot = request.target_slot.as_str();
     let runtime_container = state.config.docker_resource(format!("odoo-{target_slot}"));

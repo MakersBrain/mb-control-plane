@@ -383,7 +383,7 @@ pub(super) async fn apply_restored_erasure(
                 &row.0,
                 &token,
                 Duration::from_secs(30),
-                std::sync::Arc::new(control_api::trace_context::current_extraction_trace_context),
+                std::sync::Arc::new(crate::trace_context::current_extraction_trace_context),
             )
             .map_err(DriverError::internal)?;
             client
