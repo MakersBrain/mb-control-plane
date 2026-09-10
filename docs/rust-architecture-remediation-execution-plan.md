@@ -2760,6 +2760,12 @@ shim; completion requires moving that lifecycle as one reviewed application
 boundary. The disposable fixture bootstrap now records this constraint rather
 than weakening startup authority checks.
 
+Driver runtime checkpoint (2026-09-10): the complete Quadlet runtime backend,
+unit publication, inventory, health observation, and associated tests now live
+in `control-driver::quadlet`. Root driver wiring retains only configuration
+resolution and orchestration; the remaining driver work is the coupled route,
+recovery, release, and startup application boundary.
+
 Checklist audit (2026-09-10): five definition-of-complete rows remain open:
 the complete `control-api` and `control-driver` ownership rows,
 compatibility-root elimination, and the two live Docker/release gates. The
