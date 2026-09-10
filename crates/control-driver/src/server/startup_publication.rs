@@ -719,25 +719,20 @@ pub(super) async fn abort(
     observed_prior: &GatewayPublicationObservation,
 ) -> Result<(), DriverError> {
     validate_gateway_observation(observed_prior)?;
-    let aborted = sqlx::query_scalar::<_, bool>(
-        "select control.abort_staged_startup_route_publication(
-            $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+    let quarantined = sqlx::query_scalar::<_, bool>(
+        "select control.quarantine_route_set_startup_publication($1,$2,$3,$4,$5,$6,$7)",
     )
-    .bind(lease.effect_run_id)
+    .bind(lease.publication_id)
     .bind(lease.instance_owner)
     .bind(lease.execution_token)
     .bind(lease.global_lease_token)
     .bind(lease.route_lease_token)
     .bind(lease.global_fence_token)
-    .bind(&observed_prior.selector)
-    .bind(pg_file_identity(observed_prior.directory_device)?)
-    .bind(pg_file_identity(observed_prior.directory_inode)?)
-    .bind(observed_prior.effect_run_id)
-    .bind(observed_prior.projection_set_digest.as_deref())
+    .bind("route_set_publication_outcome_unknown")
     .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
-    transition(aborted, "startup publication abort was fenced")
+    transition(quarantined, "startup publication quarantine was fenced")
 }
 
 #[tracing::instrument(
@@ -933,28 +928,6 @@ pub(super) async fn finish_interrupted(
             "interrupted startup recovery finalization was rejected",
         ))
     }
-}
-
-async fn lease_transition_query(
-    function: &str,
-    state: &DriverState,
-    lease: &StartupPublicationLease,
-) -> Result<bool, DriverError> {
-    if function != "control.begin_staged_startup_route_publication" {
-        return Err(contract_error("unsupported startup publication transition"));
-    }
-    sqlx::query_scalar::<_, bool>(
-        "select control.begin_staged_startup_route_publication($1,$2,$3,$4,$5,$6)",
-    )
-    .bind(lease.effect_run_id)
-    .bind(lease.instance_owner)
-    .bind(lease.execution_token)
-    .bind(lease.global_lease_token)
-    .bind(lease.route_lease_token)
-    .bind(lease.global_fence_token)
-    .fetch_one(&state.persistence.ledger)
-    .await
-    .map_err(DriverError::internal)
 }
 
 fn parse_admission(
