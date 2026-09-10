@@ -12,6 +12,8 @@ pub(crate) use control_api::composition::{
     InternalRouteAccess, InternalRouteAuthority, PlatformScope, WorkshopScope,
 };
 use control_api::router::{PublicRouteSpec, RouteAccess};
+#[cfg(test)]
+use control_domain::{WorkshopPermission, WorkshopRole};
 
 use control_persistence::api_internal::InternalPersistence;
 
@@ -1594,7 +1596,11 @@ mod tests {
         Path(workshop_id): Path<Uuid>,
         Json(body): Json<InternalProbeBody>,
     ) -> ApiResult<StatusCode> {
-        authority.require(InternalRouteAccess::TenantBridgePath, Some(workshop_id))?;
+        authority
+            .require(InternalRouteAccess::TenantBridgePath, Some(workshop_id))
+            .map_err(|_| {
+                ApiError::Internal(anyhow::anyhow!("internal route authority mismatch"))
+            })?;
         assert_eq!(body.value, "accepted");
         hits.fetch_add(1, Ordering::SeqCst);
         Ok(StatusCode::NO_CONTENT)
