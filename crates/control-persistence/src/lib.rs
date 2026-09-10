@@ -83,7 +83,6 @@ pub mod driver_route_set_retention;
 /// Durable startup route-set publication and interrupted recovery.
 #[cfg(feature = "driver-route-set-drafts")]
 pub mod driver_route_set_startup_publication;
-pub mod driver_startup_publication;
 /// Durable service-runtime facts used by deployment orchestration.
 pub mod driver_services;
 /// Durable protocol-v1 staged startup route publication.
