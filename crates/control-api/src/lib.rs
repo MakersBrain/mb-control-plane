@@ -40,6 +40,8 @@ pub mod operations;
 pub mod platform;
 /// Filesystem-backed privacy export artifact capability.
 pub mod privacy_artifacts;
+/// Typed public schema registry and OpenAPI document entry point.
+pub mod public_openapi;
 /// Workshop database-recovery application workflows.
 pub mod recovery;
 /// Fallible API timestamp conversion.
