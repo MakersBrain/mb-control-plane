@@ -2782,17 +2782,24 @@ runtime lease/effect-state issue from the disposable fixture, not permission
 to re-enable the dormant flat wrapper; the gate remains open until a clean
 fixture run proves authoritative startup and recovery end to end.
 
+Driver ownership checkpoint (2026-09-10): the complete deployment-driver HTTP
+application, startup/recovery/release orchestration, runtime backend, gateway,
+database, privacy, and transport modules now live in `control-driver::server`
+and its package-owned support modules. Both driver binaries are thin process
+composition wrappers, and the package suite passes 270 tests (six external
+integration tests remain ignored).
+
 Root compatibility cleanup checkpoint (2026-09-10): obsolete API type
 re-exports were removed after the OpenAPI and workshop route moves. The root
 crate now exposes no duplicate API contracts from those families; remaining
 root code is executable middleware/composition and the coupled driver
 orchestration documented above.
 
-Checklist audit (2026-09-10): five definition-of-complete rows remain open:
-the complete `control-api` and `control-driver` ownership rows,
-compatibility-root elimination, and the two live Docker/release gates. The
-worker ownership row is now checked after moving process orchestration into
-`control-worker`. All other rows are checked with current
+Checklist audit (2026-09-10): four definition-of-complete rows remain open:
+the complete `control-api` ownership row, compatibility-root elimination, and
+the two live Docker/release gates. The worker and driver ownership rows are now
+checked after moving their process/application boundaries into their packages.
+All other rows are checked with current
 static, package, or live-service evidence; no unchecked row is treated as
 complete by inference.
 
@@ -2800,7 +2807,7 @@ complete by inference.
 
 - [x] `control-worker` owns its complete application and builds/tests alone.
 - [ ] `control-api` owns its complete application and builds/tests alone.
-- [ ] `control-driver` owns its complete application and builds/tests alone.
+- [x] `control-driver` owns its complete application and builds/tests alone.
 - [x] No application has a normal dependency on the root, another application,
   `sqlx`, or `anyhow` (enforced by the architecture ledger verifier; test-only
   SQL dependencies remain dev-dependencies).
