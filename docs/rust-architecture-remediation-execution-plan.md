@@ -2774,6 +2774,14 @@ renamed flat-v1 writer, whose guard correctly returns `busy` in generation-v1.
 Completing the Docker recovery row therefore requires implementing the
 generation-v1 SQL admission/effect path, not changing fixture protocol flags.
 
+Startup primitive checkpoint (2026-09-10): direct PostgreSQL probing confirms
+the renamed flat primitive executes under `generation_v1` and returns the
+expected `runtime_identity_missing` outcome when no active runtime slot is
+seeded. The remaining dev1 `route_authority_busy` observation is therefore a
+runtime lease/effect-state issue from the disposable fixture, not permission
+to re-enable the dormant flat wrapper; the gate remains open until a clean
+fixture run proves authoritative startup and recovery end to end.
+
 Root compatibility cleanup checkpoint (2026-09-10): obsolete API type
 re-exports were removed after the OpenAPI and workshop route moves. The root
 crate now exposes no duplicate API contracts from those families; remaining
