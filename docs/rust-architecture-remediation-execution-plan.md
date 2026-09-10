@@ -2753,6 +2753,13 @@ only traced HTTP/configuration composition for this capability; the complete
 driver ownership row remains open for the remaining route, runtime, and
 recovery orchestration.
 
+Driver recovery audit (2026-09-10): the remaining recovery vertical is still
+coupled across route admission, runtime backend effects, persistence leases,
+and filesystem evidence. It is not safe to split into another compatibility
+shim; completion requires moving that lifecycle as one reviewed application
+boundary. The disposable fixture bootstrap now records this constraint rather
+than weakening startup authority checks.
+
 Checklist audit (2026-09-10): five definition-of-complete rows remain open:
 the complete `control-api` and `control-driver` ownership rows,
 compatibility-root elimination, and the two live Docker/release gates. The
