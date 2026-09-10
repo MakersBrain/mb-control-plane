@@ -4,6 +4,8 @@ use super::*;
 
 use crate::outbound_http::TraceRequestBuilderExt as _;
 
+use control_persistence::driver_route_set_startup_publication as startup_route_set;
+
 static ODOO_READINESS_HTTP: std::sync::OnceLock<Result<reqwest::Client, String>> =
     std::sync::OnceLock::new();
 
@@ -171,44 +173,35 @@ async fn admit_startup_route_rebuild(
     let execution_token = Uuid::new_v4();
     let global_lease_token = Uuid::new_v4();
     let route_lease_token = Uuid::new_v4();
-    let row = sqlx::query_as::<
-        _,
-        (
-            String,
-            Option<Uuid>,
-            Option<i64>,
-            Option<i32>,
-            Option<Value>,
-        ),
-    >(
-        "select outcome,effect_run_id,global_fence_token,reserved_count,stored_response
-           from control.admit_startup_route_rebuild($1,$2,$3,$4,$5,$6,$7,$8)",
+    let row = startup_route_set::admit(
+        &state.persistence.store,
+        &startup_route_set::StartupAdmission {
+            boot_id,
+            idempotency_key: &format!("startup/{boot_id}"),
+            request_digest: &request_digest,
+            instance_owner: state.instance_id,
+            execution_token,
+            global_lease_token,
+            route_lease_token,
+            ttl_seconds: ROUTE_APPLICATION_LEASE_SECONDS,
+        },
     )
-    .bind(boot_id)
-    .bind(format!("startup/{boot_id}"))
-    .bind(request_digest)
-    .bind(state.instance_id)
-    .bind(execution_token)
-    .bind(global_lease_token)
-    .bind(route_lease_token)
-    .bind(ROUTE_APPLICATION_LEASE_SECONDS)
-    .fetch_one(&state.persistence.ledger)
     .await
-    .map_err(DriverError::internal)?;
-    tracing::Span::current().record("route.outcome", row.0.as_str());
-    match row.0.as_str() {
+    .map_err(|error| DriverError::internal(error.to_string()))?;
+    tracing::Span::current().record("route.outcome", row.outcome.as_str());
+    match row.outcome.as_str() {
         "acquired" => Ok(StartupRouteAdmission::Acquired(StartupRouteLease {
             effect_run_id: row
-                .1
+                .effect_run_id
                 .ok_or_else(|| DriverError::internal("startup route run identity is missing"))?,
             execution_token,
             global_lease_token,
             route_lease_token,
             global_fence_token: row
-                .2
+                .global_fence_token
                 .ok_or_else(|| DriverError::internal("startup route fence is missing"))?,
         })),
-        "replay" if row.4.is_some() => Ok(StartupRouteAdmission::Replay),
+        "replay" if row.stored_response.is_some() => Ok(StartupRouteAdmission::Replay),
         "busy" | "route_busy" => Ok(StartupRouteAdmission::Unavailable("route_authority_busy")),
         "quarantined" | "route_quarantined" => Ok(StartupRouteAdmission::Unavailable(
             "route_authority_quarantined",
