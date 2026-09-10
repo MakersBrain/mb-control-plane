@@ -223,6 +223,7 @@ impl StartupRuntimeObservation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct StartupPublicationSeal {
     pub(super) candidate_count: usize,
+    pub(super) present_count: usize,
     pub(super) projection_set_digest: String,
 }
 
@@ -577,21 +578,29 @@ pub(super) async fn seal(
         &seal.projection_set_digest,
         "startup publication set digest is invalid",
     )?;
-    let sealed = sqlx::query_scalar::<_, bool>(
-        "select control.seal_staged_startup_route_publication($1,$2,$3,$4,$5,$6,$7,$8)",
+    let directory = startup_generation_fs::observe_generation_selector(
+        &state.config.route_root,
+        &lease.staging_selector,
     )
-    .bind(lease.effect_run_id)
+    .map_err(DriverError::internal)?;
+    let sealed = sqlx::query_scalar::<_, String>(
+        "select control.seal_route_set_startup_publication($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+    )
+    .bind(lease.publication_id)
     .bind(lease.instance_owner)
     .bind(lease.execution_token)
     .bind(lease.global_lease_token)
     .bind(lease.route_lease_token)
     .bind(lease.global_fence_token)
     .bind(count)
+    .bind(i32::try_from(seal.present_count).map_err(|_| contract_error("startup publication present count is invalid"))?)
     .bind(&seal.projection_set_digest)
+    .bind(pg_file_identity(directory.directory_device())?)
+    .bind(pg_file_identity(directory.directory_inode())?)
     .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
-    transition(sealed, "startup publication seal was fenced")
+    transition_outcome(sealed, "startup publication seal was fenced")
 }
 
 pub(super) async fn start_publication(
@@ -632,22 +641,28 @@ pub(super) async fn observe(
             "startup publication observation does not identify the candidate",
         ));
     }
-    let observed = sqlx::query_scalar::<_, bool>(
-        "select control.observe_staged_startup_route_publication($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+    let observed = sqlx::query_scalar::<_, String>(
+        "select control.observe_route_set_startup_publication($1,$2,$3,$4,$5,$6,$7,$8)",
     )
-    .bind(lease.effect_run_id)
+    .bind(lease.publication_id)
     .bind(lease.instance_owner)
     .bind(lease.execution_token)
     .bind(lease.global_lease_token)
     .bind(lease.route_lease_token)
     .bind(lease.global_fence_token)
     .bind(&observation.selector)
-    .bind(observation.effect_run_id)
-    .bind(observation.projection_set_digest.as_deref())
+    .bind(json!({
+        "protocol_version": 1,
+        "publication_id": lease.publication_id,
+        "publication_kind": "startup",
+        "startup_effect_run_id": lease.effect_run_id,
+        "global_fence_token": lease.global_fence_token,
+        "route_set_digest": observation.projection_set_digest,
+    }))
     .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
-    transition(observed, "startup publication observation was fenced")
+    transition_outcome(observed, "startup publication observation was fenced")
 }
 
 pub(super) async fn finish(
@@ -662,27 +677,26 @@ pub(super) async fn finish(
             "startup publication response count is invalid",
         ));
     }
-    let response = completion_response(
+    let _response = completion_response(
         lease.effect_run_id,
         lease.global_fence_token,
         seal,
         gateway_reload_digest,
     )?;
-    let finished = sqlx::query_scalar::<_, bool>(
-        "select control.finish_staged_startup_route_publication($1,$2,$3,$4,$5,$6,$7)",
+    let finished = sqlx::query_as::<_, (String, Value)>(
+        "select outcome,response from control.finish_route_set_startup_publication($1,$2,$3,$4,$5,$6)",
     )
-    .bind(lease.effect_run_id)
+    .bind(lease.publication_id)
     .bind(lease.instance_owner)
     .bind(lease.execution_token)
     .bind(lease.global_lease_token)
     .bind(lease.route_lease_token)
     .bind(lease.global_fence_token)
-    .bind(&response)
     .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
-    transition(finished, "startup publication finalization was fenced")?;
-    Ok(response)
+    transition_outcome(finished.0, "startup publication finalization was fenced")?;
+    Ok(finished.1)
 }
 
 pub(super) async fn abort(
@@ -1511,6 +1525,7 @@ fn interrupted_resolution(
                 claim.original_global_fence_token,
                 &StartupPublicationSeal {
                     candidate_count: seal.candidate_count,
+                    present_count: seal.present_count,
                     projection_set_digest: seal.projection_set_digest.clone(),
                 },
                 gateway_reload_digest,
@@ -1921,6 +1936,7 @@ mod tests {
         let effect_run_id = Uuid::new_v4();
         let seal = StartupPublicationSeal {
             candidate_count: 7,
+            present_count: 7,
             projection_set_digest: digest('a'),
         };
         let response = completion_response(effect_run_id, 9, &seal, &digest('b')).unwrap();

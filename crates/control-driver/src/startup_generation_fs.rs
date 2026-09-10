@@ -186,6 +186,12 @@ pub struct SealedStartupGeneration {
     present_route_count: usize,
 }
 
+impl SealedStartupGeneration {
+    pub fn present_route_count(&self) -> usize {
+        self.present_route_count
+    }
+}
+
 pub struct StartupGenerationSealer<'a> {
     generation: &'a mut StartupGeneration<Staging>,
     hasher: Sha256,
@@ -409,6 +415,10 @@ impl StartupGeneration<Sealed> {
 
     pub fn evidence(&self) -> &SealedStartupGeneration {
         &self.state.evidence
+    }
+
+    pub fn present_route_count(&self) -> usize {
+        self.state.evidence.present_route_count
     }
 
     pub fn into_unpublished(self) -> Result<UnpublishedGeneration, Box<RecoveryRequired>> {

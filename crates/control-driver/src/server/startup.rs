@@ -1724,6 +1724,7 @@ async fn execute_staged_startup_publication(
 
         let seal = startup_publication::StartupPublicationSeal {
             candidate_count: sealed.route_count,
+            present_count: sealed.present_route_count(),
             projection_set_digest: sealed.sealed_digest.clone(),
         };
         if seal.candidate_count != lease.reserved_count {
