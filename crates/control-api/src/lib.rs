@@ -5,6 +5,9 @@
 /// Idempotent command persistence types and request-key policy used by API handlers.
 pub mod command;
 
+/// Route authorization middleware and opaque authority proofs.
+pub mod composition;
+
 /// Startup construction of least-capability API route state.
 pub mod application;
 /// Bearer-token verification and enabled-identity resolution.

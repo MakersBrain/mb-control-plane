@@ -8,9 +8,11 @@ use axum::extract::{RawPathParams, Request as AxumRequest};
 use axum::routing::MethodRouter;
 use control_api::authentication::WorkshopRouteMembership;
 pub(crate) use control_api::authentication::{PlatformPermission, Principal, VerifiedToken};
+pub(crate) use control_api::composition::{
+    InternalRouteAccess, InternalRouteAuthority, PlatformScope, WorkshopScope,
+};
 use control_api::router::{PublicRouteSpec, RouteAccess};
 
-use control_domain::{WorkshopPermission, WorkshopRole};
 use control_persistence::api_internal::InternalPersistence;
 
 fn platform_error(error: control_api::platform::PlatformError) -> ApiError {
@@ -91,76 +93,6 @@ impl control_api::internal::InternalEffects for RootInternalEffects {
                 .await
                 .map_err(|_| control_api::internal::InternalEffectError::Unavailable)
         })
-    }
-}
-
-/// Workshop authority admitted by the root route middleware.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct WorkshopScope {
-    pub workshop_id: Uuid,
-    pub principal_id: Uuid,
-    pub role: WorkshopRole,
-    pub authority_epoch: i32,
-    pub permission: WorkshopPermission,
-}
-
-/// Platform authority admitted by the root route middleware.
-#[derive(Debug, Clone)]
-pub(crate) struct PlatformScope {
-    principal: Principal,
-    permission: PlatformPermission,
-}
-
-impl PlatformScope {
-    pub(crate) fn new(principal: Principal, permission: PlatformPermission) -> Self {
-        Self {
-            principal,
-            permission,
-        }
-    }
-
-    pub(crate) fn principal(&self) -> &Principal {
-        &self.principal
-    }
-
-    pub(crate) fn permission(&self) -> PlatformPermission {
-        self.permission
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum InternalRouteAccess {
-    TenantBridgePath,
-    TenantBridgeBody,
-    InternalService,
-    MailEventGateway,
-    ReleasePublisher,
-    MetricsReader,
-}
-
-/// Opaque proof that the route guard authorized this exact internal request.
-///
-/// Construction stays private to this module so handlers cannot bypass the
-/// method-specific guard or repeat a credential lookup after admission.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct InternalRouteAuthority {
-    access: InternalRouteAccess,
-    workshop_id: Option<Uuid>,
-}
-
-impl InternalRouteAuthority {
-    pub(crate) fn require(
-        &self,
-        access: InternalRouteAccess,
-        workshop_id: Option<Uuid>,
-    ) -> ApiResult<()> {
-        if self.access == access && self.workshop_id == workshop_id {
-            Ok(())
-        } else {
-            Err(ApiError::Internal(anyhow::anyhow!(
-                "internal route authority does not match handler"
-            )))
-        }
     }
 }
 
@@ -1151,10 +1083,10 @@ async fn enforce_internal_route_access(
     {
         return error.into_response();
     }
-    request.extensions_mut().insert(InternalRouteAuthority {
-        access: authorization.access,
+    request.extensions_mut().insert(InternalRouteAuthority::new(
+        authorization.access,
         workshop_id,
-    });
+    ));
     next.run(request).await
 }
 
