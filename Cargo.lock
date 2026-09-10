@@ -701,6 +701,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "control-mail-gateway"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aws-lc-rs",
+ "axum",
+ "base64 0.22.1",
+ "control-http-client",
+ "control-runtime-secrets",
+ "opentelemetry",
+ "pem 4.0.0",
+ "reqwest",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "time",
+ "tokio",
+ "tower",
+ "tower-http 0.7.0",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "wiremock",
+]
+
+[[package]]
 name = "control-odoo-client"
 version = "0.1.0"
 dependencies = [
@@ -1992,6 +2021,7 @@ dependencies = [
  "control-extraction-client",
  "control-http-client",
  "control-invoice",
+ "control-mail-gateway",
  "control-odoo-client",
  "control-paperless-client",
  "control-persistence",

@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 
+use control_mail_gateway::{MailGatewayState, app};
 use control_process_runtime::{shutdown_signal, supervise_shutdown};
-use mb_control_plane::mail_gateway::{MailGatewayState, app};
 
 fn startup_failure(error_class: &'static str) -> ExitCode {
     // Configuration is deliberately validated before telemetry is initialized.

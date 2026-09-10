@@ -1,0 +1,37 @@
+[package]
+name = "control-mail-gateway"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+aws-lc-rs = "1"
+axum.workspace = true
+base64.workspace = true
+control-http-client = { path = "../control-http-client" }
+control-runtime-secrets = { path = "../control-runtime-secrets" }
+opentelemetry = "0.32"
+pem = "4.0.0"
+reqwest.workspace = true
+rustls-pki-types = { version = "1.15.1", features = ["std"] }
+rustls-webpki = { version = "0.103.14", features = ["aws-lc-rs", "alloc"] }
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+tokio.workspace = true
+tower-http = { version = "0.7", features = ["trace", "limit", "sensitive-headers"] }
+tracing.workspace = true
+tracing-opentelemetry = "0.33"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "time"] }
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+wiremock.workspace = true
+
+[lints]
+workspace = true

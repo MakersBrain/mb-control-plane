@@ -29,7 +29,63 @@ use url::Url;
 use uuid::Uuid;
 use webpki::{ALL_VERIFICATION_ALGS, EndEntityCert, KeyUsage, anchor_from_trusted_cert};
 
-use crate::outbound_http::TraceRequestBuilderExt as _;
+mod outbound_http {
+    use reqwest::header::HeaderValue;
+    use std::collections::HashMap;
+    use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+    pub trait TraceRequestBuilderExt: Sized {
+        fn with_current_trace_context(self) -> Self;
+    }
+    impl TraceRequestBuilderExt for reqwest::RequestBuilder {
+        fn with_current_trace_context(self) -> Self {
+            let mut carrier = HashMap::new();
+            opentelemetry::global::get_text_map_propagator(|p| {
+                p.inject_context(&tracing::Span::current().context(), &mut carrier)
+            });
+            let mut request = self;
+            let mut injected = false;
+            if let Some(value) = carrier.get("traceparent") {
+                if let Ok(mut value) = HeaderValue::from_str(value) {
+                    value.set_sensitive(true);
+                    request = request.header("traceparent", value);
+                    injected = true;
+                }
+            }
+            if injected && let Some(value) = carrier.get("tracestate") {
+                if let Ok(mut value) = HeaderValue::from_str(value) {
+                    value.set_sensitive(true);
+                    request = request.header("tracestate", value);
+                }
+            }
+            request
+        }
+    }
+}
+use outbound_http::TraceRequestBuilderExt as _;
+
+fn safe_error_class(error: &(dyn std::error::Error + 'static)) -> &'static str {
+    if error.is::<reqwest::Error>() {
+        "http_transport"
+    } else if error.is::<serde_json::Error>() {
+        "json_contract"
+    } else if error.is::<std::io::Error>() {
+        "io"
+    } else if error.is::<url::ParseError>() {
+        "url_contract"
+    } else {
+        "internal"
+    }
+}
+fn safe_anyhow_chain(error: &anyhow::Error) -> (Vec<&'static str>, bool) {
+    let mut chain = error
+        .chain()
+        .take(9)
+        .map(safe_error_class)
+        .collect::<Vec<_>>();
+    let truncated = chain.len() > 8;
+    chain.truncate(8);
+    (chain, truncated)
+}
 
 const SCALEWAY_ENDPOINT: &str =
     "https://api.scaleway.com/transactional-email/v1alpha1/regions/fr-par/emails";
@@ -443,7 +499,7 @@ async fn send(
                 provider = "scaleway-tem",
                 operation = "send-mail",
                 outcome = "transport-failure",
-                error_class = crate::error_reporting::safe_error_class(&error),
+                error_class = safe_error_class(&error),
                 "mail provider call failed"
             );
             if error.is_timeout() {
@@ -534,7 +590,7 @@ async fn receive_sns_event(
                         provider = "scaleway-sns",
                         operation = "confirm-subscription",
                         outcome = "transport-failure",
-                        error_class = crate::error_reporting::safe_error_class(&error),
+                        error_class = safe_error_class(&error),
                         "SNS confirmation call failed"
                     );
                     StatusCode::BAD_GATEWAY
@@ -571,8 +627,7 @@ async fn receive_sns_event(
                 .append(record.clone())
                 .await
                 .map_err(|error| {
-                    let (error_classes, error_chain_truncated) =
-                        crate::error_reporting::safe_anyhow_chain(&error);
+                    let (error_classes, error_chain_truncated) = safe_anyhow_chain(&error);
                     tracing::error!(
                         ?error_classes,
                         error_chain_truncated,
@@ -606,7 +661,7 @@ async fn publish_delivery_event(
                 provider = "control-plane",
                 operation = "publish-delivery-event",
                 outcome = "transport-failure",
-                error_class = crate::error_reporting::safe_error_class(&error),
+                error_class = safe_error_class(&error),
                 "delivery event publication failed"
             );
             StatusCode::BAD_GATEWAY
@@ -820,7 +875,7 @@ async fn signer_certificate(state: &MailGatewayState, url: Url) -> Result<Vec<u8
                 provider = "scaleway-sns",
                 operation = "fetch-signing-certificate",
                 outcome = "transport-failure",
-                error_class = crate::error_reporting::safe_error_class(&error),
+                error_class = safe_error_class(&error),
                 "SNS signing certificate fetch failed"
             );
             StatusCode::BAD_GATEWAY
@@ -844,7 +899,7 @@ async fn signer_certificate(state: &MailGatewayState, url: Url) -> Result<Vec<u8
             provider = "scaleway-sns",
             operation = "read-signing-certificate",
             outcome = "transport-failure",
-            error_class = crate::error_reporting::safe_error_class(&error),
+            error_class = safe_error_class(&error),
             "SNS signing certificate response read failed"
         );
         StatusCode::BAD_GATEWAY
@@ -1214,6 +1269,37 @@ fn escape_html(value: &str) -> String {
 }
 
 #[cfg(test)]
+mod test_tracing {
+    use std::sync::{Condvar, Mutex, OnceLock};
+    static STATE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+    static INIT: OnceLock<()> = OnceLock::new();
+    pub struct SubscriberGuard;
+    pub fn subscriber_guard() -> SubscriberGuard {
+        INIT.get_or_init(|| {
+            tracing::subscriber::set_global_default(tracing_subscriber::registry()).unwrap();
+            tracing::callsite::rebuild_interest_cache();
+        });
+        let (s, c) = &STATE;
+        let mut held = s.lock().unwrap();
+        while *held {
+            held = c.wait(held).unwrap();
+        }
+        *held = true;
+        SubscriberGuard
+    }
+    pub fn refresh_interest_cache() {
+        tracing::callsite::rebuild_interest_cache();
+    }
+    impl Drop for SubscriberGuard {
+        fn drop(&mut self) {
+            let (s, c) = &STATE;
+            *s.lock().unwrap() = false;
+            c.notify_one();
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use axum::body::{Body, to_bytes};
@@ -1307,7 +1393,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn request_tracing_never_records_mail_secrets_or_personal_content() {
-        let _subscriber_guard = crate::test_tracing::subscriber_guard();
+        let _subscriber_guard = test_tracing::subscriber_guard();
         const TOKEN: &str = "mail-bearer-canary-never-log";
         const EMAIL: &str = "private-mail-canary@example.test";
         const PAYLOAD: &str = "mail-payload-and-model-result-canary";
@@ -1335,7 +1421,7 @@ mod tests {
         state.internal_token = TOKEN.into();
         let router = app(state);
         let response = tracing::dispatcher::with_default(&dispatch, || {
-            crate::test_tracing::refresh_interest_cache();
+            test_tracing::refresh_interest_cache();
             router.clone().oneshot(
                 Request::builder()
                     .method(Method::POST)
@@ -1364,7 +1450,7 @@ mod tests {
         .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
         let unmatched = tracing::dispatcher::with_default(&dispatch, || {
-            crate::test_tracing::refresh_interest_cache();
+            test_tracing::refresh_interest_cache();
             router.oneshot(
                 Request::builder()
                     .method(Method::GET)
