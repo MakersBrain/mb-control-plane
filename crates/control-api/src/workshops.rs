@@ -349,6 +349,17 @@ pub struct WorkshopScope {
     pub permission: WorkshopPermission,
 }
 
+/// Applies the executable authorization layers used by the host application.
+///
+/// The workshop package owns the route/access partition, while the process
+/// composition boundary owns the concrete bearer verifier and HTTP error
+/// projection. Keeping that boundary as a small trait prevents the route
+/// inventory from being duplicated in the root application.
+pub trait RouteProtection<S> {
+    /// Adds the host application's authorization layers to a route group.
+    fn protect(&self, router: Router<S>, access: RouteAccess) -> Router<S>;
+}
+
 /// Builds package-owned workshop routes. Authorization remains a composition concern.
 pub fn router<S>(
     state: Arc<WorkshopState>,
@@ -372,6 +383,37 @@ where
     S: Clone + Send + Sync + 'static,
 {
     router_impl(state, trace, origins, Some(access))
+}
+
+/// Builds the complete workshop route family with host-provided protection.
+///
+/// The access partition is deliberately kept beside the package-owned route
+/// handlers and metadata. The protection implementation remains injectable so
+/// the package does not depend on the root application's error type.
+pub fn authorized_router<S, P>(
+    state: Arc<WorkshopState>,
+    trace: TraceContextSupplier,
+    origins: IntegrationOrigins,
+    protection: &P,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+    P: RouteProtection<S>,
+{
+    let mut result = Router::new();
+    for access in [
+        RouteAccess::Authenticated,
+        RouteAccess::VerifiedBearer,
+        RouteAccess::Public,
+        RouteAccess::Workshop(WorkshopPermission::ViewWorkshop),
+        RouteAccess::Workshop(WorkshopPermission::ManageMembers),
+        RouteAccess::Workshop(WorkshopPermission::TransferOwnership),
+        RouteAccess::Workshop(WorkshopPermission::ManageModules),
+    ] {
+        let routes = router_for_access(state.clone(), trace.clone(), origins.clone(), access);
+        result = result.merge(protection.protect(routes, access));
+    }
+    result
 }
 
 fn router_impl<S>(

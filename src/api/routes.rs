@@ -948,19 +948,22 @@ where
     reads.merge(mutations)
 }
 
-fn workshops_router<S>(
+#[derive(Clone)]
+struct WorkshopRouteProtection {
     lookup: Arc<dyn RouteAuthorizationLookup>,
-    state: Arc<control_api::workshops::WorkshopState>,
-    origins: control_api::workshops::IntegrationOrigins,
-) -> Router<S>
+}
+
+impl<S> control_api::workshops::RouteProtection<S> for WorkshopRouteProtection
 where
     S: Clone + Send + Sync + 'static,
 {
-    let trace = Arc::new(control_api::trace_context::current_trace_context);
-    let auth = |router: Router<S>, access| {
+    fn protect(&self, router: Router<S>, access: RouteAccess) -> Router<S> {
+        if access == RouteAccess::Public {
+            return router;
+        }
         let router = router.route_layer(axum::middleware::from_fn_with_state(
             RouteAuthorization {
-                lookup: lookup.clone(),
+                lookup: self.lookup.clone(),
                 access,
             },
             enforce_route_access,
@@ -970,30 +973,24 @@ where
         } else {
             router
         }
-    };
-    let mut result = Router::new();
-    for access in [
-        RouteAccess::Authenticated,
-        RouteAccess::VerifiedBearer,
-        RouteAccess::Public,
-        RouteAccess::Workshop(WorkshopPermission::ViewWorkshop),
-        RouteAccess::Workshop(WorkshopPermission::ManageMembers),
-        RouteAccess::Workshop(WorkshopPermission::TransferOwnership),
-        RouteAccess::Workshop(WorkshopPermission::ManageModules),
-    ] {
-        let router = control_api::workshops::router_for_access(
-            state.clone(),
-            trace.clone(),
-            origins.clone(),
-            access,
-        );
-        result = result.merge(if access == RouteAccess::Public {
-            router
-        } else {
-            auth(router, access)
-        });
     }
-    result
+}
+
+fn workshops_router<S>(
+    lookup: Arc<dyn RouteAuthorizationLookup>,
+    state: Arc<control_api::workshops::WorkshopState>,
+    origins: control_api::workshops::IntegrationOrigins,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let trace = Arc::new(control_api::trace_context::current_trace_context);
+    control_api::workshops::authorized_router(
+        state,
+        trace,
+        origins,
+        &WorkshopRouteProtection { lookup },
+    )
 }
 
 async fn bridge_webshop_domain_scope(
