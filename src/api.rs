@@ -210,22 +210,35 @@ fn app_with_route_lookup(
         .parse()
         .expect("validated CORS origin is a header value");
     let http_metrics = Arc::new(control_api::metrics::HttpMetrics::new());
+    let route_states = control_api::application::route_states(
+        state.store.clone(),
+        state.tenant_store.clone(),
+        state.invitation_verifier.clone(),
+        &state.public_origin,
+        &state.tenant_domain,
+        state.tenant_public_port,
+        &state.invitation_signing_key_id,
+        state.allow_self_signup,
+        &state.operator_emails,
+        state.request_timeout,
+        state.transport.clone(),
+    );
     routes::build(
         route_lookup,
-        identity_link_state(&state),
-        operation_state(&state),
-        workshop_state(&state),
-        workshop_origins(&state),
-        email_domains_state(&state),
-        smtp_state(&state),
-        recovery_state(&state),
-        carrier_secrets_state(&state),
-        domains_state(&state),
-        webshop_state(&state),
-        platform_read_state(&state),
-        platform_mutation_state(&state),
-        platform_privacy_mutation_state(&state),
-        platform_release_mutation_state(&state),
+        route_states.identity_link.clone(),
+        route_states.operations.clone(),
+        route_states.workshops.clone(),
+        route_states.workshop_origins.clone(),
+        route_states.email_domains.clone(),
+        route_states.smtp.clone(),
+        route_states.recovery.clone(),
+        route_states.carrier_secrets.clone(),
+        route_states.domains.clone(),
+        route_states.webshop.clone(),
+        route_states.platform_read.clone(),
+        route_states.platform_mutation.clone(),
+        route_states.platform_privacy_mutation.clone(),
+        route_states.platform_release_mutation.clone(),
     )
         .merge(routes::build_internal(
             state.clone(),
@@ -238,8 +251,8 @@ fn app_with_route_lookup(
             )),
             Arc::new(routes::internal_state(&state)),
             routes::internal_effects(state.clone()),
-            carrier_secrets_state(&state),
-            platform_release_mutation_state(&state),
+            route_states.carrier_secrets,
+            route_states.platform_release_mutation,
         ))
         .merge(control_api::router::live_router::<Arc<AppState>>())
         .merge(control_api::router::readiness_router::<Arc<AppState>>(
