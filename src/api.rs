@@ -37,11 +37,6 @@ use control_api::request_id::{REQUEST_ID_HEADER, RequestId as HttpRequestId, ens
 use control_api::trace_context::remote_trace_context;
 
 pub(crate) mod routes;
-pub(crate) use control_api::platform::AdoptReleaseBody;
-pub(crate) use control_api::platform::DeleteWorkshopBody;
-pub(crate) use control_api::workshops::{
-    CreateWorkshop, InvitationTokenBody, InviteBody, RoleBody, TransferBody,
-};
 
 type ApiResult<T> = Result<T, ApiError>;
 
