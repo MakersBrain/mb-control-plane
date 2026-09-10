@@ -2746,6 +2746,13 @@ API code supplies only application-specific scope and bearer authorization
 composition for those routes; the complete API ownership row remains open
 until the remaining root route families move as a unit.
 
+Driver composition checkpoint (2026-09-10): OIDC/Rauthy tenant-client
+provisioning policy, payload validation, bounded response handling, and
+semantic tests now live in `control-driver::oidc`. Root driver services retain
+only traced HTTP/configuration composition for this capability; the complete
+driver ownership row remains open for the remaining route, runtime, and
+recovery orchestration.
+
 Checklist audit (2026-09-10): five definition-of-complete rows remain open:
 the complete `control-api` and `control-driver` ownership rows,
 compatibility-root elimination, and the two live Docker/release gates. The
