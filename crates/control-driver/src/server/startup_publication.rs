@@ -149,6 +149,7 @@ pub(super) struct StagedStartupRoute {
     pub(super) public_hostname: Option<String>,
     pub(super) generation: i64,
     pub(super) projection_digest: String,
+    pub(super) baseline_applied_rendered_digest: Option<String>,
     pub(super) disposition: RouteDisposition,
     pub(super) action: RouteAction,
     pub(super) paperless_mode: PaperlessRouteMode,
@@ -314,6 +315,7 @@ struct RouteRow {
     public_hostname: Option<String>,
     generation: i64,
     projection_digest: String,
+    baseline_applied_rendered_digest: Option<String>,
     disposition: String,
     action: String,
     paperless_mode: String,
@@ -492,10 +494,11 @@ pub(super) async fn read_batch(
                 paperless_service_id,paperless_service_health,
                 paperless_service_base_url,paperless_service_desired_epoch,
                 paperless_service_applied_epoch,paperless_runtime_spec,
-                unresolved_operation,route_fence_token,projection
-           from control.read_staged_startup_route_batch($1,$2,$3,$4,$5,$6,$7,$8)",
+                unresolved_operation,route_fence_token,canonical_projection as projection,
+                baseline_applied_rendered_digest
+           from control.read_route_set_startup_snapshot_batch($1,$2,$3,$4,$5,$6,$7,$8)",
     )
-    .bind(lease.effect_run_id)
+    .bind(lease.publication_id)
     .bind(lease.instance_owner)
     .bind(lease.execution_token)
     .bind(lease.global_lease_token)
@@ -535,42 +538,32 @@ pub(super) async fn record_candidate(
     validate_route(route)?;
     validate_sha256(rendered_digest, "startup rendered digest is invalid")?;
     validate_runtime_observation(lease, route, observation)?;
-    let candidate_evidence = json!({
-        "effect_run_id": lease.effect_run_id,
-        "workshop_id": route.workshop_id,
-        "generation": route.generation,
-        "projection_digest": route.projection_digest,
-        "disposition": route.disposition.as_str(),
-        "action": route.action.as_str(),
-        "route_fence_token": route.route_fence_token,
-        "rendered_digest": rendered_digest,
-        "runtime_evidence": observation.evidence,
-    });
-    let recorded = sqlx::query_scalar::<_, bool>(
-        "select control.record_staged_startup_route_candidate(
-            $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)",
+    let recorded = sqlx::query_scalar::<_, String>(
+        "select control.record_route_set_startup_entry(
+            $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)",
     )
-    .bind(lease.effect_run_id)
+    .bind(lease.publication_id)
     .bind(lease.instance_owner)
     .bind(lease.execution_token)
     .bind(lease.global_lease_token)
     .bind(lease.route_lease_token)
     .bind(lease.global_fence_token)
-    .bind(expected_after)
     .bind(route.workshop_id)
     .bind(route.generation)
     .bind(&route.projection_digest)
     .bind(route.disposition.as_str())
-    .bind(route.action.as_str())
+    .bind(route.baseline_applied_rendered_digest.as_deref())
     .bind(route.route_fence_token)
     .bind(observation.outcome.as_str())
     .bind(&observation.evidence)
     .bind(rendered_digest)
-    .bind(candidate_evidence)
     .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
-    transition(recorded, "startup publication candidate was fenced")
+    if expected_after.is_some_and(|cursor| route.workshop_id <= cursor) {
+        return Err(contract_error("startup publication candidate cursor regressed"));
+    }
+    transition_outcome(recorded, "startup publication candidate was fenced")
 }
 
 pub(super) async fn seal(
@@ -1047,6 +1040,7 @@ fn validate_route_rows(
             public_hostname: row.public_hostname,
             generation: row.generation,
             projection_digest: row.projection_digest,
+            baseline_applied_rendered_digest: row.baseline_applied_rendered_digest,
             disposition: RouteDisposition::parse(&row.disposition)?,
             action: RouteAction::parse(&row.action)?,
             paperless_mode: PaperlessRouteMode::parse(&row.paperless_mode)?,
@@ -1835,6 +1829,7 @@ mod tests {
             public_hostname: Some("tenant.example.test".into()),
             generation: 3,
             projection_digest,
+            baseline_applied_rendered_digest: None,
             disposition: RouteDisposition::Present,
             action: RouteAction::Render,
             paperless_mode: PaperlessRouteMode::ReadOnly,
