@@ -2766,6 +2766,12 @@ in `control-driver::quadlet`. Root driver wiring retains only configuration
 resolution and orchestration; the remaining driver work is the coupled route,
 recovery, release, and startup application boundary.
 
+Root compatibility cleanup checkpoint (2026-09-10): obsolete API type
+re-exports were removed after the OpenAPI and workshop route moves. The root
+crate now exposes no duplicate API contracts from those families; remaining
+root code is executable middleware/composition and the coupled driver
+orchestration documented above.
+
 Checklist audit (2026-09-10): five definition-of-complete rows remain open:
 the complete `control-api` and `control-driver` ownership rows,
 compatibility-root elimination, and the two live Docker/release gates. The
