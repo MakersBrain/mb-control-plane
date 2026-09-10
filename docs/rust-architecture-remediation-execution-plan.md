@@ -2740,6 +2740,12 @@ and bounded process error classification. Its package suite passes 149 tests
 (one disposable Rauthy integration test remains ignored); the root worker
 binary is limited to tracing hooks and exit-code projection.
 
+API composition checkpoint (2026-09-10): the public OpenAPI schema registry
+and workshop authorization-policy partition now live in `control-api`. Root
+API code supplies only application-specific scope and bearer authorization
+composition for those routes; the complete API ownership row remains open
+until the remaining root route families move as a unit.
+
 Checklist audit (2026-09-10): five definition-of-complete rows remain open:
 the complete `control-api` and `control-driver` ownership rows,
 compatibility-root elimination, and the two live Docker/release gates. The
