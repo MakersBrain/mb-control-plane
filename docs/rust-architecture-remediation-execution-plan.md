@@ -2766,6 +2766,14 @@ in `control-driver::quadlet`. Root driver wiring retains only configuration
 resolution and orchestration; the remaining driver work is the coupled route,
 recovery, release, and startup application boundary.
 
+Startup admission checkpoint (2026-09-10): the driver now calls the
+package-owned `admit_route_set_startup_publication` API instead of the root
+legacy admission wrapper. This exposed the next deliberate migration boundary:
+the generation-v1 SQL admission function still delegates internally to the
+renamed flat-v1 writer, whose guard correctly returns `busy` in generation-v1.
+Completing the Docker recovery row therefore requires implementing the
+generation-v1 SQL admission/effect path, not changing fixture protocol flags.
+
 Root compatibility cleanup checkpoint (2026-09-10): obsolete API type
 re-exports were removed after the OpenAPI and workshop route moves. The root
 crate now exposes no duplicate API contracts from those families; remaining
