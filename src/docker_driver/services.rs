@@ -1,6 +1,76 @@
 use super::*;
 
 use crate::outbound_http::TraceRequestBuilderExt as _;
+use async_trait::async_trait;
+
+struct RauthyOidcTransport<'a>(&'a reqwest::Client);
+
+#[async_trait]
+impl control_driver::oidc::OidcTransport for RauthyOidcTransport<'_> {
+    async fn get(&self, url: &str) -> Result<control_driver::oidc::OidcResponse, String> {
+        let response = self
+            .0
+            .get(url)
+            .with_current_trace_context()
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(control_driver::oidc::OidcResponse {
+            status: response.status().as_u16(),
+            body: response
+                .bytes()
+                .await
+                .map_err(|error| error.to_string())?
+                .to_vec(),
+        })
+    }
+
+    async fn post_json(
+        &self,
+        url: &str,
+        body: Value,
+    ) -> Result<control_driver::oidc::OidcResponse, String> {
+        let response = self
+            .0
+            .post(url)
+            .json(&body)
+            .with_current_trace_context()
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(control_driver::oidc::OidcResponse {
+            status: response.status().as_u16(),
+            body: response
+                .bytes()
+                .await
+                .map_err(|error| error.to_string())?
+                .to_vec(),
+        })
+    }
+
+    async fn put_json(
+        &self,
+        url: &str,
+        body: Value,
+    ) -> Result<control_driver::oidc::OidcResponse, String> {
+        let response = self
+            .0
+            .put(url)
+            .json(&body)
+            .with_current_trace_context()
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(control_driver::oidc::OidcResponse {
+            status: response.status().as_u16(),
+            body: response
+                .bytes()
+                .await
+                .map_err(|error| error.to_string())?
+                .to_vec(),
+        })
+    }
+}
 
 pub(super) async fn ensure_redis_acl(
     address: &str,
@@ -19,118 +89,17 @@ pub(super) async fn ensure_oidc_clients(
     odoo_hostname: &str,
     paperless_hostname: Option<&str>,
 ) -> Result<(String, Option<(String, String)>), DriverError> {
-    let odoo_id = format!("mb-odoo-{tenant_key}");
     let odoo_origin = state.config.public_origin(odoo_hostname);
-    ensure_rauthy_client(
-        state,
-        &odoo_id,
-        "MakersBrain Odoo",
-        false,
-        &format!("{odoo_origin}/auth_oauth/signin"),
-        &format!("{odoo_origin}/web/login"),
+    let paperless_origin = paperless_hostname.map(|hostname| state.config.public_origin(hostname));
+    control_driver::oidc::ensure_clients(
+        &RauthyOidcTransport(&state.transport.rauthy),
+        &state.config.rauthy_admin_url,
+        tenant_key,
+        &odoo_origin,
+        paperless_origin.as_deref(),
     )
-    .await?;
-    let Some(paperless_hostname) = paperless_hostname else {
-        return Ok((odoo_id, None));
-    };
-    let paperless_id = format!("mb-paperless-{tenant_key}");
-    let paperless_origin = state.config.public_origin(paperless_hostname);
-    ensure_rauthy_client(
-        state,
-        &paperless_id,
-        "MakersBrain Documents",
-        true,
-        &format!("{paperless_origin}/accounts/oidc/rauthy/login/callback/"),
-        &format!("{paperless_origin}/"),
-    )
-    .await?;
-    let response = state
-        .transport
-        .rauthy
-        .post(format!(
-            "{}/clients/{paperless_id}/secret",
-            state.config.rauthy_admin_url
-        ))
-        .json(&json!({}))
-        .with_current_trace_context()
-        .send()
-        .await
-        .map_err(DriverError::internal)?;
-    if !response.status().is_success() {
-        return Err(DriverError::internal(format!(
-            "Rauthy secret endpoint returned {}",
-            response.status()
-        )));
-    }
-    let secret = response
-        .json::<Value>()
-        .await
-        .map_err(DriverError::internal)?
-        .get("secret")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| DriverError::internal("Rauthy did not return a client secret"))?;
-    Ok((odoo_id, Some((paperless_id, secret))))
-}
-
-pub(super) async fn ensure_rauthy_client(
-    state: &DriverState,
-    id: &str,
-    name: &str,
-    confidential: bool,
-    redirect: &str,
-    logout: &str,
-) -> Result<(), DriverError> {
-    let endpoint = format!("{}/clients/{id}", state.config.rauthy_admin_url);
-    let response = state
-        .transport
-        .rauthy
-        .get(&endpoint)
-        .with_current_trace_context()
-        .send()
-        .await
-        .map_err(DriverError::internal)?;
-    if response.status() == StatusCode::NOT_FOUND {
-        let response = state
-            .transport.rauthy
-            .post(format!("{}/clients", state.config.rauthy_admin_url))
-            .json(&json!({"id":id,"name":name,"confidential":confidential,"redirect_uris":[redirect],"post_logout_redirect_uris":[logout]}))
-            .with_current_trace_context()
-            .send().await.map_err(DriverError::internal)?;
-        if !response.status().is_success() {
-            return Err(DriverError::internal(format!(
-                "Rauthy client create returned {}",
-                response.status()
-            )));
-        }
-    } else if !response.status().is_success() {
-        return Err(DriverError::internal(format!(
-            "Rauthy client lookup returned {}",
-            response.status()
-        )));
-    }
-    let origin = Url::parse(redirect)
-        .map_err(DriverError::internal)?
-        .origin()
-        .ascii_serialization();
-    let response = state.transport.rauthy.put(endpoint).json(&json!({
-        "name":name,"confidential":confidential,"redirect_uris":[redirect],
-        "post_logout_redirect_uris":[logout],"allowed_origins":[origin],"enabled":true,
-        "flows_enabled":["authorization_code","refresh_token"],"access_token_alg":"RS256",
-        // The MakersBrain code-flow adapter and centralized verifier accept RS256 only.
-        "id_token_alg":"RS256","auth_code_lifetime":60,"access_token_lifetime":300,
-        "scopes":["openid","profile","email"],"default_scopes":["openid","profile","email"],
-        "challenges":["S256"],"force_mfa":false,"client_uri":origin,
-        "contacts":null,"backchannel_logout_uri":null,"restrict_group_prefix":null,
-        "claims":null,"claims_at_root":false,"allowed_resources":null,"default_aud":null,"scim":null
-    })).with_current_trace_context().send().await.map_err(DriverError::internal)?;
-    if !response.status().is_success() {
-        return Err(DriverError::internal(format!(
-            "Rauthy client update returned {}",
-            response.status()
-        )));
-    }
-    Ok(())
+    .await
+    .map_err(|error| DriverError::internal(error.to_string()))
 }
 
 pub(super) async fn ensure_odoo_database(

@@ -14,6 +14,8 @@ pub mod filesystem;
 pub mod fleet_reconciliation;
 /// Cross-process authority for effects on the shared Odoo runtime.
 pub mod host_guard;
+/// OIDC client provisioning policy and transport contract.
+pub mod oidc;
 /// Physical database identity derivation before privileged provisioning effects.
 pub mod provisioning;
 /// Stable recovery-manifest and storage contracts.
