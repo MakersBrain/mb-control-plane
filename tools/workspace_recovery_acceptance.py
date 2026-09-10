@@ -536,7 +536,11 @@ values('shared-odoo','blue','{release}','active','{runtime['subject_digest']}',
  '{DIGITS['runtime_manifest']}','{DIGITS['runtime_config']}','{DIGITS['extension_subject']}',
  '{DIGITS['extension_manifest']}','{DIGITS['extension_config']}','{DIGITS['payload']}',
  '{extension_volume}','{qualification}','{DIGITS['bridge']}',{sql_literal(manifest['addons'])}::jsonb,
- now(),now(),now(),'{{"workspace_fixture":true}}'::jsonb)
+ now(),now(),now(),jsonb_build_object(
+   'workspace_fixture',true,
+   'runtime_deployment_ref','{runtime['deployment_ref']}',
+   'runtime_config_digest','{DIGITS['runtime_config']}'
+ ))
 on conflict(runtime_key,slot) do nothing;
 """
     psql(workspace, insert)
