@@ -503,7 +503,7 @@ begin
   return query select 'initialization_required',null::uuid,null::uuid,null::bigint,v_fleet_count,null::text,
    null::text,null::text,null::text,null::text,null::text,null::bigint,null::boolean,null::jsonb; return;
  end if;
- select * into strict v_admission from control.admit_startup_route_rebuild_flat_v1(
+ select * into strict v_admission from control.admit_startup_route_rebuild_generation_v1(
   p_boot_id,p_idempotency_key,p_request_digest,p_instance_owner,p_execution_token,
   p_global_lease_token,p_route_lease_token,p_ttl_seconds);
  if v_admission.outcome<>'acquired' then

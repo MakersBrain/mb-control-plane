@@ -58,7 +58,7 @@ end $function$;
 
 alter function control.admit_startup_route_rebuild(
  uuid,text,text,uuid,uuid,uuid,uuid,integer
-) rename to admit_startup_route_rebuild_flat_v1;
+) rename to admit_startup_route_rebuild_impl;
 
 create function control.admit_startup_route_rebuild(
  p_boot_id uuid,p_idempotency_key text,p_request_digest text,p_instance_owner uuid,
@@ -75,7 +75,50 @@ begin
   return query select 'busy'::text,null::uuid,null::bigint,null::integer,null::jsonb;
   return;
  end if;
- return query select * from control.admit_startup_route_rebuild_flat_v1(
+ return query select * from control.admit_startup_route_rebuild_impl(
+  p_boot_id,p_idempotency_key,p_request_digest,p_instance_owner,p_execution_token,
+  p_global_lease_token,p_route_lease_token,p_ttl_seconds);
+end $function$;
+
+-- Keep the implementation private behind an explicitly flat-v1 capability.
+-- Generation-v1 admission uses the same complete reservation/effect semantics,
+-- but must not delegate through the flat-v1 protocol guard.
+create function control.admit_startup_route_rebuild_flat_v1(
+ p_boot_id uuid,p_idempotency_key text,p_request_digest text,p_instance_owner uuid,
+ p_execution_token uuid,p_global_lease_token uuid,p_route_lease_token uuid,
+ p_ttl_seconds integer
+) returns table(outcome text,effect_run_id uuid,global_fence_token bigint,
+ reserved_count integer,stored_response jsonb)
+language plpgsql security definer set search_path=pg_catalog,control as $function$
+declare v_mode text;
+begin
+ select mode into strict v_mode from control.route_set_publication_protocol_state
+ where singleton for update;
+ if v_mode<>'flat_v1' then
+  return query select 'busy'::text,null::uuid,null::bigint,null::integer,null::jsonb;
+  return;
+ end if;
+ return query select * from control.admit_startup_route_rebuild_impl(
+  p_boot_id,p_idempotency_key,p_request_digest,p_instance_owner,p_execution_token,
+  p_global_lease_token,p_route_lease_token,p_ttl_seconds);
+end $function$;
+
+create function control.admit_startup_route_rebuild_generation_v1(
+ p_boot_id uuid,p_idempotency_key text,p_request_digest text,p_instance_owner uuid,
+ p_execution_token uuid,p_global_lease_token uuid,p_route_lease_token uuid,
+ p_ttl_seconds integer
+) returns table(outcome text,effect_run_id uuid,global_fence_token bigint,
+ reserved_count integer,stored_response jsonb)
+language plpgsql security definer set search_path=pg_catalog,control as $function$
+declare v_mode text;
+begin
+ select mode into strict v_mode from control.route_set_publication_protocol_state
+ where singleton for update;
+ if v_mode<>'generation_v1' then
+  return query select 'busy'::text,null::uuid,null::bigint,null::integer,null::jsonb;
+  return;
+ end if;
+ return query select * from control.admit_startup_route_rebuild_impl(
   p_boot_id,p_idempotency_key,p_request_digest,p_instance_owner,p_execution_token,
   p_global_lease_token,p_route_lease_token,p_ttl_seconds);
 end $function$;
@@ -310,6 +353,10 @@ revoke all on function control.admit_workshop_route_maintenance_flat_v1(
  uuid,integer,text,uuid,text,text,text,uuid,uuid,uuid,integer) from public;
 revoke all on function control.admit_startup_route_rebuild_flat_v1(
  uuid,text,text,uuid,uuid,uuid,uuid,integer) from public;
+revoke all on function control.admit_startup_route_rebuild_impl(
+ uuid,text,text,uuid,uuid,uuid,uuid,integer) from public;
+revoke all on function control.admit_startup_route_rebuild_generation_v1(
+ uuid,text,text,uuid,uuid,uuid,uuid,integer) from public;
 revoke all on function control.claim_interrupted_startup_route_publication_flat_v1(
  uuid,uuid,integer) from public;
 revoke all on function control.claim_workshop_route_maintenance_exit_flat_v1(
@@ -367,6 +414,8 @@ begin
    execute format('revoke all on function control.admit_workshop_route_application_flat_v1(uuid,integer,text,uuid,text,text,text,bigint,text,uuid,uuid,uuid,integer) from %I',v_role);
    execute format('revoke all on function control.admit_workshop_route_maintenance_flat_v1(uuid,integer,text,uuid,text,text,text,uuid,uuid,uuid,integer) from %I',v_role);
    execute format('revoke all on function control.admit_startup_route_rebuild_flat_v1(uuid,text,text,uuid,uuid,uuid,uuid,integer) from %I',v_role);
+   execute format('revoke all on function control.admit_startup_route_rebuild_impl(uuid,text,text,uuid,uuid,uuid,uuid,integer) from %I',v_role);
+   execute format('revoke all on function control.admit_startup_route_rebuild_generation_v1(uuid,text,text,uuid,uuid,uuid,uuid,integer) from %I',v_role);
    execute format('revoke all on function control.claim_interrupted_startup_route_publication_flat_v1(uuid,uuid,integer) from %I',v_role);
    execute format('revoke all on function control.claim_workshop_route_maintenance_exit_flat_v1(uuid,uuid,integer,text,uuid,uuid,uuid,integer) from %I',v_role);
    execute format('revoke all on function control.admit_release_driver_operation_flat_v1(uuid,integer,text,text,text,uuid,text,uuid,uuid,uuid,integer) from %I',v_role);
