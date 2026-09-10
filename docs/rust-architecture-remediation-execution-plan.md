@@ -2795,6 +2795,20 @@ crate now exposes no duplicate API contracts from those families; remaining
 root code is executable middleware/composition and the coupled driver
 orchestration documented above.
 
+API composition checkpoint (2026-09-10): route authority proofs, public and
+internal authorization lookup capabilities, middleware admission helpers, and
+metrics-scope enforcement now live in `control-api::composition`. The root
+route module supplies only its application-specific persistence adapter and
+process composition. Package verification remains green (`control-api` 111
+tests passed); the compatibility-root row remains open until the remaining
+handler/composition code is fully relocated.
+
+Recovery fixture checkpoint (2026-09-10): the disposable recovery fixture now
+seeds `runtime_deployment_ref` and `runtime_config_digest`, which are required
+for generation-v1 runtime identity admission. A clean live run is still
+blocked by the running stack's stale legacy startup function; the suite must
+be rerun after recreating the disposable database and migration image.
+
 Checklist audit (2026-09-10): four definition-of-complete rows remain open:
 the complete `control-api` ownership row, compatibility-root elimination, and
 the two live Docker/release gates. The worker and driver ownership rows are now
