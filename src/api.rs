@@ -63,6 +63,9 @@ pub struct AppState {
     transport: control_api::transport::ApiTransportConfig,
 }
 
+// Test-only constructors support the route-matrix tests, while production
+// application wiring remains centralized in `control_api::application`.
+#[cfg(test)]
 fn identity_link_state(state: &AppState) -> Arc<control_api::identity::IdentityLinkState> {
     Arc::new(control_api::identity::IdentityLinkState::new(
         control_persistence::api_authentication::IdentityLinkStore::new(state.store.clone()),
@@ -70,6 +73,7 @@ fn identity_link_state(state: &AppState) -> Arc<control_api::identity::IdentityL
     ))
 }
 
+#[cfg(test)]
 fn workshop_state(state: &AppState) -> Arc<control_api::workshops::WorkshopState> {
     Arc::new(control_api::workshops::WorkshopState::new(
         control_persistence::api_workshops::WorkshopPersistence::new(
@@ -82,12 +86,139 @@ fn workshop_state(state: &AppState) -> Arc<control_api::workshops::WorkshopState
     ))
 }
 
+#[cfg(test)]
 pub(crate) fn workshop_origins(state: &AppState) -> control_api::workshops::IntegrationOrigins {
     control_api::workshops::IntegrationOrigins {
         scheme: state.public_origin.scheme().to_owned(),
         tenant_domain: state.tenant_domain.clone(),
         tenant_public_port: state.tenant_public_port,
     }
+}
+
+#[cfg(test)]
+fn operation_state(state: &AppState) -> Arc<control_api::operations::OperationState> {
+    Arc::new(control_api::operations::OperationState::new(
+        control_persistence::api_operations::OperationPersistence::new(state.store.clone()),
+        control_persistence::api_authentication::CurrentIdentityStore::new(state.store.clone()),
+        state.operator_emails.clone(),
+    ))
+}
+
+#[cfg(test)]
+fn email_domains_state(state: &AppState) -> Arc<control_api::email_domains::EmailDomainsState> {
+    Arc::new(control_api::email_domains::EmailDomainsState::new(
+        state.tenant_store.clone(),
+        state.tenant_domain.clone(),
+    ))
+}
+
+#[cfg(test)]
+fn smtp_state(state: &AppState) -> Arc<control_api::smtp::SmtpState> {
+    Arc::new(control_api::smtp::SmtpState::new(
+        state.tenant_store.clone(),
+        state.request_timeout,
+    ))
+}
+
+#[cfg(test)]
+fn recovery_state(state: &AppState) -> Arc<control_api::recovery::RecoveryState> {
+    let driver = control_api::recovery::BackupDownloadDriver::try_new(
+        state.transport.deployment_driver_client.clone(),
+        &state.transport.deployment_driver_url,
+        &state.transport.deployment_driver_authorization,
+    )
+    .expect("startup validated deployment-driver capability");
+    Arc::new(control_api::recovery::RecoveryState::new(
+        control_persistence::api_recovery::RecoveryPersistence::new(
+            state.store.clone(),
+            state.tenant_store.clone(),
+        ),
+        driver,
+    ))
+}
+
+#[cfg(test)]
+fn carrier_secrets_state(
+    state: &AppState,
+) -> Arc<control_api::carrier_secrets::http::CarrierHttpState> {
+    Arc::new(control_api::carrier_secrets::http::CarrierHttpState::new(
+        state.store.clone(),
+        state.tenant_store.clone(),
+        state.transport.clone(),
+        state.request_timeout,
+    ))
+}
+
+#[cfg(test)]
+fn domains_state(state: &AppState) -> Arc<control_api::domains::DomainsState> {
+    Arc::new(control_api::domains::DomainsState::new(
+        control_persistence::api_domains::DomainPersistence::new(state.tenant_store.clone()),
+        state.tenant_domain.clone(),
+        state.transport.dns_client.clone(),
+    ))
+}
+
+#[cfg(test)]
+fn webshop_state(state: &AppState) -> Arc<control_api::webshop::WebshopState> {
+    Arc::new(control_api::webshop::WebshopState::new(
+        control_persistence::api_webshop::WebshopPersistence::new(state.tenant_store.clone()),
+        state.public_origin.scheme().to_owned(),
+        state.tenant_domain == "localhost",
+        state.tenant_public_port,
+    ))
+}
+
+#[cfg(test)]
+fn platform_read_state(state: &AppState) -> Arc<control_api::platform::PlatformReadState> {
+    Arc::new(control_api::platform::PlatformReadState::new(
+        control_persistence::api_platform::PlatformOverviewStore::new(state.store.clone()),
+        control_api::platform::PlatformServiceOrigins {
+            scheme: state.public_origin.scheme().to_owned(),
+            tenant_domain: state.tenant_domain.clone(),
+            tenant_public_port: state.tenant_public_port,
+        },
+    ))
+}
+
+#[cfg(test)]
+fn platform_mutation_state(state: &AppState) -> Arc<control_api::platform::PlatformMutationState> {
+    Arc::new(control_api::platform::PlatformMutationState::new(
+        control_persistence::api_platform::PlatformOverviewStore::new(state.store.clone()),
+        control_persistence::api_platform::PlatformMutationStore::new(
+            state.store.clone(),
+            state.tenant_store.clone(),
+        ),
+        state.tenant_domain.clone(),
+        Arc::new(control_api::trace_context::current_trace_context),
+    ))
+}
+
+#[cfg(test)]
+fn platform_privacy_mutation_state(
+    state: &AppState,
+) -> Arc<control_api::platform::PrivacyMutationState> {
+    Arc::new(control_api::platform::PrivacyMutationState::new(
+        control_persistence::api_platform::PlatformOverviewStore::new(state.store.clone()),
+        control_persistence::api_platform::PlatformMutationStore::new(
+            state.store.clone(),
+            state.tenant_store.clone(),
+        ),
+        Arc::new(control_api::trace_context::current_trace_context),
+    ))
+}
+
+#[cfg(test)]
+fn platform_release_mutation_state(
+    state: &AppState,
+) -> Arc<control_api::platform::ReleaseMutationState> {
+    Arc::new(control_api::platform::ReleaseMutationState::new(
+        control_persistence::api_platform::PlatformOverviewStore::new(state.store.clone()),
+        control_persistence::api_platform::PlatformMutationStore::new(
+            state.store.clone(),
+            state.tenant_store.clone(),
+        ),
+        Arc::new(control_api::trace_context::current_trace_context),
+    ))
 }
 
 impl AppState {
@@ -334,121 +465,6 @@ fn app_with_route_lookup(
         ]))
         .layer(axum::middleware::from_fn(ensure_request_id))
         .with_state(state)
-}
-
-fn operation_state(state: &AppState) -> Arc<control_api::operations::OperationState> {
-    Arc::new(control_api::operations::OperationState::new(
-        control_persistence::api_operations::OperationPersistence::new(state.store.clone()),
-        control_persistence::api_authentication::CurrentIdentityStore::new(state.store.clone()),
-        state.operator_emails.clone(),
-    ))
-}
-
-fn email_domains_state(state: &AppState) -> Arc<control_api::email_domains::EmailDomainsState> {
-    Arc::new(control_api::email_domains::EmailDomainsState::new(
-        state.tenant_store.clone(),
-        state.tenant_domain.clone(),
-    ))
-}
-
-fn smtp_state(state: &AppState) -> Arc<control_api::smtp::SmtpState> {
-    Arc::new(control_api::smtp::SmtpState::new(
-        state.tenant_store.clone(),
-        state.request_timeout,
-    ))
-}
-
-fn recovery_state(state: &AppState) -> Arc<control_api::recovery::RecoveryState> {
-    let driver = control_api::recovery::BackupDownloadDriver::try_new(
-        state.transport.deployment_driver_client.clone(),
-        &state.transport.deployment_driver_url,
-        &state.transport.deployment_driver_authorization,
-    )
-    .expect("startup validated deployment-driver capability");
-    Arc::new(control_api::recovery::RecoveryState::new(
-        control_persistence::api_recovery::RecoveryPersistence::new(
-            state.store.clone(),
-            state.tenant_store.clone(),
-        ),
-        driver,
-    ))
-}
-
-fn carrier_secrets_state(
-    state: &AppState,
-) -> Arc<control_api::carrier_secrets::http::CarrierHttpState> {
-    Arc::new(control_api::carrier_secrets::http::CarrierHttpState::new(
-        state.store.clone(),
-        state.tenant_store.clone(),
-        state.transport.clone(),
-        state.request_timeout,
-    ))
-}
-
-fn domains_state(state: &AppState) -> Arc<control_api::domains::DomainsState> {
-    Arc::new(control_api::domains::DomainsState::new(
-        control_persistence::api_domains::DomainPersistence::new(state.tenant_store.clone()),
-        state.tenant_domain.clone(),
-        state.transport.dns_client.clone(),
-    ))
-}
-
-fn webshop_state(state: &AppState) -> Arc<control_api::webshop::WebshopState> {
-    Arc::new(control_api::webshop::WebshopState::new(
-        control_persistence::api_webshop::WebshopPersistence::new(state.tenant_store.clone()),
-        state.public_origin.scheme().to_owned(),
-        state.tenant_domain == "localhost",
-        state.tenant_public_port,
-    ))
-}
-
-fn platform_read_state(state: &AppState) -> Arc<control_api::platform::PlatformReadState> {
-    Arc::new(control_api::platform::PlatformReadState::new(
-        control_persistence::api_platform::PlatformOverviewStore::new(state.store.clone()),
-        control_api::platform::PlatformServiceOrigins {
-            scheme: state.public_origin.scheme().to_owned(),
-            tenant_domain: state.tenant_domain.clone(),
-            tenant_public_port: state.tenant_public_port,
-        },
-    ))
-}
-
-fn platform_mutation_state(state: &AppState) -> Arc<control_api::platform::PlatformMutationState> {
-    Arc::new(control_api::platform::PlatformMutationState::new(
-        control_persistence::api_platform::PlatformOverviewStore::new(state.store.clone()),
-        control_persistence::api_platform::PlatformMutationStore::new(
-            state.store.clone(),
-            state.tenant_store.clone(),
-        ),
-        state.tenant_domain.clone(),
-        Arc::new(control_api::trace_context::current_trace_context),
-    ))
-}
-
-fn platform_privacy_mutation_state(
-    state: &AppState,
-) -> Arc<control_api::platform::PrivacyMutationState> {
-    Arc::new(control_api::platform::PrivacyMutationState::new(
-        control_persistence::api_platform::PlatformOverviewStore::new(state.store.clone()),
-        control_persistence::api_platform::PlatformMutationStore::new(
-            state.store.clone(),
-            state.tenant_store.clone(),
-        ),
-        Arc::new(control_api::trace_context::current_trace_context),
-    ))
-}
-
-fn platform_release_mutation_state(
-    state: &AppState,
-) -> Arc<control_api::platform::ReleaseMutationState> {
-    Arc::new(control_api::platform::ReleaseMutationState::new(
-        control_persistence::api_platform::PlatformOverviewStore::new(state.store.clone()),
-        control_persistence::api_platform::PlatformMutationStore::new(
-            state.store.clone(),
-            state.tenant_store.clone(),
-        ),
-        Arc::new(control_api::trace_context::current_trace_context),
-    ))
 }
 
 async fn enforce_privacy_production_gate(

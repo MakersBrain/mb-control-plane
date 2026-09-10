@@ -1,16 +1,19 @@
 #[cfg(test)]
 use std::time::Duration;
 
+#[cfg(test)]
 use reqwest::header::HeaderValue;
 
 /// Adds the current W3C trace context immediately before an outbound request is sent.
 ///
 /// This belongs on the request builder rather than the client builder: clients are
 /// long-lived, while the active span changes for every request and durable operation.
+#[cfg(test)]
 pub(crate) trait TraceRequestBuilderExt: Sized {
     fn with_current_trace_context(self) -> Self;
 }
 
+#[cfg(test)]
 impl TraceRequestBuilderExt for reqwest::RequestBuilder {
     fn with_current_trace_context(self) -> Self {
         let context = crate::telemetry::current_trace_context();
