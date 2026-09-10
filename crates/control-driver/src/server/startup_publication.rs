@@ -87,6 +87,10 @@ pub(super) struct ActiveRuntimeIdentity {
 
 #[derive(Clone, Debug)]
 pub(super) struct StartupPublicationLease {
+    /// Durable generation-v1 publication identity.
+    pub(super) publication_id: Uuid,
+    /// Boot identity bound at admission.
+    pub(super) boot_id: Uuid,
     pub(super) effect_run_id: Uuid,
     pub(super) instance_owner: Uuid,
     pub(super) execution_token: Uuid,
@@ -286,6 +290,7 @@ pub(super) enum InterruptedPublicationResolution {
 #[derive(sqlx::FromRow)]
 struct AdmissionRow {
     outcome: String,
+    publication_id: Option<Uuid>,
     effect_run_id: Option<Uuid>,
     global_fence_token: Option<i64>,
     reserved_count: Option<i32>,
@@ -356,13 +361,13 @@ pub(super) async fn admit(
     let global_lease_token = Uuid::new_v4();
     let route_lease_token = Uuid::new_v4();
     let rows = sqlx::query_as::<_, AdmissionRow>(
-        "select outcome,effect_run_id,global_fence_token,reserved_count,
+        "select outcome,publication_id,effect_run_id,global_fence_token,snapshot_count as reserved_count,
                 staging_selector,prior_selector,active_runtime_slot,
                 active_runtime_release_id,active_runtime_subject_digest,
                 active_runtime_deployment_ref,active_runtime_config_digest,
                 active_runtime_slot_version,fleet_release_unresolved,stored_response
-           from control.admit_staged_startup_route_publication(
-                $1,$2,$3,$4,$5,$6,$7,$8,$9)",
+           from control.admit_route_set_startup_publication(
+                $1,$2,$3,$4,$5,$6,$7,$8,$9,1)",
     )
     .bind(request.boot_id)
     .bind(request.idempotency_key)
@@ -383,6 +388,7 @@ pub(super) async fn admit(
     tracing::Span::current().record("publication.outcome", row.outcome.as_str());
     parse_admission(
         row,
+        request.boot_id,
         state.instance_id,
         execution_token,
         global_lease_token,
@@ -815,6 +821,7 @@ async fn lease_transition_query(
 
 fn parse_admission(
     row: AdmissionRow,
+    boot_id: Uuid,
     instance_owner: Uuid,
     execution_token: Uuid,
     global_lease_token: Uuid,
@@ -822,6 +829,7 @@ fn parse_admission(
 ) -> Result<StartupPublicationAdmission, DriverError> {
     match row.outcome.as_str() {
         "acquired" => {
+            let publication_id = required(row.publication_id, "startup publication id is missing")?;
             let effect_run_id = required(row.effect_run_id, "startup publication run is missing")?;
             let global_fence_token = positive(
                 required(
@@ -851,6 +859,8 @@ fn parse_admission(
             )?;
             Ok(StartupPublicationAdmission::Acquired(Box::new(
                 StartupPublicationLease {
+                    publication_id,
+                    boot_id,
                     effect_run_id,
                     instance_owner,
                     execution_token,
@@ -1842,6 +1852,8 @@ mod tests {
 
     fn lease() -> StartupPublicationLease {
         StartupPublicationLease {
+            publication_id: Uuid::new_v4(),
+            boot_id: Uuid::new_v4(),
             effect_run_id: Uuid::new_v4(),
             instance_owner: Uuid::new_v4(),
             execution_token: Uuid::new_v4(),
