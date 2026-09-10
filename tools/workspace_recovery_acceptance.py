@@ -431,6 +431,22 @@ def driver(workspace: str, tenant: uuid.UUID, action: str, payload: object, key:
     return json.loads(output)
 
 
+def restart_driver(workspace: str) -> None:
+    command(["docker", "restart", f"mb-{workspace}-docker-driver-1"])
+    for _ in range(60):
+        try:
+            ready = command([
+                "docker", "exec", f"mb-{workspace}-docker-driver-1",
+                "sh", "-ec", "curl --fail --silent http://127.0.0.1:8080/health/ready",
+            ])
+            if '"backend_ready":true' in ready and '"routes_authoritative":true' in ready:
+                return
+        except subprocess.CalledProcessError:
+            pass
+        time.sleep(1)
+    raise SystemExit("deployment driver did not become ready after route protocol bootstrap")
+
+
 def prepare(workspace: str) -> None:
     if state_path(workspace).exists():
         state = load_state(workspace)
@@ -524,6 +540,18 @@ values('shared-odoo','blue','{release}','active','{runtime['subject_digest']}',
 on conflict(runtime_key,slot) do nothing;
 """
     psql(workspace, insert)
+
+    # A disposable database starts with the reviewed route protocol dormant.
+    # Activate the fixture protocol before adding a workshop, so the driver's
+    # first authoritative boot can establish the route-set baseline.
+    psql(workspace, """
+update control.route_set_publication_protocol_state
+   set mode='generation_v1', normal_ready=true, recovery_ready=true,
+       startup_ready=true, release_ready=true, activation_epoch=1,
+       activated_at=coalesce(activated_at, now()), updated_at=now()
+ where singleton;
+""")
+    restart_driver(workspace)
 
     tenant = uuid.uuid4()
     owner = uuid.uuid4()

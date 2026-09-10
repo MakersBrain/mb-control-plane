@@ -2646,9 +2646,10 @@ run reached backup successfully; a subsequent run exposed a stale
 synthetic-workspace purge. Migration `0050` now disables forced RLS only while
 backfilling and installing its composite foreign keys, then restores the
 force boundary; the migration digest ledger is updated accordingly. Infisical
-export and migration startup now succeed, but a clean database still needs an
-initial route-set startup baseline before the driver can become authoritative;
-the live recovery row therefore remains open pending that bootstrap fixture.
+export and migration startup now succeed. The acceptance fixture seeds the
+reviewed `generation_v1` protocol marker before adding its workshop and waits
+for an authoritative driver boot; the live recovery row remains open pending
+a successful end-to-end run from that bootstrap.
 
 Completion-boundary audit (2026-09-09): remaining root implementation is
 limited to coordinated application verticals (`api`, `mail_gateway`, and their
