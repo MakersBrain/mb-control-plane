@@ -2734,15 +2734,23 @@ root OpenAPI code retains route/document composition. These moves reduce root
 implementation while preserving the remaining full-application ownership
 boundaries called out below.
 
-Checklist audit (2026-09-09): six definition-of-complete rows remain open:
-the three complete-application ownership rows, compatibility-root elimination,
-and the two live Docker/release gates. All other rows are checked with current
+Worker ownership checkpoint (2026-09-10): `control-worker` now owns queue and
+process validation, startup ordering, telemetry lifetime, runtime construction,
+and bounded process error classification. Its package suite passes 149 tests
+(one disposable Rauthy integration test remains ignored); the root worker
+binary is limited to tracing hooks and exit-code projection.
+
+Checklist audit (2026-09-10): five definition-of-complete rows remain open:
+the complete `control-api` and `control-driver` ownership rows,
+compatibility-root elimination, and the two live Docker/release gates. The
+worker ownership row is now checked after moving process orchestration into
+`control-worker`. All other rows are checked with current
 static, package, or live-service evidence; no unchecked row is treated as
 complete by inference.
 
 ## Definition of complete
 
-- [ ] `control-worker` owns its complete application and builds/tests alone.
+- [x] `control-worker` owns its complete application and builds/tests alone.
 - [ ] `control-api` owns its complete application and builds/tests alone.
 - [ ] `control-driver` owns its complete application and builds/tests alone.
 - [x] No application has a normal dependency on the root, another application,
