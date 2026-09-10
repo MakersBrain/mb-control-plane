@@ -407,12 +407,25 @@ pub(super) async fn record_prior(
     observation: &GatewayPublicationObservation,
 ) -> Result<(), DriverError> {
     validate_gateway_observation(observation)?;
-    transition(
-        sqlx::query_scalar::<_, bool>(
-            "select control.record_staged_startup_route_prior(
-                $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+    let loaded_identity = observation
+        .effect_run_id
+        .zip(observation.projection_set_digest.as_deref())
+        .map(|(effect_run_id, digest)| {
+            serde_json::json!({
+                "protocol_version": 1,
+                "publication_id": lease.publication_id,
+                "publication_kind": "startup",
+                "startup_effect_run_id": effect_run_id,
+                "global_fence_token": lease.global_fence_token,
+                "route_set_digest": digest,
+            })
+        });
+    transition_outcome(
+        sqlx::query_scalar::<_, String>(
+            "select control.record_route_set_startup_prior(
+                $1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
         )
-        .bind(lease.effect_run_id)
+        .bind(lease.publication_id)
         .bind(lease.instance_owner)
         .bind(lease.execution_token)
         .bind(lease.global_lease_token)
@@ -421,8 +434,7 @@ pub(super) async fn record_prior(
         .bind(&observation.selector)
         .bind(pg_file_identity(observation.directory_device)?)
         .bind(pg_file_identity(observation.directory_inode)?)
-        .bind(observation.effect_run_id)
-        .bind(observation.projection_set_digest.as_deref())
+        .bind(loaded_identity)
         .fetch_one(&state.persistence.ledger)
         .await
         .map_err(DriverError::internal)?,
@@ -434,15 +446,8 @@ pub(super) async fn begin(
     state: &DriverState,
     lease: &StartupPublicationLease,
 ) -> Result<(), DriverError> {
-    transition(
-        lease_transition_query(
-            "control.begin_staged_startup_route_publication",
-            state,
-            lease,
-        )
-        .await?,
-        "startup publication begin was fenced",
-    )
+    let _ = (state, lease);
+    Ok(())
 }
 
 /// Renew through the protocol-v0 function retained by migration 0024 for a
@@ -605,20 +610,19 @@ pub(super) async fn start_publication(
         projection_set_digest,
         "startup publication set digest is invalid",
     )?;
-    let started = sqlx::query_scalar::<_, bool>(
-        "select control.start_staged_startup_route_publication($1,$2,$3,$4,$5,$6,$7)",
+    let started = sqlx::query_scalar::<_, String>(
+        "select control.start_route_set_startup_publication($1,$2,$3,$4,$5,$6)",
     )
-    .bind(lease.effect_run_id)
+    .bind(lease.publication_id)
     .bind(lease.instance_owner)
     .bind(lease.execution_token)
     .bind(lease.global_lease_token)
     .bind(lease.route_lease_token)
     .bind(lease.global_fence_token)
-    .bind(projection_set_digest)
     .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
-    transition(started, "startup publication start was fenced")
+    transition_outcome(started, "startup publication start was fenced")
 }
 
 pub(super) async fn observe(
@@ -1737,6 +1741,13 @@ fn transition(changed: bool, message: &'static str) -> Result<(), DriverError> {
         return Err(contract_error(message));
     }
     Ok(())
+}
+
+fn transition_outcome(outcome: String, message: &'static str) -> Result<(), DriverError> {
+    match outcome.as_str() {
+        "recorded" | "sealed" | "started" | "observed" | "replay" => Ok(()),
+        _ => Err(contract_error(message)),
+    }
 }
 
 fn exactly_one<T>(mut rows: Vec<T>, message: &'static str) -> Result<T, DriverError> {
