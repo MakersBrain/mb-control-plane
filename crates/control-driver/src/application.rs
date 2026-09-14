@@ -773,6 +773,11 @@ impl DriverError {
             error_class = "deployment_backend",
             "Docker deployment operation failed"
         );
+        // The class is all a response or a production log may carry. The
+        // underlying message is still the only way to tell one backend failure
+        // from another while developing, so keep it at debug, which is off
+        // unless an operator asks for it.
+        tracing::debug!(error = %_error, "deployment backend failure detail");
         Self(
             StatusCode::SERVICE_UNAVAILABLE,
             "deployment backend unavailable".into(),
