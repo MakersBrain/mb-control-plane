@@ -42,7 +42,19 @@ done < <(docker volume ls -q --filter "label=mb.workspace=$namespace")
 
 export_root=${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR is required}/makersbrain/$WORKSPACE
 if [ -e "$export_root" ]; then
-  case "$export_root" in "$XDG_RUNTIME_DIR/makersbrain/$WORKSPACE") rm -rf -- "$export_root" ;; *) exit 1 ;; esac
+  case "$export_root" in
+  "$XDG_RUNTIME_DIR/makersbrain/$WORKSPACE")
+    chmod -R u+w -- "$export_root"
+    rm -rf -- "$export_root"
+    ;;
+  *) exit 1 ;;
+  esac
+fi
+# The generated runtime directories are mode 0555 so containers can read them
+# without the workspace owner rewriting their contents. A read-only directory
+# also refuses unlink, so restore owner write before removing the tree.
+if [ -d "$SCRIPT_DIR/workspaces/$WORKSPACE" ]; then
+  chmod -R u+w -- "$SCRIPT_DIR/workspaces/$WORKSPACE"
 fi
 rm -rf -- "$SCRIPT_DIR/workspaces/$WORKSPACE"
 rm -f -- "$env_file"
