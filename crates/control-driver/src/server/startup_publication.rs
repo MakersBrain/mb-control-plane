@@ -12,6 +12,8 @@ use super::route_projection::{RouteDisposition as ProjectionDisposition, RoutePr
 use super::*;
 
 pub(super) const STARTUP_PUBLICATION_PROTOCOL_VERSION: i16 = 1;
+/// Bound on abandoned publications reclaimed in one boot sweep.
+const INTERRUPTED_DISCOVERY_LIMIT: i32 = 100;
 pub(super) const STARTUP_PUBLICATION_MAX_BATCH: usize = 500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -741,6 +743,48 @@ pub(super) async fn abort(
     skip_all,
     fields(driver.instance_id = %state.instance_id, reconciliation.outcome = tracing::field::Empty)
 )]
+/// Quarantines startup publications that no process still holds.
+///
+/// Recovery is entered through the quarantined phase, and only a live holder
+/// can perform that transition. A publication whose authority was lost before
+/// it could quarantine itself would otherwise stay pre-terminal forever, with
+/// its quarantined global lease fencing fleet membership. Sweeping them here
+/// hands them to the ordinary claim and recovery path; a publication whose
+/// authority is still live is refused by the function.
+pub(super) async fn quarantine_abandoned(state: &DriverState) -> Result<usize, DriverError> {
+    let abandoned: Vec<Uuid> = sqlx::query_scalar(
+        "select publication_id
+           from control.discover_abandoned_route_set_startup_publications($1)",
+    )
+    .bind(INTERRUPTED_DISCOVERY_LIMIT)
+    .fetch_all(&state.persistence.ledger)
+    .await
+    .map_err(DriverError::internal)?;
+    let mut reclaimed = 0;
+    for publication_id in abandoned {
+        let outcome: String =
+            sqlx::query_scalar("select control.abandon_route_set_startup_publication($1)")
+                .bind(publication_id)
+                .fetch_one(&state.persistence.ledger)
+                .await
+                .map_err(DriverError::internal)?;
+        match outcome.as_str() {
+            "quarantined" => {
+                reclaimed += 1;
+                tracing::warn!(
+                    publication.outcome = "abandoned",
+                    "quarantined an abandoned startup publication for recovery"
+                );
+            }
+            // A live or reassigned authority is another driver's business, and
+            // an already quarantined publication is simply ahead of us.
+            "already_quarantined" | "authority_live" | "authority_reassigned" | "not_found" => {}
+            _ => return Err(DriverError::internal("abandoned startup quarantine is invalid")),
+        }
+    }
+    Ok(reclaimed)
+}
+
 pub(super) async fn claim_interrupted(
     state: &DriverState,
     ttl_seconds: i32,

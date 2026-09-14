@@ -1127,6 +1127,9 @@ async fn reconcile_interrupted_startup_publications(
     state: &DriverState,
     route_root: &Path,
 ) -> Result<bool, DriverError> {
+    // A publication whose authority was lost before it could quarantine itself
+    // is invisible to interrupted discovery, so reclaim those first.
+    startup_publication::quarantine_abandoned(state).await?;
     let mut budget = InterruptedReconciliationBudget::new();
     loop {
         budget.permit_attempt()?;
