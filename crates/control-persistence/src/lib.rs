@@ -63,14 +63,11 @@ pub mod driver_release_operation;
 pub mod driver_release_retention;
 /// Immutable fleet-release route publication SQL workflow.
 #[cfg(feature = "driver-release-route-drafts")]
-pub mod driver_release_route_publication;
 /// Durable interrupted immutable release-route recovery.
 #[cfg(feature = "driver-release-route-drafts")]
 pub mod driver_release_route_recovery;
 /// Read-only fleet-release runtime observation queries.
 pub mod driver_release_runtime_observation;
-/// Durable active route-application workflow during immutable route-set cutover.
-pub mod driver_route_application;
 /// Durable normal route-set publication workflow.
 pub mod driver_route_set_publication;
 /// Durable recovery claims and decisions for interrupted route-set publication.

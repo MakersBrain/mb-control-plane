@@ -767,25 +767,21 @@ async fn apply_recovery_route_effect(
             "recovery route effect has no workshop",
         ));
     }
-    let selected = selected_route_root(&state.config.route_root)?;
-    let path = selected.join(format!("{}.conf", lease.workshop));
-    let temporary = selected.join(format!("{}.recovery-effect.tmp", lease.workshop));
+    // A recovery effect publishes a complete route set like any other
+    // publication; the maintenance page or restored routes are this workshop's
+    // entry in it.
+    let rendered = contents.unwrap_or(&[]);
+    let digest = format!("sha256:{:x}", Sha256::digest(rendered));
     renew_recovery_route_effect(state, lease).await?;
-    let digest = if let Some(contents) = contents {
-        write_gateway_file(&temporary, contents).map_err(DriverError::internal)?;
-        std::fs::rename(&temporary, &path).map_err(DriverError::internal)?;
-        format!("sha256:{:x}", Sha256::digest(contents))
-    } else {
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(DriverError::internal(error)),
-        }
-        format!("sha256:{:x}", Sha256::digest([]))
-    };
-    renew_recovery_route_effect(state, lease).await?;
-    reload_gateway_runtime(state, &digest).await?;
-    renew_recovery_route_effect(state, lease).await?;
+    super::route_set_application::publish(
+        &state.persistence.store,
+        &state.config.route_root,
+        &lease.publication,
+        rendered,
+        &digest,
+        async |_identity| reload_gateway_runtime(state, &digest).await,
+    )
+    .await?;
     Ok(digest)
 }
 

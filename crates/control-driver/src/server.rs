@@ -50,6 +50,7 @@ mod postgres;
 mod privacy;
 mod recovery;
 mod release;
+mod route_set_application;
 mod release_runtime_observation;
 mod services;
 mod startup;
@@ -383,13 +384,7 @@ impl ReleaseTarget {
     }
 }
 
-struct RouteApplicationLease {
-    authority: control_persistence::driver_route_application::Lease,
-    workshop: Uuid,
-    generation: i64,
-    projection_digest: String,
-    disposition: String,
-}
+type RouteApplicationLease = route_set_application::ProjectionLease;
 
 struct RecoveryRouteEffectLease {
     effect_run_id: Uuid,
@@ -402,6 +397,8 @@ struct RecoveryRouteEffectLease {
     execution_token: Uuid,
     resource_lease_token: Uuid,
     fence_token: i64,
+    /// Route-set publication this effect publishes through.
+    publication: route_set_application::ProjectionLease,
 }
 
 enum RecoveryMaintenanceAdmission {
@@ -422,11 +419,7 @@ enum RecoveryMaintenanceExitClaim {
     Replay(Value),
 }
 
-enum RouteApplicationAdmission {
-    Acquired(RouteApplicationLease),
-    Replay(Value),
-    Superseded(Value),
-}
+
 
 enum ReleaseDriverAdmission {
     Acquired(ReleaseDriverLease),
@@ -441,6 +434,110 @@ enum ReleaseDriverAdmission {
     fields(workshop_id = %workshop, route.effect_run_id = tracing::field::Empty,
         route.admission = tracing::field::Empty)
 )]
+/// Interprets one recovery admission row for either maintenance or restore.
+///
+/// Both admissions freeze the same publication shape, so the outcome handling
+/// and lease construction are shared; only the publication kind differs.
+fn recovery_admission(
+    state: &DriverState,
+    control_operation: ControlOperationLease,
+    workshop: Uuid,
+    authority: control_persistence::driver_route_set_recovery_publication::AdmissionAuthority,
+    row: control_persistence::driver_route_set_recovery_publication::AdmissionRow,
+    kind: crate::route_generation_fs::RouteSetPublicationKind,
+) -> Result<RecoveryMaintenanceAdmission, DriverError> {
+    let (
+        outcome,
+        publication_id,
+        effect_run_id,
+        _target_workshop_id,
+        global_fence_token,
+        target_route_fence_token,
+        selector,
+        snapshot_count,
+        target_generation,
+        target_projection_digest,
+        target_disposition,
+        stored_response,
+    ) = row;
+    let absent = |field: &'static str| move || DriverError::internal(field);
+    tracing::Span::current().record("route.admission", outcome.as_str());
+    match outcome.as_str() {
+        "acquired" => {
+            let effect_run_id = effect_run_id.ok_or_else(absent("recovery effect run is absent"))?;
+            let generation =
+                target_generation.ok_or_else(absent("recovery route generation is absent"))?;
+            let projection_digest = target_projection_digest
+                .ok_or_else(absent("recovery route digest is absent"))?;
+            let disposition =
+                target_disposition.ok_or_else(absent("recovery route disposition is absent"))?;
+            let fence_token = target_route_fence_token
+                .ok_or_else(absent("recovery route fence is absent"))?;
+            let publication = route_set_application::ProjectionLease {
+                kind,
+                publication_id: publication_id
+                    .ok_or_else(absent("recovery publication identity is absent"))?,
+                driver_operation_id: control_operation.id,
+                workshop,
+                generation,
+                projection_digest: projection_digest.clone(),
+                disposition: disposition.clone(),
+                instance_owner: authority.instance_owner,
+                execution_token: authority.execution_token,
+                global_lease_token: authority.global_lease_token,
+                route_lease_token: authority.route_lease_token,
+                global_fence_token: global_fence_token
+                    .ok_or_else(absent("recovery global fence is absent"))?,
+                target_route_fence_token: fence_token,
+                selector: selector.ok_or_else(absent("recovery selector is absent"))?,
+                snapshot_count: snapshot_count
+                    .ok_or_else(absent("recovery snapshot size is absent"))?,
+                ttl_seconds: authority.ttl_seconds,
+            };
+            Ok(RecoveryMaintenanceAdmission::Acquired(
+                RecoveryRouteEffectLease {
+                    effect_run_id,
+                    control_operation,
+                    workshop,
+                    generation,
+                    projection_digest,
+                    disposition,
+                    instance_owner: authority.instance_owner,
+                    execution_token: authority.execution_token,
+                    resource_lease_token: authority.route_lease_token,
+                    fence_token,
+                    publication,
+                },
+                stored_response.unwrap_or(Value::Null),
+            ))
+        }
+        "maintenance" => Ok(RecoveryMaintenanceAdmission::Maintenance {
+            effect_run_id: effect_run_id.ok_or_else(absent("maintenance effect run is absent"))?,
+            fence_token: target_route_fence_token
+                .ok_or_else(absent("maintenance fence is absent"))?,
+            evidence: stored_response.ok_or_else(absent("maintenance evidence is absent"))?,
+        }),
+        "replay" => Ok(RecoveryMaintenanceAdmission::Replay {
+            effect_run_id: effect_run_id
+                .ok_or_else(absent("maintenance replay effect run is absent"))?,
+            response: stored_response
+                .ok_or_else(absent("maintenance replay response is absent"))?,
+        }),
+        "fleet_busy" | "fleet_quarantined" | "busy" | "uninitialized" | "quarantined"
+        | "projection_pending" | "upstream_lease_lost" | "protocol_inactive" => Err(DriverError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "recovery route maintenance is not currently admissible".into(),
+        )),
+        _ => Err(DriverError::bad(
+            "recovery route maintenance admission was invalid",
+        )),
+    }
+    .map(|admission| {
+        let _ = state;
+        admission
+    })
+}
+
 async fn admit_recovery_maintenance(
     state: &DriverState,
     control_operation: ControlOperationLease,
@@ -448,93 +545,37 @@ async fn admit_recovery_maintenance(
     idempotency_key: &str,
     request_digest: &str,
 ) -> Result<RecoveryMaintenanceAdmission, DriverError> {
-    let execution_token = Uuid::new_v4();
-    let resource_lease_token = Uuid::new_v4();
-    let row = control_persistence::driver_postgres::admit_recovery_maintenance(
-        &state.persistence.ledger,
-        &control_persistence::driver_postgres::RecoveryMaintenanceAdmissionRequest {
-            operation_id: control_operation.id,
-            operation_attempt: control_operation.attempt,
-            operation_owner: &control_operation.owner,
+    let authority = control_persistence::driver_route_set_recovery_publication::AdmissionAuthority {
+        instance_owner: state.instance_id,
+        execution_token: Uuid::new_v4(),
+        global_lease_token: Uuid::new_v4(),
+        route_lease_token: Uuid::new_v4(),
+        ttl_seconds: RECOVERY_ROUTE_EFFECT_LEASE_SECONDS,
+    };
+    let row = control_persistence::driver_route_set_recovery_publication::admit(
+        &state.persistence.store,
+        &control_persistence::driver_route_set_recovery_publication::RecoveryAdmission::Maintenance {
+            operation: control_persistence::driver_route_set_recovery_publication::ControlOperation {
+                id: control_operation.id,
+                attempt: control_operation.attempt,
+                owner: &control_operation.owner,
+            },
             workshop_id: workshop,
             idempotency_key,
             request_digest,
-            instance_owner: state.instance_id,
-            execution_token,
-            resource_lease_token,
-            lease_seconds: RECOVERY_ROUTE_EFFECT_LEASE_SECONDS,
         },
+        authority,
     )
     .await
     .map_err(DriverError::internal)?;
-    tracing::Span::current().record("route.admission", row.outcome.as_str());
-    if let Some(run) = row.effect_run_id {
-        tracing::Span::current().record("route.effect_run_id", tracing::field::display(run));
-    }
-    match row.outcome.as_str() {
-        "acquired" => Ok(RecoveryMaintenanceAdmission::Acquired(
-            RecoveryRouteEffectLease {
-                effect_run_id: row
-                    .effect_run_id
-                    .ok_or_else(|| DriverError::internal("recovery route effect run is absent"))?,
-                control_operation,
-                workshop,
-                generation: row
-                    .generation
-                    .ok_or_else(|| DriverError::internal("recovery route generation is absent"))?,
-                projection_digest: row
-                    .projection_digest
-                    .ok_or_else(|| DriverError::internal("recovery route digest is absent"))?,
-                disposition: row
-                    .disposition
-                    .ok_or_else(|| DriverError::internal("recovery route disposition is absent"))?,
-                instance_owner: state.instance_id,
-                execution_token,
-                resource_lease_token,
-                fence_token: row
-                    .route_fence_token
-                    .ok_or_else(|| DriverError::internal("recovery route fence is absent"))?,
-            },
-            row.projection
-                .ok_or_else(|| DriverError::internal("recovery route projection is absent"))?,
-        )),
-        "maintenance" => Ok(RecoveryMaintenanceAdmission::Maintenance {
-            effect_run_id: row
-                .effect_run_id
-                .ok_or_else(|| DriverError::internal("maintenance effect run is absent"))?,
-            fence_token: row
-                .route_fence_token
-                .ok_or_else(|| DriverError::internal("maintenance fence is absent"))?,
-            evidence: row
-                .maintenance_evidence
-                .ok_or_else(|| DriverError::internal("maintenance evidence is absent"))?,
-        }),
-        "replay" => Ok(RecoveryMaintenanceAdmission::Replay {
-            effect_run_id: row
-                .effect_run_id
-                .ok_or_else(|| DriverError::internal("maintenance replay effect run is absent"))?,
-            response: row
-                .stored_response
-                .ok_or_else(|| DriverError::internal("maintenance replay response is absent"))?,
-        }),
-        "fleet_busy"
-        | "fleet_quarantined"
-        | "busy"
-        | "uninitialized"
-        | "quarantined"
-        | "projection_pending"
-        | "upstream_lease_lost" => Err(DriverError(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "recovery route maintenance is not currently admissible".into(),
-        )),
-        "digest_conflict" => Err(DriverError(
-            StatusCode::CONFLICT,
-            "recovery maintenance identity conflicts with durable state".into(),
-        )),
-        _ => Err(DriverError::bad(
-            "recovery route maintenance admission was invalid",
-        )),
-    }
+    recovery_admission(
+        state,
+        control_operation,
+        workshop,
+        authority,
+        row,
+        crate::route_generation_fs::RouteSetPublicationKind::RecoveryMaintenance,
+    )
 }
 
 async fn begin_recovery_maintenance(
@@ -677,73 +718,51 @@ async fn claim_recovery_maintenance_exit(
     workshop: Uuid,
     effect_run_id: Uuid,
 ) -> Result<RecoveryMaintenanceExitClaim, DriverError> {
-    if let Some(response) =
-        control_persistence::driver_postgres::succeeded_recovery_maintenance_response(
-            &state.persistence.ledger,
+    let authority = control_persistence::driver_route_set_recovery_publication::AdmissionAuthority {
+        instance_owner: state.instance_id,
+        execution_token: Uuid::new_v4(),
+        global_lease_token: Uuid::new_v4(),
+        route_lease_token: Uuid::new_v4(),
+        ttl_seconds: RECOVERY_ROUTE_EFFECT_LEASE_SECONDS,
+    };
+    let row = control_persistence::driver_route_set_recovery_publication::admit(
+        &state.persistence.store,
+        &control_persistence::driver_route_set_recovery_publication::RecoveryAdmission::Restore {
             effect_run_id,
-            workshop,
-            control_operation.id,
-        )
-        .await
-        .map_err(DriverError::internal)?
-    {
-        let mut response = response;
-        response["outcome"] = json!("restored");
-        response["effect_run_id"] = json!(effect_run_id);
-        return Ok(RecoveryMaintenanceExitClaim::Replay(response));
-    }
-    let execution_token = Uuid::new_v4();
-    let resource_lease_token = Uuid::new_v4();
-    let row = control_persistence::driver_postgres::claim_recovery_maintenance_exit(
-        &state.persistence.ledger,
-        &control_persistence::driver_postgres::MaintenanceExitClaimRequest {
-            effect_run_id,
-            control_operation_id: control_operation.id,
-            control_operation_attempt: control_operation.attempt,
-            control_operation_owner: &control_operation.owner,
-            instance_owner: state.instance_id,
-            execution_token,
-            resource_lease_token,
-            lease_seconds: RECOVERY_ROUTE_EFFECT_LEASE_SECONDS,
+            operation: control_persistence::driver_route_set_recovery_publication::ControlOperation {
+                id: control_operation.id,
+                attempt: control_operation.attempt,
+                owner: &control_operation.owner,
+            },
             workshop_id: workshop,
         },
+        authority,
     )
     .await
     .map_err(DriverError::internal)?;
-    match row.outcome.as_str() {
-        "acquired" => Ok(RecoveryMaintenanceExitClaim::Acquired(
-            RecoveryRouteEffectLease {
-                effect_run_id,
-                control_operation,
-                workshop,
-                generation: row
-                    .generation
-                    .ok_or_else(|| DriverError::internal("recovery exit generation is absent"))?,
-                projection_digest: row
-                    .projection_digest
-                    .ok_or_else(|| DriverError::internal("recovery exit digest is absent"))?,
-                disposition: row
-                    .disposition
-                    .ok_or_else(|| DriverError::internal("recovery exit disposition is absent"))?,
-                instance_owner: state.instance_id,
-                execution_token,
-                resource_lease_token,
-                fence_token: row
-                    .route_fence_token
-                    .ok_or_else(|| DriverError::internal("recovery exit fence is absent"))?,
-            },
-            row.projection,
-        )),
-        "fleet_busy" | "upstream_lease_lost" | "projection_missing" => Err(DriverError(
+    let projection = row.11.clone();
+    match recovery_admission(
+        state,
+        control_operation,
+        workshop,
+        authority,
+        row,
+        crate::route_generation_fs::RouteSetPublicationKind::RecoveryRestore,
+    )? {
+        RecoveryMaintenanceAdmission::Acquired(lease, _) => {
+            Ok(RecoveryMaintenanceExitClaim::Acquired(lease, projection))
+        }
+        RecoveryMaintenanceAdmission::Replay {
+            effect_run_id,
+            mut response,
+        } => {
+            response["outcome"] = json!("restored");
+            response["effect_run_id"] = json!(effect_run_id);
+            Ok(RecoveryMaintenanceExitClaim::Replay(response))
+        }
+        RecoveryMaintenanceAdmission::Maintenance { .. } => Err(DriverError(
             StatusCode::SERVICE_UNAVAILABLE,
             "recovery maintenance exit is not currently admissible".into(),
-        )),
-        "not_maintenance" | "authority_lost" => Err(DriverError(
-            StatusCode::CONFLICT,
-            "recovery maintenance authority is no longer current".into(),
-        )),
-        _ => Err(DriverError::bad(
-            "recovery maintenance exit claim was invalid",
         )),
     }
 }
@@ -1434,114 +1453,42 @@ async fn admit_route_application(
     idempotency_key: &str,
     request_digest: &str,
     projection: &RouteProjectionContract,
-) -> Result<RouteApplicationAdmission, DriverError> {
-    let stored_disposition = control_persistence::driver_route_application::read_disposition(
-        &state.persistence.store,
-        workshop,
-        projection.generation,
-        &projection.digest,
-    )
-    .await
-    .map_err(DriverError::internal)?
-    .ok_or_else(|| {
-        DriverError(
-            StatusCode::CONFLICT,
-            "route projection is not durably materialized".into(),
-        )
-    })?;
-    if stored_disposition != projection.disposition {
-        return Err(DriverError(
-            StatusCode::CONFLICT,
-            "route projection disposition conflicts with durable state".into(),
-        ));
-    }
+) -> Result<route_set_application::ProjectionAdmission, DriverError> {
     let execution_token = Uuid::new_v4();
-    let resource_lease_token = Uuid::new_v4();
-    let row = control_persistence::driver_route_application::admit(
+    let global_lease_token = Uuid::new_v4();
+    let route_lease_token = Uuid::new_v4();
+    let admission = route_set_application::admit(
         &state.persistence.store,
-        &control_persistence::driver_route_application::AdmissionRequest {
+        &control_persistence::driver_route_set_publication::AdmissionRequest {
             control_operation_id: control_operation.id,
             control_operation_attempt: control_operation.attempt,
             control_operation_owner: &control_operation.owner,
             workshop_id: workshop,
-            action,
+            publication_kind: "projection",
             idempotency_key,
             request_digest,
             projection_generation: projection.generation,
             projection_digest: &projection.digest,
             instance_owner: state.instance_id,
             execution_token,
-            resource_lease_token,
+            global_lease_token,
+            route_lease_token,
             ttl_seconds: ROUTE_APPLICATION_LEASE_SECONDS,
         },
+        &projection.disposition,
+        ROUTE_APPLICATION_LEASE_SECONDS,
     )
-    .await
-    .map_err(DriverError::internal)?;
-    tracing::Span::current().record("route.admission", row.outcome.as_str());
-    match row.outcome.as_str() {
-        "acquired" => {
-            let authority = row
-                .into_authority()
-                .ok_or_else(|| DriverError::internal("route application authority is absent"))?;
-            Ok(RouteApplicationAdmission::Acquired(RouteApplicationLease {
-                authority,
-                workshop,
-                generation: projection.generation,
-                projection_digest: projection.digest.clone(),
-                disposition: projection.disposition.clone(),
-            }))
-        }
-        "replay" => {
-            let mut response = row.stored_response.ok_or_else(|| {
-                DriverError::internal("route application replay response is absent")
-            })?;
-            let evidence = response
-                .get_mut("route_evidence")
-                .and_then(Value::as_object_mut)
-                .ok_or_else(|| {
-                    DriverError::internal("route application replay evidence is absent")
-                })?;
-            match evidence.get("disposition").and_then(Value::as_str) {
-                Some(value) if value == projection.disposition => {}
-                None => {
-                    evidence.insert(
-                        "disposition".into(),
-                        Value::String(projection.disposition.clone()),
-                    );
-                }
-                Some(_) => {
-                    return Err(DriverError::internal(
-                        "route application replay disposition drifted",
-                    ));
-                }
-            }
-            Ok(RouteApplicationAdmission::Replay(response))
-        }
-        "superseded" => {
-            let mut response = row.stored_response.unwrap_or_else(|| json!({}));
-            response["outcome"] = json!("superseded");
-            Ok(RouteApplicationAdmission::Superseded(response))
-        }
-        "busy"
-        | "fleet_busy"
-        | "fleet_quarantined"
-        | "quarantined"
-        | "upstream_lease_lost"
-        | "uninitialized"
-        | "legacy_receipt" => Err(DriverError(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "route application is not currently admissible".into(),
-        )),
-        "digest_conflict" | "unreserved" => Err(DriverError(
-            StatusCode::CONFLICT,
-            "route projection identity conflicts with durable state".into(),
-        )),
-        "failed" => Err(DriverError(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "route application previously failed".into(),
-        )),
-        _ => Err(DriverError::bad("route application admission was invalid")),
-    }
+    .await?;
+    let _ = action;
+    tracing::Span::current().record(
+        "route.admission",
+        match &admission {
+            route_set_application::ProjectionAdmission::Acquired(_) => "acquired",
+            route_set_application::ProjectionAdmission::Replay(_) => "replay",
+            route_set_application::ProjectionAdmission::Superseded(_) => "superseded",
+        },
+    );
+    Ok(admission)
 }
 
 #[tracing::instrument(
@@ -1557,17 +1504,8 @@ async fn renew_route_application(
     state: &DriverState,
     lease: &RouteApplicationLease,
 ) -> Result<(), DriverError> {
-    let renewed = control_persistence::driver_route_application::renew(
-        &state.persistence.store,
-        &lease.authority,
-        ROUTE_APPLICATION_LEASE_SECONDS,
-    )
-    .await
-    .map_err(DriverError::internal)?;
-    tracing::Span::current().record("route.renewed", renewed);
-    if !renewed {
-        return Err(DriverError::internal("route application lease was lost"));
-    }
+    route_set_application::renew(&state.persistence.store, lease).await?;
+    tracing::Span::current().record("route.renewed", true);
     Ok(())
 }
 
@@ -1585,26 +1523,18 @@ async fn finish_route_application(
     state: &DriverState,
     lease: &RouteApplicationLease,
     outcome: &str,
-    response: Option<&Value>,
-    rendered_digest: Option<&str>,
-    safe_error: Option<&str>,
+    _response: Option<&Value>,
+    _rendered_digest: Option<&str>,
+    _safe_error: Option<&str>,
 ) -> Result<(), DriverError> {
-    let finished = control_persistence::driver_route_application::finish(
-        &state.persistence.store,
-        &lease.authority,
-        outcome,
-        response,
-        rendered_digest,
-        safe_error,
-    )
-    .await
-    .map_err(DriverError::internal)?;
-    tracing::Span::current().record("route.finished", finished);
-    if !finished {
-        return Err(DriverError::internal(
-            "route application finalization was fenced",
-        ));
+    // A succeeded publication is completed by `route_set_application::publish`
+    // once the gateway has loaded the generation. Everything else leaves the
+    // publication quarantined for recovery.
+    if outcome == "succeeded" {
+        return Ok(());
     }
+    route_set_application::quarantine(&state.persistence.store, lease).await?;
+    tracing::Span::current().record("route.finished", true);
     Ok(())
 }
 
@@ -1782,9 +1712,11 @@ async fn tenant(
         )
         .await?
         {
-            RouteApplicationAdmission::Acquired(lease) => Some(lease),
-            RouteApplicationAdmission::Replay(response)
-            | RouteApplicationAdmission::Superseded(response) => return Ok(Json(response)),
+            route_set_application::ProjectionAdmission::Acquired(lease) => Some(*lease),
+            route_set_application::ProjectionAdmission::Replay(response)
+            | route_set_application::ProjectionAdmission::Superseded(response) => {
+                return Ok(Json(response));
+            }
         }
     } else {
         None
@@ -2304,7 +2236,7 @@ async fn apply_route_projection(
             "route projection lease belongs to another workshop".into(),
         ));
     }
-    let rendered_digest = if lease.disposition == "absent" {
+    let (rendered, rendered_digest) = if lease.disposition == "absent" {
         let expected = json!({
             "database_id":null,
             "database_ref":null,
@@ -2322,7 +2254,7 @@ async fn apply_route_projection(
                 "absent route projection payload is invalid".into(),
             ));
         }
-        apply_fenced_route_absence(state, workshop, lease).await?
+        (Vec::new(), gateway::absent_route_digest())
     } else {
         let database_id = payload_uuid(payload, "database_id")?;
         let database_ref =
@@ -2361,9 +2293,8 @@ async fn apply_route_projection(
                 .config
                 .docker_resource(format!("paperless-{}", tenant_key(workshop)))
         });
-        apply_fenced_routes(
+        let (config, digest) = gateway::render_route_config(
             state,
-            workshop,
             RouteRenderSpec {
                 database_ref: &database_ref,
                 odoo_hostname: public_hostname,
@@ -2371,10 +2302,22 @@ async fn apply_route_projection(
                 paperless_read_only: paperless_mode == "read_only",
                 custom_hostnames: &custom_hostnames,
             },
-            lease,
         )
-        .await?
+        .await?;
+        (config.into_bytes(), digest)
     };
+    // Publishing exchanges the selector for a complete immutable route set in
+    // which this workshop is the only changed entry, then completes the durable
+    // publication once the gateway has loaded it.
+    route_set_application::publish(
+        &state.persistence.store,
+        &state.config.route_root,
+        lease,
+        &rendered,
+        &rendered_digest,
+        async |_identity| gateway::reload_gateway_runtime(state, &rendered_digest).await,
+    )
+    .await?;
     Ok(json!({
         "outcome":"applied",
         "workshop_id":workshop,
@@ -2384,8 +2327,8 @@ async fn apply_route_projection(
             "projection_digest":lease.projection_digest,
             "disposition":lease.disposition,
             "rendered_digest":rendered_digest,
-            "driver_operation_id":lease.authority.driver_operation_id(),
-            "route_fence_token":lease.authority.fence_token()
+            "driver_operation_id":lease.driver_operation_id,
+            "route_fence_token":lease.target_route_fence_token
         }
     }))
 }

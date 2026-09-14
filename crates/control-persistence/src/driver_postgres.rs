@@ -460,25 +460,6 @@ pub async fn finish_workshop_route_maintenance_entry(
     .map_err(PersistenceError::from)?)
 }
 
-/// Loads a previously succeeded recovery-maintenance response for replay.
-pub async fn succeeded_recovery_maintenance_response(
-    pool: &PgPool,
-    effect_run_id: Uuid,
-    workshop_id: Uuid,
-    control_operation_id: Uuid,
-) -> Result<Option<serde_json::Value>, DriverPostgresError> {
-    Ok(sqlx::query_scalar(
-        "select response from control.workshop_route_effect_runs
-          where id=$1 and kind='recovery-maintenance' and workshop_id=$2
-            and control_operation_id=$3 and state='succeeded' and response is not null",
-    )
-    .bind(effect_run_id)
-    .bind(workshop_id)
-    .bind(control_operation_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(PersistenceError::from)?)
-}
 
 /// Existing idempotent driver-operation state returned by admission.
 pub struct DriverOperationRecord {
@@ -687,52 +668,6 @@ pub struct MaintenanceExitClaimRequest<'a> {
     pub workshop_id: Uuid,
 }
 
-/// Claims a recovery maintenance exit and loads its reservation evidence.
-pub async fn claim_recovery_maintenance_exit(
-    pool: &PgPool,
-    request: &MaintenanceExitClaimRequest<'_>,
-) -> Result<MaintenanceExitClaimRecord, DriverPostgresError> {
-    let row = sqlx::query_as::<
-        _,
-        (
-            String,
-            Option<i64>,
-            Option<String>,
-            Option<serde_json::Value>,
-            Option<i64>,
-            Option<String>,
-        ),
-    >(
-        "with claimed as (
-             select * from control.claim_workshop_route_maintenance_exit(
-                 $1,$2,$3,$4,$5,$6,$7,$8))
-         select claimed.outcome,claimed.route_fence_token,claimed.disposition,
-                claimed.projection,reservation.generation,reservation.projection_digest
-           from claimed
-           left join control.workshop_route_effect_reservations reservation
-             on reservation.effect_run_id=$1 and reservation.workshop_id=$9",
-    )
-    .bind(request.effect_run_id)
-    .bind(request.control_operation_id)
-    .bind(request.control_operation_attempt)
-    .bind(request.control_operation_owner)
-    .bind(request.instance_owner)
-    .bind(request.execution_token)
-    .bind(request.resource_lease_token)
-    .bind(request.lease_seconds)
-    .bind(request.workshop_id)
-    .fetch_one(pool)
-    .await
-    .map_err(PersistenceError::from)?;
-    Ok(MaintenanceExitClaimRecord {
-        outcome: row.0,
-        route_fence_token: row.1,
-        disposition: row.2,
-        projection: row.3,
-        generation: row.4,
-        projection_digest: row.5,
-    })
-}
 
 /// Row returned by recovery maintenance admission.
 pub struct RecoveryMaintenanceAdmissionRecord {
@@ -780,62 +715,6 @@ pub struct RecoveryMaintenanceAdmissionRequest<'a> {
     pub lease_seconds: i32,
 }
 
-/// Admits route maintenance and loads its reservation evidence.
-pub async fn admit_recovery_maintenance(
-    pool: &PgPool,
-    request: &RecoveryMaintenanceAdmissionRequest<'_>,
-) -> Result<RecoveryMaintenanceAdmissionRecord, DriverPostgresError> {
-    let row = sqlx::query_as::<
-        _,
-        (
-            String,
-            Option<Uuid>,
-            Option<i64>,
-            Option<serde_json::Value>,
-            Option<serde_json::Value>,
-            Option<i64>,
-            Option<String>,
-            Option<String>,
-            Option<serde_json::Value>,
-        ),
-    >(
-        "with admitted as (
-             select * from control.admit_workshop_route_maintenance(
-                 $1,$2,$3,$4,'restore',$5,$6,$7,$8,$9,$10))
-         select admitted.outcome,admitted.effect_run_id,admitted.route_fence_token,
-                admitted.projection,admitted.stored_response,
-                reservation.generation,reservation.projection_digest,reservation.disposition,
-                reservation.maintenance_evidence
-           from admitted
-           left join control.workshop_route_effect_reservations reservation
-             on reservation.effect_run_id=admitted.effect_run_id
-            and reservation.workshop_id=$4",
-    )
-    .bind(request.operation_id)
-    .bind(request.operation_attempt)
-    .bind(request.operation_owner)
-    .bind(request.workshop_id)
-    .bind(request.idempotency_key)
-    .bind(request.request_digest)
-    .bind(request.instance_owner)
-    .bind(request.execution_token)
-    .bind(request.resource_lease_token)
-    .bind(request.lease_seconds)
-    .fetch_one(pool)
-    .await
-    .map_err(PersistenceError::from)?;
-    Ok(RecoveryMaintenanceAdmissionRecord {
-        outcome: row.0,
-        effect_run_id: row.1,
-        route_fence_token: row.2,
-        projection: row.3,
-        stored_response: row.4,
-        generation: row.5,
-        projection_digest: row.6,
-        disposition: row.7,
-        maintenance_evidence: row.8,
-    })
-}
 
 /// Ensures that a login role and its owned database exist.
 ///

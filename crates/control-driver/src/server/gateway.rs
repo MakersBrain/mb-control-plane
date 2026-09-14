@@ -476,12 +476,15 @@ pub(super) fn write_gateway_file(path: &Path, contents: impl AsRef<[u8]>) -> std
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o640))
 }
 
-pub(super) async fn apply_fenced_routes(
+/// Renders one workshop's gateway configuration without publishing it.
+///
+/// The route-set protocol stages rendered bytes into a new immutable
+/// generation rather than editing the selected one, so rendering is separated
+/// from the in-place write the flat protocol performs.
+pub(super) async fn render_route_config(
     state: &DriverState,
-    workshop: Uuid,
     route: RouteRenderSpec<'_>,
-    route_lease: &RouteApplicationLease,
-) -> Result<String, DriverError> {
+) -> Result<(String, String), DriverError> {
     let odoo_container = super::active_odoo_runtime_container(state).await?;
     let config = route_config_for_upstream(
         route.database_ref,
@@ -491,55 +494,16 @@ pub(super) async fn apply_fenced_routes(
         route.paperless_read_only,
         route.custom_hostnames,
     );
-    let selected = selected_route_root(&state.config.route_root)?;
-    let path = selected.join(format!("{workshop}.conf"));
-    let temporary = selected.join(format!("{workshop}.conf.tmp"));
-    let previous = std::fs::read(&path).ok();
-    renew_route_application(state, route_lease).await?;
-    write_gateway_file(&temporary, &config).map_err(DriverError::internal)?;
-    std::fs::rename(temporary, &path).map_err(DriverError::internal)?;
     let digest = format!("sha256:{:x}", Sha256::digest(config.as_bytes()));
-    // Rename is already a physical effect. A failed renewal after this point
-    // is an unknown outcome and the outer finalizer quarantines it.
-    renew_route_application(state, route_lease).await?;
-    if let Err(error) = reload_gateway_runtime(state, &digest).await {
-        if let Some(previous) = previous {
-            let _ = write_gateway_file(&path, previous);
-        } else {
-            let _ = std::fs::remove_file(&path);
-        }
-        return Err(error);
-    }
-    renew_route_application(state, route_lease).await?;
-    Ok(digest)
+    Ok((config, digest))
 }
 
-pub(super) async fn apply_fenced_route_absence(
-    state: &DriverState,
-    workshop: Uuid,
-    route_lease: &RouteApplicationLease,
-) -> Result<String, DriverError> {
-    let selected = selected_route_root(&state.config.route_root)?;
-    let path = selected.join(format!("{workshop}.conf"));
-    let previous = std::fs::read(&path).ok();
-    renew_route_application(state, route_lease).await?;
-    match std::fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(DriverError::internal(error)),
-    }
-    // Absence is represented by the canonical digest of empty route bytes.
-    let digest = format!("sha256:{:x}", Sha256::digest([]));
-    renew_route_application(state, route_lease).await?;
-    if let Err(error) = reload_gateway_runtime(state, &digest).await {
-        if let Some(previous) = previous {
-            let _ = write_gateway_file(&path, previous);
-        }
-        return Err(error);
-    }
-    renew_route_application(state, route_lease).await?;
-    Ok(digest)
+/// Canonical digest of the empty route bytes that represent an absent route.
+pub(super) fn absent_route_digest() -> String {
+    format!("sha256:{:x}", Sha256::digest([]))
 }
+
+
 
 pub(super) async fn reload_gateway_runtime(
     state: &DriverState,
