@@ -108,7 +108,7 @@ def main() -> int:
     if scheduler.get("CONTROL_BACKUP_SCHEDULER_ENABLED") not in (False, "false"):
         raise SystemExit("standalone-disposable backup scheduler is externally enabled")
     email_worker = model["services"]["worker-email"]["environment"]
-    if email_worker.get("CONTROL_MAIL_WEBHOOK_URL") != "http://integration-fixture:8080/send":
+    if email_worker.get("CONTROL_MAIL_WEBHOOK_URL") != "http://integration-fixture:8080/v1/mail":
         raise SystemExit("standalone-disposable mail webhook is not the local fixture")
     if model["services"]["control-api"]["environment"].get("CONTROL_DATA_MODE") != "synthetic":
         raise SystemExit("standalone-disposable data mode is not synthetic")

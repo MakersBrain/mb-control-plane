@@ -113,7 +113,7 @@ async fn main() -> ExitCode {
     let app = Router::new()
         .route("/health/live", get(|| async { "live" }))
         .route("/v1/tenants/{workshop}/{action}", post(tenant))
-        .route("/send", post(mail))
+        .route("/v1/mail", post(mail))
         .with_state(config);
     let listener = match tokio::net::TcpListener::bind("0.0.0.0:8080").await {
         Ok(listener) => listener,

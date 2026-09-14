@@ -53,7 +53,10 @@ for required in \
   derived/rauthy_enc_key_active \
   database/RAUTHY_BOOTSTRAP_ADMIN_EMAIL \
   database/RAUTHY_BOOTSTRAP_ADMIN_PASSWORD_ARGON2ID \
+  reconciliation/CONTROL_CLOUDFLARE_ZONE_ID \
+  reconciliation/CONTROL_MAIL_SCW_PROJECT_ID \
   application/INVITATION_SIGNING_KEY_ID \
+  application/INVITATION_SIGNING_PRIVATE_KEYS_JSON \
   application/INVITATION_VERIFICATION_PUBLIC_KEYS_JSON \
   recovery/BACKUP_AGE_IDENTITY \
   recovery/BACKUP_ENCRYPTION_KEY_ID; do
@@ -67,17 +70,19 @@ runtime_config="$workspace_config/runtime"
 compose_secrets="$runtime_config/compose"
 recovery_secrets="$runtime_config/recovery"
 public_files="$runtime_config/public"
-mkdir -p "$workspace_config/rauthy" "$compose_secrets" "$recovery_secrets" "$public_files"
-chmod 0700 "$SCRIPT_DIR/workspaces" "$workspace_config" "$workspace_config/rauthy" "$runtime_config" "$compose_secrets" "$recovery_secrets" "$public_files"
+invitation_files="$runtime_config/invitation"
+mkdir -p "$workspace_config/rauthy" "$compose_secrets" "$recovery_secrets" "$public_files" "$invitation_files"
+chmod 0700 "$SCRIPT_DIR/workspaces" "$workspace_config" "$workspace_config/rauthy" "$runtime_config" "$compose_secrets" "$recovery_secrets" "$public_files" "$invitation_files"
 for source in "$resolved_root"/compose/*; do
   [ -f "$source" ] || continue
   install -m 0444 "$source" "$compose_secrets/$(basename -- "$source")"
 done
 install -m 0444 "$resolved_root/recovery/BACKUP_AGE_IDENTITY" "$recovery_secrets/BACKUP_AGE_IDENTITY"
 install -m 0444 "$resolved_root/application/INVITATION_VERIFICATION_PUBLIC_KEYS_JSON" "$public_files/invitation-verification-public-keys.json"
+install -m 0444 "$resolved_root/application/INVITATION_SIGNING_PRIVATE_KEYS_JSON" "$invitation_files/invitation-signing-private-keys.json"
 # These exact directories are bind-mounted into unprivileged containers. Their
 # parent remains 0700, while files inside use Docker Compose secret semantics.
-chmod 0555 "$recovery_secrets" "$public_files"
+chmod 0555 "$recovery_secrets" "$public_files" "$invitation_files"
 members_origin="https://control.$public_domain"
 jq --arg members "$members_origin" '
   map(if .id == "mb-members" then
@@ -100,6 +105,7 @@ WORKSPACE_EXPORT_ROOT=$resolved_root
 WORKSPACE_SECRET_ROOT=$compose_secrets
 WORKSPACE_RECOVERY_SECRET_SOURCE=$recovery_secrets
 WORKSPACE_INVITATION_PUBLIC_KEYS_FILE=$public_files/invitation-verification-public-keys.json
+WORKSPACE_INVITATION_PRIVATE_KEYS_FILE=$invitation_files/invitation-signing-private-keys.json
 WORKSPACE_RAUTHY_API_KEYS_FILE=$resolved_root/derived/rauthy_api_keys.json
 WORKSPACE_RAUTHY_CLIENTS_FILE=$workspace_config/rauthy/clients.json
 PUBLIC_DOMAIN=$public_domain
@@ -119,6 +125,8 @@ BACKUP_RETENTION_DAYS=7
 CONTROL_BACKUP_SCHEDULER_ENABLED=true
 RAUTHY_ENC_KEY_ACTIVE=$(cat "$resolved_root/derived/rauthy_enc_key_active")
 INVITATION_SIGNING_KEY_ID=$(cat "$resolved_root/application/INVITATION_SIGNING_KEY_ID")
+CONTROL_CLOUDFLARE_ZONE_ID=$(cat "$resolved_root/reconciliation/CONTROL_CLOUDFLARE_ZONE_ID")
+CONTROL_MAIL_SCW_PROJECT_ID=$(cat "$resolved_root/reconciliation/CONTROL_MAIL_SCW_PROJECT_ID")
 CONTROL_PRIVACY_LOOKUP_KEY_ID=$(cat "$resolved_root/application/CONTROL_PRIVACY_LOOKUP_KEY_ID")
 CONTROL_PRIVACY_EXPORT_KEY_ID=$(cat "$resolved_root/application/CONTROL_PRIVACY_EXPORT_KEY_ID")
 RAUTHY_BOOTSTRAP_ADMIN_EMAIL=$(cat "$resolved_root/database/RAUTHY_BOOTSTRAP_ADMIN_EMAIL")

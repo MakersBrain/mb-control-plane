@@ -566,8 +566,14 @@ services:
       CONTROL_MAIL_SCW_PROJECT_ID: ${CONTROL_MAIL_SCW_PROJECT_ID:-}
       CONTROL_MAIL_SCW_SECRET_KEY: "@/run/secrets/control_mail_scw_secret_key"
       CONTROL_MAIL_SNS_TOPIC_ARN: ${CONTROL_MAIL_SNS_TOPIC_ARN:-}
+      CONTROL_EXTRACTION_BROKER_URL: http://document-extraction:8080
+      CONTROL_EXTRACTION_BROKER_TOKEN: "@/run/secrets/document_extraction_token"
     volumes: ["tenant-secrets:/run/mb-secrets:ro"]
-    secrets: [control_reconciliation_database_url, deployment_driver_token, control_cloudflare_api_token, control_mail_scw_secret_key]
+    secrets: [control_reconciliation_database_url, deployment_driver_token, control_cloudflare_api_token, control_mail_scw_secret_key, document_extraction_token]
+    depends_on:
+      postgres: {condition: service_healthy}
+      control-migrate: {condition: service_completed_successfully}
+      document-extraction: {condition: service_healthy}
   worker-lifecycle:
     <<: *worker
     command: ["/usr/local/bin/control-worker", "tenant-lifecycle"]
