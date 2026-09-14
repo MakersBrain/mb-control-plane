@@ -895,18 +895,22 @@ where
         if access == RouteAccess::Public {
             return router;
         }
-        let router = router.route_layer(axum::middleware::from_fn_with_state(
+        // The last layer added is the outermost, so authorization must be
+        // applied after the bridge: the bridge reads the WorkshopScope that
+        // enforcement installs, and answers "authority is missing" when it runs
+        // first. The domain and webshop routers order these the same way.
+        let router = if matches!(access, RouteAccess::Workshop(_)) {
+            router.route_layer(axum::middleware::from_fn(bridge_workshop_scope))
+        } else {
+            router
+        };
+        router.route_layer(axum::middleware::from_fn_with_state(
             RouteAuthorization {
                 lookup: self.lookup.clone(),
                 access,
             },
             enforce_route_access,
-        ));
-        if matches!(access, RouteAccess::Workshop(_)) {
-            router.route_layer(axum::middleware::from_fn(bridge_workshop_scope))
-        } else {
-            router
-        }
+        ))
     }
 }
 
@@ -1480,6 +1484,7 @@ mod tests {
     use axum::Extension;
     use axum::body::Body;
     use axum::http::{Request, StatusCode, header};
+    use control_api::workshops::RouteProtection as _;
     use control_domain::WorkshopRole;
     use tower::ServiceExt as _;
 
@@ -1722,6 +1727,69 @@ mod tests {
             .await
             .expect("probe response");
         (response.status(), state, principal)
+    }
+
+    /// The workshop family is protected by `WorkshopRouteProtection`, which
+    /// applies both the authorization layer and the scope bridge. The bridge
+    /// answers 500 when it runs before authorization has installed the scope,
+    /// so this exercises the composed order rather than `guarded_method` alone.
+    async fn protected_probe(authenticated: bool) -> (StatusCode, Arc<ProbeState>) {
+        let workshop_id = Uuid::new_v4();
+        let (lookup, _) = fake_lookup(workshop_id, Some(WorkshopRole::Owner));
+        let state = Arc::new(ProbeState {
+            hits: AtomicUsize::new(0),
+            scope: Mutex::new(None),
+        });
+        let protection = WorkshopRouteProtection { lookup };
+        let access = RouteAccess::Workshop(WorkshopPermission::ViewWorkshop);
+        let app = protection
+            .protect(
+                Router::new().route("/{id}", axum::routing::get(bridged_probe)),
+                access,
+            )
+            .with_state(state.clone());
+        let mut request = Request::builder().uri(format!("/{workshop_id}"));
+        if authenticated {
+            request = request.header(header::AUTHORIZATION, "Bearer test");
+        }
+        let response = app
+            .oneshot(request.body(Body::empty()).expect("probe request"))
+            .await
+            .expect("probe response");
+        (response.status(), state)
+    }
+
+    async fn bridged_probe(
+        State(state): State<Arc<ProbeState>>,
+        Extension(scope): Extension<control_api::workshops::WorkshopScope>,
+    ) -> StatusCode {
+        state.hits.fetch_add(1, Ordering::SeqCst);
+        *state.scope.lock().expect("probe scope lock") = Some(WorkshopScope {
+            workshop_id: scope.workshop_id,
+            principal_id: scope.principal_id,
+            role: scope.role,
+            authority_epoch: scope.authority_epoch,
+            permission: scope.permission,
+        });
+        StatusCode::NO_CONTENT
+    }
+
+    #[tokio::test]
+    async fn protected_workshop_route_rejects_an_unauthenticated_request() {
+        let (status, state) = protected_probe(false).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(state.hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn protected_workshop_route_bridges_authority_to_the_package_scope() {
+        let (status, state) = protected_probe(true).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(state.hits.load(Ordering::SeqCst), 1);
+        let scope = state.scope.lock().expect("probe scope lock");
+        let scope = scope.as_ref().expect("bridged workshop scope");
+        assert_eq!(scope.permission, WorkshopPermission::ViewWorkshop);
+        assert_eq!(scope.authority_epoch, 7);
     }
 
     #[test]
