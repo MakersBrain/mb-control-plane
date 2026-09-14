@@ -998,6 +998,7 @@ async fn reconcile_interrupted_publication_claim(
                 })?;
                 startup_generation_fs::StartupGeneration::<startup_generation_fs::Sealed>::open_existing(
                     route_root,
+                    claim.publication_id,
                     claim.effect_run_id,
                     &seal.projection_set_digest,
                     seal.candidate_count,
@@ -1027,6 +1028,7 @@ async fn reconcile_interrupted_publication_claim(
             startup_generation_fs::PublicationStarted,
         >::open_existing(
             route_root,
+            claim.publication_id,
             claim.effect_run_id,
             &seal.projection_set_digest,
             seal.candidate_count,
@@ -1094,6 +1096,7 @@ async fn reconcile_interrupted_publication_claim(
     // disposable when both selector and worker prove the prior generation.
     match startup_generation_fs::StartupGeneration::<startup_generation_fs::Sealed>::open_existing(
         route_root,
+        claim.publication_id,
         claim.effect_run_id,
         &seal.projection_set_digest,
         seal.candidate_count,
@@ -1106,6 +1109,7 @@ async fn reconcile_interrupted_publication_claim(
         Err(_) => {
             startup_generation_fs::StartupGeneration::<startup_generation_fs::PublicationStarted>::open_existing(
                 route_root,
+                claim.publication_id,
                 claim.effect_run_id,
                 &seal.projection_set_digest,
                 seal.candidate_count,
@@ -1591,6 +1595,7 @@ async fn execute_staged_startup_publication(
         staging_generation = Some(
             startup_generation_fs::StartupGenerationDirectory::create(
                 &state.config.route_root,
+                lease.publication_id,
                 lease.effect_run_id,
             )
             .map_err(DriverError::internal)?,
@@ -1843,11 +1848,42 @@ fn staged_unavailable_error_class(
         startup_publication::StartupPublicationUnavailable::InitializationRequired => {
             "route_initialization_required"
         }
+        startup_publication::StartupPublicationUnavailable::ProtocolInactive => {
+            "route_protocol_inactive"
+        }
         startup_publication::StartupPublicationUnavailable::Invalid => "route_authority_invalid",
     }
 }
 
+/// Whether this database has activated the route-set startup protocol.
+///
+/// The protocol state is a single global switch: until it reaches
+/// `generation_v1`, the route-set functions answer `protocol_inactive`, and
+/// every flat wrapper answers busy once it leaves `flat_v1`. Boot therefore
+/// follows whichever protocol is actually active rather than assuming the
+/// migration has completed.
+async fn route_set_startup_activated(state: &DriverState) -> Result<bool, DriverError> {
+    sqlx::query_scalar::<_, Option<bool>>(
+        "select control.route_set_publication_protocol_ready('startup')",
+    )
+    .fetch_one(&state.persistence.ledger)
+    .await
+    .map_err(DriverError::internal)?
+    .ok_or_else(|| DriverError::internal("route-set protocol readiness is unknown"))
+}
+
 pub(super) async fn reconcile(state: &DriverState) -> StartupReport {
+    // Dispatch before taking the shared host guard: the flat path acquires the
+    // same guard itself.
+    match route_set_startup_activated(state).await {
+        Ok(true) => {}
+        Ok(false) => return reconcile_legacy(state).await,
+        Err(error) => {
+            let mut report = StartupReport::default();
+            report.degraded("gateway", error.safe_class());
+            return report;
+        }
+    }
     let mut report = StartupReport::default();
     let _shared_odoo_host_guard =
         match host_guard::SharedOdooHostGuard::acquire(&state.config.route_root).await {
@@ -1912,7 +1948,6 @@ pub(super) async fn reconcile(state: &DriverState) -> StartupReport {
     report
 }
 
-#[allow(dead_code)]
 async fn reconcile_legacy(state: &DriverState) -> StartupReport {
     let mut report = StartupReport::default();
     // Startup observes and may reconcile the same shared Odoo runtime and

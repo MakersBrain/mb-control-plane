@@ -40,8 +40,21 @@ const PUBLICATION_MARKER_FILE: &str = ".publication-started-v1";
 pub struct StartupGenerationName(String);
 
 impl StartupGenerationName {
-    pub fn for_effect(effect_run_id: Uuid) -> Self {
-        Self(format!("startup-{effect_run_id}"))
+    /// Names the generation a startup publication owns.
+    ///
+    /// The route-set protocol names a generation after its publication
+    /// identity and kind, and returns that selector from admission. The
+    /// directory on disk has to carry the same name, or the selector the
+    /// driver seals will not be the one the protocol froze.
+    pub fn for_publication(publication_id: Uuid) -> Self {
+        Self(
+            crate::route_set_generation_fs::RouteSetGenerationName::new(
+                publication_id,
+                crate::route_generation_fs::RouteSetPublicationKind::Startup,
+            )
+            .as_str()
+            .to_owned(),
+        )
     }
 
     fn selector_target(&self) -> String {
@@ -103,7 +116,7 @@ pub fn observe_prior_gateway_identity(
 /// candidate ineligible for this cleanup path.
 pub fn dispose_exact_unpublished_candidate(
     route_root: &Path,
-    effect_run_id: Uuid,
+    publication_id: Uuid,
 ) -> io::Result<()> {
     let root = open_directory(route_root)?;
     validate_directory(&root, ROUTE_ROOT_MODE, "route root")?;
@@ -115,7 +128,7 @@ pub fn dispose_exact_unpublished_candidate(
     )?;
     ensure_same_filesystem(&root, &generations)?;
 
-    let name = StartupGenerationName::for_effect(effect_run_id);
+    let name = StartupGenerationName::for_publication(publication_id);
     let directory = open_at_directory(&generations, &cstring(name.as_str())?)?;
     ensure_same_filesystem(&generations, &directory)?;
     let mode = directory.metadata()?.mode() & 0o7777;
@@ -271,6 +284,7 @@ pub struct StartupGenerationCore {
     directory: File,
     directory_dev: u64,
     directory_ino: u64,
+    publication_id: Uuid,
     effect_run_id: Uuid,
     name: StartupGenerationName,
 }
@@ -295,7 +309,11 @@ impl<State> StartupGeneration<State> {
 impl StartupGeneration<Staging> {
     /// Create a fresh, private staging directory. Existing names are never
     /// reused because they may be evidence from an interrupted effect run.
-    pub fn create(route_root: &Path, effect_run_id: Uuid) -> io::Result<Self> {
+    pub fn create(
+        route_root: &Path,
+        publication_id: Uuid,
+        effect_run_id: Uuid,
+    ) -> io::Result<Self> {
         let root = open_directory(route_root)?;
         validate_directory(&root, ROUTE_ROOT_MODE, "route root")?;
         let generations_name = cstring(GENERATIONS_DIRECTORY)?;
@@ -319,7 +337,7 @@ impl StartupGeneration<Staging> {
         )?;
         ensure_same_filesystem(&root, &generations)?;
 
-        let name = StartupGenerationName::for_effect(effect_run_id);
+        let name = StartupGenerationName::for_publication(publication_id);
         let generation_name = cstring(name.as_str())?;
         mkdir_at(&generations, &generation_name, STAGING_MODE)?;
         generations.sync_all()?;
@@ -336,6 +354,7 @@ impl StartupGeneration<Staging> {
                 directory,
                 directory_dev: metadata.dev(),
                 directory_ino: metadata.ino(),
+                publication_id,
                 effect_run_id,
                 name,
             },
@@ -346,8 +365,12 @@ impl StartupGeneration<Staging> {
         Ok(generation)
     }
 
-    pub fn open_existing_staging(route_root: &Path, effect_run_id: Uuid) -> io::Result<Self> {
-        let core = StartupGenerationCore::open_existing(route_root, effect_run_id, STAGING_MODE)?;
+    pub fn open_existing_staging(
+        route_root: &Path,
+        publication_id: Uuid,
+        effect_run_id: Uuid,
+    ) -> io::Result<Self> {
+        let core = StartupGenerationCore::open_existing(route_root, publication_id, effect_run_id, STAGING_MODE)?;
         let generation = Self {
             core,
             state: Staging,
@@ -399,12 +422,13 @@ impl StartupGeneration<Staging> {
 impl StartupGeneration<Sealed> {
     pub fn open_existing(
         route_root: &Path,
+        publication_id: Uuid,
         effect_run_id: Uuid,
         sealed_digest: &str,
         route_count: usize,
         present_route_count: usize,
     ) -> io::Result<Self> {
-        let core = StartupGenerationCore::open_existing(route_root, effect_run_id, SEALED_MODE)?;
+        let core = StartupGenerationCore::open_existing(route_root, publication_id, effect_run_id, SEALED_MODE)?;
         let evidence = sealed_evidence(&core, sealed_digest, route_count, present_route_count)?;
         verify_sealed_core(&core, &evidence, false)?;
         Ok(Self {
@@ -465,12 +489,13 @@ impl StartupGeneration<Sealed> {
 impl StartupGeneration<PublicationStarted> {
     pub fn open_existing(
         route_root: &Path,
+        publication_id: Uuid,
         effect_run_id: Uuid,
         sealed_digest: &str,
         route_count: usize,
         present_route_count: usize,
     ) -> io::Result<Self> {
-        let core = StartupGenerationCore::open_existing(route_root, effect_run_id, SEALED_MODE)?;
+        let core = StartupGenerationCore::open_existing(route_root, publication_id, effect_run_id, SEALED_MODE)?;
         let evidence = sealed_evidence(&core, sealed_digest, route_count, present_route_count)?;
         verify_sealed_core(&core, &evidence, true)?;
         Ok(Self {
@@ -499,7 +524,7 @@ impl StartupGeneration<PublicationStarted> {
         }
         self.install_publication_marker()?;
         before_exchange()?;
-        let exchange_name = format!(".current-prior-{}", self.effect_run_id);
+        let exchange_name = format!(".current-prior-{}", self.publication_id);
         let exchange = cstring(&exchange_name)?;
         let current = cstring(CURRENT_SELECTOR)?;
         let target = cstring(&candidate_target)?;
@@ -665,7 +690,7 @@ impl StartupGeneration<PublicationStarted> {
                 "recorded prior selector directory identity changed",
             ));
         }
-        let exchange_name = format!(".current-restore-{}", self.effect_run_id);
+        let exchange_name = format!(".current-restore-{}", self.publication_id);
         let exchange = cstring(&exchange_name)?;
         let current = cstring(CURRENT_SELECTOR)?;
         symlink_at(&cstring(prior.target())?, &self.root, &exchange)?;
@@ -739,7 +764,12 @@ impl RecoveryRequired {
 }
 
 impl StartupGenerationCore {
-    fn open_existing(route_root: &Path, effect_run_id: Uuid, mode: u32) -> io::Result<Self> {
+    fn open_existing(
+        route_root: &Path,
+        publication_id: Uuid,
+        effect_run_id: Uuid,
+        mode: u32,
+    ) -> io::Result<Self> {
         let root = open_directory(route_root)?;
         validate_directory(&root, ROUTE_ROOT_MODE, "route root")?;
         let generations = open_at_directory(&root, &cstring(GENERATIONS_DIRECTORY)?)?;
@@ -749,7 +779,7 @@ impl StartupGenerationCore {
             "route generations directory",
         )?;
         ensure_same_filesystem(&root, &generations)?;
-        let name = StartupGenerationName::for_effect(effect_run_id);
+        let name = StartupGenerationName::for_publication(publication_id);
         let directory = open_at_directory(&generations, &cstring(name.as_str())?)?;
         validate_directory(&directory, mode, "startup generation")?;
         ensure_same_filesystem(&generations, &directory)?;
@@ -761,6 +791,7 @@ impl StartupGenerationCore {
             directory,
             directory_dev: metadata.dev(),
             directory_ino: metadata.ino(),
+            publication_id,
             effect_run_id,
             name,
         })
@@ -803,7 +834,7 @@ impl StartupGeneration<PublicationStarted> {
         let sealed = &self.state.evidence;
         Ok(format!(
             "protocol=1\neffect_run_id={}\nsealed_digest={}\n",
-            self.effect_run_id, sealed.sealed_digest
+            self.publication_id, sealed.sealed_digest
         )
         .into_bytes())
     }
@@ -1238,7 +1269,7 @@ mod tests {
         .unwrap();
         assert_eq!(fixture.routes.len(), fixture.route_count);
         let root = TestRoot::new();
-        let mut generation = StartupGenerationDirectory::create(&root.0, Uuid::new_v4()).unwrap();
+        let mut generation = StartupGenerationDirectory::create(&root.0, Uuid::new_v4(), Uuid::new_v4()).unwrap();
         let mut evidence = Vec::with_capacity(fixture.routes.len());
         for route in fixture.routes {
             let bytes = base64::engine::general_purpose::STANDARD
@@ -1352,7 +1383,7 @@ mod tests {
     fn stages_seals_publishes_and_captures_the_exact_prior_selector() {
         let root = TestRoot::new();
         let effect = Uuid::new_v4();
-        let mut generation = StartupGenerationDirectory::create(&root.0, effect).unwrap();
+        let mut generation = StartupGenerationDirectory::create(&root.0, effect, effect).unwrap();
         root.install_current("boot-live");
         let expected_prior = observe_current_selector(&root.0).unwrap();
         assert_eq!(
@@ -1386,7 +1417,7 @@ mod tests {
         assert_eq!(prior.target(), "generations/boot-live");
         assert_eq!(
             std::fs::read_link(root.0.join(CURRENT_SELECTOR)).unwrap(),
-            PathBuf::from(format!("generations/startup-{effect}"))
+            PathBuf::from(StartupGenerationName::for_publication(effect).selector_target())
         );
         assert_eq!(generation.observe_selected().unwrap().route_count, 2);
         let selected_candidate = observe_current_selector(&root.0).unwrap();
@@ -1398,10 +1429,7 @@ mod tests {
         );
         drop(generation);
 
-        let mut reopened = StartupGeneration::<PublicationStarted>::open_existing(
-            &root.0,
-            effect,
-            &seal.sealed_digest,
+        let mut reopened = StartupGeneration::<PublicationStarted>::open_existing(&root.0, effect, effect, &seal.sealed_digest,
             seal.route_count,
             seal.present_route_count,
         )
@@ -1419,7 +1447,7 @@ mod tests {
     fn interrupted_prepublication_generations_can_be_reopened_and_safely_disposed() {
         let root = TestRoot::new();
         let effect = Uuid::new_v4();
-        let mut generation = StartupGenerationDirectory::create(&root.0, effect).unwrap();
+        let mut generation = StartupGenerationDirectory::create(&root.0, effect, effect).unwrap();
         let evidence = generation
             .write_route(
                 sorted_workshops()[0],
@@ -1431,10 +1459,7 @@ mod tests {
         let generation = seal_generation(generation, &[evidence]).unwrap();
         let seal = generation.evidence().clone();
         drop(generation);
-        let reopened = StartupGeneration::<Sealed>::open_existing(
-            &root.0,
-            effect,
-            &seal.sealed_digest,
+        let reopened = StartupGeneration::<Sealed>::open_existing(&root.0, effect, effect, &seal.sealed_digest,
             seal.route_count,
             seal.present_route_count,
         )
@@ -1449,9 +1474,9 @@ mod tests {
         );
 
         let staging_effect = Uuid::new_v4();
-        let staging = StartupGenerationDirectory::create(&root.0, staging_effect).unwrap();
+        let staging = StartupGenerationDirectory::create(&root.0, staging_effect, staging_effect).unwrap();
         drop(staging);
-        StartupGenerationDirectory::open_existing_staging(&root.0, staging_effect)
+        StartupGenerationDirectory::open_existing_staging(&root.0, staging_effect, staging_effect)
             .unwrap()
             .into_unpublished()
             .unwrap()
@@ -1462,7 +1487,7 @@ mod tests {
     #[test]
     fn local_seal_failure_returns_cleanup_only_after_exact_safe_inspection() {
         let root = TestRoot::new();
-        let mut generation = StartupGenerationDirectory::create(&root.0, Uuid::new_v4()).unwrap();
+        let mut generation = StartupGenerationDirectory::create(&root.0, Uuid::new_v4(), Uuid::new_v4()).unwrap();
         generation
             .write_route(
                 sorted_workshops()[0],
@@ -1483,7 +1508,7 @@ mod tests {
     #[test]
     fn local_seal_failure_with_a_publication_marker_requires_recovery() {
         let root = TestRoot::new();
-        let mut generation = StartupGenerationDirectory::create(&root.0, Uuid::new_v4()).unwrap();
+        let mut generation = StartupGenerationDirectory::create(&root.0, Uuid::new_v4(), Uuid::new_v4()).unwrap();
         let plan = generation.begin_seal().unwrap().finish();
         let marker = generation.path().join(PUBLICATION_MARKER_FILE);
         std::fs::write(&marker, b"ambiguous marker").unwrap();
@@ -1499,7 +1524,7 @@ mod tests {
     fn database_staging_claim_can_dispose_a_filesystem_seal_without_guessing_its_seal() {
         let root = TestRoot::new();
         let effect = Uuid::new_v4();
-        let mut generation = StartupGenerationDirectory::create(&root.0, effect).unwrap();
+        let mut generation = StartupGenerationDirectory::create(&root.0, effect, effect).unwrap();
         root.install_current("boot-live");
         let evidence = generation
             .write_route(
@@ -1530,7 +1555,7 @@ mod tests {
     fn unpublished_candidate_absence_is_distinct_from_unsafe_present_evidence() {
         let root = TestRoot::new();
         let existing = Uuid::new_v4();
-        let generation = StartupGenerationDirectory::create(&root.0, existing).unwrap();
+        let generation = StartupGenerationDirectory::create(&root.0, existing, existing).unwrap();
         root.install_current("boot-live");
         drop(generation);
 
@@ -1540,7 +1565,7 @@ mod tests {
         let unsafe_file = root
             .0
             .join(GENERATIONS_DIRECTORY)
-            .join(format!("startup-{existing}"))
+            .join(StartupGenerationName::for_publication(existing).as_str())
             .join("foreign");
         std::fs::write(&unsafe_file, b"foreign").unwrap();
         std::fs::set_permissions(&unsafe_file, std::fs::Permissions::from_mode(FILE_MODE)).unwrap();
@@ -1564,19 +1589,19 @@ mod tests {
             )
             .unwrap();
             symlink(target, root.0.join(CURRENT_SELECTOR)).unwrap();
-            assert!(StartupGenerationDirectory::create(&root.0, Uuid::new_v4()).is_err());
+            assert!(StartupGenerationDirectory::create(&root.0, Uuid::new_v4(), Uuid::new_v4()).is_err());
         }
 
         let root = TestRoot::new();
         let outside = TestRoot::new();
         symlink(&outside.0, root.0.join(GENERATIONS_DIRECTORY)).unwrap();
-        assert!(StartupGenerationDirectory::create(&root.0, Uuid::new_v4()).is_err());
+        assert!(StartupGenerationDirectory::create(&root.0, Uuid::new_v4(), Uuid::new_v4()).is_err());
     }
 
     #[test]
     fn rejects_directory_replacement_and_changed_route_bytes() {
         let root = TestRoot::new();
-        let mut generation = StartupGenerationDirectory::create(&root.0, Uuid::new_v4()).unwrap();
+        let mut generation = StartupGenerationDirectory::create(&root.0, Uuid::new_v4(), Uuid::new_v4()).unwrap();
         let workshop = sorted_workshops()[0];
         let evidence = generation
             .write_route(workshop, 1, &projection('c'), b"server { return 200; }\n")
@@ -1586,7 +1611,7 @@ mod tests {
         assert!(seal_generation(generation, std::slice::from_ref(&evidence)).is_err());
 
         let root = TestRoot::new();
-        let mut generation = StartupGenerationDirectory::create(&root.0, Uuid::new_v4()).unwrap();
+        let mut generation = StartupGenerationDirectory::create(&root.0, Uuid::new_v4(), Uuid::new_v4()).unwrap();
         let original = generation.path();
         let displaced = original.with_extension("displaced");
         std::fs::rename(&original, &displaced).unwrap();
@@ -1604,7 +1629,7 @@ mod tests {
     #[test]
     fn seal_is_order_sensitive_and_binds_projection_and_rendered_evidence() {
         let root = TestRoot::new();
-        let mut generation = StartupGenerationDirectory::create(&root.0, Uuid::new_v4()).unwrap();
+        let mut generation = StartupGenerationDirectory::create(&root.0, Uuid::new_v4(), Uuid::new_v4()).unwrap();
         let workshops = sorted_workshops();
         let first = generation
             .write_route(
@@ -1624,7 +1649,7 @@ mod tests {
             .unwrap();
         assert!(seal_generation(generation, &[second, first]).is_err());
 
-        let mut generation = StartupGenerationDirectory::create(&root.0, Uuid::new_v4()).unwrap();
+        let mut generation = StartupGenerationDirectory::create(&root.0, Uuid::new_v4(), Uuid::new_v4()).unwrap();
         let first = generation
             .write_route(
                 workshops[0],
@@ -1645,7 +1670,7 @@ mod tests {
         invalid_action.action = "remove-absent".to_owned();
         assert!(seal_generation(generation, &[invalid_action, second]).is_err());
 
-        let mut generation = StartupGenerationDirectory::create(&root.0, Uuid::new_v4()).unwrap();
+        let mut generation = StartupGenerationDirectory::create(&root.0, Uuid::new_v4(), Uuid::new_v4()).unwrap();
         let first = generation
             .write_route(
                 workshops[0],
@@ -1667,7 +1692,7 @@ mod tests {
 
         let root_same = TestRoot::new();
         let mut same_generation =
-            StartupGenerationDirectory::create(&root_same.0, Uuid::new_v4()).unwrap();
+            StartupGenerationDirectory::create(&root_same.0, Uuid::new_v4(), Uuid::new_v4()).unwrap();
         let same_first = same_generation
             .write_route(
                 workshops[0],
@@ -1689,7 +1714,7 @@ mod tests {
 
         let root_changed = TestRoot::new();
         let mut changed_generation =
-            StartupGenerationDirectory::create(&root_changed.0, Uuid::new_v4()).unwrap();
+            StartupGenerationDirectory::create(&root_changed.0, Uuid::new_v4(), Uuid::new_v4()).unwrap();
         let changed_first = changed_generation
             .write_route(
                 workshops[0],
@@ -1714,7 +1739,7 @@ mod tests {
     #[test]
     fn absent_routes_participate_in_the_seal_without_creating_files() {
         let root = TestRoot::new();
-        let mut generation = StartupGenerationDirectory::create(&root.0, Uuid::new_v4()).unwrap();
+        let mut generation = StartupGenerationDirectory::create(&root.0, Uuid::new_v4(), Uuid::new_v4()).unwrap();
         let workshops = sorted_workshops();
         let present = generation
             .write_route(
@@ -1739,7 +1764,7 @@ mod tests {
     fn sealer_stages_in_one_pass_and_only_reuses_exact_interrupted_bytes() {
         let workshops = sorted_workshops();
         let root = TestRoot::new();
-        let mut generation = StartupGenerationDirectory::create(&root.0, Uuid::new_v4()).unwrap();
+        let mut generation = StartupGenerationDirectory::create(&root.0, Uuid::new_v4(), Uuid::new_v4()).unwrap();
         // Simulate a crash after the filesystem write but before candidate CAS.
         generation
             .write_route(
@@ -1774,7 +1799,7 @@ mod tests {
         assert_eq!(generation.evidence().route_count, 2);
 
         let root = TestRoot::new();
-        let mut generation = StartupGenerationDirectory::create(&root.0, Uuid::new_v4()).unwrap();
+        let mut generation = StartupGenerationDirectory::create(&root.0, Uuid::new_v4(), Uuid::new_v4()).unwrap();
         generation
             .write_route(
                 workshops[0],
@@ -1799,7 +1824,7 @@ mod tests {
     #[test]
     fn rejects_symlink_hardlink_mode_and_unowned_disposal_entries() {
         let root = TestRoot::new();
-        let mut generation = StartupGenerationDirectory::create(&root.0, Uuid::new_v4()).unwrap();
+        let mut generation = StartupGenerationDirectory::create(&root.0, Uuid::new_v4(), Uuid::new_v4()).unwrap();
         let workshop = sorted_workshops()[0];
         let evidence = generation
             .write_route(workshop, 1, &projection('f'), b"server { return 203; }\n")
@@ -1809,7 +1834,7 @@ mod tests {
         assert!(seal_generation(generation, std::slice::from_ref(&evidence)).is_err());
 
         let root = TestRoot::new();
-        let mut generation = StartupGenerationDirectory::create(&root.0, Uuid::new_v4()).unwrap();
+        let mut generation = StartupGenerationDirectory::create(&root.0, Uuid::new_v4(), Uuid::new_v4()).unwrap();
         let victim = root.0.join("victim");
         std::fs::write(&victim, b"server { return 204; }\n").unwrap();
         symlink(&victim, generation.path().join(format!("{workshop}.conf"))).unwrap();
@@ -1820,7 +1845,7 @@ mod tests {
         );
 
         let root = TestRoot::new();
-        let generation = StartupGenerationDirectory::create(&root.0, Uuid::new_v4()).unwrap();
+        let generation = StartupGenerationDirectory::create(&root.0, Uuid::new_v4(), Uuid::new_v4()).unwrap();
         std::fs::set_permissions(generation.path(), std::fs::Permissions::from_mode(0o750))
             .unwrap();
         assert!(generation.into_unpublished().is_err());
@@ -1829,7 +1854,7 @@ mod tests {
     #[test]
     fn bounded_create_only_writes_and_selector_races_fail_closed() {
         let root = TestRoot::new();
-        let mut generation = StartupGenerationDirectory::create(&root.0, Uuid::new_v4()).unwrap();
+        let mut generation = StartupGenerationDirectory::create(&root.0, Uuid::new_v4(), Uuid::new_v4()).unwrap();
         let workshop = sorted_workshops()[0];
         let oversized = vec![b'x'; MAX_ROUTE_BYTES + 1];
         assert!(
@@ -1848,7 +1873,7 @@ mod tests {
 
         let root = TestRoot::new();
         let effect = Uuid::new_v4();
-        let generation = StartupGenerationDirectory::create(&root.0, effect).unwrap();
+        let generation = StartupGenerationDirectory::create(&root.0, effect, effect).unwrap();
         root.install_current("boot-live");
         let expected_prior = observe_current_selector(&root.0).unwrap();
         let generation = seal_generation(generation, &[]).unwrap();
@@ -1858,7 +1883,7 @@ mod tests {
 
         let root = TestRoot::new();
         let effect = Uuid::new_v4();
-        let generation = StartupGenerationDirectory::create(&root.0, effect).unwrap();
+        let generation = StartupGenerationDirectory::create(&root.0, effect, effect).unwrap();
         root.install_current("boot-live");
         std::fs::create_dir(root.0.join(GENERATIONS_DIRECTORY).join("raced-live")).unwrap();
         std::fs::set_permissions(
@@ -1878,7 +1903,7 @@ mod tests {
         drop(failure.recovery);
         assert_eq!(
             std::fs::read_link(&selector).unwrap(),
-            PathBuf::from(format!("generations/startup-{effect}"))
+            PathBuf::from(StartupGenerationName::for_publication(effect).selector_target())
         );
     }
 
@@ -1886,7 +1911,7 @@ mod tests {
     fn publication_start_is_never_disposable_and_post_exchange_membership_is_exact() {
         let root = TestRoot::new();
         let effect = Uuid::new_v4();
-        let generation = StartupGenerationDirectory::create(&root.0, effect).unwrap();
+        let generation = StartupGenerationDirectory::create(&root.0, effect, effect).unwrap();
         root.install_current("boot-live");
         let prior = observe_current_selector(&root.0).unwrap();
         let generation = seal_generation(generation, &[]).unwrap();
@@ -1896,13 +1921,10 @@ mod tests {
             .unwrap_err();
         drop(failure.recovery);
         assert!(
-            StartupGeneration::<Sealed>::open_existing(&root.0, effect, &seal.sealed_digest, 0, 0,)
+            StartupGeneration::<Sealed>::open_existing(&root.0, effect, effect, &seal.sealed_digest, 0, 0,)
                 .is_err()
         );
-        StartupGeneration::<PublicationStarted>::open_existing(
-            &root.0,
-            effect,
-            &seal.sealed_digest,
+        StartupGeneration::<PublicationStarted>::open_existing(&root.0, effect, effect, &seal.sealed_digest,
             0,
             0,
         )
@@ -1910,7 +1932,7 @@ mod tests {
 
         let root = TestRoot::new();
         let effect = Uuid::new_v4();
-        let generation = StartupGenerationDirectory::create(&root.0, effect).unwrap();
+        let generation = StartupGenerationDirectory::create(&root.0, effect, effect).unwrap();
         root.install_current("boot-live");
         let prior = observe_current_selector(&root.0).unwrap();
         let generation = seal_generation(generation, &[]).unwrap();

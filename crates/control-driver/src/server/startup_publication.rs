@@ -120,6 +120,8 @@ pub(super) enum StartupPublicationUnavailable {
     InitializationRequired,
     RuntimeAmbiguous,
     RuntimeIdentityMissing,
+    /// The route-set publication protocol is not activated in this database.
+    ProtocolInactive,
     Invalid,
 }
 
@@ -299,7 +301,6 @@ struct AdmissionRow {
     global_fence_token: Option<i64>,
     reserved_count: Option<i32>,
     staging_selector: Option<String>,
-    prior_selector: Option<String>,
     active_runtime_slot: Option<String>,
     active_runtime_release_id: Option<String>,
     active_runtime_subject_digest: Option<String>,
@@ -374,12 +375,12 @@ pub(super) async fn admit(
     let route_lease_token = Uuid::new_v4();
     let rows = sqlx::query_as::<_, AdmissionRow>(
         "select outcome,publication_id,effect_run_id,global_fence_token,snapshot_count as reserved_count,
-                staging_selector,prior_selector,active_runtime_slot,
+                selector as staging_selector,active_runtime_slot,
                 active_runtime_release_id,active_runtime_subject_digest,
                 active_runtime_deployment_ref,active_runtime_config_digest,
                 active_runtime_slot_version,fleet_release_unresolved,stored_response
            from control.admit_route_set_startup_publication(
-                $1,$2,$3,$4,$5,$6,$7,$8,$9,1)",
+                $1,$2,$3,$4,$5,$6,$7,$8,$9)",
     )
     .bind(request.boot_id)
     .bind(request.idempotency_key)
@@ -930,6 +931,20 @@ pub(super) async fn finish_interrupted(
     }
 }
 
+/// Selector the route-set protocol issues for one startup publication.
+///
+/// The staged protocol named a generation after its effect run; the route-set
+/// protocol names it after the publication identity and kind. The driver
+/// verifies the selector it is handed against the same rule the generation
+/// directory uses, so a drifted selector is still rejected.
+fn startup_selector_target(publication_id: Uuid) -> String {
+    crate::route_set_generation_fs::RouteSetGenerationName::new(
+        publication_id,
+        crate::route_generation_fs::RouteSetPublicationKind::Startup,
+    )
+    .selector_target()
+}
+
 fn parse_admission(
     row: AdmissionRow,
     boot_id: Uuid,
@@ -956,8 +971,7 @@ fn parse_admission(
                 "startup publication staging selector is missing",
             )?;
             validate_selector(&staging_selector)?;
-            if staging_selector != format!("generations/startup-{effect_run_id}")
-                || row.prior_selector.is_some()
+            if staging_selector != startup_selector_target(publication_id)
                 || row.stored_response.is_some()
             {
                 return Err(contract_error(
@@ -1014,6 +1028,7 @@ fn parse_admission(
         "runtime_identity_missing" => {
             unavailable(row, StartupPublicationUnavailable::RuntimeIdentityMissing)
         }
+        "protocol_inactive" => unavailable(row, StartupPublicationUnavailable::ProtocolInactive),
         "invalid" => unavailable(row, StartupPublicationUnavailable::Invalid),
         _ => Err(contract_error(
             "startup publication admission outcome is invalid",
@@ -1041,20 +1056,17 @@ fn unavailable(
     }
     if let Some(selector) = row.staging_selector.as_deref() {
         validate_selector(selector)?;
-        let effect_run_id = required(
-            row.effect_run_id,
-            "unavailable startup publication run is missing",
+        let publication_id = required(
+            row.publication_id,
+            "unavailable startup publication identity is missing",
         )?;
-        if selector != format!("generations/startup-{effect_run_id}")
+        if selector != startup_selector_target(publication_id)
             || row.fleet_release_unresolved.is_none()
         {
             return Err(contract_error(
                 "unavailable startup publication identity is invalid",
             ));
         }
-    }
-    if let Some(prior) = row.prior_selector.as_deref() {
-        validate_selector(prior)?;
     }
     parse_active_runtime(&row)?;
     Ok(StartupPublicationAdmission::Unavailable(reason))
@@ -1065,7 +1077,6 @@ fn admission_payload_is_empty(row: &AdmissionRow) -> bool {
         && row.global_fence_token.is_none()
         && row.reserved_count.is_none()
         && row.staging_selector.is_none()
-        && row.prior_selector.is_none()
         && row.active_runtime_slot.is_none()
         && row.active_runtime_release_id.is_none()
         && row.active_runtime_subject_digest.is_none()
@@ -1486,6 +1497,7 @@ fn runtime_evidence(
 
 fn parse_claim(
     row: ClaimRow,
+    publication_id: Uuid,
     reconciliation_owner: Uuid,
     reconciliation_token: Uuid,
 ) -> Result<InterruptedPublicationClaim, DriverError> {
@@ -1521,7 +1533,7 @@ fn parse_claim(
                 "interrupted publication selector is missing",
             )?;
             validate_selector(&staging_selector)?;
-            if staging_selector != format!("generations/startup-{effect_run_id}") {
+            if staging_selector != startup_selector_target(publication_id) {
                 return Err(contract_error(
                     "interrupted publication selector is invalid",
                 ));
