@@ -82,8 +82,6 @@ pub mod driver_route_set_retention;
 pub mod driver_route_set_startup_publication;
 /// Durable service-runtime facts used by deployment orchestration.
 pub mod driver_services;
-/// Durable protocol-v1 staged startup route publication.
-pub mod driver_startup_publication;
 /// Durable email-delivery persistence workflows.
 pub mod email_delivery;
 /// Webshop email-domain reconciliation persistence workflows.
