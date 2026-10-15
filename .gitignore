@@ -1,5 +1,6 @@
 /target/
 /web/node_modules/
+/tools/dev-e2e/node_modules/
 /web/.svelte-kit/
 /web/build/
 /.env

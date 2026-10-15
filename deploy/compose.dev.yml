@@ -1,0 +1,37 @@
+# Fast development stack: the control plane against the fixture driver.
+# No Odoo, Paperless, gateway or Docker socket. Use through `make dev`.
+services:
+  dev-seed:
+    image: postgres:17-alpine@sha256:742f40ea20b9ff2ff31db5458d127452988a2164df9e17441e191f3b72252193
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - PGPASSWORD="$$(cat /run/secrets/postgres_superuser_password)" exec psql --set=ON_ERROR_STOP=1 --host=postgres --username=postgres --dbname=mb_control --file=/seed-release.sql
+    volumes:
+      - ./dev/seed-release.sql:/seed-release.sql:ro
+    secrets: [postgres_superuser_password]
+    depends_on:
+      postgres: {condition: service_healthy}
+      control-migrate: {condition: service_completed_successfully}
+    restart: "no"
+
+  integration-fixture:
+    environment:
+      FIXTURE_RELEASE_ID: odoo-2000.01.01-0000000
+      FIXTURE_OIDC_ISSUER: http://rauthy.localhost:${RAUTHY_HTTP_PORT:-8092}/auth/v1
+
+  control-api:
+    environment:
+      CONTROL_DEPLOYMENT_DRIVER_URL: http://integration-fixture:8080
+    depends_on: !override
+      postgres: {condition: service_healthy}
+      control-migrate: {condition: service_completed_successfully}
+      privacy-export-init: {condition: service_completed_successfully}
+      dev-seed: {condition: service_completed_successfully}
+
+  worker-provisioning:
+    environment:
+      CONTROL_DEPLOYMENT_DRIVER_URL: http://integration-fixture:8080
+    depends_on:
+      integration-fixture: {condition: service_started}
+      dev-seed: {condition: service_completed_successfully}

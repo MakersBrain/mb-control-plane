@@ -1,0 +1,9 @@
+{
+  "name": "mb-dev-e2e",
+  "private": true,
+  "type": "module",
+  "description": "Headless-browser check of workshop creation against `make dev`.",
+  "dependencies": {
+    "playwright-core": "1.57.0"
+  }
+}

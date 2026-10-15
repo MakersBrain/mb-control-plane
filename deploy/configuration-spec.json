@@ -719,6 +719,9 @@
     "integration-fixture": [
       "deployment_driver_token"
     ],
+    "dev-seed": [
+      "postgres_superuser_password"
+    ],
     "docker-driver": [
       "deployment_driver_token",
       "privacy_driver_token",

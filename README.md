@@ -78,6 +78,35 @@ name resolves to loopback in modern browsers. The mail fixture remains local;
 tenant provisioning uses the authenticated Docker driver and the same private
 HTTP contract used by later infrastructure drivers.
 
+## Fast development stack
+
+To exercise workshop creation without Docker tenants, run the control plane
+against the fixture driver:
+
+```sh
+./deploy/bootstrap-local-env.sh   # once; leaves PUBLIC_DOMAIN empty unless exported
+make dev                          # configure, then start the reduced stack
+make dev-logs
+make dev-down                     # stop; make dev-reset also drops the volumes
+```
+
+`make dev` starts Postgres, Rauthy, the API, the web UI, `integration-fixture`
+and `worker-provisioning`. The `dev-seed` job inserts one active
+application release (`deploy/dev/seed-release.sql`) because the fixture cannot
+build or publish real releases. Log in at `http://localhost:4175` as
+`CONTROL_OPERATOR_EMAILS` (default `owner@example.test`; the password is in
+`deploy/secrets/runtime/rauthy_bootstrap_admin_password`) and create a
+workshop; it reaches `trial` within seconds.
+
+`make dev-e2e [SLUG=name]` does the same through a headless browser and fails
+unless the workshop reaches `trial`. It needs `CHROME=/path/to/chromium` on
+systems where the Playwright-managed browser cannot run (for example NixOS).
+
+The fixture answers `provision`, `reconcile` and `route-project` with synthetic
+but validator-clean replies (`tests/fixture_driver_contract.rs`). There is no
+Odoo, Paperless, gateway or Docker socket, so membership targets stay pending,
+and backup, restore and release flows are not supported in this stack.
+
 The same frontend contains a permission-separated platform operator console at
 `http://localhost:4175/platform`. Only verified accounts listed, comma
 separated, in `CONTROL_OPERATOR_EMAILS` receive the operator navigation or API
