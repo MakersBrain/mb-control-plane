@@ -7,13 +7,14 @@ import subprocess
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SERVICES = (ROOT / "src/docker_driver/services.rs").read_text(encoding="utf-8")
+SERVICES = (ROOT / "crates/control-driver/src/server/services.rs").read_text(encoding="utf-8")
 HOOK = (ROOT / "deploy/paperless-post-consume.py").read_text(encoding="utf-8")
 DRIVER_TREE = "\n".join(
     path.read_text(encoding="utf-8")
     for path in [
-        ROOT / "src/docker_driver.rs",
-        *sorted((ROOT / "src/docker_driver").glob("*.rs")),
+        ROOT / "crates/control-driver/src/application.rs",
+        ROOT / "crates/control-driver/src/server.rs",
+        *sorted((ROOT / "crates/control-driver/src/server").glob("*.rs")),
     ]
 )
 
@@ -33,7 +34,7 @@ required = (
     "PAPERLESS_ADMIN_PASSWORD_FILE=",
     "PAPERLESS_SOCIALACCOUNT_PROVIDERS_FILE=",
     "PAPERLESS_WEBHOOK_SECRET_FILE=",
-    "runtime_secret_mount(",
+    "secret_mount_payload(",
     'PathBuf::from("paperless").join(workshop.to_string())',
 )
 for marker in required:
@@ -60,7 +61,7 @@ for marker in (
     "run_docker_job_with_secrets(",
     '"PGPASSFILE=/run/mb-job-secrets/pgpass"',
     "aws_secret_prelude()",
-    'DriverBackendKind::Quadlet => json!({',
+    'RuntimeBackendKind::Quadlet => json!({',
     '"Type":"bind"',
 ):
     if marker not in DRIVER_TREE:

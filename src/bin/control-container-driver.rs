@@ -52,10 +52,7 @@ async fn main() -> ExitCode {
     }
     let config = match DriverStartupConfig::from_environment() {
         Ok(config) => config,
-        Err(error) => {
-            eprintln!("container driver configuration invalid: {error}");
-            return startup_failure("configuration_invalid");
-        }
+        Err(_) => return startup_failure("configuration_invalid"),
     };
     let _telemetry = match mb_control_plane::telemetry::init("mb-container-driver") {
         Ok(telemetry) => telemetry,

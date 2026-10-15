@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 import shutil
+import re
 import tempfile
 import unittest
 
@@ -68,11 +69,11 @@ class MigrationManifestTests(unittest.TestCase):
         persistence = (
             self.root / "crates" / "control-persistence" / "src" / "lib.rs"
         )
+        source = persistence.read_text(encoding="utf-8")
+        current = re.search(r'EMBEDDED_SCHEMA_RELEASE: &str = "([^"]+)"', source)
+        self.assertIsNotNone(current)
         persistence.write_text(
-            persistence.read_text(encoding="utf-8").replace(
-                'EMBEDDED_SCHEMA_RELEASE: &str = "0053_route_projection_parent_tenant_rls"',
-                'EMBEDDED_SCHEMA_RELEASE: &str = "0052_provider_deletion_evidence_tenant_rls"',
-            ),
+            source.replace(current.group(0), 'EMBEDDED_SCHEMA_RELEASE: &str = "0001_drifted"'),
             encoding="utf-8",
         )
         with self.assertRaisesRegex(architecture_ledgers.LedgerError, "schema release"):

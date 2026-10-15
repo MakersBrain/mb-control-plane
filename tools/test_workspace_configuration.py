@@ -14,7 +14,7 @@ GATEWAY = (ROOT / "deploy/gateway.conf").read_text(encoding="utf-8")
 ACCEPTANCE = (ROOT / "tools/workspace_recovery_acceptance.py").read_text(encoding="utf-8")
 DRIVER = "\n".join(
     path.read_text(encoding="utf-8")
-    for path in [ROOT / "src/docker_driver.rs", *sorted((ROOT / "src/docker_driver").glob("*.rs"))]
+    for path in [ROOT / "crates/control-driver/src/server.rs", *sorted((ROOT / "crates/control-driver/src/server").glob("*.rs"))]
 )
 DRIVER_PACKAGE = "\n".join(
     path.read_text(encoding="utf-8")

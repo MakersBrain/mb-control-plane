@@ -14,6 +14,8 @@ STATIC_NAME = re.compile(r'^"([A-Z][A-Z0-9_]*)"$')
 # These modules are themselves configuration/runtime convention boundaries.
 BOUNDARY_FILES = {
     "crates/control-runtime-secrets/src/lib.rs",
+    "crates/control-api/src/config.rs",
+    "crates/control-api/src/local_release_builds.rs",
     "src/config.rs",
     "src/telemetry.rs",
 }
@@ -21,8 +23,6 @@ BOUNDARY_FILES = {
 # These reads belong to narrowly documented process conventions or existing
 # typed configuration constructors in otherwise large modules.
 ALLOWED_STATIC_READS = {
-    ("src/docker_driver.rs", "DRIVER_PUBLIC_PORT"),
-    ("src/docker_driver.rs", "DRIVER_PAPERLESS_IMAGE"),
     ("src/bin/control-container-driver.rs", "LISTEN_PID"),
     ("src/bin/control-container-driver.rs", "LISTEN_FDS"),
 }
@@ -46,8 +46,13 @@ def test_module_offset(source: str) -> int | None:
     return marker.start() if marker else None
 
 
+def is_test_only(relative: str) -> bool:
+    """Integration-test crates and *_tests.rs modules may read fixture variables."""
+    return "/tests/" in relative or relative.endswith("_tests.rs")
+
+
 def violations(relative: str, source: str) -> list[str]:
-    if relative in BOUNDARY_FILES:
+    if relative in BOUNDARY_FILES or is_test_only(relative):
         return []
     tests_start = test_module_offset(source)
     failures: list[str] = []

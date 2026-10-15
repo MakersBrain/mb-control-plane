@@ -4,7 +4,7 @@
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DRIVER = (ROOT / "src/docker_driver.rs").read_text(encoding="utf-8")
+DRIVER = (ROOT / "crates/control-driver/src/server.rs").read_text(encoding="utf-8")
 GUARD = (ROOT / "crates/control-driver/src/host_guard.rs").read_text(encoding="utf-8")
 OS_DRIVER = (ROOT / "crates/control-driver-os/src/lib.rs").read_text(encoding="utf-8")
 
