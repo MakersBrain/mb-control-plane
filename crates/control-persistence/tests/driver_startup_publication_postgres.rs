@@ -1,7 +1,7 @@
 //! Startup publication workflows added for the driver's persistence cutover.
 //!
-//! The guard tests need no database. The PostgreSQL cases create a disposable
-//! migrated database per test through `CONTROL_TEST_ADMIN_URL`.
+//! The guard tests need no database. The PostgreSQL cases use a disposable
+//! migrated database per test (see `support/disposable_database.rs`).
 
 use control_persistence::Store;
 use control_persistence::driver_route_set_startup_publication::{
@@ -9,9 +9,12 @@ use control_persistence::driver_route_set_startup_publication::{
     discover_abandoned, startup_protocol_ready,
 };
 use serde_json::json;
-use sqlx::AssertSqlSafe;
 use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
+
+#[path = "support/disposable_database.rs"]
+mod disposable_database;
+use disposable_database::fixture;
 
 fn lease() -> StartupPublicationLease {
     StartupPublicationLease {
@@ -72,86 +75,10 @@ async fn abort_rejects_an_invalid_lease_before_any_query() {
     );
 }
 
-struct Fixture {
-    store: Store,
-    admin: sqlx::PgPool,
-    database_name: String,
-}
-
-impl Fixture {
-    async fn cleanup(self) {
-        drop(self.store);
-        sqlx::query(
-            "select pg_terminate_backend(pid) from pg_stat_activity
-             where datname=$1 and pid<>pg_backend_pid()",
-        )
-        .bind(&self.database_name)
-        .execute(&self.admin)
-        .await
-        .expect("terminate startup publication test clients");
-        sqlx::query(AssertSqlSafe(format!(
-            "drop database \"{}\"",
-            self.database_name
-        )))
-        .execute(&self.admin)
-        .await
-        .expect("drop startup publication test database");
-    }
-}
-
-async fn fixture() -> Fixture {
-    let admin_url = std::env::var("CONTROL_TEST_ADMIN_URL")
-        .expect("disposable PostgreSQL admin URL for startup publication test");
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&admin_url)
-        .await
-        .expect("connect PostgreSQL administrator");
-    sqlx::query(
-        "do $$ begin
-           if not exists(select 1 from pg_roles where rolname='control_driver_ledger') then
-             create role control_driver_ledger nologin nosuperuser nobypassrls;
-           end if;
-           if not exists(select 1 from pg_roles where rolname='odoo') then
-             create role odoo nologin;
-           end if;
-           if not exists(select 1 from pg_roles where rolname='postgres') then
-             create role postgres nologin superuser;
-           end if;
-         end $$",
-    )
-    .execute(&admin)
-    .await
-    .expect("create startup publication parent roles");
-    let database_name = format!("driver_startup_publication_{}", Uuid::new_v4().simple());
-    sqlx::query(AssertSqlSafe(format!(
-        "create database \"{database_name}\""
-    )))
-    .execute(&admin)
-    .await
-    .expect("create startup publication test database");
-    let slash = admin_url.rfind('/').expect("admin URL database path");
-    let database_url = format!("{}{database_name}", &admin_url[..=slash]);
-    let store = Store::connect(&database_url)
-        .await
-        .expect("connect startup publication test database");
-    let mut migrator = sqlx::migrate!("../../migrations");
-    migrator.dangerous_set_table_name("public._sqlx_migrations");
-    migrator
-        .run(store.pool())
-        .await
-        .expect("migrate startup publication test database");
-    Fixture {
-        store,
-        admin,
-        database_name,
-    }
-}
-
 #[tokio::test]
 #[ignore = "requires disposable CONTROL_TEST_ADMIN_URL"]
 async fn startup_readiness_is_active_on_a_migrated_database() {
-    let fixture = fixture().await;
+    let fixture = fixture("driver_startup_publication").await;
     assert!(
         startup_protocol_ready(&fixture.store).await.unwrap(),
         "migration 0057 activates the protocol for every migrated database"
@@ -162,7 +89,7 @@ async fn startup_readiness_is_active_on_a_migrated_database() {
 #[tokio::test]
 #[ignore = "requires disposable CONTROL_TEST_ADMIN_URL"]
 async fn abandoned_discovery_is_empty_and_unknown_publications_are_not_found() {
-    let fixture = fixture().await;
+    let fixture = fixture("driver_startup_publication").await;
     assert!(
         discover_abandoned(&fixture.store, 100)
             .await
@@ -179,7 +106,7 @@ async fn abandoned_discovery_is_empty_and_unknown_publications_are_not_found() {
 #[tokio::test]
 #[ignore = "requires disposable CONTROL_TEST_ADMIN_URL"]
 async fn prepublication_abort_without_matching_authority_changes_nothing() {
-    let fixture = fixture().await;
+    let fixture = fixture("driver_startup_publication").await;
     let aborted = abort_prepublication(
         &fixture.store,
         &lease(),

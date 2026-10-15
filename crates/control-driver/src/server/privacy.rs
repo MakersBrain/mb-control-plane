@@ -37,63 +37,36 @@ async fn load_export_snapshot(
     workshop: Uuid,
     request_id: Uuid,
 ) -> Result<PrivacyExportSnapshot, DriverError> {
-    let subject = sqlx::query_as::<_, (Uuid, String)>(
-        "select r.subject_user_id,i.subject
-           from control.data_subject_requests r
-           join control.external_identities i on i.user_id=r.subject_user_id
-          where r.id=$1 and r.status='executing'
-            and r.request_type in ('access','portability')
-            and (coalesce(jsonb_array_length(r.scope->'workshop_ids'),0)=0
-                 or coalesce(r.scope->'workshop_ids','[]'::jsonb) ? $2)
-          order by i.linked_at,i.id limit 1",
+    use control_persistence::driver_privacy_export::{ExportSnapshotError, load_export_snapshot};
+    let snapshot = load_export_snapshot(
+        &state.persistence.store,
+        &state.persistence.tenant_ledger,
+        workshop,
+        request_id,
     )
-    .bind(request_id)
-    .bind(workshop.to_string())
-    .fetch_optional(&state.persistence.ledger)
     .await
-    .map_err(DriverError::internal)?
-    .ok_or_else(|| {
-        DriverError(
+    .map_err(|error| match error {
+        ExportSnapshotError::NotAuthorized => DriverError(
             StatusCode::FORBIDDEN,
             "privacy export is not authorized".into(),
-        )
+        ),
+        ExportSnapshotError::Persistence(error) => DriverError::internal(error),
     })?;
-    let mut tx = state
-        .persistence
-        .tenant_ledger
-        .begin(workshop)
-        .await
-        .map_err(DriverError::internal)?;
-    let membership_exists = sqlx::query_scalar::<_, bool>(
-        "select exists(select 1 from control.memberships
-         where workshop_id=$1 and user_id=$2)",
-    )
-    .bind(workshop)
-    .bind(subject.0)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(DriverError::internal)?;
-    if !membership_exists {
-        return Err(DriverError(
-            StatusCode::FORBIDDEN,
-            "privacy export is not authorized".into(),
-        ));
-    }
-    let services = sqlx::query_as::<_, ProcessorService>(
-        "select si.service,si.base_url,si.secret_ref,
-                case when si.service='odoo' then od.database_ref else null end
-           from control.service_instances si
-           left join control.odoo_databases od on od.workshop_id=si.workshop_id
-             and od.kind='primary' and od.deleted_at is null and si.service='odoo'
-          where si.workshop_id=$1 and si.service in ('odoo','paperless')
-          order by si.service",
-    )
-    .bind(workshop)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(DriverError::internal)?;
-    tx.commit().await.map_err(DriverError::internal)?;
-    Ok(PrivacyExportSnapshot { subject, services })
+    Ok(PrivacyExportSnapshot {
+        subject: (snapshot.subject_user_id, snapshot.subject),
+        services: snapshot
+            .services
+            .into_iter()
+            .map(|service| {
+                (
+                    service.service,
+                    service.base_url,
+                    service.secret_ref,
+                    service.database_ref,
+                )
+            })
+            .collect(),
+    })
 }
 
 async fn export_snapshot(

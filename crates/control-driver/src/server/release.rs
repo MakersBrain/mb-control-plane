@@ -1948,9 +1948,12 @@ pub(super) async fn reacquire_observed_initial(
     if configuration != odoo_configuration(state, &role, password)?.as_bytes() {
         return Ok(None);
     }
-    let role_valid = sqlx::query_scalar::<_, bool>(
-        "select exists(select 1 from pg_roles where rolname=$1 and rolcanlogin and not rolsuper and not rolcreatedb and not rolcreaterole and not rolreplication and not rolbypassrls)",
-    ).bind(&role).fetch_one(&state.persistence.postgres).await.map_err(DriverError::internal)?;
+    let role_valid = control_persistence::driver_postgres::role_is_unprivileged_login(
+        &state.persistence.postgres,
+        &role,
+    )
+    .await
+    .map_err(DriverError::internal)?;
     if !role_valid {
         return Ok(None);
     }

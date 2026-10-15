@@ -262,6 +262,23 @@ pub async fn release_fleet_provisioning_fenced(pool: &PgPool) -> Result<bool, Dr
     .map_err(PersistenceError::from)?)
 }
 
+/// Reports whether `role` is a login role with no elevated attributes.
+///
+/// A release runtime role must be able to log in and must not be a superuser or
+/// hold create-database, create-role, replication or row-security-bypass rights.
+pub async fn role_is_unprivileged_login(
+    pool: &PgPool,
+    role: &str,
+) -> Result<bool, DriverPostgresError> {
+    Ok(sqlx::query_scalar(
+        "select exists(select 1 from pg_roles where rolname=$1 and rolcanlogin and not rolsuper and not rolcreatedb and not rolcreaterole and not rolreplication and not rolbypassrls)",
+    )
+    .bind(role)
+    .fetch_one(pool)
+    .await
+    .map_err(PersistenceError::from)?)
+}
+
 /// Checks that a workshop-scoped control operation lease is still current.
 pub async fn control_operation_lease_current(
     pool: &PgPool,
