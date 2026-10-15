@@ -928,34 +928,6 @@ fn fleet_release_manifest(release_id: &str) -> (serde_json::Value, String) {
     (manifest, qualification)
 }
 
-async fn startup_projection_set_digest(store: &Store, effect_run_id: Uuid) -> String {
-    let rows: Vec<(Uuid, i64, String, String, String, String)> = sqlx::query_as(
-        "select workshop_id,generation,projection_digest,disposition,action,rendered_digest
-           from control.workshop_route_startup_runtime_reservations
-          where effect_run_id=$1 and candidate_recorded_at is not null
-          order by workshop_id",
-    )
-    .bind(effect_run_id)
-    .fetch_all(store.pool())
-    .await
-    .expect("read exact startup candidate set");
-    let mut hasher = Sha256::new();
-    hasher.update(b"mb-startup-route-generation-v1\0");
-    for (workshop, generation, projection, disposition, action, rendered) in rows {
-        hasher.update(workshop.as_bytes());
-        hasher.update(generation.to_be_bytes());
-        for value in [projection, disposition, action, rendered] {
-            hasher.update(
-                u32::try_from(value.len())
-                    .expect("bounded startup digest field")
-                    .to_be_bytes(),
-            );
-            hasher.update(value.as_bytes());
-        }
-    }
-    format!("sha256:{:x}", hasher.finalize())
-}
-
 async fn store() -> Store {
     let url = std::env::var(DATABASE_URL).expect("disposable CONTROL_TEST_DATABASE_URL");
     Store::connect(&url).await.expect("connect to PostgreSQL")
@@ -1682,7 +1654,9 @@ async fn route_publication_mutation_replay_and_fences_are_enforced_end_to_end() 
                 u128::from_be_bytes(*row.workshop_id.as_bytes())
             )
         } else {
-            row.applied_rendered_digest.clone()
+            row.applied_rendered_digest
+                .clone()
+                .expect("retained present route digest")
         };
         if row.disposition == "present" {
             present_count += 1;
@@ -1692,7 +1666,7 @@ async fn route_publication_mutation_replay_and_fences_are_enforced_end_to_end() 
             projection_generation: row.generation,
             projection_digest: &row.projection_digest,
             disposition: &row.disposition,
-            applied_rendered_digest: Some(&row.applied_rendered_digest),
+            applied_rendered_digest: row.applied_rendered_digest.as_deref(),
             rendered_digest: &rendered,
         };
         assert_eq!(

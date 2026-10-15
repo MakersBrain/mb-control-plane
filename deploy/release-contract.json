@@ -8,8 +8,8 @@
     "sha256": "a6d49252dd8a990409c270c5b492c3922dbc95ae112fdddc77e60bf481f13273"
   },
   "release": "0.1.0",
-  "schema_release": "0053_route_projection_parent_tenant_rls",
-  "schema_compatibility": "=0053_route_projection_parent_tenant_rls",
+  "schema_release": "0082_release_execution_contract",
+  "schema_compatibility": "=0082_release_execution_contract",
   "staging_qualification": {
     "builder": "podman/qualification.py",
     "environment": "synthetic-only staging",
@@ -433,6 +433,11 @@
       "MAIL_GATEWAY_CONTROL_EVENT_URL",
       "MAIL_GATEWAY_CONTROL_EVENT_TOKEN"
     ],
+    "odoo_runtime": [
+      "PASSWORD",
+      "MB_CONTROL_BRIDGE_TOKEN",
+      "MB_CONTROL_API_URL"
+    ],
     "provisioning_worker": [
       "CONTROL_DATABASE_URL",
       "CONTROL_RELEASE_ID",
@@ -495,11 +500,6 @@
       "CONTROL_INVITATION_SIGNING_KEY_ID",
       "CONTROL_INVITATION_SIGNING_KEYS_FILE"
     ],
-    "odoo_runtime": [
-      "PASSWORD",
-      "MB_CONTROL_BRIDGE_TOKEN",
-      "MB_CONTROL_API_URL"
-    ],
     "rauthy_runtime": [
       "HIQLITE",
       "PG_HOST",
@@ -540,7 +540,9 @@
       "CONTROL_TENANT_DOMAIN",
       "CONTROL_DEPLOYMENT_DRIVER_URL",
       "CONTROL_DEPLOYMENT_DRIVER_TOKEN",
-      "CONTROL_SECRET_ROOT"
+      "CONTROL_SECRET_ROOT",
+      "CONTROL_EXTRACTION_BROKER_URL",
+      "CONTROL_EXTRACTION_BROKER_TOKEN"
     ],
     "lifecycle_worker": [
       "CONTROL_DATABASE_URL",
@@ -574,6 +576,18 @@
     ]
   },
   "optional_environment": {
+    "local_release_builds": [
+      "CONTROL_LOCAL_RELEASE_BUILDS_ENABLED",
+      "CONTROL_WORKSPACE",
+      "CONTROL_LOCAL_RELEASE_REGISTRY_PREFIX",
+      "CONTROL_LOCAL_RELEASE_PUBLIC_KEY"
+    ],
+    "release_ci": [
+      "CONTROL_RELEASE_GITHUB_TOKEN",
+      "CONTROL_RELEASE_GITHUB_REPOSITORY",
+      "CONTROL_RELEASE_GITHUB_WORKFLOW",
+      "CONTROL_RELEASE_GITHUB_BRANCH"
+    ],
     "deployment_driver_socket": [
       "CONTROL_DEPLOYMENT_DRIVER_SOCKET"
     ],
@@ -808,7 +822,7 @@
     ]
   },
   "rollback": {
-    "application": "requires an application release for control-plane schema epoch 0053_route_projection_parent_tenant_rls",
+    "application": "requires an application release for control-plane schema epoch 0082_release_execution_contract",
     "database": "no cross-epoch rollback; destroy the disposable topology and recreate a blank database with one matching code epoch"
   },
   "postgresql_recovery": {

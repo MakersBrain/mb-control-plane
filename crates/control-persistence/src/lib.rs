@@ -59,15 +59,17 @@ pub mod driver_postgres;
 pub mod driver_release_database_identity;
 /// Durable shared-runtime release operation authority.
 pub mod driver_release_operation;
+/// Certified pre-upgrade abort and prior database access restoration.
+pub mod driver_release_preupgrade_abort;
+pub mod driver_release_publication;
 /// Immutable fleet-release overlay retention claims and completion.
 pub mod driver_release_retention;
-/// Immutable fleet-release route publication SQL workflow.
-#[cfg(feature = "driver-release-route-drafts")]
 /// Durable interrupted immutable release-route recovery.
-#[cfg(feature = "driver-release-route-drafts")]
 pub mod driver_release_route_recovery;
 /// Read-only fleet-release runtime observation queries.
 pub mod driver_release_runtime_observation;
+/// Full verified backup restoration for failed release upgrades.
+pub mod driver_release_verified_restore;
 /// Durable normal route-set publication workflow.
 pub mod driver_route_set_publication;
 /// Durable recovery claims and decisions for interrupted route-set publication.
@@ -153,7 +155,7 @@ pub struct W3cTraceContext {
 }
 
 /// Identifier of the newest migration embedded in this crate.
-pub const EMBEDDED_SCHEMA_RELEASE: &str = "0053_route_projection_parent_tenant_rls";
+pub const EMBEDDED_SCHEMA_RELEASE: &str = "0082_release_execution_contract";
 
 #[derive(Clone)]
 /// Unscoped control-plane database capability.
@@ -442,28 +444,25 @@ pub async fn activate_initial_release(
             "release preflight must be prepared before initial activation",
         ));
     }
-    let empty_fleet = sqlx::query_as::<_, (bool, bool, bool, bool)>(
-        "select
-            not exists(select 1 from control.workshops),
-            not exists(select 1 from control.odoo_databases),
-            not exists(select 1 from control.tenant_release_adoptions),
-            not exists(select 1 from control.application_releases where status='active')",
-    )
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(PersistenceError::from)?;
-    if !empty_fleet.0 || !empty_fleet.1 || !empty_fleet.2 || !empty_fleet.3 {
+    let empty_fleet =
+        sqlx::query_scalar::<_, bool>("select control.lock_initial_release_bootstrap()")
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(PersistenceError::from)?;
+    if !empty_fleet {
         return Err(InitialReleaseActivationError::Conflict(
             "initial release activation requires a completely empty fleet",
         ));
     }
-    let active_registry = sqlx::query_scalar::<_, i32>(
-        "select version from control.capability_registry_versions where active for share",
-    )
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(PersistenceError::from)?
-    .ok_or(InitialReleaseActivationError::Conflict(
+    let active_registry =
+        sqlx::query_scalar::<_, Option<i32>>("select control.lock_active_capability_registry()")
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(PersistenceError::from)?
+            .ok_or(InitialReleaseActivationError::Conflict(
+                "there is no active capability registry",
+            ))?;
+    let active_registry = active_registry.ok_or(InitialReleaseActivationError::Conflict(
         "there is no active capability registry",
     ))?;
     if active_registry != release.2 {
@@ -474,7 +473,7 @@ pub async fn activate_initial_release(
     let prepared_slot = sqlx::query_as::<_, (String, String, String, String, Value)>(
         "select slot,odoo_subject_digest,extension_subject_digest,pair_qualification_digest,evidence from control.runtime_release_slots
          where runtime_key='shared-odoo' and release_id=$1 and state='prepared'
-           and started_at is not null and verified_at is not null for update",
+           and started_at is not null and verified_at is not null",
     )
     .bind(release_id)
     .fetch_optional(&mut **tx)
@@ -490,17 +489,13 @@ pub async fn activate_initial_release(
         &release.5,
         &prepared_slot,
     )?;
-    let slot_changed = sqlx::query(
-        "update control.runtime_release_slots
-         set state='active',activated_at=now(),version=version+1
-         where runtime_key='shared-odoo' and slot=$1 and release_id=$2 and state='prepared'",
-    )
-    .bind(&prepared_slot.0)
-    .bind(release_id)
-    .execute(&mut **tx)
-    .await
-    .map_err(PersistenceError::from)?
-    .rows_affected();
+    let slot_changed =
+        sqlx::query_scalar::<_, i64>("select control.activate_prepared_initial_slot($1,$2)")
+            .bind(release_id)
+            .bind(&prepared_slot.0)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(PersistenceError::from)?;
     let release_changed = sqlx::query(
         "update control.application_releases set status='active',version=version+1
          where id=$1 and status='prepared'",

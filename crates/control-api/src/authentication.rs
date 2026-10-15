@@ -9,7 +9,7 @@ use axum::http::{HeaderMap, HeaderValue, header};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 use tokio::sync::RwLock;
 use url::Url;
 use uuid::Uuid;
@@ -339,12 +339,26 @@ struct Claims {
     exp: i64,
     #[serde(rename = "typ")]
     token_type: String,
+    azp: Option<String>,
     email: Option<String>,
     #[serde(default)]
     email_verified: bool,
     #[serde(default)]
     amr: Vec<String>,
     auth_time: Option<i64>,
+}
+
+/// Rauthy 0.36.1 emits authentication evidence on ID tokens, not access tokens.
+/// https://github.com/sebadob/rauthy/blob/v0.36.1/src/jwt/src/claims.rs
+#[derive(Debug, Deserialize)]
+struct AuthenticationProofClaims {
+    sub: String,
+    aud: IdTokenAudience,
+    typ: String,
+    azp: Option<String>,
+    at_hash: String,
+    amr: Vec<String>,
+    auth_time: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -430,7 +444,20 @@ impl Authenticator {
             .and_then(|value| value.strip_prefix("Bearer "))
             .filter(|value| !value.is_empty())
             .ok_or(AuthenticationError::Unauthenticated)?;
-        self.verify(value).await
+        let mut verified = self.verify(value).await?;
+        let mut proofs = headers.get_all("x-control-authentication-proof").iter();
+        if let Some(proof) = proofs.next() {
+            if proofs.next().is_some() {
+                return Err(AuthenticationError::Unauthenticated);
+            }
+            let proof = proof
+                .to_str()
+                .map_err(|_| AuthenticationError::Unauthenticated)?;
+            verified.recent_strong_authentication = self
+                .verify_authentication_proof(proof, value, &verified.subject)
+                .await?;
+        }
+        Ok(verified)
     }
 
     /// Resolves a verified token to one enabled durable identity.
@@ -520,6 +547,63 @@ impl Authenticator {
         })
     }
 
+    /// Verify supplementary authentication evidence, never an authorization bearer.
+    async fn verify_authentication_proof(
+        &self,
+        proof: &str,
+        access_token: &str,
+        subject: &str,
+    ) -> Result<bool, AuthenticationError> {
+        if proof.is_empty() || proof.len() > 32 * 1024 {
+            return Err(AuthenticationError::Unauthenticated);
+        }
+        let header = decode_header(proof).map_err(|_| AuthenticationError::Unauthenticated)?;
+        let kid = header.kid.ok_or(AuthenticationError::Unauthenticated)?;
+        let key = self.key_for(&kid).await?;
+        if header.alg != key.algorithm {
+            return Err(AuthenticationError::Unauthenticated);
+        }
+        let mut validation = Validation::new(key.algorithm);
+        validation.set_issuer(&[&self.issuer]);
+        validation.set_audience(&[&self.audience]);
+        validation.set_required_spec_claims(&["exp", "iss", "aud", "sub", "nbf"]);
+        validation.validate_exp = true;
+        validation.validate_nbf = true;
+        validation.leeway = CLOCK_LEEWAY_SECONDS;
+        let claims = decode::<AuthenticationProofClaims>(proof, &key.decoding, &validation)
+            .map_err(|_| AuthenticationError::Unauthenticated)?
+            .claims;
+        let exact_audience =
+            matches!(&claims.aud, IdTokenAudience::One(aud) if aud == &self.audience);
+        if !exact_audience
+            || claims.typ != "Id"
+            || claims.sub != subject
+            || claims.azp.as_ref().is_some_and(|azp| azp != &self.audience)
+        {
+            return Err(AuthenticationError::Unauthenticated);
+        }
+        // Access-token signature was already verified above. Pinned Rauthy derives
+        // at_hash from its access-token algorithm, including SHA-512 for EdDSA:
+        // https://github.com/sebadob/rauthy/blob/v0.36.1/src/service/src/token_set.rs
+        let access_header =
+            decode_header(access_token).map_err(|_| AuthenticationError::Unauthenticated)?;
+        let hash = match access_header.alg {
+            Algorithm::RS256 => Sha256::digest(access_token.as_bytes()).to_vec(),
+            Algorithm::RS384 => Sha384::digest(access_token.as_bytes()).to_vec(),
+            Algorithm::RS512 | Algorithm::EdDSA => Sha512::digest(access_token.as_bytes()).to_vec(),
+            _ => return Err(AuthenticationError::Unauthenticated),
+        };
+        let expected = URL_SAFE_NO_PAD.encode(&hash[..hash.len() / 2]);
+        if !constant_time_equal(claims.at_hash.as_bytes(), expected.as_bytes()) {
+            return Err(AuthenticationError::Unauthenticated);
+        }
+        Ok(recent_strong_authentication(
+            &claims.amr,
+            Some(claims.auth_time),
+            time::OffsetDateTime::now_utc().unix_timestamp(),
+        ))
+    }
+
     async fn verify(&self, token: &str) -> Result<VerifiedToken, AuthenticationError> {
         let header = decode_header(token).map_err(|_| AuthenticationError::Unauthenticated)?;
         let kid = header.kid.ok_or(AuthenticationError::Unauthenticated)?;
@@ -540,7 +624,10 @@ impl Authenticator {
         let claims = decode::<Claims>(token, &key.decoding, &validation)
             .map_err(|_| AuthenticationError::Unauthenticated)?
             .claims;
-        if claims.token_type != "Bearer" || !claims.email_verified {
+        if claims.token_type != "Bearer"
+            || !claims.email_verified
+            || claims.azp.as_ref().is_some_and(|azp| azp != &self.audience)
+        {
             return Err(AuthenticationError::Unauthenticated);
         }
         let email = normalize_email(
@@ -863,6 +950,134 @@ mod tests {
         cache.fetched_at = Some(Instant::now());
         drop(cache);
         authenticator
+    }
+
+    #[tokio::test]
+    async fn supplementary_id_proof_is_bound_to_verified_bearer_and_recent_mfa() {
+        let key = RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
+        let auth = id_token_authenticator(&key, "current-key").await;
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let access_claims = json!({"iss":"https://identity.example.test/", "aud":"control-api",
+            "azp":"control-api", "sub":"operator", "exp":now+300,"nbf":now-1,
+            "typ":"Bearer","email":"operator@example.test","email_verified":true});
+        let access = signed_rs256_token(&key, "current-key", access_claims.clone());
+        let proof_claims = json!({"iss":"https://identity.example.test/", "aud":"control-api",
+            "azp":"control-api", "sub":"operator", "exp":now+300,"nbf":now-1,
+            "typ":"Id","amr":["mfa"],"auth_time":now,"at_hash":oidc_at_hash(&access)});
+        let headers = |proof: Option<String>| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                format!("Bearer {access}").parse().unwrap(),
+            );
+            if let Some(proof) = proof {
+                headers.insert("x-control-authentication-proof", proof.parse().unwrap());
+            }
+            headers
+        };
+        assert!(
+            !auth
+                .verify_headers(&headers(None))
+                .await
+                .unwrap()
+                .recent_strong_authentication
+        );
+        let signed_proof = signed_rs256_token(&key, "current-key", proof_claims.clone());
+        assert!(
+            auth.verify_headers(&headers(Some(signed_proof.clone())))
+                .await
+                .unwrap()
+                .recent_strong_authentication
+        );
+        for (field, value) in [
+            ("auth_time", json!(now - 601)),
+            ("auth_time", json!(now + 60)),
+            ("amr", json!(["pwd"])),
+        ] {
+            let mut claims = proof_claims.clone();
+            claims[field] = value;
+            assert!(
+                !auth
+                    .verify_headers(&headers(Some(signed_rs256_token(
+                        &key,
+                        "current-key",
+                        claims
+                    ))))
+                    .await
+                    .unwrap()
+                    .recent_strong_authentication
+            );
+        }
+        for (field, value) in [
+            ("sub", json!("other")),
+            ("aud", json!("other-client")),
+            ("aud", json!(["control-api", "other"])),
+            ("azp", json!("other-client")),
+            ("typ", json!("Bearer")),
+            ("at_hash", json!("substituted")),
+            ("exp", json!(now - 60)),
+            ("nbf", json!(now + 60)),
+            ("iss", json!("https://other.test/")),
+        ] {
+            let mut claims = proof_claims.clone();
+            claims[field] = value;
+            assert!(
+                auth.verify_headers(&headers(Some(signed_rs256_token(
+                    &key,
+                    "current-key",
+                    claims
+                ))))
+                .await
+                .is_err(),
+                "accepted {field}"
+            );
+        }
+        let mut missing = proof_claims.clone();
+        missing.as_object_mut().unwrap().remove("at_hash");
+        assert!(
+            auth.verify_headers(&headers(Some(signed_rs256_token(
+                &key,
+                "current-key",
+                missing
+            ))))
+            .await
+            .is_err()
+        );
+        let other_key = RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
+        assert!(
+            auth.verify_headers(&headers(Some(signed_rs256_token(
+                &other_key,
+                "current-key",
+                proof_claims
+            ))))
+            .await
+            .is_err()
+        );
+        let mut substituted = headers(Some(signed_proof.clone()));
+        let mut other_access = access_claims;
+        other_access["jti"] = json!("different-access");
+        substituted.insert(
+            header::AUTHORIZATION,
+            format!(
+                "Bearer {}",
+                signed_rs256_token(&key, "current-key", other_access)
+            )
+            .parse()
+            .unwrap(),
+        );
+        assert!(auth.verify_headers(&substituted).await.is_err());
+        let mut id_bearer = HeaderMap::new();
+        id_bearer.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {signed_proof}").parse().unwrap(),
+        );
+        assert!(auth.verify_headers(&id_bearer).await.is_err());
+        let mut duplicates = headers(Some(signed_proof.clone()));
+        duplicates.append(
+            "x-control-authentication-proof",
+            signed_proof.parse().unwrap(),
+        );
+        assert!(auth.verify_headers(&duplicates).await.is_err());
     }
 
     #[test]

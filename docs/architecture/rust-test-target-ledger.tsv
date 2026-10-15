@@ -18,7 +18,13 @@ crates/control-worker/tests/lifecycle_orchestration.rs	control-worker	W3	postgre
 tests/api_carrier_secrets.rs	control-api	A2	postgres	no
 tests/api_email_domains.rs	control-api	A2	postgres	no
 tests/api_smtp.rs	control-api	A2	postgres	no
+tests/initial_release_recovery_restricted.rs	control-persistence	R3	postgres	no
+tests/membership_snapshot_restricted.rs	control-persistence	R3	postgres	no
 tests/postgres.rs	control-persistence	R1-R3	postgres	no
+tests/provisioning_projection_restricted.rs	control-persistence	W1	postgres	no
+tests/release_preparation_restricted.rs	control-persistence	R3	postgres	no
+tests/release_publication_restricted.rs	control-driver	R3	postgres-filesystem	no
 tests/schema_epoch.rs	control-persistence	R1	postgres	no
 tests/startup_publication.rs	control-driver	R3	postgres-filesystem	no
+tests/startup_publication_restricted.rs	control-driver	R3	postgres-filesystem	no
 tests/tenant_isolation.rs	control-persistence	R1-R3	postgres-source-ratchet	yes

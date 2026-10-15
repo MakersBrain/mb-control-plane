@@ -1,6 +1,6 @@
 # Independent compatibility artifacts. Every final row is pinned and tracked.
 family	status	path	sha256	producer	reason
-openapi-typescript	tracked	web/src/lib/generated/control-api.ts	6c2f0af931275e454e6852b68655428a5928a7e91e5dd247789f58b3a7c28d5e	control-openapi-typescript	-
+openapi-typescript	tracked	web/src/lib/generated/control-api.ts	3e39b47ecc9599096d6c3a4dc1a9c74564dfbe57649ee571f54c16852a0b79e1	control-openapi-typescript	-
 extraction-v1-json	tracked	tests/fixtures/extraction/v1/create-request.json	0510911065d86b2b823c34dc071b98a91bcdede8f184c5dc943f0a93c927fc71	reviewed-frozen-json	-
 extraction-v1-json	tracked	tests/fixtures/extraction/v1/succeeded.json	d41abdc79c03101bd5f72cc3265847c07ce0d2f717d9b40d532e27ffda0cf51d	reviewed-frozen-json	-
 extraction-v1-json	tracked	tests/fixtures/extraction/v1/succeeded-newer-optional.json	899b2df2b1301bb5c0e0578ba9cc0589a533393dd4155e3742cf1e4174bce1c4	reviewed-frozen-json	-

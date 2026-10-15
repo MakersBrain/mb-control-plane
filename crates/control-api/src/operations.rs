@@ -229,7 +229,7 @@ pub async fn operation(
         .scope(operation_id)
         .await
         .map_err(workflow_error)?;
-    let operator_observed = if scope.workshop_id.is_some() {
+    let operator_observed = if scope.workshop_id.is_some() || scope.kind == "odoo.release.adopt" {
         !state
             .identities
             .platform_roles(principal.user_id, bootstrap_eligible)
@@ -286,18 +286,7 @@ pub async fn retry_operation(
     }
     let body = match outcome.disposition {
         RetryOperationDisposition::Completed | RetryOperationDisposition::Replay => {
-            let exact = outcome.body.as_object().is_some_and(|body| {
-                body.len() == 2 && body.contains_key("id") && body.contains_key("state")
-            });
-            if !exact {
-                return Err(OperationError::ContractDrift);
-            }
-            let response: OperationRetryResponse =
-                serde_json::from_value(outcome.body).map_err(|_| OperationError::ContractDrift)?;
-            if response.id != operation_id || response.state != "pending" {
-                return Err(OperationError::ContractDrift);
-            }
-            serde_json::to_value(response).map_err(|_| OperationError::ContractDrift)?
+            validated_retry_response(outcome.body, operation_id, &scope.kind, scope.workshop_id)?
         }
         RetryOperationDisposition::InProgress => {
             let response: RetryInProgressResponse =
@@ -312,6 +301,28 @@ pub async fn retry_operation(
         status: outcome.status,
         body,
     })
+}
+
+fn validated_retry_response(
+    body: Value,
+    operation_id: Uuid,
+    kind: &str,
+    workshop_id: Option<Uuid>,
+) -> Result<Value, OperationError> {
+    if !body.as_object().is_some_and(|body| {
+        body.len() == 2 && body.contains_key("id") && body.contains_key("state")
+    }) {
+        return Err(OperationError::ContractDrift);
+    }
+    let response: OperationRetryResponse =
+        serde_json::from_value(body).map_err(|_| OperationError::ContractDrift)?;
+    let recovery = response.state == "awaiting_reconciliation"
+        && kind == "odoo.release.adopt"
+        && workshop_id.is_none();
+    if response.id != operation_id || (response.state != "pending" && !recovery) {
+        return Err(OperationError::ContractDrift);
+    }
+    serde_json::to_value(response).map_err(|_| OperationError::ContractDrift)
 }
 
 fn retry_permission(kind: &str) -> OperationRetryPermission {
@@ -404,6 +415,39 @@ mod tests {
             response.progress_updated_at.as_deref(),
             Some("1970-01-01T00:00:00Z")
         );
+    }
+
+    #[test]
+    fn retry_response_accepts_exact_fleet_recovery_for_completion_and_replay() {
+        let id = Uuid::new_v4();
+        for state in ["pending", "awaiting_reconciliation"] {
+            let body = json!({"id":id,"state":state});
+            assert_eq!(
+                validated_retry_response(body.clone(), id, "odoo.release.adopt", None).unwrap(),
+                body
+            );
+        }
+        let recovery = json!({"id":id,"state":"awaiting_reconciliation"});
+        for (kind, workshop) in [
+            ("tenant.provision", Some(Uuid::new_v4())),
+            ("odoo.release.adopt", Some(Uuid::new_v4())),
+            ("odoo.release.preflight", None),
+        ] {
+            assert!(matches!(
+                validated_retry_response(recovery.clone(), id, kind, workshop),
+                Err(OperationError::ContractDrift)
+            ));
+        }
+        for body in [
+            json!({"id":Uuid::new_v4(),"state":"awaiting_reconciliation"}),
+            json!({"id":id,"state":"succeeded"}),
+            json!({"id":id,"state":"awaiting_reconciliation","extra":true}),
+        ] {
+            assert!(matches!(
+                validated_retry_response(body, id, "odoo.release.adopt", None),
+                Err(OperationError::ContractDrift)
+            ));
+        }
     }
 
     #[test]

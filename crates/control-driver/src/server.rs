@@ -46,12 +46,19 @@ use control_persistence::{Store, TenantStore};
 
 mod docker_client;
 mod gateway;
+mod initial_release_recovery;
+mod pending_fleet_recovery;
 mod postgres;
 mod privacy;
 mod recovery;
 mod release;
-mod route_set_application;
+mod release_preupgrade_abort;
+mod release_rehearsal;
+mod release_route_publication;
 mod release_runtime_observation;
+mod release_runtime_quiescence;
+mod release_verified_restore;
+mod route_set_application;
 mod services;
 mod startup;
 mod startup_publication;
@@ -401,6 +408,10 @@ struct RecoveryRouteEffectLease {
     publication: route_set_application::ProjectionLease,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "short-lived admission carries exact publication authority"
+)]
 enum RecoveryMaintenanceAdmission {
     Acquired(RecoveryRouteEffectLease, Value),
     Maintenance {
@@ -414,12 +425,14 @@ enum RecoveryMaintenanceAdmission {
     },
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "short-lived claim carries exact publication authority"
+)]
 enum RecoveryMaintenanceExitClaim {
     Acquired(RecoveryRouteEffectLease, Option<Value>),
     Replay(Value),
 }
-
-
 
 enum ReleaseDriverAdmission {
     Acquired(ReleaseDriverLease),
@@ -464,15 +477,16 @@ fn recovery_admission(
     tracing::Span::current().record("route.admission", outcome.as_str());
     match outcome.as_str() {
         "acquired" => {
-            let effect_run_id = effect_run_id.ok_or_else(absent("recovery effect run is absent"))?;
+            let effect_run_id =
+                effect_run_id.ok_or_else(absent("recovery effect run is absent"))?;
             let generation =
                 target_generation.ok_or_else(absent("recovery route generation is absent"))?;
-            let projection_digest = target_projection_digest
-                .ok_or_else(absent("recovery route digest is absent"))?;
+            let projection_digest =
+                target_projection_digest.ok_or_else(absent("recovery route digest is absent"))?;
             let disposition =
                 target_disposition.ok_or_else(absent("recovery route disposition is absent"))?;
-            let fence_token = target_route_fence_token
-                .ok_or_else(absent("recovery route fence is absent"))?;
+            let fence_token =
+                target_route_fence_token.ok_or_else(absent("recovery route fence is absent"))?;
             let publication = route_set_application::ProjectionLease {
                 kind,
                 publication_id: publication_id
@@ -523,8 +537,14 @@ fn recovery_admission(
             response: stored_response
                 .ok_or_else(absent("maintenance replay response is absent"))?,
         }),
-        "fleet_busy" | "fleet_quarantined" | "busy" | "uninitialized" | "quarantined"
-        | "projection_pending" | "upstream_lease_lost" | "protocol_inactive" => Err(DriverError(
+        "fleet_busy"
+        | "fleet_quarantined"
+        | "busy"
+        | "uninitialized"
+        | "quarantined"
+        | "projection_pending"
+        | "upstream_lease_lost"
+        | "protocol_inactive" => Err(DriverError(
             StatusCode::SERVICE_UNAVAILABLE,
             "recovery route maintenance is not currently admissible".into(),
         )),
@@ -532,9 +552,8 @@ fn recovery_admission(
             "recovery route maintenance admission was invalid",
         )),
     }
-    .map(|admission| {
+    .inspect(|_admission| {
         let _ = state;
-        admission
     })
 }
 
@@ -545,13 +564,14 @@ async fn admit_recovery_maintenance(
     idempotency_key: &str,
     request_digest: &str,
 ) -> Result<RecoveryMaintenanceAdmission, DriverError> {
-    let authority = control_persistence::driver_route_set_recovery_publication::AdmissionAuthority {
-        instance_owner: state.instance_id,
-        execution_token: Uuid::new_v4(),
-        global_lease_token: Uuid::new_v4(),
-        route_lease_token: Uuid::new_v4(),
-        ttl_seconds: RECOVERY_ROUTE_EFFECT_LEASE_SECONDS,
-    };
+    let authority =
+        control_persistence::driver_route_set_recovery_publication::AdmissionAuthority {
+            instance_owner: state.instance_id,
+            execution_token: Uuid::new_v4(),
+            global_lease_token: Uuid::new_v4(),
+            route_lease_token: Uuid::new_v4(),
+            ttl_seconds: RECOVERY_ROUTE_EFFECT_LEASE_SECONDS,
+        };
     let row = control_persistence::driver_route_set_recovery_publication::admit(
         &state.persistence.store,
         &control_persistence::driver_route_set_recovery_publication::RecoveryAdmission::Maintenance {
@@ -718,22 +738,24 @@ async fn claim_recovery_maintenance_exit(
     workshop: Uuid,
     effect_run_id: Uuid,
 ) -> Result<RecoveryMaintenanceExitClaim, DriverError> {
-    let authority = control_persistence::driver_route_set_recovery_publication::AdmissionAuthority {
-        instance_owner: state.instance_id,
-        execution_token: Uuid::new_v4(),
-        global_lease_token: Uuid::new_v4(),
-        route_lease_token: Uuid::new_v4(),
-        ttl_seconds: RECOVERY_ROUTE_EFFECT_LEASE_SECONDS,
-    };
+    let authority =
+        control_persistence::driver_route_set_recovery_publication::AdmissionAuthority {
+            instance_owner: state.instance_id,
+            execution_token: Uuid::new_v4(),
+            global_lease_token: Uuid::new_v4(),
+            route_lease_token: Uuid::new_v4(),
+            ttl_seconds: RECOVERY_ROUTE_EFFECT_LEASE_SECONDS,
+        };
     let row = control_persistence::driver_route_set_recovery_publication::admit(
         &state.persistence.store,
         &control_persistence::driver_route_set_recovery_publication::RecoveryAdmission::Restore {
             effect_run_id,
-            operation: control_persistence::driver_route_set_recovery_publication::ControlOperation {
-                id: control_operation.id,
-                attempt: control_operation.attempt,
-                owner: &control_operation.owner,
-            },
+            operation:
+                control_persistence::driver_route_set_recovery_publication::ControlOperation {
+                    id: control_operation.id,
+                    attempt: control_operation.attempt,
+                    owner: &control_operation.owner,
+                },
             workshop_id: workshop,
         },
         authority,
@@ -868,11 +890,20 @@ async fn validate_control_operation_lease(
 )]
 async fn admit_release_driver_operation(
     state: &DriverState,
+    host_guard: &host_guard::SharedOdooHostGuard,
     operation: ControlOperationLease,
     idempotency_key: &str,
     target: &ReleaseTarget,
     request_digest: &str,
 ) -> Result<ReleaseDriverAdmission, DriverError> {
+    // Recover the previous release before ordinary candidate admission.
+    if matches!(target, ReleaseTarget::Fleet { .. })
+        && release_preupgrade_abort::restore(state, host_guard, &operation).await?
+    {
+        return Err(DriverError::bad(
+            "Release was not applied; the previous runtime was restored",
+        ));
+    }
     let execution_token = Uuid::new_v4();
     let resource_lease_token = Uuid::new_v4();
     let row = control_persistence::driver_release_operation::admit(
@@ -912,6 +943,19 @@ async fn admit_release_driver_operation(
             let authority = row
                 .into_authority()
                 .ok_or_else(|| DriverError::internal("release lease authority is absent"))?;
+            if target.fleet_run_id().is_some() {
+                let overlay = control_persistence::driver_release_publication::admit(
+                    &state.persistence.store,
+                    &authority,
+                )
+                .await
+                .map_err(DriverError::internal)?;
+                if overlay.reserved_workshops != reserved_workshops {
+                    return Err(DriverError::internal(
+                        "release overlay reservation differs from frozen fleet",
+                    ));
+                }
+            }
             Ok(ReleaseDriverAdmission::Acquired(ReleaseDriverLease {
                 authority,
                 fleet_run_id: target.fleet_run_id(),
@@ -925,6 +969,7 @@ async fn admit_release_driver_operation(
         "quarantined" if matches!(target, ReleaseTarget::Initial { .. }) => {
             admit_initial_release_reconciliation(
                 state,
+                host_guard,
                 operation,
                 idempotency_key,
                 target,
@@ -932,7 +977,28 @@ async fn admit_release_driver_operation(
             )
             .await
         }
-        "quarantined" if matches!(target, ReleaseTarget::Fleet { .. }) => {
+        "quarantined" | "protocol_conflict" if matches!(target, ReleaseTarget::Fleet { .. }) => {
+            if let Some(lease) = pending_fleet_recovery::resume(
+                state,
+                host_guard,
+                &control_persistence::driver_release_operation::AdmissionRequest {
+                    control_operation_id: operation.id,
+                    control_operation_attempt: operation.attempt,
+                    control_operation_owner: &operation.owner,
+                    idempotency_key,
+                    target_key: target.target_key(),
+                    fleet_run_id: target.fleet_run_id(),
+                    request_digest,
+                    instance_owner: state.instance_id,
+                    execution_token,
+                    resource_lease_token,
+                    ttl_seconds: RELEASE_DRIVER_LEASE_SECONDS,
+                },
+            )
+            .await?
+            {
+                return Ok(ReleaseDriverAdmission::Acquired(lease));
+            }
             admit_fleet_release_reconciliation(
                 state,
                 operation,
@@ -1104,6 +1170,7 @@ async fn admit_fleet_release_reconciliation(
 )]
 async fn admit_initial_release_reconciliation(
     state: &DriverState,
+    host_guard: &host_guard::SharedOdooHostGuard,
     operation: ControlOperationLease,
     idempotency_key: &str,
     target: &ReleaseTarget,
@@ -1158,12 +1225,63 @@ async fn admit_initial_release_reconciliation(
             StatusCode::SERVICE_UNAVAILABLE,
             "initial release reconciliation is already being observed".into(),
         )),
-        "evidence_absent" | "fleet_not_empty" | "not_reconcilable" | "not_quarantined" => {
-            Err(DriverError(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "release outcome cannot yet be reconciled automatically".into(),
-            ))
+        "evidence_absent" => {
+            let recovered =
+                control_persistence::driver_release_operation::reacquire_unprepared_initial(
+                    &state.persistence.store,
+                    &control_persistence::driver_release_operation::AdmissionRequest {
+                        control_operation_id: operation.id,
+                        control_operation_attempt: operation.attempt,
+                        control_operation_owner: &operation.owner,
+                        idempotency_key,
+                        target_key,
+                        fleet_run_id: None,
+                        request_digest,
+                        instance_owner: state.instance_id,
+                        execution_token: Uuid::new_v4(),
+                        resource_lease_token: Uuid::new_v4(),
+                        ttl_seconds: RELEASE_DRIVER_LEASE_SECONDS,
+                    },
+                )
+                .await
+                .map_err(DriverError::internal)?;
+            let authority = if recovered.outcome == "acquired" {
+                recovered.into_authority()
+            } else if recovered.outcome == "effects_present"
+                || recovered.outcome == "not_reconcilable"
+            {
+                release::reacquire_observed_initial(
+                    state,
+                    host_guard,
+                    &control_persistence::driver_release_operation::AdmissionRequest {
+                        control_operation_id: operation.id,
+                        control_operation_attempt: operation.attempt,
+                        control_operation_owner: &operation.owner,
+                        idempotency_key,
+                        target_key,
+                        fleet_run_id: None,
+                        request_digest,
+                        instance_owner: state.instance_id,
+                        execution_token: Uuid::new_v4(),
+                        resource_lease_token: Uuid::new_v4(),
+                        ttl_seconds: RELEASE_DRIVER_LEASE_SECONDS,
+                    },
+                )
+                .await?
+            } else {
+                None
+            };
+            let authority = authority.ok_or_else(fleet_reconciliation_inconclusive)?;
+            Ok(ReleaseDriverAdmission::Acquired(ReleaseDriverLease {
+                authority,
+                fleet_run_id: None,
+                reserved_workshops: vec![],
+            }))
         }
+        "fleet_not_empty" | "not_reconcilable" | "not_quarantined" => Err(DriverError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "release outcome cannot yet be reconciled automatically".into(),
+        )),
         "upstream_lease_lost" => Err(DriverError(
             StatusCode::SERVICE_UNAVAILABLE,
             "release worker lease is no longer current".into(),
@@ -1318,13 +1436,22 @@ async fn renew_release_driver_lease(
     state: &DriverState,
     lease: &ReleaseDriverLease,
 ) -> Result<(), DriverError> {
-    let renewed = control_persistence::driver_release_operation::renew(
-        &state.persistence.store,
-        &lease.authority,
-        RELEASE_DRIVER_LEASE_SECONDS,
-    )
-    .await
-    .map_err(DriverError::internal)?;
+    let renewed = if lease.fleet_run_id.is_some() {
+        control_persistence::driver_release_publication::renew(
+            &state.persistence.store,
+            &lease.authority,
+        )
+        .await
+        .map_err(DriverError::internal)?
+    } else {
+        control_persistence::driver_release_operation::renew(
+            &state.persistence.store,
+            &lease.authority,
+            RELEASE_DRIVER_LEASE_SECONDS,
+        )
+        .await
+        .map_err(DriverError::internal)?
+    };
     tracing::Span::current().record("lease.renewed", renewed);
     if !renewed {
         return Err(DriverError::internal("release driver lease was lost"));
@@ -1406,8 +1533,44 @@ async fn finish_release_driver_operation(
     state: &DriverState,
     lease: &ReleaseDriverLease,
     completion: crate::release_orchestration::ReleaseDriverCompletion<'_>,
-) -> Result<(), DriverError> {
+) -> Result<bool, DriverError> {
     let durable = crate::release_orchestration::finalize_release_dispatch(completion);
+    if lease.fleet_run_id.is_some() {
+        if durable.response().is_none()
+            && control_persistence::driver_release_publication::cancel_before_maintenance(
+                &state.persistence.store,
+                &lease.authority,
+            )
+            .await
+            .map_err(DriverError::internal)?
+        {
+            return Ok(true);
+        }
+        let finished = match durable.response() {
+            Some(response) => {
+                control_persistence::driver_release_publication::finish(
+                    &state.persistence.store,
+                    &lease.authority,
+                    response,
+                )
+                .await
+            }
+            None => {
+                control_persistence::driver_release_publication::quarantine(
+                    &state.persistence.store,
+                    &lease.authority,
+                )
+                .await
+            }
+        }
+        .map_err(DriverError::internal)?;
+        if !finished {
+            return Err(DriverError::internal(
+                "immutable release finalization requires reconciliation",
+            ));
+        }
+        return Ok(false);
+    }
     let finished = match durable.response() {
         Some(response) => {
             control_persistence::driver_release_operation::finish_succeeded(
@@ -1433,7 +1596,7 @@ async fn finish_release_driver_operation(
             "release driver lease finalization was fenced",
         ));
     }
-    Ok(())
+    Ok(false)
 }
 
 #[tracing::instrument(
@@ -1738,33 +1901,69 @@ async fn tenant(
     } else {
         None
     };
-    let (release_lease, initial_release_reconciliation, fleet_release_reconciliation) =
-        if action == "release" {
-            let control_operation = release_control_operation(&headers)?;
-            let target = ReleaseTarget::from_payload(&payload)?;
-            match admit_release_driver_operation(
-                &state,
-                control_operation,
-                idempotency_key,
-                &target,
-                &digest,
-            )
-            .await?
-            {
-                ReleaseDriverAdmission::Acquired(lease) => (Some(lease), None, None),
-                ReleaseDriverAdmission::ReconcileInitial(reconciliation) => {
-                    (None, Some(reconciliation), None)
-                }
-                ReleaseDriverAdmission::ReconcileFleet(reconciliation) => {
-                    (None, None, Some(reconciliation))
-                }
-                ReleaseDriverAdmission::Replay(response) => return Ok(Json(response)),
+    let (release_lease, initial_release_reconciliation, fleet_release_reconciliation) = if action
+        == "release"
+    {
+        let control_operation = release_control_operation(&headers)?;
+        let target = ReleaseTarget::from_payload(&payload)?;
+        match admit_release_driver_operation(
+            &state,
+            _shared_odoo_host_guard
+                .as_ref()
+                .ok_or_else(|| DriverError::internal("release host guard is absent"))?,
+            control_operation,
+            idempotency_key,
+            &target,
+            &digest,
+        )
+        .await?
+        {
+            ReleaseDriverAdmission::Acquired(lease) => (Some(lease), None, None),
+            ReleaseDriverAdmission::ReconcileInitial(reconciliation) => {
+                (None, Some(reconciliation), None)
             }
-        } else if !matches!(
-            action.as_str(),
-            "route-project" | "route-maintenance-enter" | "route-maintenance-exit"
-        ) {
-            if let DriverOperationAdmission::Replay(response) = admit_driver_operation(
+            ReleaseDriverAdmission::ReconcileFleet(reconciliation) => {
+                (None, None, Some(reconciliation))
+            }
+            ReleaseDriverAdmission::Replay(response) => return Ok(Json(response)),
+        }
+    } else if !matches!(
+        action.as_str(),
+        "route-project" | "route-maintenance-enter" | "route-maintenance-exit"
+    ) {
+        let reclaimed_provision = if action == "provision" {
+            if !control_persistence::driver_postgres::provision_release_available(
+                &state.persistence.ledger,
+            )
+            .await
+            .map_err(DriverError::internal)?
+            {
+                return Err(DriverError(StatusCode::CONFLICT,
+                        "active_release_missing: deploy an application release before provisioning a workshop".into()));
+            }
+            if let Some(operation) = &tenant_control_operation {
+                control_persistence::driver_postgres::reclaim_bootstrap_pending_provision(
+                    &state.persistence.ledger,
+                    &control_persistence::driver_postgres::BootstrapProvisionReclaim {
+                        operation_id: operation.id,
+                        attempt: operation.attempt,
+                        owner: &operation.owner,
+                        workshop_id: workshop,
+                        database_id: payload_uuid(&payload, "database_id")?,
+                        idempotency_key,
+                        request_digest: &digest,
+                    },
+                )
+                .await
+                .map_err(DriverError::internal)?
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !reclaimed_provision
+            && let DriverOperationAdmission::Replay(response) = admit_driver_operation(
                 &state.persistence.ledger,
                 operation_workshop,
                 &action,
@@ -1772,13 +1971,13 @@ async fn tenant(
                 &digest,
             )
             .await?
-            {
-                return Ok(Json(response));
-            }
-            (None, None, None)
-        } else {
-            (None, None, None)
-        };
+        {
+            return Ok(Json(response));
+        }
+        (None, None, None)
+    } else {
+        (None, None, None)
+    };
     let lock_key = if action == "release" {
         "runtime/shared-odoo".to_owned()
     } else {
@@ -1947,12 +2146,21 @@ async fn tenant(
                 // status class cannot prove that no runtime, database, route,
                 // or maintenance effect occurred. Keep the global authority
                 // quarantined until authoritative reconciliation.
-                finish_release_driver_operation(
+                let cancelled = finish_release_driver_operation(
                     &state,
                     lease,
                     crate::release_orchestration::ReleaseDriverCompletion::DispatchUncertain,
                 )
                 .await?;
+                if cancelled {
+                    return Err(DriverError::bad(
+                        "Release checks failed before maintenance; the previous release remains selected",
+                    ));
+                }
+                // Durable uncertainty must also be visible at the HTTP boundary:
+                // a client error would otherwise dead-letter the worker even
+                // though this operation still requires reconciliation.
+                return Err(fleet_reconciliation_inconclusive());
             } else if error.0.is_client_error() {
                 finish_driver_operation(
                     &state.persistence.ledger,
@@ -2315,7 +2523,12 @@ async fn apply_route_projection(
         lease,
         &rendered,
         &rendered_digest,
-        async |_identity| gateway::reload_gateway_runtime(state, &rendered_digest).await,
+        async || gateway::observe_running_route_worker_identity(state).await,
+        async |identity| {
+            gateway::reload_gateway_runtime(state, &rendered_digest).await?;
+            gateway::observe_running_route_set_generation(state, identity).await?;
+            Ok(())
+        },
     )
     .await?;
     Ok(json!({
@@ -2334,16 +2547,32 @@ async fn apply_route_projection(
 }
 
 async fn active_odoo_runtime_url(state: &DriverState) -> Result<String, DriverError> {
-    if state.config.backend == DriverBackendKind::Docker {
-        return Ok(state.config.odoo_base_url.clone());
-    }
     let slots =
         control_persistence::driver_postgres::active_runtime_slots(&state.persistence.ledger)
             .await
             .map_err(DriverError::internal)?;
-    match slots.as_slice() {
-        [slot] if slot == "blue" => Ok("http://127.0.0.1:18069".into()),
-        [slot] if slot == "green" => Ok("http://127.0.0.1:18070".into()),
+    active_odoo_runtime_url_for_slots(
+        state.config.backend,
+        &state.config.workspace_namespace,
+        &slots,
+    )
+}
+
+fn active_odoo_runtime_url_for_slots(
+    backend: DriverBackendKind,
+    workspace_namespace: &str,
+    slots: &[String],
+) -> Result<String, DriverError> {
+    match slots {
+        [slot] if matches!(slot.as_str(), "blue" | "green") => match backend {
+            DriverBackendKind::Docker => {
+                Ok(format!("http://{workspace_namespace}-odoo-{slot}:8069"))
+            }
+            DriverBackendKind::Quadlet => {
+                let port = if slot == "blue" { 18069 } else { 18070 };
+                Ok(format!("http://127.0.0.1:{port}"))
+            }
+        },
         [] => Err(DriverError::internal("no active Odoo runtime is available")),
         _ => Err(DriverError::internal("Odoo runtime selection is ambiguous")),
     }
@@ -2378,22 +2607,48 @@ async fn run_docker_job(
         return backend.run_job(container, &body).await;
     }
     if docker_container_exists(state, container).await? {
+        let previous = docker_inspect_container(state, container).await?;
+        if previous.pointer("/State/Status").and_then(Value::as_str) != Some("exited") {
+            return Err(DriverError::internal(
+                "existing executor is not terminal; reconciliation required",
+            ));
+        }
         docker_delete_container(state, container).await?;
     }
+    let kind = body
+        .pointer("/Labels/mb.kind")
+        .and_then(Value::as_str)
+        .unwrap_or("helper")
+        .to_owned();
     docker_create_container(state, container, DockerRestartPolicy::No, body).await?;
-    if let Err(error) = docker_start_container(state, container).await {
-        let _ = docker_delete_container(state, container).await;
-        return Err(error);
-    }
+    docker_start_container(state, container).await?;
     let wait = docker_wait_container(state, container).await;
-    let cleanup = docker_delete_container(state, container).await;
-    match (wait, cleanup) {
-        (Ok(0), Ok(())) => Ok(()),
-        (Ok(code), Ok(())) => Err(DriverError::internal(format!(
-            "recovery helper job exited with {code}"
-        ))),
-        (Err(error), Ok(())) => Err(error),
-        (_, Err(error)) => Err(error),
+    // Keep failed/unknown objects for exact executor reconciliation and protected
+    // Docker diagnostics. In particular a broken wait connection must never kill
+    // a database migration that may still be committing work.
+    match wait {
+        Ok(0) => docker_delete_container(state, container).await,
+        result => {
+            let exit_code = result.as_ref().ok().copied();
+            tracing::error!(executor = container, job_kind = %kind, ?exit_code,
+                error_class = "executor_failed", "runtime job requires investigation");
+            let directory = state.config.backup_root.join("job-diagnostics");
+            secure_directory(&directory).map_err(DriverError::internal)?;
+            let report = json!({"executor":container,"job_kind":kind,"exit_code":exit_code,
+                "observed_at":time::OffsetDateTime::now_utc().unix_timestamp(),
+                "state":if exit_code.is_some() { "failed" } else { "unknown" }});
+            write_protected_configuration(
+                &directory.join(format!("{container}.json")),
+                &report.to_string(),
+            )
+            .map_err(DriverError::internal)?;
+            match result {
+                Err(error) => Err(error),
+                Ok(_) => Err(DriverError::internal(
+                    "executor failed; diagnostic receipt retained",
+                )),
+            }
+        }
     }
 }
 
@@ -2450,9 +2705,17 @@ async fn run_docker_job_with_secrets(
         run_docker_job(state, container, body).await
     }
     .await;
-    if let RuntimeBackend::Quadlet(backend) = &state.backend
-        && backend.job_active(container).await.unwrap_or(true)
-    {
+    let still_active = match &state.backend {
+        RuntimeBackend::Quadlet(backend) => backend.job_active(container).await.unwrap_or(true),
+        RuntimeBackend::Docker => match docker_inspect_optional_container(state, container).await {
+            Ok(None) => false,
+            Ok(Some(observed)) => {
+                observed.pointer("/State/Status").and_then(Value::as_str) != Some("exited")
+            }
+            Err(_) => true,
+        },
+    };
+    if still_active {
         return result.and(Err(DriverError::internal(
             "runtime job secrets retained while its terminal state is unknown",
         )));
@@ -2473,6 +2736,37 @@ mod tests {
     use tracing::{Event, Subscriber};
     use tracing_subscriber::Layer;
     use tracing_subscriber::layer::SubscriberExt as _;
+
+    #[test]
+    fn active_odoo_runtime_url_tracks_release_slot_for_both_backends() {
+        for (slot, port) in [("blue", 18069), ("green", 18070)] {
+            let slots = vec![slot.to_owned()];
+            assert_eq!(
+                active_odoo_runtime_url_for_slots(DriverBackendKind::Docker, "mb-dev1", &slots)
+                    .unwrap(),
+                format!("http://mb-dev1-odoo-{slot}:8069")
+            );
+            assert_eq!(
+                active_odoo_runtime_url_for_slots(DriverBackendKind::Quadlet, "mb-dev1", &slots)
+                    .unwrap(),
+                format!("http://127.0.0.1:{port}")
+            );
+        }
+    }
+
+    #[test]
+    fn active_odoo_runtime_url_rejects_missing_ambiguous_or_invalid_release_slots() {
+        for backend in [DriverBackendKind::Docker, DriverBackendKind::Quadlet] {
+            for slots in [
+                vec![],
+                vec!["blue".into(), "green".into()],
+                vec!["blue".into(), "blue".into()],
+                vec!["shared".into()],
+            ] {
+                assert!(active_odoo_runtime_url_for_slots(backend, "mb-dev1", &slots).is_err());
+            }
+        }
+    }
 
     #[test]
     fn readiness_requires_startup_authority_and_open_task_admission() {

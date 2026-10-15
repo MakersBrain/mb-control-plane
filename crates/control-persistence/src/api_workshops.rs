@@ -320,6 +320,20 @@ impl WorkshopPersistence {
                 return Ok(stored_outcome(replay, 202));
             }
         };
+        // Preserve completed command replay before checking today's release state.
+        // Hold the selected release until tenant admission commits so activation
+        // cannot disappear between the prerequisite and durable provisioning work.
+        let active_release: Option<String> = sqlx::query_scalar(
+            "select id from control.application_releases where status='active' for share",
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?;
+        if active_release.is_none() {
+            return Err(WorkshopWorkflowError::Conflict(
+                "No release is deployed yet. A platform administrator must deploy a release from Platform > Releases before you can create a workshop.",
+            ));
+        }
         if insert_workshop(
             &mut tx,
             workshop_id,
@@ -1539,8 +1553,8 @@ impl WorkshopPersistence {
         require_claim(&mut tx, claim, WorkshopPermission::ViewWorkshop).await?;
         let rows = sqlx::query_as::<_, MemberRow>(
             "select u.id,u.email,u.display_name,m.role,m.status,m.authority_epoch,m.version,
-               coalesce(jsonb_object_agg(t.target,jsonb_build_object('state',t.state,'desired_epoch',t.desired_epoch,'applied_epoch',t.applied_epoch,'error',t.safe_error_class,'observed_at',t.observed_at)) filter(where t.target is not null),'{}'),
-               latest.id,latest.state
+               coalesce(jsonb_object_agg(t.target,jsonb_build_object('state',t.state,'desired_epoch',t.desired_epoch,'applied_epoch',t.applied_epoch,'error',t.safe_error_class,'observed_at',t.observed_at)) filter(where t.target is not null),'{}') as targets,
+               latest.id as operation_id,latest.state as operation_state
              from control.memberships m join control.users u on u.id=m.user_id
              left join control.membership_targets t on t.workshop_id=m.workshop_id and t.user_id=m.user_id
              left join lateral (select id,state from control.operations where workshop_id=m.workshop_id and target_user_id=m.user_id and kind='membership.reconcile' order by created_at desc,id desc limit 1) latest on true
@@ -2021,7 +2035,7 @@ async fn insert_workshop(
     display_name: &str,
     country_code: &Option<String>,
     time_zone: &str,
-) -> Result<Option<Uuid>, PersistenceError> {
+) -> Result<Option<Uuid>, WorkshopWorkflowError> {
     sqlx::query_scalar(
         "insert into control.workshops(id,slug,display_name,country_code,time_zone)
          values($1,$2,$3,$4,$5) on conflict(slug) do nothing returning id",
@@ -2033,7 +2047,20 @@ async fn insert_workshop(
     .bind(time_zone)
     .fetch_optional(tx)
     .await
-    .map_err(Into::into)
+    .map_err(|error| {
+        // The trigger holds the publication lock across the insert, so it also
+        // catches authority acquired after the request's fleet precheck.
+        if let sqlx::Error::Database(database) = &error
+            && database.code().as_deref() == Some("55000")
+            && database.message()
+                == "fleet membership is fenced by route-set publication authority"
+        {
+            return WorkshopWorkflowError::Conflict(
+                "new workshops are temporarily unavailable while platform routing is updating or awaiting recovery",
+            );
+        }
+        WorkshopWorkflowError::Persistence(PersistenceError::from(error))
+    })
 }
 
 /// Inserts the initial owner and returns its authority epoch.

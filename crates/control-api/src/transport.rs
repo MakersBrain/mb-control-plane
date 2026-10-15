@@ -37,6 +37,10 @@ pub enum ApiTransportError {
 /// the API's transport dependencies explicit and clonable for route state.
 #[derive(Clone)]
 pub struct ApiTransportConfig {
+    /// Fixed synthetic-workspace local build configuration.
+    pub local_release_builds: crate::local_release_builds::LocalBuildConfig,
+    /// Optional dedicated GitHub release capability.
+    pub release_ci: Option<crate::release_ci::ReleaseCi>,
     /// DNS provider HTTP client.
     pub dns_client: Client,
     /// Deployment-driver HTTP client.
@@ -60,6 +64,8 @@ impl ApiTransportConfig {
         deployment_driver_authorization: HeaderValue,
     ) -> Self {
         Self {
+            release_ci: None,
+            local_release_builds: Default::default(),
             dns_client,
             deployment_driver_client,
             extraction_broker,

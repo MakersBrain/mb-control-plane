@@ -87,6 +87,9 @@ async fn fixture() -> Fixture {
         .expect("connect PostgreSQL administrator");
     sqlx::query(
         "do $$ begin
+           if not exists(select 1 from pg_roles where rolname='control_driver_ledger') then
+             create role control_driver_ledger nologin nosuperuser nobypassrls;
+           end if;
            if not exists(select 1 from pg_roles where rolname='odoo') then
              create role odoo nologin;
            end if;
@@ -323,6 +326,26 @@ async fn release_database_identity_snapshot_is_exact_fail_closed_and_closes_ever
     assert_eq!(snapshot.workshop_id(), workshop_id);
     assert_eq!(snapshot.installed_addons(), &addons);
 
+    sqlx::query("insert into public.ir_module_module(name,state,latest_version) values('mb_optional','uninstalled',null)")
+        .execute(fixture.store.pool()).await.unwrap();
+    let mut candidate = addons.clone();
+    candidate.insert("mb_optional".into(), "19.0.1.0.0".into());
+    candidate.insert("mb_control_bridge".into(), "19.0.2.0.0".into());
+    let pool = named_release_identity_pool(&fixture.database_url, "required-addon-test").await;
+    let required = ReleaseDatabaseIdentityReader::new(pool)
+        .required_addons(workshop_id, &candidate)
+        .await
+        .unwrap();
+    assert_eq!(required.len(), addons.len());
+    assert!(!required.contains_key("mb_optional"));
+    assert_eq!(required["mb_control_bridge"], "19.0.2.0.0");
+    assert!(
+        verify_release_identity(&fixture, workshop_id, &required)
+            .await
+            .is_err(),
+        "source versions cannot satisfy the candidate"
+    );
+
     let mut mutation = fixture
         .store
         .begin()
@@ -542,6 +565,9 @@ async fn tenant_preparation_is_fenced_exact_replayable_and_atomic() {
     .await
     .expect("insert tenant preparation release");
 
+    let source_release_id = release_id.replace("2026.09.08", "2026.09.07");
+    sqlx::query("insert into control.application_releases select (jsonb_populate_record(null::control.application_releases,to_jsonb(r)||jsonb_build_object('id',$2::text,'publication_idempotency_key',$2::text,'odoo_subject_digest','sha256:'||repeat('9',64),'extension_subject_digest','sha256:'||repeat('a',64),'manifest_digest','sha256:'||repeat('b',64)))).* from control.application_releases r where id=$1")
+        .bind(&release_id).bind(&source_release_id).execute(fixture.store.pool()).await.unwrap();
     let identities = [
         (
             Uuid::new_v4(),
@@ -623,8 +649,8 @@ async fn tenant_preparation_is_fenced_exact_replayable_and_atomic() {
         sqlx::query(
             "insert into control.tenant_release_adoptions(
                id,workshop_id,database_id,release_id,registry_version,state,operation_id,
-               backup_recovery_id,target_schema_epoch)
-             values($1,$2,$3,$4,1,'pending',$5,$6,1)",
+               backup_recovery_id,target_schema_epoch,source_release_id)
+             values($1,$2,$3,$4,1,'pending',$5,$6,1,$7)",
         )
         .bind(adoption_id)
         .bind(workshop_id)
@@ -632,6 +658,7 @@ async fn tenant_preparation_is_fenced_exact_replayable_and_atomic() {
         .bind(&release_id)
         .bind(control_operation_id)
         .bind(recovery_id)
+        .bind(&source_release_id)
         .execute(fixture.store.pool())
         .await
         .expect("insert tenant preparation adoption");
@@ -644,6 +671,21 @@ async fn tenant_preparation_is_fenced_exact_replayable_and_atomic() {
             backup_recovery_id: recovery_id,
             component_scope: vec!["odoo".into()],
         });
+    }
+
+    for tenant in &tenants {
+        let source = Uuid::new_v4();
+        sqlx::query("insert into control.operations(id,kind,queue,workshop_id,payload,correlation_id,idempotency_key,state) values($1,'tenant.provision','tenant-provisioning',$2,'{}',$1,$3,'succeeded')")
+            .bind(source).bind(tenant.workshop_id).bind(source.to_string()).execute(fixture.store.pool()).await.unwrap();
+        let projection = json!({"database_id":tenant.database_id,"database_ref":tenant.database_ref,"public_hostname":tenant.public_hostname,"paperless_mode":"absent","paperless_hostname":null,"custom_hostnames":[]});
+        sqlx::query("insert into control.workshop_route_projections(workshop_id,generation,projection_digest,projection,source_operation_id,source_operation_attempt,disposition) values($1,1,$2,$3,$4,1,'present')")
+            .bind(tenant.workshop_id).bind(digest('a')).bind(projection).bind(source).execute(fixture.store.pool()).await.unwrap();
+        sqlx::query("insert into control.deployment_driver_operations(id,action,idempotency_key,request_digest,state,response,workshop_id,route_generation,route_projection_digest,route_fence_token,target_key) values($1,'route-project',$2,repeat('a',64),'succeeded','{}',$3,1,$4,4,'route/'||$3::text)")
+            .bind(source).bind(source.to_string()).bind(tenant.workshop_id).bind(digest('a')).execute(fixture.store.pool()).await.unwrap();
+        sqlx::query("insert into control.workshop_route_projection_state(workshop_id,desired_generation,desired_digest,desired_disposition,applied_generation,applied_digest,applied_disposition,applied_rendered_digest,applied_driver_operation_id,applied_fence_token) values($1,1,$2,'present',1,$2,'present',$3,$4,4) on conflict(workshop_id) do update set desired_generation=1,desired_digest=$2,desired_disposition='present',applied_generation=1,applied_digest=$2,applied_disposition='present',applied_rendered_digest=$3,applied_driver_operation_id=$4,applied_fence_token=4")
+            .bind(tenant.workshop_id).bind(digest('a')).bind(digest('b')).bind(source).execute(fixture.store.pool()).await.unwrap();
+        sqlx::query("insert into control.workshop_route_application_leases(workshop_id,state,fence_token,initialization_required) values($1,'idle',4,false) on conflict(workshop_id) do update set state='idle',fence_token=4,initialization_required=false")
+            .bind(tenant.workshop_id).execute(fixture.store.pool()).await.unwrap();
     }
 
     let admission = admit(
@@ -676,7 +718,59 @@ async fn tenant_preparation_is_fenced_exact_replayable_and_atomic() {
             .await
             .expect("fence tenant preparation fleet")
     );
-    let tenant_store = fixture.store.worker_tenant_scope();
+    let restricted_url = format!(
+        "{}?options=-c%20role%3Dcontrol_driver_ledger",
+        fixture.database_url
+    );
+    let restricted = Store::connect(&restricted_url)
+        .await
+        .expect("connect restricted driver role");
+    let identity:(String,bool)=sqlx::query_as("select current_user::text,has_table_privilege(current_user,'control.deployment_driver_resource_leases','UPDATE')")
+        .fetch_one(restricted.pool()).await.unwrap();
+    assert_eq!(identity, ("control_driver_ledger".into(), false));
+    control_persistence::driver_release_publication::admit(&restricted, &authority)
+        .await
+        .expect("admit immutable fleet routes under driver role");
+    let tenant_store = TenantStore::connect(&restricted_url)
+        .await
+        .expect("connect restricted driver tenant role");
+    assert!(
+        control_persistence::driver_release_operation::active_runtime_identity(
+            &restricted,
+            &authority
+        )
+        .await
+        .expect("read absent runtime under restricted role")
+        .is_none()
+    );
+    sqlx::query(
+        "insert into control.runtime_release_slots(
+        runtime_key,slot,release_id,state,odoo_subject_digest,odoo_manifest_digest,
+        odoo_config_digest,extension_subject_digest,extension_manifest_digest,
+        extension_config_digest,payload_digest,extension_volume,pair_qualification_digest,
+        bridge_contract_digest,installed_addon_versions,activated_at,evidence)
+        values('shared-odoo','blue',$1,'active',$2,$2,$2,$2,$2,$2,$2,
+            'mb-ext-aaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb',$2,$2,'{}',now(),$3)",
+    )
+    .bind(&release_id)
+    .bind(digest('2'))
+    .bind(
+        json!({"runtime_deployment_ref":"image@sha256:prior", "runtime_config_digest":digest('3')}),
+    )
+    .execute(fixture.store.pool())
+    .await
+    .expect("seed exact prior runtime");
+    let prior = control_persistence::driver_release_operation::active_runtime_identity(
+        &restricted,
+        &authority,
+    )
+    .await
+    .expect("read exact runtime under restricted role")
+    .expect("prior runtime");
+    assert_eq!(prior.slot, "blue");
+    assert_eq!(prior.release_id, release_id);
+    assert_eq!(prior.deployment_ref, "image@sha256:prior");
+    assert_eq!(prior.config_digest, digest('3'));
     let tenant = &tenants[0];
 
     let pending = ready_preparation(
@@ -691,6 +785,15 @@ async fn tenant_preparation_is_fenced_exact_replayable_and_atomic() {
         .execute(fixture.store.pool())
         .await
         .expect("substitute tenant preparation execution token");
+    assert!(
+        control_persistence::driver_release_operation::active_runtime_identity(
+            &restricted,
+            &authority
+        )
+        .await
+        .is_err(),
+        "stale authority cannot select a runtime to stop"
+    );
     assert!(matches!(
         release_tenant_preparation(&tenant_store, &authority, tenant)
             .await
@@ -936,6 +1039,84 @@ async fn tenant_preparation_is_fenced_exact_replayable_and_atomic() {
         .execute(fixture.store.pool())
         .await
         .expect("restore recovery expiry");
+
+    sqlx::query("update control.workshop_recovery_points set state='queued',verification_state='pending',ready_at=null,verified_at=null where id=$1")
+        .bind(tenant.backup_recovery_id).execute(fixture.store.pool()).await.unwrap();
+    let prefix = format!(
+        "workshops/{}/recovery/{}",
+        tenant.workshop_id, tenant.backup_recovery_id
+    );
+    let raw_digest = "a".repeat(64);
+    let receipt = json!({"storage_ref":format!("s3://test/{prefix}"),"size_bytes":10,"manifest_digest":raw_digest,"format_version":"mb-workshop-recovery-v2","storage_location":"s3","source_release":source_release_id,"paperless_version":null,"encryption_key_id":"test-key","object_prefix":prefix,"archive_object_key":format!("{prefix}/mb-workshop-backup.tar"),"archive_size_bytes":10,"archive_digest":raw_digest,"retention_days":35,"components":[
+        {"name":"odoo-database","path":"odoo/database.dump.enc","size_bytes":10,"sha256":raw_digest,"plaintext_sha256":raw_digest},
+        {"name":"odoo-filestore","path":"odoo/filestore.tar.zst.enc","size_bytes":10,"sha256":raw_digest,"plaintext_sha256":raw_digest},
+        {"name":"manifest","path":"manifest.json.enc","size_bytes":10,"sha256":raw_digest,"plaintext_sha256":raw_digest},
+        {"name":"commit-marker","path":"complete.json","size_bytes":10,"sha256":raw_digest},
+        {"name":"portable-archive","path":"mb-workshop-backup.tar","size_bytes":10,"sha256":raw_digest}
+    ]});
+    let mut wrong = receipt.clone();
+    wrong["source_release"] = json!("unrelated-release");
+    assert!(
+        !control_persistence::driver_release_operation::record_release_backup_receipt(
+            &tenant_store,
+            &authority,
+            tenant,
+            &backing_up,
+            &wrong
+        )
+        .await
+        .unwrap()
+    );
+    sqlx::query(
+        "update control.operations set lease_expires_at=now()-interval '1 second' where id=$1",
+    )
+    .bind(control_operation_id)
+    .execute(fixture.store.pool())
+    .await
+    .unwrap();
+    assert!(
+        !control_persistence::driver_release_operation::record_release_backup_receipt(
+            &tenant_store,
+            &authority,
+            tenant,
+            &backing_up,
+            &receipt
+        )
+        .await
+        .unwrap()
+    );
+    sqlx::query(
+        "update control.operations set lease_expires_at=now()+interval '10 minutes' where id=$1",
+    )
+    .bind(control_operation_id)
+    .execute(fixture.store.pool())
+    .await
+    .unwrap();
+    assert!(
+        control_persistence::driver_release_operation::record_release_backup_receipt(
+            &tenant_store,
+            &authority,
+            tenant,
+            &backing_up,
+            &receipt
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        control_persistence::driver_release_operation::record_release_backup_receipt(
+            &tenant_store,
+            &authority,
+            tenant,
+            &backing_up,
+            &receipt
+        )
+        .await
+        .unwrap()
+    );
+    let stored: (String,String,i64) = sqlx::query_as("select verification_state,archive_digest,(select count(*) from control.workshop_recovery_components c where c.recovery_point_id=r.id) from control.workshop_recovery_points r where id=$1")
+        .bind(tenant.backup_recovery_id).fetch_one(fixture.store.pool()).await.unwrap();
+    assert_eq!(stored, ("verified".into(), raw_digest, 5));
 
     let upgrading = ready_preparation(
         advance_release_tenant_preparation(
@@ -1814,6 +1995,21 @@ async fn fleet_runtime_role_is_derived_from_the_fleet_release_subject() {
     .await
     .expect("insert fleet adoption");
 
+    {
+        let source = Uuid::new_v4();
+        sqlx::query("insert into control.operations(id,kind,queue,workshop_id,payload,correlation_id,idempotency_key,state) values($1,'tenant.provision','tenant-provisioning',$2,'{}',$1,$3,'succeeded')")
+            .bind(source).bind(workshop_id).bind(source.to_string()).execute(fixture.store.pool()).await.unwrap();
+        let projection = json!({"database_id":database_id,"database_ref":database_ref,"public_hostname":format!("{}.fleet-role.example.test", workshop_id.simple()),"paperless_mode":"absent","paperless_hostname":null,"custom_hostnames":[]});
+        sqlx::query("insert into control.workshop_route_projections(workshop_id,generation,projection_digest,projection,source_operation_id,source_operation_attempt,disposition) values($1,1,$2,$3,$4,1,'present')")
+            .bind(workshop_id).bind(digest('a')).bind(projection).bind(source).execute(fixture.store.pool()).await.unwrap();
+        sqlx::query("insert into control.deployment_driver_operations(id,action,idempotency_key,request_digest,state,response,workshop_id,route_generation,route_projection_digest,route_fence_token,target_key) values($1,'route-project',$2,repeat('a',64),'succeeded','{}',$3,1,$4,4,'route/'||$3::text)")
+            .bind(source).bind(source.to_string()).bind(workshop_id).bind(digest('a')).execute(fixture.store.pool()).await.unwrap();
+        sqlx::query("insert into control.workshop_route_projection_state(workshop_id,desired_generation,desired_digest,desired_disposition,applied_generation,applied_digest,applied_disposition,applied_rendered_digest,applied_driver_operation_id,applied_fence_token) values($1,1,$2,'present',1,$2,'present',$3,$4,4) on conflict(workshop_id) do update set desired_generation=1,desired_digest=$2,desired_disposition='present',applied_generation=1,applied_digest=$2,applied_disposition='present',applied_rendered_digest=$3,applied_driver_operation_id=$4,applied_fence_token=4")
+            .bind(workshop_id).bind(digest('a')).bind(digest('b')).bind(source).execute(fixture.store.pool()).await.unwrap();
+        sqlx::query("insert into control.workshop_route_application_leases(workshop_id,state,fence_token,initialization_required) values($1,'idle',4,false) on conflict(workshop_id) do update set state='idle',fence_token=4,initialization_required=false")
+            .bind(workshop_id).execute(fixture.store.pool()).await.unwrap();
+    }
+
     let admission = admit(
         &fixture.store,
         &AdmissionRequest {
@@ -1834,6 +2030,10 @@ async fn fleet_runtime_role_is_derived_from_the_fleet_release_subject() {
     .expect("admit fleet release role preparation");
     assert_eq!(admission.outcome, "acquired");
     let authority = admission.into_authority().expect("fleet release authority");
+    control_persistence::driver_release_publication::admit(&fixture.store, &authority)
+        .await
+        .unwrap();
+
     assert_eq!(
         release_runtime_role(
             &fixture.store,
@@ -2144,8 +2344,50 @@ async fn fleet_runtime_role_is_derived_from_the_fleet_release_subject() {
         .execute(fixture.store.pool())
         .await
         .expect("restore database-isolation execution token");
+    let restricted = Store::connect(&format!(
+        "{}?options=-c%20role%3Dcontrol_driver_ledger",
+        fixture.database_url
+    ))
+    .await
+    .unwrap();
+    let schema_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            fixture
+                .admin
+                .connect_options()
+                .as_ref()
+                .clone()
+                .database(&database_ref),
+        )
+        .await
+        .unwrap();
+    sqlx::query("create table public.res_users_apikeys(id bigint)")
+        .execute(&schema_pool)
+        .await
+        .unwrap();
+    sqlx::query("alter table public.res_users_apikeys owner to odoo")
+        .execute(&schema_pool)
+        .await
+        .unwrap();
+    sqlx::query(AssertSqlSafe(format!("set role \"{expected_role}\"")))
+        .execute(&schema_pool)
+        .await
+        .unwrap();
+    let denied = sqlx::query("create table if not exists public.res_users_apikeys(id bigint)")
+        .execute(&schema_pool)
+        .await
+        .expect_err("existing-table upgrade still requires schema CREATE");
+    assert_eq!(
+        denied.as_database_error().unwrap().code().as_deref(),
+        Some("42501")
+    );
+    sqlx::query("reset role")
+        .execute(&schema_pool)
+        .await
+        .unwrap();
     let isolated = match isolate_release_database(
-        &fixture.store,
+        &restricted,
         &fixture.admin,
         &authority,
         &tenant,
@@ -2157,6 +2399,26 @@ async fn fleet_runtime_role_is_derived_from_the_fleet_release_subject() {
         ReleaseDatabaseIsolation::Isolated(isolated) => isolated,
         _ => panic!("exact fleet release database must be isolated"),
     };
+    sqlx::query(AssertSqlSafe(format!(r#"set role "{expected_role}""#)))
+        .execute(&schema_pool)
+        .await
+        .unwrap();
+    sqlx::query("create table if not exists public.res_users_apikeys(id bigint)")
+        .execute(&schema_pool)
+        .await
+        .unwrap();
+    sqlx::query("create table public.release_new_model(id bigint)")
+        .execute(&schema_pool)
+        .await
+        .unwrap();
+    let privileged:bool=sqlx::query_scalar("select rolsuper or rolcreatedb or rolcreaterole or rolbypassrls from pg_roles where rolname=current_user").fetch_one(&schema_pool).await.unwrap();
+    assert!(!privileged);
+    sqlx::query("reset role")
+        .execute(&schema_pool)
+        .await
+        .unwrap();
+    schema_pool.close().await;
+    restricted.pool().close().await;
     assert!(
         !sqlx::query_scalar::<_, bool>("select has_database_privilege('odoo',$1,'connect')")
             .bind(&database_ref)
@@ -2721,3 +2983,6 @@ async fn fleet_runtime_role_is_derived_from_the_fleet_release_subject() {
     .expect("drop fleet runtime roles");
     fixture.cleanup().await;
 }
+
+#[path = "support/pending_fleet_recovery_tests.rs"]
+mod pending_fleet_recovery_tests;

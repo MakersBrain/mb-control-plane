@@ -13,16 +13,16 @@ impl TraceRequestBuilderExt for reqwest::RequestBuilder {
             propagator.inject_context(&tracing::Span::current().context(), &mut headers);
         });
         let mut request = self;
-        if let Some(value) = headers.get("traceparent") {
-            if let Ok(mut header) = HeaderValue::from_str(value) {
+        if let Some(value) = headers.get("traceparent")
+            && let Ok(mut header) = HeaderValue::from_str(value)
+        {
+            header.set_sensitive(true);
+            request = request.header("traceparent", header);
+            if let Some(state) = headers.get("tracestate")
+                && let Ok(mut header) = HeaderValue::from_str(state)
+            {
                 header.set_sensitive(true);
-                request = request.header("traceparent", header);
-                if let Some(state) = headers.get("tracestate")
-                    && let Ok(mut header) = HeaderValue::from_str(state)
-                {
-                    header.set_sensitive(true);
-                    request = request.header("tracestate", header);
-                }
+                request = request.header("tracestate", header);
             }
         }
         request

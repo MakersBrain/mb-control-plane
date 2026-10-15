@@ -82,11 +82,11 @@ pub fn confirm_application(
             .get("rendered_digest")
             .and_then(Value::as_str)
             .is_some_and(is_sha256_digest)
-        || evidence
-            .get("driver_operation_id")
-            .and_then(Value::as_str)
-            .and_then(|value| Uuid::parse_str(value).ok())
-            .is_none_or(|value| value.is_nil())
+        || !valid_route_authority(evidence)
+        || (response.get("release_route_evidence").is_some()
+            && !valid_release_authority(response, evidence))
+        || (evidence.contains_key("effect_run_id")
+            && response["route_set_evidence"]["publication_kind"] != "startup")
         || evidence
             .get("route_fence_token")
             .and_then(Value::as_i64)
@@ -98,6 +98,59 @@ pub fn confirm_application(
         return Err(IntegrationError::UnknownOutcome);
     }
     Ok(())
+}
+
+fn valid_release_authority(response: &Value, route: &serde_json::Map<String, Value>) -> bool {
+    let Some(release) = response["release_route_evidence"].as_object() else {
+        return false;
+    };
+    let fleet = release
+        .get("fleet_run_id")
+        .and_then(Value::as_str)
+        .and_then(|value| Uuid::parse_str(value).ok());
+    release.len() == 8
+        && response.get("route_set_evidence").is_none()
+        && response["outcome"] == "replayed"
+        && route.get("disposition").and_then(Value::as_str) == Some("present")
+        && release.get("protocol_version").and_then(Value::as_i64) == Some(1)
+        && route.contains_key("driver_operation_id")
+        && release.get("driver_operation_id") == route.get("driver_operation_id")
+        && release.get("overlay_kind").and_then(Value::as_str) == Some("candidate")
+        && fleet.is_some_and(|id| {
+            !id.is_nil()
+                && release.get("selector").and_then(Value::as_str)
+                    == Some(format!("generations/release-{}-candidate", id.simple()).as_str())
+        })
+        && release
+            .get("route_set_digest")
+            .and_then(Value::as_str)
+            .is_some_and(is_sha256_digest)
+        && release
+            .get("global_fence_token")
+            .and_then(Value::as_i64)
+            .is_some_and(|value| value > 0)
+        && matches!(
+            release.get("target_slot").and_then(Value::as_str),
+            Some("blue" | "green")
+        )
+}
+
+fn valid_route_authority(evidence: &serde_json::Map<String, Value>) -> bool {
+    let id = |key: &str| {
+        evidence
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(|value| Uuid::parse_str(value).ok())
+            .is_some_and(|value| !value.is_nil())
+    };
+    match (
+        evidence.contains_key("driver_operation_id"),
+        evidence.contains_key("effect_run_id"),
+    ) {
+        (true, false) => id("driver_operation_id"),
+        (false, true) => id("effect_run_id"),
+        _ => false,
+    }
 }
 
 fn is_sha256_digest(value: &str) -> bool {
@@ -281,6 +334,64 @@ mod tests {
         };
         let response = json!({"outcome":"applied","route_evidence":{"workshop_id":workshop_id,"route_generation":4,"projection_digest":route.projection_digest,"disposition":"present","rendered_digest":format!("sha256:{}", "b".repeat(64)),"driver_operation_id":Uuid::new_v4(),"route_fence_token":7}});
         (route, response)
+    }
+
+    #[test]
+    fn startup_receipt_uses_exact_effect_authority() {
+        let workshop = Uuid::new_v4();
+        let (route, mut response) = route(workshop);
+        response["outcome"] = json!("replayed");
+        response["route_evidence"]
+            .as_object_mut()
+            .unwrap()
+            .remove("driver_operation_id");
+        response["route_evidence"]["effect_run_id"] = json!(Uuid::new_v4());
+        response["route_set_evidence"] = json!({"publication_kind":"startup"});
+        confirm_application(&response, workshop, &route).unwrap();
+        response["route_evidence"]["driver_operation_id"] = json!(Uuid::new_v4());
+        assert_eq!(
+            confirm_application(&response, workshop, &route),
+            Err(IntegrationError::UnknownOutcome)
+        );
+        response["route_evidence"]
+            .as_object_mut()
+            .unwrap()
+            .remove("driver_operation_id");
+        response["route_evidence"]["effect_run_id"] = json!(Uuid::nil());
+        assert_eq!(
+            confirm_application(&response, workshop, &route),
+            Err(IntegrationError::UnknownOutcome)
+        );
+    }
+
+    #[test]
+    fn release_receipt_preserves_real_driver_and_candidate_identity() {
+        let workshop = Uuid::new_v4();
+        let (route, mut response) = route(workshop);
+        let fleet = Uuid::new_v4();
+        response["outcome"] = json!("replayed");
+        response["release_route_evidence"] = json!({"protocol_version":1,
+            "driver_operation_id":response["route_evidence"]["driver_operation_id"],
+            "fleet_run_id":fleet,"overlay_kind":"candidate",
+            "selector":format!("generations/release-{}-candidate",fleet.simple()),
+            "route_set_digest":format!("sha256:{}","a".repeat(64)),
+            "global_fence_token":7,"target_slot":"green"});
+        confirm_application(&response, workshop, &route).unwrap();
+        for (key, value) in [
+            ("driver_operation_id", json!(Uuid::new_v4())),
+            ("selector", json!("generations/boot-live")),
+            ("overlay_kind", json!("maintenance")),
+            ("global_fence_token", json!(0)),
+            ("target_slot", json!("unknown")),
+            ("unexpected", json!(true)),
+        ] {
+            let mut invalid = response.clone();
+            invalid["release_route_evidence"][key] = value;
+            assert_eq!(
+                confirm_application(&invalid, workshop, &route),
+                Err(IntegrationError::UnknownOutcome)
+            );
+        }
     }
 
     fn operation() -> LeasedOperation {

@@ -143,6 +143,8 @@ pub(super) struct GatewayPublicationObservation {
     pub(super) directory_inode: u64,
     pub(super) effect_run_id: Option<Uuid>,
     pub(super) projection_set_digest: Option<String>,
+    /// Exact identity observed from the prior or candidate worker, preserving fences.
+    pub(super) loaded_identity: Option<Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -422,19 +424,11 @@ pub(super) async fn record_prior(
     observation: &GatewayPublicationObservation,
 ) -> Result<(), DriverError> {
     validate_gateway_observation(observation)?;
-    let loaded_identity = observation
-        .effect_run_id
-        .zip(observation.projection_set_digest.as_deref())
-        .map(|(effect_run_id, digest)| {
-            serde_json::json!({
-                "protocol_version": 1,
-                "publication_id": lease.publication_id,
-                "publication_kind": "startup",
-                "startup_effect_run_id": effect_run_id,
-                "global_fence_token": lease.global_fence_token,
-                "route_set_digest": digest,
-            })
-        });
+    let loaded_identity = observation.loaded_identity.clone().or_else(|| {
+        observation.effect_run_id.zip(observation.projection_set_digest.as_deref()).map(|(effect_run_id, sealed_digest)| {
+            json!({"effect_run_id": effect_run_id, "sealed_digest": sealed_digest})
+        })
+    });
     transition_outcome(
         sqlx::query_scalar::<_, String>(
             "select control.record_route_set_startup_prior(
@@ -474,9 +468,9 @@ pub(super) async fn renew(
 ) -> Result<(), DriverError> {
     validate_ttl(ttl_seconds)?;
     let renewed = sqlx::query_scalar::<_, bool>(
-        "select control.renew_startup_route_rebuild($1,$2,$3,$4,$5,$6,$7)",
+        "select control.renew_route_set_startup_publication($1,$2,$3,$4,$5,$6,$7)",
     )
-    .bind(lease.effect_run_id)
+    .bind(lease.publication_id)
     .bind(lease.instance_owner)
     .bind(lease.execution_token)
     .bind(lease.global_lease_token)
@@ -658,6 +652,19 @@ pub(super) async fn observe(
             "startup publication observation does not identify the candidate",
         ));
     }
+    let expected_identity = json!({
+        "protocol_version": 1,
+        "publication_id": lease.publication_id,
+        "publication_kind": "startup",
+        "startup_effect_run_id": lease.effect_run_id,
+        "global_fence_token": lease.global_fence_token,
+        "route_set_digest": observation.projection_set_digest,
+    });
+    if observation.loaded_identity.as_ref() != Some(&expected_identity) {
+        return Err(contract_error(
+            "startup publication loaded authority differs from the candidate",
+        ));
+    }
     let observed = sqlx::query_scalar::<_, String>(
         "select control.observe_route_set_startup_publication($1,$2,$3,$4,$5,$6,$7,$8)",
     )
@@ -668,14 +675,7 @@ pub(super) async fn observe(
     .bind(lease.route_lease_token)
     .bind(lease.global_fence_token)
     .bind(&observation.selector)
-    .bind(json!({
-        "protocol_version": 1,
-        "publication_id": lease.publication_id,
-        "publication_kind": "startup",
-        "startup_effect_run_id": lease.effect_run_id,
-        "global_fence_token": lease.global_fence_token,
-        "route_set_digest": observation.projection_set_digest,
-    }))
+    .bind(&observation.loaded_identity)
     .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
@@ -712,7 +712,7 @@ pub(super) async fn finish(
     .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
-    transition_outcome(finished.0, "startup publication finalization was fenced")?;
+    finish_outcome(&finished.0)?;
     Ok(finished.1)
 }
 
@@ -722,8 +722,49 @@ pub(super) async fn abort(
     observed_prior: &GatewayPublicationObservation,
 ) -> Result<(), DriverError> {
     validate_gateway_observation(observed_prior)?;
-    let quarantined = sqlx::query_scalar::<_, bool>(
-        "select control.quarantine_route_set_startup_publication($1,$2,$3,$4,$5,$6,$7)",
+    let (current, identity) = if observed_prior.loaded_identity.is_some() {
+        super::route_set_application::observe_prior(&state.config.route_root, async || {
+            super::gateway::observe_running_route_worker_identity(state).await
+        })
+        .await?
+    } else {
+        let current =
+            crate::route_generation_fs::observe_current_selector(&state.config.route_root)
+                .map_err(DriverError::internal)?;
+        if crate::startup_generation_fs::observe_prior_route_worker_identity(
+            &state.config.route_root,
+            &current,
+        )
+        .map_err(DriverError::internal)?
+        .is_some()
+        {
+            return Err(contract_error("startup abort boot identity changed"));
+        }
+        (current, serde_json::Value::Null)
+    };
+    if current.target() != observed_prior.selector
+        || current.directory_device() != observed_prior.directory_device
+        || current.directory_inode() != observed_prior.directory_inode
+        || &identity
+            != observed_prior
+                .loaded_identity
+                .as_ref()
+                .unwrap_or(&serde_json::Value::Null)
+    {
+        return Err(contract_error("startup abort prior identity changed"));
+    }
+    let candidate = state.config.route_root.join(format!(
+        "generations/route-{}-startup",
+        lease.publication_id.simple()
+    ));
+    match std::fs::symlink_metadata(candidate) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return Err(contract_error("startup abort candidate remains present")),
+    }
+    let prior = serde_json::json!({"selector":current.target(),"directory_device":current.directory_device(),
+        "directory_inode":current.directory_inode(),"loaded_identity":identity,"candidate_absent":true});
+    let aborted = sqlx::query_scalar::<_, bool>(
+        "select control.abort_route_set_startup_prepublication($1,$2,$3,$4,$5,$6,$7)",
     )
     .bind(lease.publication_id)
     .bind(lease.instance_owner)
@@ -731,11 +772,11 @@ pub(super) async fn abort(
     .bind(lease.global_lease_token)
     .bind(lease.route_lease_token)
     .bind(lease.global_fence_token)
-    .bind("route_set_publication_outcome_unknown")
+    .bind(prior)
     .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
-    transition(quarantined, "startup publication quarantine was fenced")
+    transition(aborted, "startup prepublication abort was fenced")
 }
 
 #[tracing::instrument(
@@ -779,7 +820,11 @@ pub(super) async fn quarantine_abandoned(state: &DriverState) -> Result<usize, D
             // A live or reassigned authority is another driver's business, and
             // an already quarantined publication is simply ahead of us.
             "already_quarantined" | "authority_live" | "authority_reassigned" | "not_found" => {}
-            _ => return Err(DriverError::internal("abandoned startup quarantine is invalid")),
+            _ => {
+                return Err(DriverError::internal(
+                    "abandoned startup quarantine is invalid",
+                ));
+            }
         }
     }
     Ok(reclaimed)
@@ -868,8 +913,12 @@ pub(super) async fn claim_interrupted(
         "prior_loaded_identity",
     )?;
     let seal = parse_recovery_seal(object)?;
-    let original_instance_owner: Uuid = sqlx::query_scalar("select original_instance_owner from control.workshop_route_set_publications where publication_id=$1")
-        .bind(publication_id).fetch_one(&state.persistence.ledger).await.map_err(DriverError::internal)?;
+    let original_instance_owner = uuid("original_instance_owner")?;
+    if (interrupted_phase == InterruptedPublicationPhase::Staging) != seal.is_none() {
+        return Err(contract_error(
+            "startup recovery seal does not match interrupted phase",
+        ));
+    }
     Ok(InterruptedPublicationClaim::Acquired(Box::new(
         InterruptedStartupPublication {
             publication_id,
@@ -908,6 +957,32 @@ pub(super) async fn finish_interrupted(
             "inconclusive startup recovery requires quarantine",
         ));
     }
+    // Prior recovery must replay the immutable prior identity, including a
+    // null identity for boot-live. The interrupted candidate's identity is
+    // evidence only when that candidate was observed running.
+    let prior_loaded_identity = if outcome == "prior" {
+        let state_json: Value = sqlx::query_scalar(
+            "select state from control.read_interrupted_route_set_startup_publication_state($1,$2,$3,$4)",
+        )
+        .bind(claim.publication_id)
+        .bind(claim.reconciliation_owner)
+        .bind(claim.reconciliation_token)
+        .bind(claim.claim_fence)
+        .fetch_one(&state.persistence.ledger)
+        .await
+        .map_err(DriverError::internal)?;
+        let object = state_json
+            .as_object()
+            .ok_or_else(|| contract_error("startup recovery claim was lost"))?;
+        Some(
+            object
+                .get("prior_loaded_identity")
+                .cloned()
+                .ok_or_else(|| contract_error("startup recovery prior identity is missing"))?,
+        )
+    } else {
+        None
+    };
     let evidence = if let Some(observation) = observation.as_ref() {
         json!({
             "publication_id": claim.publication_id,
@@ -915,14 +990,9 @@ pub(super) async fn finish_interrupted(
             "observed_selector": observation.selector,
             "observed_directory_device": pg_file_identity(observation.directory_device)?,
             "observed_directory_inode": pg_file_identity(observation.directory_inode)?,
-            "observed_loaded_identity": {
-                "protocol_version": 1,
-                "publication_id": claim.publication_id,
-                "publication_kind": "startup",
-                "startup_effect_run_id": claim.effect_run_id,
-                "global_fence_token": claim.original_global_fence_token,
-                "route_set_digest": observation.projection_set_digest,
-            },
+            "observed_loaded_identity": recovery_loaded_identity(
+                claim, outcome, observation, prior_loaded_identity,
+            ),
         })
     } else {
         json!({
@@ -973,6 +1043,25 @@ pub(super) async fn finish_interrupted(
             "interrupted startup recovery finalization was rejected",
         ))
     }
+}
+
+fn recovery_loaded_identity(
+    claim: &InterruptedStartupPublication,
+    outcome: &str,
+    observation: &GatewayPublicationObservation,
+    prior_loaded_identity: Option<Value>,
+) -> Value {
+    if outcome == "prior" {
+        return prior_loaded_identity.unwrap_or(Value::Null);
+    }
+    json!({
+        "protocol_version": 1,
+        "publication_id": claim.publication_id,
+        "publication_kind": "startup",
+        "startup_effect_run_id": claim.effect_run_id,
+        "global_fence_token": claim.original_global_fence_token,
+        "route_set_digest": observation.projection_set_digest,
+    })
 }
 
 /// Selector the route-set protocol issues for one startup publication.
@@ -1743,6 +1832,7 @@ fn parse_prior_observation(
         )?)?,
         effect_run_id,
         projection_set_digest: digest,
+        loaded_identity: None,
     };
     validate_gateway_observation(&observation)?;
     Ok(Some(observation))
@@ -1755,59 +1845,120 @@ fn parse_prior_identity(
     inode_key: &str,
     identity_key: &str,
 ) -> Result<Option<GatewayPublicationObservation>, DriverError> {
+    let loaded_identity = object
+        .get(identity_key)
+        .filter(|value| !value.is_null())
+        .cloned();
     let selector = object
         .get(selector_key)
         .and_then(Value::as_str)
         .map(str::to_owned);
     let Some(selector) = selector else {
+        if loaded_identity.is_some() {
+            return Err(contract_error("startup recovery prior selector is missing"));
+        }
         return Ok(None);
     };
-    Ok(Some(GatewayPublicationObservation {
+    let worker_identity = loaded_identity
+        .as_ref()
+        .map(parse_loaded_worker_identity)
+        .transpose()?;
+    let (effect_run_id, projection_set_digest) = worker_identity
+        .as_ref()
+        .map(worker_identity_fields)
+        .map_or((None, None), |(effect, digest)| {
+            (effect, Some(digest.to_owned()))
+        });
+    let observation = GatewayPublicationObservation {
         selector,
-        directory_device: object
-            .get(device_key)
-            .and_then(Value::as_i64)
-            .ok_or_else(|| contract_error("startup recovery prior device is missing"))?
-            as u64,
-        directory_inode: object
-            .get(inode_key)
-            .and_then(Value::as_i64)
-            .ok_or_else(|| contract_error("startup recovery prior inode is missing"))?
-            as u64,
-        effect_run_id: object
-            .get(identity_key)
-            .and_then(|v| v.get("startup_effect_run_id"))
-            .and_then(Value::as_str)
-            .and_then(|v| Uuid::parse_str(v).ok()),
-        projection_set_digest: object
-            .get(identity_key)
-            .and_then(|v| v.get("route_set_digest"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    }))
+        directory_device: positive_file_identity(
+            object
+                .get(device_key)
+                .and_then(Value::as_i64)
+                .ok_or_else(|| contract_error("startup recovery prior device is missing"))?,
+        )?,
+        directory_inode: positive_file_identity(
+            object
+                .get(inode_key)
+                .and_then(Value::as_i64)
+                .ok_or_else(|| contract_error("startup recovery prior inode is missing"))?,
+        )?,
+        effect_run_id,
+        projection_set_digest,
+        loaded_identity,
+    };
+    validate_gateway_observation(&observation)?;
+    Ok(Some(observation))
+}
+
+fn parse_loaded_worker_identity(
+    value: &Value,
+) -> Result<crate::route_generation_fs::RunningRouteWorkerIdentity, DriverError> {
+    let kind = if value.get("effect_run_id").is_some() {
+        "startup"
+    } else if value.get("publication_id").is_some() {
+        "route_set"
+    } else if value.get("fleet_run_id").is_some() {
+        "release_overlay"
+    } else {
+        return Err(contract_error("gateway loaded identity is invalid"));
+    };
+    use crate::route_generation_fs::RunningRouteWorkerIdentity;
+    // PostgreSQL jsonb preserves values, not serializer field order. Decode its
+    // closed typed shape directly; byte-canonical checks belong at the Nginx
+    // observation boundary, where the original serialized bytes are available.
+    let identity: RunningRouteWorkerIdentity =
+        serde_json::from_value(json!({"kind":kind,"identity":value}))
+            .map_err(|_| contract_error("gateway loaded identity is invalid"))?;
+    match &identity {
+        RunningRouteWorkerIdentity::Startup(identity) => identity.validate()?,
+        RunningRouteWorkerIdentity::RouteSet(identity) => identity.validate()?,
+        RunningRouteWorkerIdentity::ReleaseOverlay(identity) => identity.validate()?,
+    }
+    Ok(identity)
+}
+
+fn worker_identity_fields(
+    identity: &crate::route_generation_fs::RunningRouteWorkerIdentity,
+) -> (Option<Uuid>, &str) {
+    use crate::route_generation_fs::RunningRouteWorkerIdentity;
+    match identity {
+        RunningRouteWorkerIdentity::Startup(identity) => {
+            (Some(identity.effect_run_id), &identity.sealed_digest)
+        }
+        RunningRouteWorkerIdentity::RouteSet(identity) => {
+            (identity.startup_effect_run_id(), &identity.route_set_digest)
+        }
+        RunningRouteWorkerIdentity::ReleaseOverlay(identity) => (None, &identity.route_set_digest),
+    }
 }
 
 fn parse_recovery_seal(
     object: &serde_json::Map<String, Value>,
 ) -> Result<Option<InterruptedPublicationSeal>, DriverError> {
-    let Some(count) = object.get("snapshot_count").and_then(Value::as_i64) else {
-        return Ok(None);
+    // snapshot_count is captured during admission, before a seal exists.
+    // Only the nullable sealed fields prove that staging completed.
+    let integer = |key: &str| -> Result<Option<i32>, DriverError> {
+        match object.get(key) {
+            Some(Value::Null) => Ok(None),
+            Some(value) => value
+                .as_i64()
+                .and_then(|v| i32::try_from(v).ok())
+                .map(Some)
+                .ok_or_else(|| contract_error("startup recovery sealed count is invalid")),
+            None => Err(contract_error("startup recovery sealed count is missing")),
+        }
     };
-    let digest = object
-        .get("route_set_digest")
-        .and_then(Value::as_str)
-        .ok_or_else(|| contract_error("startup recovery seal digest is missing"))?;
-    let present_count = object
-        .get("present_count")
-        .and_then(Value::as_i64)
-        .unwrap_or(count);
-    Ok(Some(InterruptedPublicationSeal {
-        candidate_count: usize::try_from(count)
-            .map_err(|_| contract_error("startup recovery seal count is invalid"))?,
-        present_count: usize::try_from(present_count)
-            .map_err(|_| contract_error("startup recovery present count is invalid"))?,
-        projection_set_digest: digest.to_owned(),
-    }))
+    let digest = match object.get("route_set_digest") {
+        Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.clone()),
+        _ => return Err(contract_error("startup recovery seal digest is invalid")),
+    };
+    parse_interrupted_seal(
+        integer("sealed_count")?,
+        integer("sealed_present_count")?,
+        digest,
+    )
 }
 
 fn parse_interrupted_seal(
@@ -1895,7 +2046,15 @@ fn validate_gateway_observation(
     validate_selector(&observation.selector)?;
     pg_file_identity(observation.directory_device)?;
     pg_file_identity(observation.directory_inode)?;
-    if observation.effect_run_id.is_some() != observation.projection_set_digest.is_some() {
+    if let Some(loaded) = observation.loaded_identity.as_ref() {
+        let identity = parse_loaded_worker_identity(loaded)?;
+        let (effect, digest) = worker_identity_fields(&identity);
+        if effect != observation.effect_run_id
+            || Some(digest) != observation.projection_set_digest.as_deref()
+        {
+            return Err(contract_error("gateway publication identity fields differ"));
+        }
+    } else if observation.effect_run_id.is_some() != observation.projection_set_digest.is_some() {
         return Err(contract_error("gateway publication identity is incomplete"));
     }
     if let Some(digest) = observation.projection_set_digest.as_deref() {
@@ -1972,6 +2131,15 @@ fn transition(changed: bool, message: &'static str) -> Result<(), DriverError> {
     Ok(())
 }
 
+fn finish_outcome(outcome: &str) -> Result<(), DriverError> {
+    match outcome {
+        "applied" | "replay" => Ok(()),
+        _ => Err(contract_error(
+            "startup publication finalization was fenced",
+        )),
+    }
+}
+
 fn transition_outcome(outcome: String, message: &'static str) -> Result<(), DriverError> {
     match outcome.as_str() {
         "recorded" | "sealed" | "started" | "observed" | "replay" => Ok(()),
@@ -2037,6 +2205,31 @@ fn contract_error(message: &'static str) -> DriverError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_staging_snapshot_is_not_a_seal() {
+        for snapshot_count in [0, 3] {
+            let state = json!({"snapshot_count":snapshot_count,"sealed_count":null,"sealed_present_count":null,"route_set_digest":null});
+            assert!(
+                parse_recovery_seal(state.as_object().unwrap())
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let state = json!({"snapshot_count":3,"sealed_count":3,"sealed_present_count":1,"route_set_digest":digest('a')});
+        let seal = parse_recovery_seal(state.as_object().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(seal.candidate_count, 3);
+        assert_eq!(seal.present_count, 1);
+        for state in [
+            json!({"sealed_count":3,"sealed_present_count":null,"route_set_digest":digest('a')}),
+            json!({"sealed_count":3,"sealed_present_count":4,"route_set_digest":digest('a')}),
+            json!({"sealed_count":0,"sealed_present_count":0,"route_set_digest":null}),
+        ] {
+            assert!(parse_recovery_seal(state.as_object().unwrap()).is_err());
+        }
+    }
 
     fn digest(marker: char) -> String {
         format!("sha256:{}", marker.to_string().repeat(64))
@@ -2147,8 +2340,95 @@ mod tests {
             directory_inode: 2,
             effect_run_id: Some(Uuid::nil()),
             projection_set_digest: None,
+            loaded_identity: None,
         };
         assert!(validate_gateway_observation(&observation).is_err());
+    }
+
+    #[test]
+    fn finalization_accepts_generation_v1_applied_and_replay_only() {
+        assert!(finish_outcome("applied").is_ok());
+        assert!(finish_outcome("replay").is_ok());
+        for outcome in [
+            "observed",
+            "recorded",
+            "authority_lost",
+            "invalid",
+            "conflict",
+        ] {
+            assert!(finish_outcome(outcome).is_err());
+        }
+    }
+
+    #[test]
+    fn recovery_preserves_exact_prior_identity_for_startup_and_projection() {
+        use crate::route_generation_fs::{RouteSetGenerationIdentity, RouteSetPublicationKind};
+        let startup = RouteSetGenerationIdentity::new_startup(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            77,
+            digest('a'),
+        )
+        .unwrap();
+        let projection = RouteSetGenerationIdentity::new(
+            Uuid::new_v4(),
+            RouteSetPublicationKind::Projection,
+            88,
+            Uuid::new_v4(),
+            99,
+            digest('b'),
+        )
+        .unwrap();
+        for identity in [startup, projection] {
+            let loaded = serde_json::to_value(&identity).unwrap();
+            let frozen =
+                json!({"selector":"generations/prior", "device":1,"inode":2,"loaded":loaded});
+            let observation = parse_prior_identity(
+                frozen.as_object().unwrap(),
+                "selector",
+                "device",
+                "inode",
+                "loaded",
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(observation.loaded_identity.as_ref(), Some(&loaded));
+            assert_eq!(observation.effect_run_id, identity.startup_effect_run_id());
+            assert_eq!(
+                observation.projection_set_digest.as_deref(),
+                Some(identity.route_set_digest.as_str())
+            );
+            validate_gateway_observation(&observation).unwrap();
+        }
+    }
+
+    #[test]
+    fn recovery_rejects_invalid_prior_inode_and_identity_fence() {
+        let loaded = json!({"protocol_version":1,"publication_id":Uuid::new_v4(),"publication_kind":"startup","startup_effect_run_id":Uuid::new_v4(),"global_fence_token":0,"route_set_digest":digest('a')});
+        let mut frozen =
+            json!({"selector":"generations/prior","device":1,"inode":2,"loaded":loaded});
+        assert!(
+            parse_prior_identity(
+                frozen.as_object().unwrap(),
+                "selector",
+                "device",
+                "inode",
+                "loaded"
+            )
+            .is_err()
+        );
+        frozen["loaded"]["global_fence_token"] = json!(1);
+        frozen["inode"] = json!(-1);
+        assert!(
+            parse_prior_identity(
+                frozen.as_object().unwrap(),
+                "selector",
+                "device",
+                "inode",
+                "loaded"
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2251,7 +2531,32 @@ mod tests {
             directory_inode: 2,
             effect_run_id: None,
             projection_set_digest: None,
+            loaded_identity: None,
         });
+        let observation = claim.prior.as_ref().unwrap();
+        assert_eq!(
+            recovery_loaded_identity(&claim, "prior", observation, None),
+            Value::Null,
+        );
+        let prior_identity = json!({
+            "protocol_version": 1,
+            "publication_id": Uuid::new_v4(),
+            "publication_kind": "startup",
+            "startup_effect_run_id": Uuid::new_v4(),
+            "global_fence_token": 2,
+            "route_set_digest": digest('a'),
+        });
+        assert_eq!(
+            recovery_loaded_identity(&claim, "prior", observation, Some(prior_identity.clone())),
+            prior_identity,
+        );
+        let candidate_identity =
+            recovery_loaded_identity(&claim, "candidate", observation, Some(prior_identity));
+        assert_eq!(
+            candidate_identity["publication_id"],
+            json!(claim.publication_id)
+        );
+        assert_eq!(candidate_identity["global_fence_token"], json!(4));
         assert!(
             interrupted_resolution(&claim, &InterruptedPublicationResolution::Unstarted).is_err()
         );
@@ -2265,6 +2570,7 @@ mod tests {
             directory_inode: 2,
             effect_run_id: None,
             projection_set_digest: None,
+            loaded_identity: None,
         };
         let claim = InterruptedStartupPublication {
             publication_id: Uuid::new_v4(),

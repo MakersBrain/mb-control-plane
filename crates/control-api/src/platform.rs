@@ -782,8 +782,10 @@ pub struct PrivacyMutationState {
 #[derive(Clone)]
 pub struct ReleaseMutationState {
     overview: PlatformOverviewStore,
-    mutations: PlatformMutationStore,
+    pub(crate) mutations: PlatformMutationStore,
     trace: TraceContextSupplier,
+    pub(crate) ci: Option<crate::release_ci::ReleaseCi>,
+    pub(crate) local_builds: crate::local_release_builds::LocalBuildConfig,
 }
 
 impl ReleaseMutationState {
@@ -798,7 +800,25 @@ impl ReleaseMutationState {
             overview,
             mutations,
             trace,
+            ci: None,
+            local_builds: Default::default(),
         }
+    }
+
+    /// Attaches the startup-validated development build capability.
+    #[must_use]
+    pub fn with_local_builds(
+        mut self,
+        config: crate::local_release_builds::LocalBuildConfig,
+    ) -> Self {
+        self.local_builds = config;
+        self
+    }
+
+    /// Attaches the optional CI capability admitted during startup.
+    pub fn with_ci(mut self, ci: Option<crate::release_ci::ReleaseCi>) -> Self {
+        self.ci = ci;
+        self
     }
 
     /// Revalidates current durable platform roles for a release command.
@@ -1094,12 +1114,56 @@ const RELEASE_RETRY_ROUTE: crate::router::PublicRouteSpec = crate::router::Publi
 
 /// Returns authoritative metadata for platform release command routes.
 #[must_use]
-pub const fn release_mutation_route_specs() -> [crate::router::PublicRouteSpec; 3] {
+pub const fn release_mutation_route_specs() -> [crate::router::PublicRouteSpec; 8] {
     [
+        crate::router::PublicRouteSpec {
+            path: "/v1/platform/local-release-builds",
+            method: "get",
+            handler: "local_release_builds::list",
+            access: crate::router::RouteAccess::Platform(PlatformPermission::ViewPlatform),
+        },
+        crate::router::PublicRouteSpec {
+            path: "/v1/platform/local-release-builds",
+            method: "post",
+            handler: "local_release_builds::enqueue",
+            access: crate::router::RouteAccess::Platform(PlatformPermission::OperateFleet),
+        },
         RELEASE_PREFLIGHT_ROUTE,
         RELEASE_ADOPT_ROUTE,
         RELEASE_RETRY_ROUTE,
+        crate::router::PublicRouteSpec {
+            path: "/v1/platform/release-builds",
+            method: "get",
+            handler: "release_ci::list",
+            access: crate::router::RouteAccess::Platform(PlatformPermission::ViewPlatform),
+        },
+        crate::router::PublicRouteSpec {
+            path: "/v1/platform/release-builds",
+            method: "post",
+            handler: "release_ci::dispatch",
+            access: crate::router::RouteAccess::Platform(PlatformPermission::OperateFleet),
+        },
+        crate::router::PublicRouteSpec {
+            path: "/v1/platform/release-builds/{id}/import",
+            method: "post",
+            handler: "release_ci::import",
+            access: crate::router::RouteAccess::Platform(PlatformPermission::OperateFleet),
+        },
     ]
+}
+
+/// Builds viewer-accessible build status routes.
+pub fn release_build_read_router<S>(state: Arc<ReleaseMutationState>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route("/v1/platform/release-builds", get(crate::release_ci::list))
+        .route(
+            "/v1/platform/local-release-builds",
+            get(crate::local_release_builds::list),
+        )
+        .layer(Extension(state))
 }
 
 /// Builds package-owned platform release command routes.
@@ -1114,10 +1178,22 @@ where
         )
         .route(RELEASE_ADOPT_ROUTE.path, post(release_adopt_handler))
         .route(RELEASE_RETRY_ROUTE.path, post(release_retry_handler))
+        .route(
+            "/v1/platform/release-builds",
+            post(crate::release_ci::dispatch),
+        )
+        .route(
+            "/v1/platform/local-release-builds",
+            post(crate::local_release_builds::enqueue),
+        )
+        .route(
+            "/v1/platform/release-builds/{id}/import",
+            post(crate::release_ci::import),
+        )
         .layer(Extension(state))
 }
 
-fn required_idempotency(headers: &HeaderMap) -> Result<String, PlatformError> {
+pub(crate) fn required_idempotency(headers: &HeaderMap) -> Result<String, PlatformError> {
     headers
         .get("idempotency-key")
         .and_then(|value| value.to_str().ok())
@@ -3799,6 +3875,19 @@ pub async fn users(
         .collect()
 }
 
+/// Returns bounded operator guidance without exposing raw worker errors.
+fn readiness_failure(state: Option<&str>) -> Option<&'static str> {
+    match state {
+        Some("dead_letter") => Some(
+            "Readiness checks failed. Review the release operation in platform operations and resolve the reported issue before deploying.",
+        ),
+        Some("awaiting_reconciliation") => Some(
+            "Readiness checks need reconciliation. Review the release operation in platform operations before deploying.",
+        ),
+        _ => None,
+    }
+}
+
 /// Lists application releases after exact platform-view authorization.
 pub async fn releases(
     store: &PlatformOverviewStore,
@@ -3812,8 +3901,15 @@ pub async fn releases(
         .into_iter()
         .map(|row| {
             Ok(ApplicationReleaseResponse {
+                runtime_availability: row.runtime_availability,
                 id: row.id,
                 status: row.status,
+                affected_workshops: row.affected_workshops,
+                fleet_state: row.fleet_state,
+                fleet_operation_state: row.fleet_operation_state,
+                readiness_failure: readiness_failure(row.readiness_state.as_deref())
+                    .map(str::to_owned),
+                readiness_state: row.readiness_state,
                 source_commit: row.source_commit,
                 odoo_subject_digest: row.odoo_subject_digest,
                 extension_subject_digest: row.extension_subject_digest,
@@ -4033,8 +4129,14 @@ pub async fn release(
         .map_err(PlatformError::Persistence)?
         .ok_or(PlatformError::NotFound)?;
     Ok(ApplicationReleaseDetailResponse {
+        runtime_availability: row.runtime_availability,
         id: row.id,
         status: row.status,
+        affected_workshops: row.affected_workshops,
+        fleet_state: row.fleet_state,
+        fleet_operation_state: row.fleet_operation_state,
+        readiness_failure: readiness_failure(row.readiness_state.as_deref()).map(str::to_owned),
+        readiness_state: row.readiness_state,
         source_commit: row.source_commit,
         odoo_subject_digest: row.odoo_subject_digest,
         extension_subject_digest: row.extension_subject_digest,
@@ -4140,6 +4242,20 @@ pub async fn audit_events(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn readiness_failures_are_bounded_and_only_report_blocking_states() {
+        for state in [None, Some("pending"), Some("in_flight"), Some("succeeded")] {
+            assert_eq!(super::readiness_failure(state), None);
+        }
+        for state in ["dead_letter", "awaiting_reconciliation"] {
+            assert!(
+                super::readiness_failure(Some(state))
+                    .unwrap()
+                    .contains("platform operations")
+            );
+        }
+    }
+
     use crate::authentication::{PlatformPermission, Principal};
     use crate::router::{PublicRouteSpec, RouteAccess};
     use uuid::Uuid;

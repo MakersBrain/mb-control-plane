@@ -65,7 +65,9 @@ pub fn document(
                     .and_then(|part| part.strip_suffix('}'))
             })
             .map(|name| {
-                let schema = if (name == "id" || name.ends_with("_id"))
+                let schema = if path == "/v1/platform/release-builds/{id}/import" {
+                    json!({"type":"integer","format":"int64","minimum":1})
+                } else if (name == "id" || name.ends_with("_id"))
                     && !path.starts_with("/v1/platform/releases/")
                 {
                     json!({"type":"string","format":"uuid"})
@@ -189,6 +191,13 @@ pub fn document(
             ("/v1/operations/{id}", "get") => {
                 json!({"$ref":"#/components/schemas/OperationResponse"})
             }
+            ("/v1/platform/release-builds/{id}/import", "post") => {
+                typed("ReleasePublicationResponse")
+            }
+            ("/v1/platform/release-builds", "get") => typed("CiBuildsResponse"),
+            ("/v1/platform/release-builds", "post") => typed("CiBuildRequestResponse"),
+            ("/v1/platform/local-release-builds", "get") => typed("LocalReleaseBuildList"),
+            ("/v1/platform/local-release-builds", "post") => typed("LocalReleaseBuild"),
             ("/v1/platform/releases", "get") => {
                 json!({"type":"array","items":{"$ref":"#/components/schemas/ApplicationReleaseResponse"}})
             }
@@ -307,6 +316,8 @@ pub fn document(
             _ => json!({"type":"object","additionalProperties":true}),
         };
         let request_schema = match (path, method) {
+            ("/v1/platform/release-builds", "post") => Some("BuildRequest"),
+            ("/v1/platform/local-release-builds", "post") => Some("LocalReleaseBuildRequest"),
             ("/v1/platform/workshops/{id}/deletion", "post") => Some("DeleteWorkshopBody"),
             ("/v1/platform/releases/{id}/adopt", "post") => Some("AdoptReleaseBody"),
             ("/v1/platform/roles", "post") => Some("PlatformRoleGrant"),
@@ -558,6 +569,7 @@ export interface ControlApiCallOptions {{\n\
   body?: unknown;\n\
   idempotencyKey?: string;\n\
   ifMatch?: string;\n\
+  authenticationProof?: string;\n\
   signal?: AbortSignal;\n\
 }}\n\
 export async function callControlApi<T = unknown>(baseUrl: string, bearerToken: string, operationId: ControlApiOperationId, options: ControlApiCallOptions = {{}}): Promise<T> {{\n\
@@ -572,7 +584,7 @@ export async function callControlApi<T = unknown>(baseUrl: string, bearerToken: 
   if (operation.requiresIfMatch && !options.ifMatch) throw new Error('If-Match is required');\n\
   const url = new URL(path, baseUrl || window.location.origin);\n\
   for (const [name, value] of Object.entries(options.query ?? {{}})) if (value !== undefined) url.searchParams.set(name, String(value));\n\
-  const response = await fetch(url, {{method: operation.method, signal: options.signal, headers: {{authorization: `Bearer ${{bearerToken}}`, 'content-type': 'application/json', ...(options.idempotencyKey ? {{'idempotency-key': options.idempotencyKey}} : {{}}), ...(options.ifMatch ? {{'if-match': options.ifMatch}} : {{}})}}, ...(options.body === undefined ? {{}} : {{body: JSON.stringify(options.body)}})}});\n\
+  const response = await fetch(url, {{method: operation.method, signal: options.signal, headers: {{authorization: `Bearer ${{bearerToken}}`, 'content-type': 'application/json', ...(options.authenticationProof ? {{'x-control-authentication-proof': options.authenticationProof}} : {{}}), ...(options.idempotencyKey ? {{'idempotency-key': options.idempotencyKey}} : {{}}), ...(options.ifMatch ? {{'if-match': options.ifMatch}} : {{}})}}, ...(options.body === undefined ? {{}} : {{body: JSON.stringify(options.body)}})}});\n\
   if (response.status === 204) return undefined as T;\n\
   const value: unknown = await response.json().catch(() => ({{error: 'invalid_response'}}));\n\
   if (!response.ok) {{ const error = value as ControlApiError; throw new Error(error.message ?? error.error ?? `Request failed (${{response.status}})`); }}\n\

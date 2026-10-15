@@ -207,6 +207,26 @@ impl OperationPersistence {
             match row.requested_by {
                 Some(requested_by) if requested_by == principal_id => {}
                 Some(_) => return Err(OperationWorkflowError::NotFound),
+                None if row.kind == "odoo.release.adopt" => {
+                    // System preflights have no requester. Their bounded progress
+                    // is platform-visible, with durable authority rechecked here.
+                    let system_preflight: bool = sqlx::query_scalar(
+                        "select coalesce(queue='release-adoption' and payload->>'phase'='preflight',false) from control.operations where id=$1",
+                    ).bind(operation_id).fetch_one(&mut *transaction).await.map_err(PersistenceError::from)?;
+                    if !system_preflight {
+                        return Err(OperationWorkflowError::NotFound);
+                    }
+                    let current_role = if operator_observed {
+                        sqlx::query_scalar::<_, String>(
+                            "select role from control.platform_role_assignments where user_id=$1 and revoked_at is null order by role limit 1 for share",
+                        ).bind(principal_id).fetch_optional(&mut *transaction).await.map_err(PersistenceError::from)?
+                    } else {
+                        None
+                    };
+                    if current_role.is_none() {
+                        return Err(OperationWorkflowError::NotFound);
+                    }
+                }
                 None => return Err(OperationWorkflowError::ContractDrift),
             }
         }
@@ -221,8 +241,8 @@ impl OperationPersistence {
         command: RetryOperationCommand<'_>,
     ) -> Result<RetryOperationOutcome, OperationWorkflowError> {
         let mut transaction = self.store.begin().await?;
-        let current = sqlx::query_as::<_, (Option<Uuid>, String)>(
-            "select workshop_id,kind from control.operations where id=$1 for update",
+        let current = sqlx::query_as::<_, (Option<Uuid>, String, Value)>(
+            "select workshop_id,kind,payload from control.operations where id=$1 for update",
         )
         .bind(command.operation_id)
         .fetch_optional(&mut *transaction)
@@ -241,20 +261,19 @@ impl OperationPersistence {
             return Err(OperationWorkflowError::ContractDrift);
         }
 
-        let current_operator = if command.operator_observed {
+        let current_platform_roles = if command.operator_observed {
             sqlx::query_scalar::<_, String>(
                 "select role from control.platform_role_assignments
-                 where user_id=$1 and revoked_at is null order by role limit 1 for share",
+                 where user_id=$1 and revoked_at is null order by role for share",
             )
             .bind(command.principal_id)
-            .fetch_optional(&mut *transaction)
+            .fetch_all(&mut *transaction)
             .await
             .map_err(PersistenceError::from)?
-            .is_some()
         } else {
-            false
+            Vec::new()
         };
-        if !current_operator {
+        if current_platform_roles.is_empty() {
             let Some(workshop_id) = current.0 else {
                 return Err(OperationWorkflowError::NotFound);
             };
@@ -277,6 +296,17 @@ impl OperationPersistence {
             if !allowed {
                 return Err(OperationWorkflowError::Forbidden);
             }
+        }
+
+        let release_preflight = current.1 == "odoo.release.adopt"
+            && current.0.is_none()
+            && current.2["phase"] == "preflight";
+        if release_preflight
+            && !current_platform_roles
+                .iter()
+                .any(|role| matches!(role.as_str(), "technical_admin" | "release_operator"))
+        {
+            return Err(OperationWorkflowError::Forbidden);
         }
 
         let semantic = json!({"operation_id": command.operation_id});
@@ -319,17 +349,79 @@ impl OperationPersistence {
             }
         };
 
+        // A retry retains the original operation, payload, checkpoint and driver
+        // idempotency identity. Only a failed latest preflight with no rollout
+        // may restore the release's readiness state.
+        let retry_release = if release_preflight {
+            let release_id = current.2["release_id"]
+                .as_str()
+                .ok_or(OperationWorkflowError::ContractDrift)?;
+            let status: Option<String> = sqlx::query_scalar(
+                "select status from control.application_releases where id=$1 for update",
+            )
+            .bind(release_id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(PersistenceError::from)?;
+            if status.as_deref() != Some("failed") {
+                return Err(OperationWorkflowError::Conflict);
+            }
+            let latest: Option<Uuid> = sqlx::query_scalar("select id from control.operations where kind='odoo.release.adopt' and queue='release-adoption' and workshop_id is null and payload->>'phase'='preflight' and payload->>'release_id'=$1 order by created_at desc,id desc limit 1")
+                .bind(release_id).fetch_optional(&mut *transaction).await.map_err(PersistenceError::from)?;
+            let rollout: bool = sqlx::query_scalar("select exists(select 1 from control.release_fleet_runs where release_id=$1) or exists(select 1 from control.runtime_release_slots where release_id=$1 and state='active')")
+                .bind(release_id).fetch_one(&mut *transaction).await.map_err(PersistenceError::from)?;
+            if latest != Some(command.operation_id) || rollout {
+                return Err(OperationWorkflowError::Conflict);
+            }
+            Some(release_id)
+        } else {
+            None
+        };
+
+        let certified_abort = current.1 == "odoo.release.adopt"
+            && current.2["phase"] == "adopt"
+            && sqlx::query_scalar::<_, bool>(
+                "select control.worker_release_preupgrade_abort_eligible($1)",
+            )
+            .bind(command.operation_id)
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(PersistenceError::from)?;
+        if certified_abort
+            && !current_platform_roles
+                .iter()
+                .any(|role| matches!(role.as_str(), "technical_admin" | "release_operator"))
+        {
+            return Err(OperationWorkflowError::Forbidden);
+        }
+        let retry_state = if certified_abort {
+            "awaiting_reconciliation"
+        } else {
+            "pending"
+        };
         let changed = sqlx::query(
-            "update control.operations set state='pending',attempt=0,next_attempt_at=now(),
-               failure_class=null,finished_at=null where id=$1 and state='dead_letter'",
+            "update control.operations set state=$2,
+               attempt=case when $3 then attempt else 0 end,
+               max_attempts=case when $3 then greatest(max_attempts,attempt+1) else max_attempts end,
+               next_attempt_at=now(),failure_class=null,finished_at=null
+             where id=$1 and state='dead_letter'",
         )
         .bind(command.operation_id)
+        .bind(retry_state)
+        .bind(certified_abort)
         .execute(&mut *transaction)
         .await
         .map_err(PersistenceError::from)?
         .rows_affected();
         if changed != 1 {
             return Err(OperationWorkflowError::Conflict);
+        }
+        if let Some(release_id) = retry_release {
+            let restored=sqlx::query("update control.application_releases set status='preflighting',version=version+1 where id=$1 and status='failed'")
+                .bind(release_id).execute(&mut *transaction).await.map_err(PersistenceError::from)?.rows_affected();
+            if restored != 1 {
+                return Err(OperationWorkflowError::Conflict);
+            }
         }
         let audit = sqlx::query(
             "insert into control.audit_events(
@@ -354,7 +446,7 @@ impl OperationPersistence {
         if audit != 1 {
             return Err(OperationWorkflowError::ContractDrift);
         }
-        let body = json!({"id": command.operation_id, "state": "pending"});
+        let body = json!({"id": command.operation_id, "state": retry_state});
         transaction
             .complete_command(
                 command_id,

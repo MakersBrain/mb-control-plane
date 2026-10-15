@@ -3,21 +3,19 @@ use std::path::{Component, PathBuf};
 
 pub(super) use crate::route_generation_fs::{
     GatewayGenerationIdentity, ReleaseOverlayGenerationIdentity, ReleaseTargetSlot,
-    RouteSetGenerationIdentity,
+    RouteSetGenerationIdentity, RunningRouteWorkerIdentity,
 };
 #[cfg(test)]
-use crate::route_generation_fs::{
-    ReleaseOverlayKind, RouteSetPublicationKind, RunningRouteWorkerIdentity,
-};
+use crate::route_generation_fs::{ReleaseOverlayKind, RouteSetPublicationKind};
 
 const GATEWAY_GENERATION_ENDPOINT: &str = "http://127.0.0.1:8081/_mb/generation";
+const ROUTE_WORKER_IDENTITY_ENDPOINT: &str = "http://127.0.0.1:8085/_mb/route-worker-identity";
 const RELEASE_GATEWAY_GENERATION_ENDPOINT: &str = "http://127.0.0.1:8082/_mb/release-generation";
 #[allow(dead_code)] // consumed when dormant release-overlay protocol v2 is wired
 const RELEASE_OVERLAY_GENERATION_ENDPOINT: &str =
     "http://127.0.0.1:8083/_mb/release-overlay-generation";
 #[allow(dead_code)] // consumed when immutable normal route publication is wired
 const ROUTE_SET_GENERATION_ENDPOINT: &str = "http://127.0.0.1:8084/_mb/route-generation";
-pub(super) const RELEASE_GATEWAY_GENERATION_FILE: &str = "mb-release-generation.conf";
 const RELEASE_GATEWAY_IDENTITY_PROTOCOL_VERSION: u8 = 1;
 const SELECTED_ROUTE_LINK: &str = "current";
 const ROUTE_GENERATIONS_DIRECTORY: &str = "generations";
@@ -154,6 +152,35 @@ pub(super) async fn observe_running_gateway_generation_identity(
         }
     };
     crate::route_generation_fs::parse_gateway_generation(&bytes).map_err(DriverError::from)
+}
+
+/// Observe the complete tagged identity shared by legacy startup, release
+/// overlays and canonical route-set generations. Callers compare all authority
+/// fields against the exact selector observed before and after this request.
+pub(super) async fn observe_running_route_worker_identity(
+    state: &DriverState,
+) -> Result<RunningRouteWorkerIdentity, DriverError> {
+    let bytes = match &state.backend {
+        RuntimeBackend::Docker => {
+            docker_exec_capture(
+                state,
+                &state.config.gateway_container,
+                &["wget", "-qO-", ROUTE_WORKER_IDENTITY_ENDPOINT],
+                2048,
+            )
+            .await?
+        }
+        RuntimeBackend::Quadlet(backend) => {
+            backend
+                .observe_gateway_generation(
+                    &state.config.gateway_container,
+                    ROUTE_WORKER_IDENTITY_ENDPOINT,
+                )
+                .await?
+        }
+    };
+    crate::route_generation_fs::parse_running_route_worker_identity(&bytes)
+        .map_err(DriverError::from)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -383,6 +410,7 @@ fn validate_sha256_digest(value: &str) -> Result<(), DriverError> {
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn release_gateway_generation_config(
     identity: &ReleaseGatewayGenerationIdentity,
 ) -> Result<String, DriverError> {
@@ -503,8 +531,6 @@ pub(super) fn absent_route_digest() -> String {
     format!("sha256:{:x}", Sha256::digest([]))
 }
 
-
-
 pub(super) async fn reload_gateway_runtime(
     state: &DriverState,
     expected_digest: &str,
@@ -583,7 +609,7 @@ pub(super) fn route_config_for_upstream(
         vec![canonical]
     };
     let mut config = format!(
-        "server {{\n  listen 8080;\n  server_name {};\n  location / {{\n    proxy_http_version 1.1;\n    proxy_set_header Host $host;\n    proxy_set_header X-Forwarded-Host $host;\n    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n    proxy_set_header X-Forwarded-Proto $forwarded_proto;\n    proxy_set_header Upgrade $http_upgrade;\n    proxy_set_header Connection $connection_upgrade;\n    proxy_set_header X-Odoo-Dbfilter '^{}\\Z';\n    set $tenant_upstream \"{odoo_container}:8069\";\n    proxy_pass http://$tenant_upstream;\n  }}\n}}\n",
+        "server {{\n  listen 8080;\n  server_name {};\n  location / {{\n    proxy_http_version 1.1;\n    proxy_set_header Host $host;\n    proxy_set_header X-Forwarded-Host $host;\n    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n    proxy_set_header X-Forwarded-Proto $forwarded_proto;\n    proxy_set_header Upgrade $http_upgrade;\n    proxy_set_header Connection $connection_upgrade;\n    proxy_set_header X-Odoo-Dbfilter '^{}\\Z';\n    proxy_set_header X-Odoo-Database '{1}';\n    set $tenant_upstream \"{odoo_container}:8069\";\n    proxy_pass http://$tenant_upstream;\n  }}\n}}\n",
         proxy_names.join(" "),
         database_ref
     );

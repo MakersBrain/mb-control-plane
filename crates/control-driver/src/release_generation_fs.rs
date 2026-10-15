@@ -5,11 +5,9 @@
 //! the local publication boundary. It intentionally has no API that reads
 //! route bytes from the live selector.
 //!
-//! **Cutover prohibition:** this substrate must remain dormant while normal
-//! route writers can mutate files below `current`. Release publication may be
-//! wired only after every normal route update is copy-on-write and publishes a
-//! new immutable generation; otherwise a successful release seal could be
-//! changed later through the selected directory.
+//! Normal fleet publication uses this substrate after projection writers have
+//! switched to immutable whole-route generations. Live selected bytes are never
+//! used as input; both overlays are rendered from the frozen database projection.
 #![allow(dead_code)]
 #![allow(missing_docs)] // Compatibility surface remains documented at protocol call sites.
 
@@ -45,8 +43,6 @@ const PUBLICATION_MARKER_FILE: &str = ".release-overlay-publication-started-v1";
 const RETENTION_MARKER_FILE: &str = ".release-overlay-retention-v1";
 const MAX_RELEASE_ROUTES: usize = 500;
 const MAX_EVIDENCE_LINE_BYTES: usize = 512;
-#[cfg(test)]
-const ACTIVE_RELEASE_CUTOVER_ALLOWED: bool = false;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ReleaseGenerationName(String);
@@ -3443,10 +3439,5 @@ mod tests {
         let live_fifo = root.0.join("generations/boot-live/trap.conf");
         control_driver_os::test_fixture::create_fifo(&live_fifo).unwrap();
         let (_generation, _) = seal_two(generation);
-    }
-
-    #[test]
-    fn active_cutover_remains_forbidden_until_normal_route_writes_are_copy_on_write() {
-        assert!(!std::hint::black_box(ACTIVE_RELEASE_CUTOVER_ALLOWED));
     }
 }

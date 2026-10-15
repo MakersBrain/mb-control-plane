@@ -79,11 +79,21 @@ def declared_package_sources(package_root: Path) -> list[Path]:
             if path.name in {"lib.rs", "main.rs", "mod.rs"}
             else path.with_suffix("")
         )
-        for name in MODULE_DECLARATION.findall(source):
+        for declaration in MODULE_DECLARATION.finditer(source):
+            name = declaration.group(1)
+            prefix = source[:declaration.start()].rstrip()
+            attrs = []
+            for line in reversed(prefix.splitlines()):
+                if not line.strip().startswith("#["):
+                    break
+                attrs.append(line)
+            explicit = re.search(r'#\[path\s*=\s*"([^"\n]+)"\]', "\n".join(attrs))
             candidates = [
                 module_directory / f"{name}.rs",
                 module_directory / name / "mod.rs",
             ]
+            if explicit:
+                candidates = [path.parent / explicit.group(1)]
             matches = [candidate for candidate in candidates if candidate.is_file()]
             if len(matches) != 1:
                 raise ValueError(f"cannot resolve declared module {name!r} from {path}")

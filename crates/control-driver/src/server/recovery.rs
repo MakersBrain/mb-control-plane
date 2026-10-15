@@ -710,53 +710,6 @@ pub(super) async fn drain_workshop_operations(
     ))
 }
 
-pub(super) async fn enter_workshop_maintenance(
-    state: &DriverState,
-    workshop: Uuid,
-) -> Result<Vec<u8>, DriverError> {
-    let selected = selected_route_root(&state.config.route_root)?;
-    let path = selected.join(format!("{workshop}.conf"));
-    let backup = selected.join(format!("{workshop}.recovery.bak"));
-    let previous = if backup.is_file() {
-        std::fs::read(&backup).map_err(DriverError::internal)?
-    } else {
-        let contents = std::fs::read(&path).map_err(DriverError::internal)?;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        use std::io::Write;
-        options
-            .open(&backup)
-            .and_then(|mut file| {
-                file.write_all(&contents)?;
-                file.sync_all()
-            })
-            .map_err(DriverError::internal)?;
-        contents
-    };
-    let text = std::str::from_utf8(&previous)
-        .map_err(|_| DriverError::internal("workshop route is not UTF-8"))?;
-    let hostnames = text
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("server_name "))
-        .map(|value| value.trim_end_matches(';'))
-        .collect::<Vec<_>>();
-    if hostnames.is_empty()
-        || hostnames
-            .iter()
-            .any(|name| validated_hostname(&json!({"host":name}), "host").is_err())
-    {
-        return Err(DriverError::internal(
-            "workshop route contains no safe hostnames",
-        ));
-    }
-    let maintenance = hostnames
-        .iter()
-        .map(|name| format!("server {{\n  listen 8080;\n  server_name {name};\n  add_header Retry-After 120 always;\n  location / {{ return 503; }}\n}}\n"))
-        .collect::<String>();
-    replace_route_config(state, workshop, maintenance.as_bytes()).await?;
-    Ok(previous)
-}
-
 async fn apply_recovery_route_effect(
     state: &DriverState,
     lease: &RecoveryRouteEffectLease,
@@ -779,7 +732,12 @@ async fn apply_recovery_route_effect(
         &lease.publication,
         rendered,
         &digest,
-        async |_identity| reload_gateway_runtime(state, &digest).await,
+        async || super::gateway::observe_running_route_worker_identity(state).await,
+        async |identity| {
+            reload_gateway_runtime(state, &digest).await?;
+            super::gateway::observe_running_route_set_generation(state, identity).await?;
+            Ok(())
+        },
     )
     .await?;
     Ok(digest)
@@ -888,35 +846,6 @@ fn parse_recovery_exit_projection(
 ) -> Result<route_projection::RouteProjection, DriverError> {
     route_projection::RouteProjection::parse_optional(projection, projection_digest, disposition)
         .map_err(Into::into)
-}
-
-pub(super) async fn leave_workshop_maintenance(
-    state: &DriverState,
-    workshop: Uuid,
-    previous: &[u8],
-) -> Result<(), DriverError> {
-    replace_route_config(state, workshop, previous).await?;
-    let selected = selected_route_root(&state.config.route_root)?;
-    let backup = selected.join(format!("{workshop}.recovery.bak"));
-    if backup.exists() {
-        std::fs::remove_file(backup).map_err(DriverError::internal)?;
-    }
-    Ok(())
-}
-
-pub(super) async fn replace_route_config(
-    state: &DriverState,
-    workshop: Uuid,
-    contents: &[u8],
-) -> Result<(), DriverError> {
-    let selected = selected_route_root(&state.config.route_root)?;
-    let path = selected.join(format!("{workshop}.conf"));
-    let temporary = selected.join(format!("{workshop}.recovery.tmp"));
-    write_gateway_file(&temporary, contents).map_err(DriverError::internal)?;
-    std::fs::rename(&temporary, &path).map_err(DriverError::internal)?;
-    let digest = format!("sha256:{:x}", Sha256::digest(contents));
-    reload_gateway_runtime(state, &digest).await?;
-    Ok(())
 }
 
 async fn mark_recovery_ready_in_driver(
@@ -1282,7 +1211,7 @@ async fn existing_recovery_response(
         .begin(ledger.workshop)
         .await
         .map_err(DriverError::internal)?;
-    let row = sqlx::query("select storage_ref,storage_location,size_bytes,manifest_digest,format_version,source_release,paperless_version,encryption_key_id,object_prefix from control.workshop_recovery_points where id=$1 and workshop_id=$2 and state='ready' and verification_state='verified' and storage_ref is not null")
+    let row = sqlx::query("select storage_ref,storage_location,size_bytes,manifest_digest,format_version,source_release,paperless_version,encryption_key_id,object_prefix,archive_object_key,archive_size_bytes,archive_digest from control.workshop_recovery_points where id=$1 and workshop_id=$2 and state='ready' and verification_state='verified' and storage_ref is not null")
         .bind(recovery)
         .bind(ledger.workshop)
         .fetch_optional(&mut *tx)
@@ -1317,6 +1246,10 @@ async fn existing_recovery_response(
         "paperless_version": row.get::<Option<String>,_>("paperless_version"),
         "encryption_key_id": row.get::<Option<String>,_>("encryption_key_id"),
         "object_prefix": row.get::<Option<String>,_>("object_prefix"),
+        "archive_object_key": row.get::<Option<String>,_>("archive_object_key"),
+        "archive_size_bytes": row.get::<Option<i64>,_>("archive_size_bytes"),
+        "archive_digest": row.get::<Option<String>,_>("archive_digest"),
+        "retention_days": 35,
         "components": components,
     });
     tx.commit().await.map_err(DriverError::internal)?;
@@ -1646,20 +1579,43 @@ async fn create_remote_recovery_set(
         "Verifying the uploaded archive",
     )
     .await?;
-    let archive_component = recovery_component("portable-archive", ARCHIVE_NAME, &directory)?;
+    let response = remote_recovery_receipt(
+        &directory,
+        &manifest,
+        s3,
+        &encrypted_manifest_digest,
+        &plaintext_manifest_digest,
+    )?;
+    std::fs::remove_dir_all(&directory).map_err(DriverError::internal)?;
+    Ok(response)
+}
+
+fn remote_recovery_receipt(
+    directory: &Path,
+    manifest: &RecoveryManifest,
+    s3: &S3BackupConfig,
+    encrypted_manifest_digest: &str,
+    plaintext_manifest_digest: &str,
+) -> Result<Value, DriverError> {
+    const ARCHIVE_NAME: &str = "mb-workshop-backup.tar";
+    let object_prefix = format!(
+        "workshops/{}/recovery/{}",
+        manifest.workshop_id, manifest.recovery_id
+    );
+    let archive_component = recovery_file_component("portable-archive", ARCHIVE_NAME, directory)?;
     let size_bytes = archive_component.size_bytes;
     let storage_ref = format!("s3://{}/{object_prefix}", s3.bucket);
     let mut recorded_components = manifest.components.clone();
-    let mut manifest_component = recovery_component("manifest", "manifest.json.enc", &directory)?;
-    manifest_component.plaintext_sha256 = Some(plaintext_manifest_digest);
+    let mut manifest_component =
+        recovery_file_component("manifest", "manifest.json.enc", directory)?;
+    manifest_component.plaintext_sha256 = Some(plaintext_manifest_digest.into());
     recorded_components.push(manifest_component);
-    recorded_components.push(recovery_component(
+    recorded_components.push(recovery_file_component(
         "commit-marker",
         "complete.json",
-        &directory,
+        directory,
     )?);
     recorded_components.push(archive_component.clone());
-    std::fs::remove_dir_all(&directory).map_err(DriverError::internal)?;
     Ok(json!({
         "storage_ref": storage_ref,
         "storage_location": "s3",
@@ -1850,6 +1806,10 @@ async fn validate_recovery_database_content(
     Ok(())
 }
 
+fn tenant_database_options(pool: &PgPool, database: &str) -> PgConnectOptions {
+    pool.connect_options().as_ref().clone().database(database)
+}
+
 pub(super) async fn database_pool(
     state: &DriverState,
     database: &str,
@@ -1857,12 +1817,13 @@ pub(super) async fn database_pool(
     if !control_persistence::driver_postgres::safe_identifier(database) {
         return Err(DriverError::bad("unsafe database validation target"));
     }
-    let mut url = Url::parse(&state.config.postgres_admin_url).map_err(DriverError::internal)?;
-    url.set_path(&format!("/{database}"));
+    // Derive the tenant connection from the authenticated pool. The retained
+    // configuration URL is deliberately scrubbed and cannot authenticate.
+    let options = tenant_database_options(&state.persistence.postgres, database);
     PgPoolOptions::new()
         .max_connections(1)
         .acquire_timeout(Duration::from_secs(10))
-        .connect(url.as_str())
+        .connect_with(options)
         .await
         .map_err(DriverError::internal)
 }
@@ -1934,6 +1895,57 @@ fn aws_secret_prelude() -> &'static str {
     "export AWS_ACCESS_KEY_ID=$(cat /run/mb-job-secrets/aws-access-key-id); export AWS_SECRET_ACCESS_KEY=$(cat /run/mb-job-secrets/aws-secret-access-key)"
 }
 
+pub(super) struct VerifiedRestoreIdentity<'a> {
+    pub recovery_id: Uuid,
+    pub manifest_digest: &'a str,
+    pub source_release: &'a str,
+    pub database_ref: &'a str,
+    pub encryption_key_id: &'a str,
+}
+
+fn validate_verified_restore_identity(
+    manifest: &RecoveryManifest,
+    cipher_digest: &str,
+    expected: &VerifiedRestoreIdentity<'_>,
+) -> Result<(), DriverError> {
+    if manifest.recovery_id != expected.recovery_id
+        || cipher_digest != expected.manifest_digest
+        || manifest.source_release != expected.source_release
+        || manifest.database_ref != expected.database_ref
+        || manifest.encryption_key_id.as_deref() != Some(expected.encryption_key_id)
+    {
+        return Err(DriverError::bad(
+            "recovery set differs from certified release backup",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) async fn restore_recovery_set_verified(
+    state: &DriverState,
+    workshop: Uuid,
+    storage_ref: &str,
+    expected_scope: &[String],
+    format_version: &str,
+    expected: &VerifiedRestoreIdentity<'_>,
+) -> Result<(), DriverError> {
+    if format_version != RECOVERY_FORMAT_V2 || !storage_ref.starts_with("s3://") {
+        return Err(DriverError::bad(
+            "verified fleet restore requires an encrypted remote recovery set",
+        ));
+    }
+    restore_remote_recovery_set_expected(
+        state,
+        workshop,
+        expected.database_ref,
+        storage_ref,
+        expected_scope,
+        false,
+        Some(expected),
+    )
+    .await
+}
+
 async fn restore_remote_recovery_set(
     state: &DriverState,
     workshop: Uuid,
@@ -1941,6 +1953,27 @@ async fn restore_remote_recovery_set(
     storage_ref: &str,
     expected_scope: &[String],
     preflight_only: bool,
+) -> Result<(), DriverError> {
+    restore_remote_recovery_set_expected(
+        state,
+        workshop,
+        target_database,
+        storage_ref,
+        expected_scope,
+        preflight_only,
+        None,
+    )
+    .await
+}
+
+async fn restore_remote_recovery_set_expected(
+    state: &DriverState,
+    workshop: Uuid,
+    target_database: &str,
+    storage_ref: &str,
+    expected_scope: &[String],
+    preflight_only: bool,
+    expected: Option<&VerifiedRestoreIdentity<'_>>,
 ) -> Result<(), DriverError> {
     let s3 = state
         .config
@@ -1973,6 +2006,7 @@ async fn restore_remote_recovery_set(
         image,
         s3,
         preflight_only,
+        expected,
     )
     .await;
     let cleanup = std::fs::remove_dir_all(&directory).map_err(DriverError::internal);
@@ -1995,6 +2029,7 @@ async fn restore_remote_recovery_inner(
     image: &str,
     s3: &S3BackupConfig,
     preflight_only: bool,
+    expected: Option<&VerifiedRestoreIdentity<'_>>,
 ) -> Result<(), DriverError> {
     // Rehearsals are part of routine backup verification and use the append-only
     // writer's read permission. Live restores use the separately granted,
@@ -2064,6 +2099,9 @@ async fn restore_remote_recovery_inner(
         || manifest.expires_at_unix != commit.get("expires_at_unix").and_then(Value::as_i64)
     {
         return Err(DriverError::bad("remote recovery scope is incompatible"));
+    }
+    if let Some(expected) = expected {
+        validate_verified_restore_identity(&manifest, &manifest_cipher_digest, expected)?;
     }
     let expected_paperless_database = expected_scope
         .iter()
@@ -2164,10 +2202,39 @@ async fn restore_remote_recovery_inner(
         return Ok(());
     }
 
-    replace_database(state, target_database).await?;
+    // Release recovery restores Odoo only. A full workshop archive is verified
+    // above, but Paperless has not been upgraded or stopped by this release.
+    let odoo_scope = ["odoo".to_owned()];
+    let restore_scope = if expected.is_some() {
+        &odoo_scope[..]
+    } else {
+        expected_scope
+    };
+    if expected.is_some() {
+        // The legacy bootstrap Odoo process must not reconnect to a half-restored
+        // database. pg_restore authenticates as the administrator and SET ROLEs
+        // to odoo, so object ownership can be preserved without runtime CONNECT.
+        replace_database_owned(state, target_database, "postgres").await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "revoke connect on database \"{target_database}\" from public,odoo"
+        )))
+        .execute(&state.persistence.postgres)
+        .await
+        .map_err(DriverError::internal)?;
+        sqlx::query("select pg_terminate_backend(pid) from pg_stat_activity where datname=$1 and usename<>'postgres'")
+            .bind(target_database).execute(&state.persistence.postgres).await.map_err(DriverError::internal)?;
+        let pool = database_pool(state, target_database).await?;
+        let grant = sqlx::query("grant usage,create on schema public to odoo")
+            .execute(&pool)
+            .await;
+        pool.close().await;
+        grant.map_err(DriverError::internal)?;
+    } else {
+        replace_database(state, target_database).await?;
+    }
     let compact = tenant_key(workshop);
     let paperless_database = format!("pl_{compact}");
-    if expected_scope.iter().any(|item| item == "paperless") {
+    if restore_scope.iter().any(|item| item == "paperless") {
         replace_database_owned(state, &paperless_database, &paperless_database).await?;
     }
     let mut binds = vec![
@@ -2175,7 +2242,7 @@ async fn restore_remote_recovery_inner(
         format!("{}:/odoo", state.config.odoo_volume),
         recovery_identity_bind(state, s3)?,
     ];
-    if expected_scope.iter().any(|item| item == "paperless") {
+    if restore_scope.iter().any(|item| item == "paperless") {
         for suffix in ["data", "media", "consume"] {
             binds.push(format!(
                 "{}:/paperless/{suffix}",
@@ -2189,7 +2256,7 @@ async fn restore_remote_recovery_inner(
         "set -eu; set -o pipefail; root=/backups/{}; age -d -i \"$AGE_IDENTITY\" \"$root/odoo/database.dump.enc\" | zstd -q -d | pg_restore --exit-on-error --no-owner --no-acl --role=odoo --host=\"$PGHOST\" --port=\"$PGPORT\" --username=\"$PGUSER\" --dbname=\"$ODOO_DATABASE\"; target=\"/odoo/filestore/$ODOO_DATABASE\"; mkdir -p \"$target\"; find \"$target\" -mindepth 1 -maxdepth 1 -exec rm -rf -- {{}} +; age -d -i \"$AGE_IDENTITY\" \"$root/odoo/filestore.tar.zst.enc\" | zstd -q -d | tar -xf - -C \"$target\"; chown -R \"$ODOO_UID:$ODOO_GID\" \"$target\"",
         relative.to_string_lossy()
     );
-    if expected_scope.iter().any(|item| item == "paperless") {
+    if restore_scope.iter().any(|item| item == "paperless") {
         restore.push_str("; age -d -i \"$AGE_IDENTITY\" \"$root/paperless/database.dump.enc\" | zstd -q -d | pg_restore --exit-on-error --no-owner --no-acl --role=\"$PAPERLESS_DATABASE\" --host=\"$PGHOST\" --port=\"$PGPORT\" --username=\"$PGUSER\" --dbname=\"$PAPERLESS_DATABASE\"; for part in data media consume; do find /paperless/$part -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; age -d -i \"$AGE_IDENTITY\" \"$root/paperless/$part.tar.zst.enc\" | zstd -q -d | tar -xf - -C /paperless/$part; done");
     }
     let pgpass = postgres_admin_pgpass(state)?;
@@ -2220,7 +2287,7 @@ async fn restore_remote_recovery_inner(
         &[("pgpass", &pgpass)],
     )
     .await?;
-    validate_restored_databases(state, workshop, target_database, expected_scope).await
+    validate_restored_databases(state, workshop, target_database, restore_scope).await
 }
 
 async fn validate_remote_database_dumps(
@@ -2424,6 +2491,30 @@ pub(super) fn verify_recovery_directory(
 
 fn normalized_scope(scope: &[String]) -> std::collections::BTreeSet<&str> {
     scope.iter().map(String::as_str).collect()
+}
+
+// S3 objects use the SHA-256 of their bytes, matching object download checks.
+// Local directory snapshots retain the legacy path/type-framed digest below.
+fn recovery_file_component(
+    name: &str,
+    relative: &str,
+    directory: &Path,
+) -> Result<RecoveryComponent, DriverError> {
+    let path = directory.join(relative);
+    let metadata = std::fs::symlink_metadata(&path).map_err(DriverError::internal)?;
+    if !metadata.is_file() {
+        return Err(DriverError::bad(
+            "remote recovery object is not a regular file",
+        ));
+    }
+    let sha256 = digest_file(&path).map_err(DriverError::internal)?;
+    Ok(RecoveryComponent {
+        name: name.into(),
+        path: relative.into(),
+        size_bytes: i64::try_from(metadata.len()).map_err(DriverError::internal)?,
+        plaintext_sha256: Some(sha256.clone()),
+        sha256,
+    })
 }
 
 pub(super) fn recovery_component(
@@ -2721,6 +2812,121 @@ async fn validate_local_dump(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn tenant_validation_retains_authenticated_connection_options() {
+        use sqlx::ConnectOptions;
+        let pool = PgPoolOptions::new().connect_lazy("postgresql://admin:synthetic-secret@localhost/postgres?sslmode=require&application_name=driver-test").unwrap();
+        let options = tenant_database_options(&pool, "mb_fixture").to_url_lossy();
+        assert_eq!(options.password(), Some("synthetic%2Dsecret"));
+        assert_eq!(options.path(), "/mb_fixture");
+        assert!(
+            options
+                .query_pairs()
+                .any(|(key, value)| key == "sslmode" && value == "require")
+        );
+        assert_eq!(
+            tenant_database_options(&pool, "mb_fixture").get_application_name(),
+            Some("driver-test")
+        );
+        pool.close().await;
+    }
+
+    #[test]
+    fn remote_file_receipt_matches_real_bytes_and_release_validator() {
+        use super::*;
+        let workshop = Uuid::new_v4();
+        let recovery = Uuid::new_v4();
+        let directory = std::env::temp_dir().join(format!("remote-receipt-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(directory.join("odoo")).unwrap();
+        let mut components = Vec::new();
+        for (name, path) in [
+            ("odoo-database", "odoo/database.dump.enc"),
+            ("odoo-filestore", "odoo/filestore.tar.zst.enc"),
+        ] {
+            std::fs::write(directory.join(path), b"ciphertext payload bytes").unwrap();
+            let checksum = format!("{path}.plain.sha256");
+            std::fs::write(directory.join(&checksum), "a".repeat(64)).unwrap();
+            components
+                .push(encrypted_recovery_component(name, path, &checksum, &directory).unwrap());
+        }
+        for path in [
+            "manifest.json.enc",
+            "complete.json",
+            "mb-workshop-backup.tar",
+        ] {
+            std::fs::write(directory.join(path), format!("real bytes of {path}")).unwrap();
+        }
+        let manifest:RecoveryManifest=serde_json::from_value(json!({
+            "format":RECOVERY_FORMAT_V2,"recovery_id":recovery,"workshop_id":workshop,
+            "database_ref":"mb_test","kind":"backup","source_release":"odoo-2026.09.14-123456789abc",
+            "odoo_version":"odoo@sha256:abc","paperless_version":null,"paperless_database_ref":null,
+            "created_at_unix":1,"expires_at_unix":2,"encryption":"age-x25519","encryption_key_id":"key-v1",
+            "component_scope":["odoo"],"components":components,
+        })).unwrap();
+        let s3 = S3BackupConfig {
+            bucket: "test".into(),
+            endpoint: "http://example.test".into(),
+            region: "test".into(),
+            writer_access_key_id: String::new(),
+            writer_secret_access_key: String::new(),
+            reader_access_key_id: String::new(),
+            reader_secret_access_key: String::new(),
+            age_recipient: String::new(),
+            age_identity_file: String::new(),
+            encryption_key_id: "key-v1".into(),
+            retention_days: 35,
+        };
+        let manifest_digest = digest_file(&directory.join("manifest.json.enc")).unwrap();
+        let receipt = remote_recovery_receipt(
+            &directory,
+            &manifest,
+            &s3,
+            &manifest_digest,
+            &"a".repeat(64),
+        )
+        .unwrap();
+        let tenant = control_persistence::driver_release_operation::ReleaseTenant {
+            id: Uuid::new_v4(),
+            workshop_id: workshop,
+            database_id: Uuid::new_v4(),
+            database_ref: "mb_test".into(),
+            public_hostname: "example.test".into(),
+            backup_recovery_id: recovery,
+            component_scope: vec!["odoo".into()],
+        };
+        assert!(
+            control_persistence::driver_release_operation::valid_release_backup_receipt(
+                &tenant, &receipt
+            )
+        );
+        for component in receipt["components"].as_array().unwrap() {
+            let path = component["path"].as_str().unwrap();
+            assert_eq!(
+                component["sha256"],
+                digest_file(&directory.join(path)).unwrap()
+            );
+        }
+        let legacy = recovery_component("manifest", "manifest.json.enc", &directory).unwrap();
+        assert_ne!(
+            legacy.sha256, manifest_digest,
+            "legacy local snapshots retain framed hashes"
+        );
+        let mut wrong = receipt;
+        let part = wrong["components"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|p| p["name"] == "manifest")
+            .unwrap();
+        part["sha256"] = json!(legacy.sha256);
+        assert!(
+            !control_persistence::driver_release_operation::valid_release_backup_receipt(
+                &tenant, &wrong
+            )
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     use super::*;
 
     #[test]
@@ -2915,5 +3121,40 @@ mod tests {
         assert_eq!(binds[0], "mb-backups:/backups");
         assert_eq!(binds[1], "mb-odoo:/odoo:ro");
         assert!(binds[2].starts_with("mb-dev1-paperless-"));
+    }
+}
+
+#[cfg(test)]
+mod certified_release_backup_tests {
+    use super::*;
+    #[test]
+    fn certified_restore_binds_backup_digest_release_and_database_before_effects() {
+        let recovery_id = Uuid::new_v4();
+        let manifest: RecoveryManifest = serde_json::from_value(json!({
+            "format":RECOVERY_FORMAT_V2,"recovery_id":recovery_id,"workshop_id":Uuid::new_v4(),
+            "database_ref":"mb_exact","kind":"backup","source_release":"prior-release",
+            "odoo_version":"19","created_at_unix":1,"encryption_key_id":"test-key","component_scope":["odoo"],"components":[]
+        }))
+        .unwrap();
+        let expected = VerifiedRestoreIdentity {
+            recovery_id,
+            manifest_digest: "cipher-digest",
+            source_release: "prior-release",
+            database_ref: "mb_exact",
+            encryption_key_id: "test-key",
+        };
+        validate_verified_restore_identity(&manifest, "cipher-digest", &expected).unwrap();
+        assert!(
+            validate_verified_restore_identity(&manifest, "substituted-cipher", &expected).is_err()
+        );
+        let mut changed = manifest.clone();
+        changed.recovery_id = Uuid::new_v4();
+        assert!(validate_verified_restore_identity(&changed, "cipher-digest", &expected).is_err());
+        changed = manifest.clone();
+        changed.source_release = "other-release".into();
+        assert!(validate_verified_restore_identity(&changed, "cipher-digest", &expected).is_err());
+        changed = manifest;
+        changed.database_ref = "mb_other".into();
+        assert!(validate_verified_restore_identity(&changed, "cipher-digest", &expected).is_err());
     }
 }

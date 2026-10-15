@@ -75,3 +75,8 @@ pub mod smtp;
 
 /// HTTP server lifecycle and graceful shutdown supervision.
 pub mod server;
+
+/// Synthetic-workspace durable local release builds.
+pub mod local_release_builds;
+/// Release build discovery and publication.
+pub mod release_ci;

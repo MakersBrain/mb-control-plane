@@ -597,8 +597,8 @@ services:
       CONTROL_RELEASE_COSIGN_EXECUTABLE: /usr/local/bin/cosign
       CONTROL_RELEASE_ORAS_EXECUTABLE: /usr/local/bin/oras
       CONTROL_RELEASE_COSIGN_OIDC_ISSUER: https://token.actions.githubusercontent.com
-      CONTROL_RELEASE_COSIGN_IDENTITY: https://github.com/MakersBrain/mb-infra/.github/workflows/release.yml@refs/heads/main
-      CONTROL_RELEASE_COSIGN_REPOSITORY: MakersBrain/mb-infra
+      CONTROL_RELEASE_COSIGN_IDENTITY: https://github.com/MakersBrain/mb-odoo-addons/.github/workflows/release.yml@refs/heads/main
+      CONTROL_RELEASE_COSIGN_REPOSITORY: MakersBrain/mb-odoo-addons
     secrets: [control_release_database_url, deployment_driver_token]
 
   worker-privacy:

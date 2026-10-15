@@ -317,28 +317,6 @@ struct RouteApplicationCall {
     resource_lease_token: Uuid,
 }
 
-impl RouteApplicationCall {
-    fn admission_request(
-        &self,
-    ) -> control_persistence::driver_route_application::AdmissionRequest<'_> {
-        control_persistence::driver_route_application::AdmissionRequest {
-            control_operation_id: self.control.id,
-            control_operation_attempt: self.control.attempt,
-            control_operation_owner: &self.control.owner,
-            workshop_id: self.control.workshop,
-            action: "route-project",
-            idempotency_key: &self.idempotency_key,
-            request_digest: &self.request_digest,
-            projection_generation: self.generation,
-            projection_digest: &self.projection_digest,
-            instance_owner: self.instance_owner,
-            execution_token: self.execution_token,
-            resource_lease_token: self.resource_lease_token,
-            ttl_seconds: 300,
-        }
-    }
-}
-
 type RouteProjectionRow = (
     String,
     Option<i64>,
@@ -2289,35 +2267,24 @@ async fn workshop_route_projection_protocol_is_monotonic_fenced_and_replayable()
     let database_url = std::env::var("CONTROL_TEST_DATABASE_URL").unwrap();
     let first_store = Store::connect(&database_url).await.unwrap();
     let second_store = Store::connect(&database_url).await.unwrap();
-    let application_request = application.admission_request();
-    let contender_request = contender.admission_request();
     let admissions = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         tokio::join!(
-            control_persistence::driver_route_application::admit(
-                &first_store,
-                &application_request
-            ),
-            control_persistence::driver_route_application::admit(&second_store, &contender_request)
+            admit_route_application(first_store.pool(), &application),
+            admit_route_application(second_store.pool(), &contender)
         )
     })
     .await
     .expect("concurrent route admissions must not deadlock");
-    let first = admissions.0.expect("first named admission");
-    let second = admissions.1.expect("second named admission");
-    let (winner, replay_caller, acquired, busy) = match (&first.outcome[..], &second.outcome[..]) {
-        ("acquired", "busy") => (&application, &contender, first, second),
-        ("busy", "acquired") => (&contender, &application, second, first),
+    let (first, second) = admissions;
+    let (winner, replay_caller, acquired, busy) = match (first.0.as_str(), second.0.as_str()) {
+        ("acquired", "busy") => (&application, &contender, &first, &second),
+        ("busy", "acquired") => (&contender, &application, &second, &first),
         outcomes => panic!("expected one acquired and one busy, got {outcomes:?}"),
     };
-    let driver_operation = acquired
-        .driver_operation_id
-        .expect("acquired driver operation");
-    let fence = acquired.fence_token.expect("acquired fence");
-    assert_eq!(busy.driver_operation_id, Some(driver_operation));
-    assert_eq!(busy.fence_token, Some(fence));
-    let winner_authority = acquired
-        .into_authority()
-        .expect("acquired named admission mints authority");
+    let driver_operation = acquired.1.expect("acquired driver operation");
+    let fence = acquired.2.expect("acquired fence");
+    assert_eq!(busy.1, Some(driver_operation));
+    assert_eq!(busy.2, Some(fence));
     let receipt_count: i64 = sqlx::query_scalar(
         "select count(*) from control.deployment_driver_operations
           where workshop_id=$1 and route_generation=2",
@@ -2328,19 +2295,31 @@ async fn workshop_route_projection_protocol_is_monotonic_fenced_and_replayable()
     .unwrap();
     assert_eq!(receipt_count, 1);
 
-    let durable_disposition = control_persistence::driver_route_application::read_disposition(
-        &store,
-        workshop,
-        2,
-        &second_digest,
+    let durable_disposition: Option<String> = sqlx::query_scalar(
+        "select disposition from control.read_workshop_route_projection_disposition($1,$2,$3)",
     )
+    .bind(workshop)
+    .bind(2_i64)
+    .bind(&second_digest)
+    .fetch_optional(store.pool())
     .await
-    .expect("read exact projection disposition through named capability");
+    .unwrap();
     assert_eq!(durable_disposition.as_deref(), Some("present"));
     assert!(
-        control_persistence::driver_route_application::renew(&store, &winner_authority, 300)
-            .await
-            .expect("renew exact route authority through named capability")
+        sqlx::query_scalar::<_, bool>(
+            "select control.renew_workshop_route_application($1,$2,$3,$4,$5,$6,$7,$8,300)"
+        )
+        .bind(driver_operation)
+        .bind(winner.control.id)
+        .bind(winner.control.attempt)
+        .bind(&winner.control.owner)
+        .bind(winner.instance_owner)
+        .bind(winner.execution_token)
+        .bind(winner.resource_lease_token)
+        .bind(fence)
+        .fetch_one(store.pool())
+        .await
+        .unwrap()
     );
 
     let rendered_digest = format!("sha256:{}", "d".repeat(64));
@@ -2416,16 +2395,14 @@ async fn workshop_route_projection_protocol_is_monotonic_fenced_and_replayable()
     .unwrap();
     assert_eq!(unapplied, None);
     assert!(
-        control_persistence::driver_route_application::finish(
-            &store,
-            &winner_authority,
-            "succeeded",
-            Some(&response),
-            Some(&rendered_digest),
-            None,
+        finish_route_application(
+            store.pool(),
+            winner,
+            driver_operation,
+            fence,
+            ("succeeded", Some(&response), Some(&rendered_digest), None)
         )
         .await
-        .expect("finish exact route authority through named capability")
     );
     let applied: AppliedRouteRow = sqlx::query_as(
         "select applied_generation,applied_digest,applied_rendered_digest,
@@ -2447,30 +2424,11 @@ async fn workshop_route_projection_protocol_is_monotonic_fenced_and_replayable()
         )
     );
 
-    let replay = control_persistence::driver_route_application::admit(
-        &store,
-        &control_persistence::driver_route_application::AdmissionRequest {
-            control_operation_id: replay_caller.control.id,
-            control_operation_attempt: replay_caller.control.attempt,
-            control_operation_owner: &replay_caller.control.owner,
-            workshop_id: replay_caller.control.workshop,
-            action: "route-project",
-            idempotency_key: &replay_caller.idempotency_key,
-            request_digest: &replay_caller.request_digest,
-            projection_generation: replay_caller.generation,
-            projection_digest: &replay_caller.projection_digest,
-            instance_owner: replay_caller.instance_owner,
-            execution_token: replay_caller.execution_token,
-            resource_lease_token: replay_caller.resource_lease_token,
-            ttl_seconds: 300,
-        },
-    )
-    .await
-    .expect("replay through named route application capability");
-    assert_eq!(replay.outcome, "replay");
-    assert_eq!(replay.driver_operation_id, Some(driver_operation));
-    assert_eq!(replay.fence_token, Some(fence));
-    assert_eq!(replay.stored_response.as_ref(), Some(&response));
+    let replay = admit_route_application(store.pool(), replay_caller).await;
+    assert_eq!(replay.0, "replay");
+    assert_eq!(replay.1, Some(driver_operation));
+    assert_eq!(replay.2, Some(fence));
+    assert_eq!(replay.3.as_ref(), Some(&response));
 
     let superseded_call = RouteApplicationCall {
         control: first_control.clone(),

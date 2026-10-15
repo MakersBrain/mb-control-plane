@@ -54,7 +54,7 @@ pub struct SnapshotRow {
     /// Frozen canonical projection document.
     pub canonical_projection: Value,
     /// Previously applied rendered digest.
-    pub applied_rendered_digest: String,
+    pub applied_rendered_digest: Option<String>,
     /// Whether this row is the publication target.
     pub is_target: bool,
 }
@@ -372,6 +372,206 @@ pub async fn admit(
     .await
     .map_err(mutation_error)?;
     validate_admission(row)
+}
+
+/// Reads a real completed receipt for an unchanged projection under the caller's
+/// current operation authority. It creates no publication or driver operation.
+pub async fn read_current_receipt(
+    store: &Store,
+    request: &AdmissionRequest<'_>,
+    disposition: &str,
+) -> Result<Option<Value>, RouteSetPublicationError> {
+    request.validate()?;
+    if !matches!(disposition, "present" | "absent") {
+        return Err(RouteSetPublicationError::InvalidRequest);
+    }
+    let row: PublicationResultRow = sqlx::query_as(
+        "select outcome,publication_id,driver_operation_id,response
+         from control.read_current_route_projection_receipt($1,$2,$3,$4,$5,$6,$7)",
+    )
+    .bind(request.control_operation_id)
+    .bind(request.control_operation_attempt)
+    .bind(request.control_operation_owner)
+    .bind(request.workshop_id)
+    .bind(request.projection_generation)
+    .bind(request.projection_digest)
+    .bind(disposition)
+    .fetch_one(store.pool())
+    .await
+    .map_err(PersistenceError::from)?;
+    let result_request = ResultRequest {
+        control_operation_id: request.control_operation_id,
+        workshop_id: request.workshop_id,
+        idempotency_key: request.idempotency_key,
+        request_digest: request.request_digest,
+        expected_generation: request.projection_generation,
+        expected_projection_digest: request.projection_digest,
+        expected_disposition: disposition,
+    };
+    if row.outcome == "release_completed" {
+        if row.publication_id.is_some()
+            || row.driver_operation_id.is_none_or(|id| id.is_nil())
+            || !row.response.as_ref().is_some_and(|value| {
+                valid_release_receipt(value, row.driver_operation_id.unwrap(), &result_request)
+            })
+        {
+            return Err(RouteSetPublicationError::InvalidOutcome);
+        }
+        return Ok(row.response);
+    }
+    if row.outcome == "completed" && row.driver_operation_id.is_none() {
+        if row.publication_id.is_none_or(|id| id.is_nil())
+            || !row.response.as_ref().is_some_and(|value| {
+                valid_startup_receipt(value, row.publication_id.unwrap(), &result_request)
+            })
+        {
+            return Err(RouteSetPublicationError::InvalidOutcome);
+        }
+        return Ok(row.response);
+    }
+    Ok(validate_result(row, &result_request)?.response)
+}
+
+fn valid_release_receipt(value: &Value, driver: Uuid, request: &ResultRequest<'_>) -> bool {
+    let route = &value["route_evidence"];
+    let release = &value["release_route_evidence"];
+    let fleet = release["fleet_run_id"]
+        .as_str()
+        .and_then(|value| Uuid::parse_str(value).ok());
+    exact_keys(
+        value,
+        &[
+            "outcome",
+            "workshop_id",
+            "route_evidence",
+            "release_route_evidence",
+        ],
+    ) && exact_keys(
+        route,
+        &[
+            "driver_operation_id",
+            "workshop_id",
+            "route_generation",
+            "projection_digest",
+            "disposition",
+            "rendered_digest",
+            "route_fence_token",
+        ],
+    ) && exact_keys(
+        release,
+        &[
+            "protocol_version",
+            "driver_operation_id",
+            "fleet_run_id",
+            "overlay_kind",
+            "selector",
+            "route_set_digest",
+            "global_fence_token",
+            "target_slot",
+        ],
+    ) && value["outcome"] == "replayed"
+        && value["workshop_id"] == request.workshop_id.to_string()
+        && route["workshop_id"] == request.workshop_id.to_string()
+        && route["driver_operation_id"] == driver.to_string()
+        && route["route_generation"].as_i64() == Some(request.expected_generation)
+        && route["projection_digest"] == request.expected_projection_digest
+        && request.expected_disposition == "present"
+        && route["disposition"] == "present"
+        && route["rendered_digest"]
+            .as_str()
+            .is_some_and(prefixed_sha256)
+        && route["route_fence_token"]
+            .as_i64()
+            .is_some_and(|value| value > 0)
+        && release["protocol_version"] == 1
+        && release["driver_operation_id"] == driver.to_string()
+        && release["overlay_kind"] == "candidate"
+        && fleet.is_some_and(|id| {
+            !id.is_nil()
+                && release["selector"] == format!("generations/release-{}-candidate", id.simple())
+        })
+        && release["route_set_digest"]
+            .as_str()
+            .is_some_and(prefixed_sha256)
+        && release["global_fence_token"]
+            .as_i64()
+            .is_some_and(|value| value > 0)
+        && matches!(release["target_slot"].as_str(), Some("blue" | "green"))
+}
+
+fn valid_startup_receipt(value: &Value, publication: Uuid, request: &ResultRequest<'_>) -> bool {
+    let route = &value["route_evidence"];
+    let set = &value["route_set_evidence"];
+    let positive = |value: &Value| value.as_i64().is_some_and(|number| number > 0);
+    let uuid = |value: &Value| {
+        value
+            .as_str()
+            .and_then(|text| Uuid::parse_str(text).ok())
+            .is_some_and(|id| !id.is_nil())
+    };
+    exact_keys(
+        value,
+        &[
+            "outcome",
+            "workshop_id",
+            "route_evidence",
+            "route_set_evidence",
+        ],
+    ) && exact_keys(
+        route,
+        &[
+            "effect_run_id",
+            "workshop_id",
+            "route_generation",
+            "projection_digest",
+            "disposition",
+            "rendered_digest",
+            "route_fence_token",
+        ],
+    ) && exact_keys(
+        set,
+        &[
+            "protocol_version",
+            "publication_id",
+            "publication_kind",
+            "selector",
+            "route_set_digest",
+            "snapshot_count",
+            "present_count",
+            "global_fence_token",
+            "directory_device",
+            "directory_inode",
+        ],
+    ) && value["outcome"] == "replayed"
+        && value["workshop_id"] == request.workshop_id.to_string()
+        && route["workshop_id"] == request.workshop_id.to_string()
+        && uuid(&route["effect_run_id"])
+        && route["route_generation"].as_i64() == Some(request.expected_generation)
+        && route["projection_digest"] == request.expected_projection_digest
+        && route["disposition"] == request.expected_disposition
+        && route["rendered_digest"]
+            .as_str()
+            .is_some_and(prefixed_sha256)
+        && (request.expected_disposition != "absent"
+            || route["rendered_digest"] == EMPTY_RENDERED_DIGEST)
+        && positive(&route["route_fence_token"])
+        && set["protocol_version"] == 1
+        && set["publication_kind"] == "startup"
+        && set["publication_id"] == publication.to_string()
+        && set["selector"] == format!("generations/route-{}-startup", publication.simple())
+        && set["route_set_digest"]
+            .as_str()
+            .is_some_and(prefixed_sha256)
+        && set["snapshot_count"]
+            .as_i64()
+            .is_some_and(|count| (1..=i64::from(MAX_ROUTES)).contains(&count))
+        && set["present_count"]
+            .as_i64()
+            .zip(set["snapshot_count"].as_i64())
+            .is_some_and(|(present, total)| (0..=total).contains(&present))
+        && positive(&set["global_fence_token"])
+        && positive(&set["directory_device"])
+        && positive(&set["directory_inode"])
 }
 
 /// Renews an exact fenced publication lease.
@@ -1059,7 +1259,10 @@ fn valid_snapshot_row(row: &SnapshotRow, lease: &PublicationLease<'_>) -> bool {
             &row.projection_digest,
             &row.disposition,
         )
-        && prefixed_sha256(&row.applied_rendered_digest)
+        && row.applied_rendered_digest.as_deref().map_or(
+            row.is_target && row.generation == 1 && row.disposition == "present",
+            prefixed_sha256,
+        )
         && row.is_target == (row.workshop_id == lease.target_workshop_id)
         && (!row.is_target
             || row.generation == lease.target_projection_generation

@@ -6,6 +6,90 @@ use uuid::Uuid;
 
 use crate::{LeasedOperation, PersistenceError, Store};
 
+/// Queues a candidate's readiness checks in the caller's publication transaction.
+/// The release row lock makes publication, manual preflight, and backfill race-safe.
+pub(crate) async fn enqueue_candidate_preflight(
+    transaction: &mut sqlx::PgConnection,
+    release_id: &str,
+    correlation_id: Uuid,
+    trace_context: crate::W3cTraceContext,
+) -> Result<Option<i64>, PersistenceError> {
+    let version = sqlx::query_scalar::<_, i64>(
+        "update control.application_releases set status='preflighting',version=version+1
+         where id=$1 and status='candidate' returning version",
+    )
+    .bind(release_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(PersistenceError::from)?;
+    let Some(version) = version else {
+        return Ok(None);
+    };
+    let operation_id = Store::enqueue(
+        transaction,
+        crate::NewOperation {
+            kind: control_domain::OperationKind::OdooReleaseAdopt,
+            workshop_id: None,
+            target_user_id: None,
+            desired_epoch: None,
+            payload: &json!({"release_id":release_id,"phase":"preflight"}),
+            requested_by: None,
+            correlation_id,
+            idempotency_key: &format!("release-preflight:{release_id}:{version}"),
+        },
+        trace_context,
+    )
+    .await?;
+    sqlx::query(
+        "insert into control.audit_events(id,actor_audit_subject_id,workshop_id,action,target_type,target_id,correlation_id,outcome,detail)
+         values($1,null,null,'release.preflight','application_release',$2,$3,'accepted',
+                jsonb_build_object('operation_id',$4::text,'source','automatic','result_class','accepted'))",
+    )
+    .bind(Uuid::new_v4())
+    .bind(release_id)
+    .bind(correlation_id)
+    .bind(operation_id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(PersistenceError::from)?;
+    Ok(Some(version))
+}
+
+/// Durably schedules a bounded batch of candidates published before automation.
+/// Concurrent workers skip locked rows; repeated ticks never duplicate operations.
+pub async fn schedule_candidate_preflights(
+    store: &Store,
+    trace_context: crate::W3cTraceContext,
+) -> Result<u64, PersistenceError> {
+    let mut transaction = store.begin().await?;
+    let candidates = sqlx::query_scalar::<_, String>(
+        "select id from control.application_releases where status='candidate'
+         order by published_at,id limit 32 for update skip locked",
+    )
+    .fetch_all(&mut *transaction)
+    .await
+    .map_err(PersistenceError::from)?;
+    let mut admitted = 0;
+    for release_id in candidates {
+        if enqueue_candidate_preflight(
+            &mut transaction,
+            &release_id,
+            Uuid::new_v4(),
+            trace_context.clone(),
+        )
+        .await?
+        .is_some()
+        {
+            admitted += 1;
+        }
+    }
+    transaction
+        .commit()
+        .await
+        .map_err(|_| PersistenceError::AmbiguousCommit)?;
+    Ok(admitted)
+}
+
 /// A bounded release persistence failure.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum ReleasePersistenceError {
@@ -46,6 +130,8 @@ pub struct PreflightSnapshot {
 /// Mutable fleet facts intentionally sampled after provenance verification.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreflightTargets {
+    /// Exact mutable inputs bound into the readiness checkpoint.
+    pub readiness_inputs: Value,
     /// Releases currently active for at least one tenant.
     pub active_sources: Vec<String>,
     /// Ordered active tenant database snapshot.
@@ -53,7 +139,7 @@ pub struct PreflightTargets {
 }
 
 /// One tenant database included in release preflight.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct ReleaseTenant {
     /// Workshop identifier.
     pub workshop_id: Uuid,
@@ -157,29 +243,16 @@ pub async fn active_registry_version(store: &Store) -> Result<i32, ReleasePersis
 
 /// Samples upgrade sources and active tenants after immutable provenance is verified.
 pub async fn preflight_targets(store: &Store) -> Result<PreflightTargets, ReleasePersistenceError> {
-    let active_sources = sqlx::query_scalar::<_, String>(
-        "select distinct release_id from control.tenant_release_adoptions where state='active'",
-    )
-    .fetch_all(store.pool())
-    .await
-    .map_err(database)?;
-    let tenants = sqlx::query_as::<_, (Uuid, Uuid, String)>(
-        "select w.id,d.id,d.database_ref
-         from control.workshops w join control.odoo_databases d on d.workshop_id=w.id
-         where w.status<>'deleted' and d.kind='primary' and d.deleted_at is null
-         order by w.created_at,w.id",
-    )
-    .fetch_all(store.pool())
-    .await
-    .map_err(database)?
-    .into_iter()
-    .map(|(workshop_id, database_id, database_ref)| ReleaseTenant {
-        workshop_id,
-        database_id,
-        database_ref,
-    })
-    .collect();
+    let readiness_inputs: Value = sqlx::query_scalar("select control.release_readiness_inputs()")
+        .fetch_one(store.pool())
+        .await
+        .map_err(database)?;
+    let active_sources = serde_json::from_value(readiness_inputs["active_sources"].clone())
+        .map_err(|_| ReleasePersistenceError::ContractDrift)?;
+    let tenants = serde_json::from_value(readiness_inputs["tenants"].clone())
+        .map_err(|_| ReleasePersistenceError::ContractDrift)?;
     Ok(PreflightTargets {
+        readiness_inputs,
         active_sources,
         tenants,
     })
@@ -191,12 +264,13 @@ pub async fn save_preflight_checkpoint(
     operation: &LeasedOperation,
     release_id: &str,
     manifest_digest: &str,
-    tenants: &[ReleaseTenant],
+    targets: &PreflightTargets,
 ) -> Result<(), ReleasePersistenceError> {
     let checkpoint = json!({
         "release_id":release_id,
         "manifest_digest":manifest_digest,
-        "tenants":tenants.iter().map(|tenant| json!({
+        "readiness_inputs": targets.readiness_inputs,
+        "tenants":targets.tenants.iter().map(|tenant| json!({
             "workshop_id":tenant.workshop_id,
             "database_id":tenant.database_id,
             "database_ref":tenant.database_ref,
@@ -213,6 +287,43 @@ pub async fn save_preflight_checkpoint(
                 ReleasePersistenceError::Persistence(error)
             }
         })
+}
+
+/// Reuses verified initial runtime preparation across readiness refreshes.
+/// The driver target belongs to the original preflight operation permanently;
+/// refreshing fleet checks must not try to transfer that operation's authority.
+pub async fn prepared_initial_receipt_exists(
+    store: &Store,
+    release_id: &str,
+    manifest_digest: &str,
+) -> Result<bool, ReleasePersistenceError> {
+    sqlx::query_scalar(
+        "select exists(
+            select 1 from control.runtime_release_slots slot
+            join control.deployment_driver_operations driver
+              on driver.id::text=slot.evidence->>'driver_operation_id'
+            join control.operations operation on operation.id=driver.control_operation_id
+            where slot.runtime_key='shared-odoo' and slot.release_id=$1 and slot.state='prepared'
+              and slot.started_at is not null and slot.verified_at is not null
+              and slot.evidence->>'release_id'=$1 and slot.evidence->>'manifest_digest'=$2
+              and slot.evidence->'provenance_verified'='true'::jsonb
+              and slot.evidence->'runtime_inspection_verified'='true'::jsonb
+              and driver.action='release' and driver.state='succeeded'
+              and driver.target_key='initial/'||$1
+              and driver.response->'evidence'=slot.evidence
+              and operation.kind='odoo.release.adopt' and operation.state='succeeded'
+              and operation.payload->>'phase'='preflight'
+              and operation.payload->>'release_id'=$1
+              and operation.checkpoint->>'manifest_digest'=$2
+              and operation.checkpoint->'verified'->'manifest'='true'::jsonb
+              and operation.checkpoint->'verified'->'oci_digest_bound'='true'::jsonb
+        )",
+    )
+    .bind(release_id)
+    .bind(manifest_digest)
+    .fetch_one(store.pool())
+    .await
+    .map_err(database)
 }
 
 /// Confirms an exact successful initial-release driver receipt.
@@ -248,7 +359,7 @@ pub async fn initial_receipt_exists(
     .map_err(database)
 }
 
-/// Advances preflight through canary to prepared under the exact live lease.
+/// Marks artifact preflight prepared; tenant rehearsal runs before maintenance under the exact live lease.
 pub async fn finish_preflight(
     store: &Store,
     operation: &LeasedOperation,
@@ -281,7 +392,7 @@ pub async fn finish_preflight(
     if current != observed_status {
         return Err(ReleasePersistenceError::UnknownOutcome);
     }
-    for (from, to) in [("preflighting", "canary"), ("canary", "prepared")] {
+    for (from, to) in [("preflighting", "prepared"), ("canary", "prepared")] {
         if current == from {
             let changed = sqlx::query(
                 "update control.application_releases set status=$3,version=version+1
@@ -322,6 +433,18 @@ pub async fn fleet_run(
     .map_err(database)?
     .map(|(id, state)| FleetRun { id, state })
     .ok_or(ReleasePersistenceError::NotFound)
+}
+
+/// Checks whether a failed fleet is eligible only for certified pre-upgrade recovery.
+pub async fn preupgrade_abort_eligible(
+    store: &Store,
+    operation_id: Uuid,
+) -> Result<bool, ReleasePersistenceError> {
+    sqlx::query_scalar("select control.worker_release_preupgrade_abort_eligible($1)")
+        .bind(operation_id)
+        .fetch_one(store.pool())
+        .await
+        .map_err(database)
 }
 
 /// Loads the exact stored manifest for pre-effect evidence validation.
@@ -613,6 +736,17 @@ pub async fn activate_fleet(
     if run_activated != 1 || release_activated != 1 {
         return Err(ReleasePersistenceError::UnknownOutcome);
     }
+    sqlx::query_scalar::<_, i32>(
+        "select control.enqueue_activated_release_tenant_reconciliations($1,$2,$3,$4,$5)",
+    )
+    .bind(operation.id)
+    .bind(operation.attempt)
+    .bind(&operation.leased_by)
+    .bind(release_id)
+    .bind(run_id)
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(database)?;
     transaction.commit().await.map_err(commit)
 }
 
@@ -1072,9 +1206,57 @@ mod tests {
             .await
             .expect("drop CAS function");
 
+        let projection_source = Uuid::new_v4();
+        sqlx::query("insert into control.operations(id,kind,queue,workshop_id,payload,correlation_id,idempotency_key,state) values($1,'tenant.provision','tenant-provisioning',$2,'{}',$1,$3,'succeeded')")
+            .bind(projection_source).bind(workshop_id).bind(projection_source.to_string()).execute(store.pool()).await.unwrap();
+        sqlx::query("insert into control.workshop_route_projections(workshop_id,generation,projection_digest,projection,source_operation_id,source_operation_attempt,disposition) values($1,1,$2,$3,$4,2,'present')")
+            .bind(workshop_id).bind(digest("projection"))
+            .bind(json!({"database_id":database_id,"database_ref":database_ref,"public_hostname":public_hostname,"paperless_mode":"read_only","paperless_hostname":"docs.example.test","custom_hostnames":[{"hostname":"shop.example.test","canonical":true}]}))
+            .bind(projection_source).execute(store.pool()).await.expect("seed canonical reconciliation payload");
+        let prior_driver = Uuid::new_v4();
+        sqlx::query("insert into control.deployment_driver_operations(id,workshop_id,action,idempotency_key,request_digest,state,response,target_key,route_generation,route_projection_digest,route_fence_token) values($1,$2,'route-project',$3,repeat('c',64),'succeeded','{}',$4,1,$5,4)")
+            .bind(prior_driver).bind(workshop_id).bind(prior_driver.to_string()).bind(format!("route/{workshop_id}")).bind(digest("projection")).execute(store.pool()).await.unwrap();
+        sqlx::query("update control.workshop_route_projection_state set desired_generation=1,desired_digest=$2,desired_disposition='present',applied_generation=1,applied_digest=$2,applied_disposition='present',applied_driver_operation_id=$3,applied_rendered_digest=$2,applied_fence_token=4 where workshop_id=$1")
+            .bind(workshop_id).bind(digest("projection")).bind(prior_driver).execute(store.pool()).await.expect("seed current projection head");
         activate_fleet(&store, &operation, &release_id, run_id, &manifest, &receipt)
             .await
             .expect("activate exact fleet evidence");
+        let queued: i64=sqlx::query_scalar("select count(*) from control.operations where kind='tenant.reconcile' and workshop_id=$1 and idempotency_key=$2")
+            .bind(workshop_id).bind(format!("release-activated:{release_id}:{workshop_id}"))
+            .fetch_one(store.pool()).await.expect("activation queues endpoint refresh");
+        assert_eq!(queued, 1);
+        let queued_payload:Value=sqlx::query_scalar("select payload from control.operations where kind='tenant.reconcile' and workshop_id=$1 and idempotency_key=$2")
+            .bind(workshop_id).bind(format!("release-activated:{release_id}:{workshop_id}"))
+            .fetch_one(store.pool()).await.unwrap();
+        assert_eq!(queued_payload["paperless_mode"], "read_only");
+        assert_eq!(queued_payload["paperless_enabled"], true);
+        assert_eq!(queued_payload["paperless_hostname"], "docs.example.test");
+        assert_eq!(
+            queued_payload["custom_hostnames"],
+            json!([{"hostname":"shop.example.test","canonical":true}])
+        );
+        let mut replay = store.begin().await.unwrap();
+        sqlx::query("set local role control_release_worker")
+            .execute(&mut *replay)
+            .await
+            .unwrap();
+        let replayed: i32 = sqlx::query_scalar(
+            "select control.enqueue_activated_release_tenant_reconciliations($1,$2,$3,$4,$5)",
+        )
+        .bind(operation_id)
+        .bind(operation.attempt)
+        .bind(&operation.leased_by)
+        .bind(&release_id)
+        .bind(run_id)
+        .fetch_one(&mut *replay)
+        .await
+        .expect("restricted-role replay");
+        assert_eq!(replayed, 1);
+        replay.commit().await.unwrap();
+        let queued_after: i64=sqlx::query_scalar("select count(*) from control.operations where kind='tenant.reconcile' and workshop_id=$1 and idempotency_key=$2")
+            .bind(workshop_id).bind(format!("release-activated:{release_id}:{workshop_id}"))
+            .fetch_one(store.pool()).await.unwrap();
+        assert_eq!(queued_after, 1);
         let completed:(String,String,String,i64)=sqlx::query_as("select r.status,f.state,a.state,(select count(*) from control.runtime_release_slots where release_id=$1 and state='active') from control.application_releases r join control.release_fleet_runs f on f.release_id=r.id join control.tenant_release_adoptions a on a.release_id=r.id where r.id=$1")
             .bind(&release_id).fetch_one(store.pool()).await.expect("read completed activation");
         assert_eq!(

@@ -2244,6 +2244,8 @@ async fn release_publication_is_atomic_replayable_and_rejects_substitution() {
     assert_eq!(first.status, 201);
     assert_eq!(first.body["id"], release_id);
     assert_eq!(first.body["replayed"], false);
+    assert_eq!(first.body["status"], "preflighting");
+    assert_eq!(first.body["version"], 2);
     let parsed: control_domain::release::ApplicationReleaseManifest =
         serde_json::from_value(manifest.clone()).expect("valid publication fixture");
     let semantic = serde_json::to_value(&parsed).expect("serialize publication fixture");
@@ -2302,6 +2304,18 @@ async fn release_publication_is_atomic_replayable_and_rejects_substitution() {
     .expect("replay publication");
     assert_eq!(replay.status, 200);
     assert_eq!(replay.body["replayed"], true);
+    assert_eq!(replay.body["status"], "preflighting");
+    assert_eq!(replay.body["version"], 2);
+    let preflight: (i64, i64, bool) = sqlx::query_as(
+        "select (select count(*) from control.operations where payload->>'release_id'=$1 and payload->>'phase'='preflight'),
+                (select count(*) from control.audit_events where target_id=$1 and action='release.preflight'),
+                (select requested_by is null from control.operations where payload->>'release_id'=$1 and payload->>'phase'='preflight')",
+    )
+    .bind(&release_id)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("read automatic preflight");
+    assert_eq!(preflight, (1, 1, true));
     let accepted_counts = counts().await;
     assert_eq!(accepted_counts, (1, 1));
     let mut substituted = manifest;
@@ -2322,6 +2336,239 @@ async fn release_publication_is_atomic_replayable_and_rejects_substitution() {
     ));
     assert_eq!(counts().await, accepted_counts);
     fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn existing_release_candidates_are_automatically_scheduled_once() {
+    check_automatic_release_readiness(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable CONTROL_TEST_ADMIN_URL with control_api/control_release_worker roles"]
+async fn automatic_release_readiness_obeys_runtime_role_grants() {
+    check_automatic_release_readiness(true).await;
+}
+
+async fn release_role_store(fixture: &Fixture, role: &'static str) -> Store {
+    let admin_url = std::env::var("CONTROL_TEST_ADMIN_URL").expect("test admin URL");
+    let slash = admin_url.rfind('/').expect("database URL path");
+    let database_url = format!("{}{}", &admin_url[..=slash], fixture.database_name);
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .after_connect(move |connection, _| {
+            Box::pin(async move {
+                sqlx::query("select set_config('role',$1,false)")
+                    .bind(role)
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&database_url)
+        .await
+        .expect("connect restricted test role");
+    Store::from_existing_pool(pool)
+}
+
+async fn check_automatic_release_readiness(runtime_roles: bool) {
+    let fixture = fixture().await;
+    let worker_store = if runtime_roles {
+        release_role_store(&fixture, "control_release_worker").await
+    } else {
+        fixture.store.clone()
+    };
+    let release_id = format!(
+        "odoo-2026.09.06-{}",
+        &Uuid::new_v4().simple().to_string()[..12]
+    );
+    sqlx::query(
+        "insert into control.application_releases(
+         id,source_commit,odoo_version,odoo_subject_digest,extension_subject_digest,
+         odoo_runtime,extension_bundle,pair_qualifications,manifest_digest,addon_versions,
+         compatibility,bridge_contract,schema_epoch,change_class,required_postconditions,
+         manifest,signature_bundle_ref,extension_signature_ref,sbom_ref,published_at,
+         publication_idempotency_key,publication_request_digest)
+         values($1,$2,'19.0',$3,$3,'{}','{}','[{}]',$3,'{}','{}','>=3.2.0,<4.0.0',1,
+         'A','[]','{}','oci://signature','oci://extension-signature','oci://sbom',now(),$1,$4)",
+    )
+    .bind(&release_id)
+    .bind("a".repeat(40))
+    .bind(format!("sha256:{}", "a".repeat(64)))
+    .bind(vec![7_u8; 32])
+    .execute(fixture.store.pool())
+    .await
+    .expect("insert legacy candidate");
+    let trace = control_persistence::W3cTraceContext {
+        trace_parent: Some("00-0123456789abcdef0123456789abcdef-0123456789abcdef-01".into()),
+        trace_state: None,
+    };
+    let (first, concurrent) = tokio::join!(
+        control_persistence::worker_release::schedule_candidate_preflights(
+            &worker_store,
+            trace.clone()
+        ),
+        control_persistence::worker_release::schedule_candidate_preflights(
+            &worker_store,
+            trace.clone()
+        ),
+    );
+    assert_eq!(
+        first.expect("first scheduler") + concurrent.expect("second scheduler"),
+        1
+    );
+    assert_eq!(
+        control_persistence::worker_release::schedule_candidate_preflights(
+            &worker_store,
+            trace.clone()
+        )
+        .await
+        .expect("repeat scheduler"),
+        0,
+    );
+    let scheduled: (String, i64, String, Option<String>, i64) = sqlx::query_as(
+        "select r.status,r.version,o.queue,o.trace_parent,
+                (select count(*) from control.audit_events where target_id=r.id and action='release.preflight')
+         from control.application_releases r join control.operations o
+         on o.payload->>'release_id'=r.id where r.id=$1",
+    )
+    .bind(&release_id)
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("read scheduled candidate");
+    assert_eq!(
+        scheduled,
+        (
+            "preflighting".into(),
+            2,
+            "release-adoption".into(),
+            trace.trace_parent,
+            1
+        )
+    );
+    control_persistence::worker_release::preflight_targets(&worker_store)
+        .await
+        .expect("worker readiness inputs");
+    if runtime_roles {
+        let workshop_id = Uuid::new_v4();
+        sqlx::query("insert into control.workshops(id,slug,display_name,time_zone,status) values($1,$2,'Release role check','Europe/Paris','active')")
+            .bind(workshop_id).bind(format!("role-{}", workshop_id.simple()))
+            .execute(fixture.store.pool()).await.expect("populate role visibility fixture");
+        sqlx::query("insert into control.odoo_databases(id,workshop_id,kind,database_ref,public_hostname,label,state,routable) values($1,$2,'primary',$3,$4,'Primary','ready',true)")
+            .bind(Uuid::new_v4()).bind(workshop_id).bind(format!("mb_{}", workshop_id.simple()))
+            .bind(format!("{}.example.test", workshop_id.simple()))
+            .execute(fixture.store.pool()).await.expect("populate role database fixture");
+        let worker_targets = control_persistence::worker_release::preflight_targets(&worker_store)
+            .await
+            .expect("worker sees populated fleet");
+        assert_eq!(worker_targets.tenants.len(), 1);
+        assert_eq!(worker_targets.tenants[0].workshop_id, workshop_id);
+        let api_store = release_role_store(&fixture, "control_api").await;
+        let api_inputs: serde_json::Value =
+            sqlx::query_scalar("select control.release_readiness_inputs()")
+                .fetch_one(api_store.pool())
+                .await
+                .expect("API adoption readiness inputs");
+        assert_eq!(api_inputs, worker_targets.readiness_inputs);
+        let overview = PlatformOverviewStore::new(api_store.clone());
+        assert_eq!(
+            overview
+                .releases()
+                .await
+                .expect("API release summaries")
+                .len(),
+            1
+        );
+        assert!(
+            overview
+                .release(&release_id)
+                .await
+                .expect("API release detail")
+                .is_some()
+        );
+        api_store.pool().close().await;
+    }
+    assert_initial_preflight_receipt_reuse(&fixture.store, &worker_store, &release_id).await;
+    worker_store.pool().close().await;
+    fixture.cleanup().await;
+}
+
+async fn assert_initial_preflight_receipt_reuse(
+    store: &Store,
+    read_store: &Store,
+    release_id: &str,
+) {
+    use control_persistence::worker_release::prepared_initial_receipt_exists;
+
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let driver_id = Uuid::new_v4();
+    let evidence = serde_json::json!({
+        "driver_operation_id":driver_id,"driver_fence_token":1,
+        "release_id":release_id,"manifest_digest":digest,
+        "provenance_verified":true,"runtime_inspection_verified":true,
+    });
+    let operation_id: Uuid =
+        sqlx::query_scalar("select id from control.operations where payload->>'release_id'=$1")
+            .bind(release_id)
+            .fetch_one(store.pool())
+            .await
+            .expect("scheduled operation");
+    sqlx::query(
+        "insert into control.deployment_driver_operations(
+         id,idempotency_key,action,request_digest,state,response,control_operation_id,
+         control_operation_attempt,control_operation_lease_owner,target_key)
+         values($1,$2,'release',$3,'succeeded',$4,$5,1,'test',$6)",
+    )
+    .bind(driver_id)
+    .bind(format!("release-initial:{release_id}"))
+    .bind("0".repeat(64))
+    .bind(serde_json::json!({"evidence":evidence}))
+    .bind(operation_id)
+    .bind(format!("initial/{release_id}"))
+    .execute(store.pool())
+    .await
+    .expect("successful initial driver receipt");
+    sqlx::query(
+        "insert into control.runtime_release_slots(
+         runtime_key,slot,release_id,state,odoo_subject_digest,odoo_manifest_digest,
+         odoo_config_digest,extension_subject_digest,extension_manifest_digest,
+         extension_config_digest,payload_digest,extension_volume,pair_qualification_digest,
+         bridge_contract_digest,installed_addon_versions,started_at,verified_at,evidence)
+         values('shared-odoo','blue',$1,'prepared',$2,$2,$2,$2,$2,$2,$2,
+         'mb-ext-aaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb',$2,$2,'{}',now(),now(),$3)",
+    )
+    .bind(release_id)
+    .bind(&digest)
+    .bind(&evidence)
+    .execute(store.pool())
+    .await
+    .expect("prepared initial slot");
+    assert!(
+        !prepared_initial_receipt_exists(read_store, release_id, &digest)
+            .await
+            .expect("unfinished check")
+    );
+    sqlx::query("update control.operations set state='succeeded',checkpoint=$2 where id=$1")
+        .bind(operation_id)
+        .bind(serde_json::json!({"manifest_digest":digest,"verified":{"manifest":true,"oci_digest_bound":true}}))
+        .execute(store.pool()).await.expect("successful immutable checks");
+    assert!(
+        prepared_initial_receipt_exists(read_store, release_id, &digest)
+            .await
+            .expect("verified reuse")
+    );
+    assert!(
+        !prepared_initial_receipt_exists(read_store, release_id, "sha256:wrong")
+            .await
+            .expect("manifest mismatch")
+    );
+    sqlx::query("update control.runtime_release_slots set evidence=evidence || '{\"drifted\":true}'::jsonb,version=version+1 where release_id=$1")
+        .bind(release_id).execute(store.pool()).await.expect("change slot evidence");
+    assert!(
+        !prepared_initial_receipt_exists(read_store, release_id, &digest)
+            .await
+            .expect("receipt mismatch")
+    );
 }
 
 #[tokio::test]
@@ -4076,6 +4323,41 @@ async fn release_preflight_is_atomic_replayable_and_exactly_authorized() {
         Err(PlatformError::Forbidden)
     ));
     assert_eq!(durable_counts(&fixture.store).await, accepted_counts);
+    let before = overview_store.release(&release_id).await.unwrap().unwrap();
+    assert_eq!(before.affected_workshops, 0);
+    assert_eq!(before.fleet_state, None);
+    assert_eq!(before.readiness_state.as_deref(), Some("pending"));
+    sqlx::query("update control.operations set state='dead_letter',failure_class='provider_unavailable' where id=$1")
+        .bind(operation_id).execute(fixture.store.pool()).await.unwrap();
+    let detail = overview_store.release(&release_id).await.unwrap().unwrap();
+    assert_eq!(detail.readiness_state.as_deref(), Some("dead_letter"));
+    sqlx::query("insert into control.release_fleet_runs(id,release_id,operation_id,fleet_generation,state,tenant_snapshot) values($1,$2,$3,1,'preparing','[{\"workshop_id\":\"first\"},{\"workshop_id\":\"second\"}]')")
+        .bind(Uuid::new_v4()).bind(&release_id).bind(operation_id)
+        .execute(fixture.store.pool()).await.unwrap();
+    let detail = overview_store.release(&release_id).await.unwrap().unwrap();
+    assert_eq!(
+        detail.affected_workshops, 2,
+        "deployment uses its frozen scope"
+    );
+    assert_eq!(detail.fleet_state.as_deref(), Some("preparing"));
+    let listing = overview_store.releases().await.unwrap();
+    let listed = listing.iter().find(|row| row.id == release_id).unwrap();
+    assert_eq!(listed.affected_workshops, detail.affected_workshops);
+    assert_eq!(listed.fleet_state, detail.fleet_state);
+    assert_eq!(detail.fleet_operation_state.as_deref(), Some("dead_letter"));
+    assert_eq!(listed.fleet_operation_state, detail.fleet_operation_state);
+    sqlx::query("update control.operations set state='awaiting_reconciliation' where id=$1")
+        .bind(operation_id)
+        .execute(fixture.store.pool())
+        .await
+        .unwrap();
+    let reconciling = overview_store.release(&release_id).await.unwrap().unwrap();
+    assert_eq!(reconciling.fleet_state.as_deref(), Some("preparing"));
+    assert_eq!(
+        reconciling.fleet_operation_state.as_deref(),
+        Some("awaiting_reconciliation")
+    );
+    assert_eq!(listed.readiness_state, detail.readiness_state);
     fixture.cleanup().await;
 }
 
@@ -4133,6 +4415,10 @@ async fn release_adoption_is_atomic_replayable_and_exactly_authorized() {
     )
     .await
     .expect("mint fleet authority");
+    sqlx::query("insert into control.operations(id,kind,queue,payload,correlation_id,idempotency_key,state,checkpoint) values($1,'odoo.release.adopt','release-adoption',$2,$1,$3,'succeeded',jsonb_build_object('readiness_inputs',control.release_readiness_inputs()))")
+        .bind(Uuid::new_v4()).bind(serde_json::json!({"release_id":release_id,"phase":"preflight"}))
+        .bind(format!("checked-{release_id}")).execute(fixture.store.pool()).await
+        .expect("record verified readiness inputs");
     let key = format!("adopt-{release_id}");
     let operation_id = Uuid::new_v4();
     let fleet_run_id = Uuid::new_v4();
@@ -4211,7 +4497,7 @@ async fn release_adoption_is_atomic_replayable_and_exactly_authorized() {
         serde_json::json!([{"workshop_id":workshop_id,"database_id":database_id,"database_ref":format!("mb_{}", database_id.simple()),"paperless_enabled":false}])
     );
 
-    let before: (i64, i64, i64, i64) = (durable.0, durable.1, durable.2, durable.4);
+    let before: (i64, i64, i64, i64) = (durable.0, durable.1 + 1, durable.2, durable.4);
     let stale_confirmation = confirm_release_adoption(
         &principal,
         release_id.clone(),
@@ -4369,5 +4655,289 @@ async fn release_retry_is_closed_exactly_authorized_and_read_only() {
         Err(PlatformError::Forbidden)
     ));
     assert_eq!(durable_retry_counts(&fixture.store).await, failed_counts);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn release_adoption_refreshes_stale_readiness_before_starting_a_fleet() {
+    let fixture = fixture().await;
+    let principal = Principal {
+        user_id: Uuid::new_v4(),
+        issuer: "https://identity.example.test".into(),
+        subject: "adoption-operator".into(),
+        email: "adoption-operator@example.test".into(),
+        recent_strong_authentication: true,
+    };
+    sqlx::query("insert into control.users(id,email) values($1,$2)")
+        .bind(principal.user_id)
+        .bind(&principal.email)
+        .execute(fixture.store.pool())
+        .await
+        .expect("insert adoption operator");
+    sqlx::query("insert into control.platform_role_assignments(id,user_id,role,granted_by,grant_reason_code) values($1,$2,'technical_admin',$2,'test')")
+        .bind(Uuid::new_v4()).bind(principal.user_id).execute(fixture.store.pool()).await
+        .expect("insert adoption authority");
+    sqlx::query("insert into control.capability_registry_versions(version,source_digest,active) values(1,$1,true)")
+        .bind(format!("sha256:{}", "1".repeat(64)))
+        .execute(fixture.store.pool()).await.expect("insert adoption registry version");
+    let release_id = format!(
+        "odoo-2026.09.06-{}",
+        &Uuid::new_v4().simple().to_string()[..12]
+    );
+    let digest = |byte: char| format!("sha256:{}", byte.to_string().repeat(64));
+    sqlx::query("insert into control.application_releases(id,source_commit,odoo_version,odoo_subject_digest,extension_subject_digest,odoo_runtime,extension_bundle,pair_qualifications,manifest_digest,addon_versions,compatibility,bridge_contract,schema_epoch,change_class,required_postconditions,manifest,signature_bundle_ref,extension_signature_ref,sbom_ref,published_at,status,publication_idempotency_key,publication_request_digest) values($1,$2,'19.0',$3,$4,'{}','{}','[{}]',$5,'{}','{}','>=3.2.0,<4.0.0',1,'A','[]',$6,'oci://signature','oci://extension-signature','oci://sbom',now(),'prepared',$7,$8)")
+        .bind(&release_id).bind("a".repeat(40)).bind(digest('b')).bind(digest('c'))
+        .bind(digest('d')).bind(serde_json::json!({"release_id":release_id,"capability_registry_version":1}))
+        .bind(format!("publish-{release_id}")).bind(vec![8_u8; 32])
+        .execute(fixture.store.pool()).await.expect("insert prepared release");
+    let workshop_id = Uuid::new_v4();
+    let database_id = Uuid::new_v4();
+    sqlx::query("insert into control.workshops(id,slug,display_name,time_zone,status) values($1,$2,'Adoption target','Europe/Paris','active')")
+        .bind(workshop_id).bind(format!("adopt-{}", workshop_id.simple()))
+        .execute(fixture.store.pool()).await.expect("insert adoption workshop");
+    sqlx::query("insert into control.odoo_databases(id,workshop_id,kind,database_ref,public_hostname,label,state,routable) values($1,$2,'primary',$3,$4,'Primary','ready',true)")
+        .bind(database_id).bind(workshop_id).bind(format!("mb_{}", database_id.simple()))
+        .bind(format!("{database_id}.example.test")).execute(fixture.store.pool()).await
+        .expect("insert adoption database");
+    let overview_store = PlatformOverviewStore::new(fixture.store.clone());
+    let mutations = control_persistence::api_platform::PlatformMutationStore::new(
+        fixture.store.clone(),
+        fixture.tenant_store.clone(),
+    );
+    let fleet = authorize(
+        &overview_store,
+        &principal,
+        PlatformPermission::OperateFleet,
+    )
+    .await
+    .expect("mint fleet authority");
+    sqlx::query("insert into control.operations(id,kind,queue,payload,correlation_id,idempotency_key,state,checkpoint) values($1,'odoo.release.adopt','release-adoption',$2,$1,$3,'succeeded',jsonb_build_object('readiness_inputs',control.release_readiness_inputs()))")
+        .bind(Uuid::new_v4()).bind(serde_json::json!({"release_id":release_id,"phase":"preflight"}))
+        .bind(format!("checked-{release_id}")).execute(fixture.store.pool()).await
+        .expect("record verified readiness inputs");
+    // A registry change invalidates the exact inputs checked above.
+    sqlx::query("update control.capability_registry_versions set source_digest=$1 where version=1")
+        .bind(format!("sha256:{}", "2".repeat(64)))
+        .execute(fixture.store.pool())
+        .await
+        .expect("change readiness inputs");
+    let confirm = || {
+        confirm_release_adoption(
+            &principal,
+            release_id.clone(),
+            AdoptReleaseBody {
+                confirmation: release_id.clone(),
+            },
+        )
+        .expect("confirm deployment")
+    };
+    let command = || ReleaseAdoptionCommand {
+        idempotency_key: format!("refresh-{release_id}"),
+        expected_version: 1,
+        operation_id: Uuid::new_v4(),
+        fleet_run_id: Uuid::new_v4(),
+        correlation_id: Uuid::new_v4(),
+        trace_context: control_persistence::W3cTraceContext::default(),
+    };
+    let refreshed = adopt_release(&mutations, &fleet, confirm(), command())
+        .await
+        .expect("refresh stale readiness");
+    assert_eq!(refreshed.status, 202);
+    assert_eq!(refreshed.version, 2);
+    assert_eq!(refreshed.body["status"], "preflighting");
+    assert_eq!(refreshed.body["tenant_count"], 1);
+    assert!(refreshed.body.get("fleet_run_id").is_none());
+    let replay = adopt_release(&mutations, &fleet, confirm(), command())
+        .await
+        .expect("replay readiness refresh");
+    assert_eq!(replay.version, refreshed.version);
+    assert_eq!(replay.body, refreshed.body);
+    let counts: (i64,i64,i64) = sqlx::query_as("select (select count(*) from control.release_fleet_runs),(select count(*) from control.tenant_release_adoptions),(select count(*) from control.operations where state='pending' and payload->>'phase'='preflight')")
+        .fetch_one(fixture.store.pool()).await.expect("read nondeployment counts");
+    assert_eq!(counts, (0, 0, 1));
+    let op_id: Uuid =
+        serde_json::from_value(refreshed.body["operation_id"].clone()).expect("refresh id");
+    // Simulate successful worker completion; the next decision uses its new version.
+    sqlx::query("update control.operations set state='succeeded',checkpoint=jsonb_build_object('readiness_inputs',control.release_readiness_inputs()) where id=$1")
+        .bind(op_id).execute(fixture.store.pool()).await.expect("complete new readiness");
+    for state in ["canary", "prepared"] {
+        sqlx::query(
+            "update control.application_releases set status=$2,version=version+1 where id=$1",
+        )
+        .bind(&release_id)
+        .bind(state)
+        .execute(fixture.store.pool())
+        .await
+        .expect("advance checked release");
+    }
+    let deployed = adopt_release(
+        &mutations,
+        &fleet,
+        confirm(),
+        ReleaseAdoptionCommand {
+            idempotency_key: format!("deploy-refreshed-{release_id}"),
+            expected_version: 4,
+            operation_id: Uuid::new_v4(),
+            fleet_run_id: Uuid::new_v4(),
+            correlation_id: Uuid::new_v4(),
+            trace_context: control_persistence::W3cTraceContext::default(),
+        },
+    )
+    .await
+    .expect("deploy with fresh confirmation");
+    assert!(deployed.body.get("fleet_run_id").is_some());
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn local_build_admission_is_durable_idempotent_and_workspace_scoped() {
+    let fixture = fixture().await;
+    let mutations = control_persistence::api_platform::PlatformMutationStore::new(
+        fixture.store.clone(),
+        fixture.tenant_store.clone(),
+    );
+    let id = Uuid::new_v4();
+    let actor = Uuid::new_v4();
+    mutations
+        .enqueue_local_release_build(id, "local-command", "dev1", actor)
+        .await
+        .unwrap();
+    mutations
+        .enqueue_local_release_build(id, "local-command", "dev1", actor)
+        .await
+        .unwrap();
+    // Reusing either identity cannot create a second job or move it to another workspace.
+    mutations
+        .enqueue_local_release_build(Uuid::new_v4(), "local-command", "dev2", actor)
+        .await
+        .unwrap();
+    mutations
+        .enqueue_local_release_build(id, "other-command", "dev1", actor)
+        .await
+        .unwrap();
+    let builds = mutations.local_release_builds("dev1").await.unwrap();
+    assert_eq!(builds.len(), 1);
+    assert_eq!(builds[0]["id"], id.to_string());
+    assert_eq!(builds[0]["source"], "local");
+    assert_eq!(builds[0]["status"], "queued");
+    assert!(builds[0].get("idempotency_key").is_none());
+    assert!(builds[0].get("actor_id").is_none());
+    assert!(
+        mutations
+            .local_release_builds("dev2")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        mutations
+            .local_release_build("other-command", "dev1")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        mutations
+            .local_release_build("local-command", "dev2")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    sqlx::query("update control.local_release_builds set status='building' where id=$1")
+        .bind(id)
+        .execute(fixture.store.pool())
+        .await
+        .unwrap();
+    mutations
+        .enqueue_local_release_build(id, "local-command", "dev1", actor)
+        .await
+        .unwrap();
+    assert_eq!(
+        mutations
+            .local_release_build("local-command", "dev1")
+            .await
+            .unwrap()
+            .unwrap()["status"],
+        "building"
+    );
+    assert!(
+        sqlx::query("update control.local_release_builds set status='ready' where id=$1")
+            .bind(id)
+            .execute(fixture.store.pool())
+            .await
+            .is_err()
+    );
+    let inputs: serde_json::Value =
+        sqlx::query_scalar("select control.local_release_build_inputs()")
+            .fetch_one(fixture.store.pool())
+            .await
+            .unwrap();
+    assert_eq!(inputs["schema_epoch"], 1);
+    assert_eq!(inputs["upgradeable_from"], serde_json::json!([]));
+    assert!(inputs.get("tenants").is_none());
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
+async fn local_build_database_roles_separate_admission_from_runner_progress() {
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("CONTROL_TEST_ADMIN_URL").unwrap())
+        .await
+        .unwrap();
+    sqlx::query("do $$ begin if not exists(select 1 from pg_roles where rolname='control_local_builder') then create role control_local_builder nologin; end if; end $$")
+        .execute(&admin).await.unwrap();
+    admin.close().await;
+    let fixture = fixture().await;
+    let id = Uuid::new_v4();
+    let mut api = fixture.store.pool().begin().await.unwrap();
+    sqlx::query("set local role control_api")
+        .execute(&mut *api)
+        .await
+        .unwrap();
+    sqlx::query("insert into control.local_release_builds(id,idempotency_key,workspace,actor_id) values($1,'role-test','dev1',$2)")
+        .bind(id).bind(Uuid::new_v4()).execute(&mut *api).await.unwrap();
+    api.commit().await.unwrap();
+    let mut api = fixture.store.pool().begin().await.unwrap();
+    sqlx::query("set local role control_api")
+        .execute(&mut *api)
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query("update control.local_release_builds set status='building' where id=$1")
+            .bind(id)
+            .execute(&mut *api)
+            .await
+            .is_err()
+    );
+    api.rollback().await.unwrap();
+    let mut runner = fixture.store.pool().begin().await.unwrap();
+    sqlx::query("set local role control_local_builder")
+        .execute(&mut *runner)
+        .await
+        .unwrap();
+    sqlx::query("update control.local_release_builds set status='snapshotting',updated_at=now() where id=$1").bind(id).execute(&mut *runner).await.unwrap();
+    let inputs: serde_json::Value =
+        sqlx::query_scalar("select control.local_release_build_inputs()")
+            .fetch_one(&mut *runner)
+            .await
+            .unwrap();
+    assert!(inputs.get("capability_registry_version").is_some());
+    runner.commit().await.unwrap();
+    let mut runner = fixture.store.pool().begin().await.unwrap();
+    sqlx::query("set local role control_local_builder")
+        .execute(&mut *runner)
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query("select * from control.users")
+            .execute(&mut *runner)
+            .await
+            .is_err()
+    );
+    runner.rollback().await.unwrap();
     fixture.cleanup().await;
 }

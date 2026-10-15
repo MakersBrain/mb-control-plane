@@ -204,8 +204,14 @@ pub struct OperationResponse {
 
 #[derive(Serialize, ToSchema)]
 pub struct ApplicationReleaseResponse {
+    pub runtime_availability: String,
     pub id: String,
     pub status: String,
+    pub affected_workshops: i64,
+    pub fleet_state: Option<String>,
+    pub fleet_operation_state: Option<String>,
+    pub readiness_state: Option<String>,
+    pub readiness_failure: Option<String>,
     pub source_commit: String,
     pub odoo_subject_digest: String,
     pub extension_subject_digest: String,
@@ -449,8 +455,14 @@ pub struct RuntimeReleaseSlotResponse {
 
 #[derive(Serialize, ToSchema)]
 pub struct ApplicationReleaseDetailResponse {
+    pub runtime_availability: String,
     pub id: String,
     pub status: String,
+    pub affected_workshops: i64,
+    pub fleet_state: Option<String>,
+    pub fleet_operation_state: Option<String>,
+    pub readiness_state: Option<String>,
+    pub readiness_failure: Option<String>,
     pub source_commit: String,
     pub odoo_subject_digest: String,
     pub extension_subject_digest: String,
@@ -806,8 +818,12 @@ pub struct ReleasePreflightCommandResponse {
 
 #[derive(Deserialize, Serialize, ToSchema)]
 pub struct ReleaseAdoptionCommandResponse {
-    pub operation_id: Uuid,
-    pub fleet_run_id: Uuid,
+    pub operation_id: Option<Uuid>,
+    pub fleet_run_id: Option<Uuid>,
+    pub message: Option<String>,
+    pub release_id: Option<String>,
+    pub runtime_key: Option<String>,
+    pub slot: Option<String>,
     pub tenant_count: usize,
     pub status: String,
     pub version: i64,
@@ -911,4 +927,13 @@ pub struct DuplicateCommandResponse {
 pub struct OperationRetryResponse {
     pub id: Uuid,
     pub state: String,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct ReleasePublicationResponse {
+    pub id: String,
+    pub manifest_digest: String,
+    pub status: String,
+    pub version: i64,
+    pub replayed: bool,
 }

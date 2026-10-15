@@ -1175,6 +1175,31 @@ impl<'a> RouteSetGenerationSealer<'a> {
         )
     }
 
+    /// Stages a newly provisioned target whose route has never been published.
+    pub fn stage_initial_target_present(
+        &mut self,
+        workshop_id: Uuid,
+        projection_generation: i64,
+        projection_digest: &str,
+        contents: &[u8],
+    ) -> io::Result<RouteSetSealEvidence> {
+        if self.publication_kind() != RouteSetPublicationKind::Projection
+            || self.target_workshop_id() != Some(workshop_id)
+            || projection_generation != 1
+        {
+            return Err(invalid_input(
+                "initial baseline requires the first projection target",
+            ));
+        }
+        self.stage_present_with_baseline(
+            workshop_id,
+            projection_generation,
+            projection_digest,
+            None,
+            contents,
+        )
+    }
+
     pub fn stage_startup_present(
         &mut self,
         workshop_id: Uuid,

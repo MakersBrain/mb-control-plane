@@ -30,9 +30,14 @@ public	POST	/v1/platform/privacy/incidents	Platform(RespondSecurity)	platform::p
 public	POST	/v1/platform/privacy/incidents/{id}/assessment	Platform(AssessIncident)	platform::privacy_incident_assess
 public	POST	/v1/platform/privacy/legal-holds	Platform(ReviewPrivacy)	platform::privacy_legal_hold_create
 public	POST	/v1/platform/privacy/legal-holds/{id}/release	Platform(ReviewPrivacy)	platform::privacy_legal_hold_release
+public	GET	/v1/platform/local-release-builds	Platform(ViewPlatform)	local_release_builds::list
+public	POST	/v1/platform/local-release-builds	Platform(OperateFleet)	local_release_builds::enqueue
 public	POST	/v1/platform/releases/{id}/preflight	Platform(OperateFleet)	platform::release_preflight
 public	POST	/v1/platform/releases/{id}/adopt	Platform(OperateFleet)	platform::release_adopt
 public	POST	/v1/platform/releases/{id}/retry-failed-tenants	Platform(OperateFleet)	platform::release_retry_failed
+public	GET	/v1/platform/release-builds	Platform(ViewPlatform)	release_ci::list
+public	POST	/v1/platform/release-builds	Platform(OperateFleet)	release_ci::dispatch
+public	POST	/v1/platform/release-builds/{id}/import	Platform(OperateFleet)	release_ci::import
 public	POST	/v1/privacy/requests	Authenticated	control_api::platform::create_privacy_request_handler
 public	POST	/v1/privacy/requests/{id}/export	Authenticated	control_api::platform::consume_privacy_export_handler
 public	GET	/v1/workshops	Authenticated	workshops::workshops

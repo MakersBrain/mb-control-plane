@@ -88,6 +88,65 @@ impl ReleaseDatabaseIdentityReader {
         Self { pool }
     }
 
+    /// Freezes the target versions of installed extension modules before upgrade.
+    /// Optional uninstalled modules remain disabled; transitional registries fail.
+    pub async fn required_addons(
+        self,
+        expected_workshop_id: Uuid,
+        candidate: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, String>, ReleaseDatabaseIdentityError> {
+        let result = async {
+            let names = candidate.keys().cloned().collect::<Vec<_>>();
+            let rows: Vec<(String, String)> =
+                sqlx::query_as("select name,state from public.ir_module_module where name=any($1)")
+                    .bind(names)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(PersistenceError::from)?;
+            let mut required = BTreeMap::new();
+            for (name, state) in rows {
+                match state.as_str() {
+                    "installed" => {
+                        required.insert(name.clone(), candidate[&name].clone());
+                    }
+                    "uninstalled" | "uninstallable" => {}
+                    _ => {
+                        return Err(ReleaseDatabaseIdentityError::AddonNotInstalled {
+                            module: name,
+                        });
+                    }
+                }
+            }
+            if !required.contains_key("mb_control_bridge") {
+                return Err(ReleaseDatabaseIdentityError::AddonNotInstalled {
+                    module: "mb_control_bridge".into(),
+                });
+            }
+            // Verify the source registry's tenant identity and installed states
+            // independently of the candidate versions, which are not applied yet.
+            let versions: Vec<(String, Option<String>)> = sqlx::query_as(
+                "select name,latest_version from public.ir_module_module where name=any($1)",
+            )
+            .bind(required.keys().cloned().collect::<Vec<_>>())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(PersistenceError::from)?;
+            let source = versions
+                .into_iter()
+                .map(|(name, version)| {
+                    version
+                        .map(|version| (name.clone(), version))
+                        .ok_or(ReleaseDatabaseIdentityError::AddonVersionMissing { module: name })
+                })
+                .collect::<Result<BTreeMap<_, _>, _>>()?;
+            read_snapshot(&self.pool, expected_workshop_id, &source).await?;
+            Ok(required)
+        }
+        .await;
+        self.pool.close().await;
+        result
+    }
+
     /// Reads and verifies one exact workshop and release-addon snapshot.
     ///
     /// The dedicated pool is closed after every completed success or failure.
@@ -212,4 +271,35 @@ async fn read_coherent_snapshot(
         workshop_id,
         installed_addons,
     })
+}
+
+/// Bounded registry observation used inside an isolated rehearsal PostgreSQL runtime.
+pub const REHEARSAL_SNAPSHOT_SQL: &str = "select jsonb_build_object('workshops',(select jsonb_agg(mb_control_workshop_id) from res_company where mb_control_workshop_id is not null),'addons',(select jsonb_object_agg(name,jsonb_build_object('state',state,'version',latest_version)) from ir_module_module))";
+
+/// Verifies an isolated rehearsal result against its frozen tenant expectation.
+pub fn verify_rehearsal_snapshot(
+    value: &serde_json::Value,
+    workshop: Uuid,
+    expected: &BTreeMap<String, String>,
+) -> Result<(), ReleaseDatabaseIdentityError> {
+    if value.get("workshops") != Some(&serde_json::json!([workshop.to_string()])) {
+        return Err(ReleaseDatabaseIdentityError::WorkshopIdentityConflict);
+    }
+    if expected.is_empty() {
+        return Err(ReleaseDatabaseIdentityError::AddonsMissing);
+    }
+    for (module, version) in expected {
+        let row = &value["addons"][module];
+        if row["state"].as_str() != Some("installed") {
+            return Err(ReleaseDatabaseIdentityError::AddonNotInstalled {
+                module: module.clone(),
+            });
+        }
+        if row["version"].as_str() != Some(version) {
+            return Err(ReleaseDatabaseIdentityError::AddonVersionDrift {
+                module: module.clone(),
+            });
+        }
+    }
+    Ok(())
 }

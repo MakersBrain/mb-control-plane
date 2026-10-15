@@ -215,6 +215,16 @@ pub struct ReleaseProvenanceInputs {
     pub repository: String,
     /// ORAS executable path or command.
     pub oras_executable: String,
+    /// Optional trust limited to one explicitly enabled synthetic workspace.
+    pub local: Option<LocalReleaseTrust>,
+}
+
+/// A development signing key scoped to a loopback OCI repository namespace.
+pub struct LocalReleaseTrust {
+    /// Absolute mounted public-key path. Private keys never enter this worker.
+    pub public_key: String,
+    /// Exact repository prefix, including its trailing slash.
+    pub repository_prefix: String,
 }
 
 /// Validated hosted email-domain provider inputs.
@@ -439,6 +449,7 @@ fn load_runtime(
 fn load_release_provenance(
     configuration: &dyn Fn(&'static str) -> Result<Option<String>, WorkerConfigError>,
 ) -> Result<ReleaseProvenanceInputs, WorkerConfigError> {
+    let local = load_local_release_trust(configuration)?;
     Ok(ReleaseProvenanceInputs {
         cosign_executable: required_configuration(
             configuration,
@@ -448,7 +459,63 @@ fn load_release_provenance(
         identity: required_configuration(configuration, "CONTROL_RELEASE_COSIGN_IDENTITY")?,
         repository: required_configuration(configuration, "CONTROL_RELEASE_COSIGN_REPOSITORY")?,
         oras_executable: required_configuration(configuration, "CONTROL_RELEASE_ORAS_EXECUTABLE")?,
+        local,
     })
+}
+
+fn load_local_release_trust(
+    configuration: &dyn Fn(&'static str) -> Result<Option<String>, WorkerConfigError>,
+) -> Result<Option<LocalReleaseTrust>, WorkerConfigError> {
+    let enabled = configuration("CONTROL_LOCAL_RELEASE_BUILDS_ENABLED")?;
+    let key = configuration("CONTROL_LOCAL_RELEASE_PUBLIC_KEY")?;
+    let prefix = configuration("CONTROL_LOCAL_RELEASE_REGISTRY_PREFIX")?;
+    if !matches!(enabled.as_deref(), None | Some("false") | Some("true")) {
+        return Err(WorkerConfigError::Invalid(
+            "CONTROL_LOCAL_RELEASE_BUILDS_ENABLED",
+        ));
+    }
+    if enabled.as_deref() != Some("true") {
+        // Merely mounting a development key never enables its trust. Workspace
+        // configuration may retain these mounts while the feature is disabled.
+        return Ok(None);
+    }
+    if configuration("CONTROL_DATA_MODE")?.as_deref() != Some("synthetic") {
+        return Err(WorkerConfigError::Invalid("CONTROL_DATA_MODE"));
+    }
+    let public_key = key.ok_or(WorkerConfigError::Missing(
+        "CONTROL_LOCAL_RELEASE_PUBLIC_KEY",
+    ))?;
+    if !std::path::Path::new(&public_key).is_absolute() {
+        return Err(WorkerConfigError::Invalid(
+            "CONTROL_LOCAL_RELEASE_PUBLIC_KEY",
+        ));
+    }
+    let prefix = prefix.ok_or(WorkerConfigError::Missing(
+        "CONTROL_LOCAL_RELEASE_REGISTRY_PREFIX",
+    ))?;
+    let parsed = url::Url::parse(&format!("http://{prefix}"))
+        .map_err(|_| WorkerConfigError::Invalid("CONTROL_LOCAL_RELEASE_REGISTRY_PREFIX"))?;
+    if parsed.host_str() != Some("127.0.0.1")
+        || parsed.port().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || parsed.path().trim_matches('/').is_empty()
+        || prefix.contains("..")
+        || prefix.contains('%')
+        || !prefix
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-._:/".contains(&b))
+    {
+        return Err(WorkerConfigError::Invalid(
+            "CONTROL_LOCAL_RELEASE_REGISTRY_PREFIX",
+        ));
+    }
+    Ok(Some(LocalReleaseTrust {
+        public_key,
+        repository_prefix: format!("{}/", prefix.trim_end_matches('/')),
+    }))
 }
 
 fn load_privacy_crypto(
@@ -784,6 +851,45 @@ mod tests {
     use super::*;
 
     const PRIVACY_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    #[test]
+    fn local_signing_trust_requires_explicit_synthetic_configuration() {
+        let mut values = HashMap::from([
+            ("CONTROL_LOCAL_RELEASE_BUILDS_ENABLED", "true".to_owned()),
+            ("CONTROL_DATA_MODE", "production".to_owned()),
+            (
+                "CONTROL_LOCAL_RELEASE_PUBLIC_KEY",
+                "/run/secrets/dev.pub".to_owned(),
+            ),
+            (
+                "CONTROL_LOCAL_RELEASE_REGISTRY_PREFIX",
+                "127.0.0.1:5180/mb-dev1".to_owned(),
+            ),
+        ]);
+        assert!(load_local_release_trust(&|name| Ok(values.get(name).cloned())).is_err());
+        values.insert("CONTROL_DATA_MODE", "synthetic".into());
+        let trust = load_local_release_trust(&|name| Ok(values.get(name).cloned()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(trust.repository_prefix, "127.0.0.1:5180/mb-dev1/");
+        for invalid in [
+            "ghcr.io/example/repo",
+            "127.0.0.1:5180/",
+            "127.0.0.1:5180/../other",
+            "127.0.0.1:5180/dev?query",
+            "127.0.0.1:5180/dev%2fother",
+        ] {
+            values.insert("CONTROL_LOCAL_RELEASE_REGISTRY_PREFIX", invalid.into());
+            assert!(load_local_release_trust(&|name| Ok(values.get(name).cloned())).is_err());
+        }
+        values.insert("CONTROL_LOCAL_RELEASE_BUILDS_ENABLED", "false".into());
+        assert!(
+            load_local_release_trust(&|name| Ok(values.get(name).cloned()))
+                .unwrap()
+                .is_none()
+        );
+        assert!(load_local_release_trust(&|_| Ok(None)).unwrap().is_none());
+    }
 
     #[test]
     fn malformed_privacy_key_is_a_bounded_runtime_adapter_failure() {

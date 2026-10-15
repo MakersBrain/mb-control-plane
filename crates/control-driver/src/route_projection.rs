@@ -516,7 +516,7 @@ fn route_config_for_upstream(
         vec![canonical]
     };
     let mut config = format!(
-        "server {{\n  listen 8080;\n  server_name {};\n  location / {{\n    proxy_http_version 1.1;\n    proxy_set_header Host $host;\n    proxy_set_header X-Forwarded-Host $host;\n    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n    proxy_set_header X-Forwarded-Proto $forwarded_proto;\n    proxy_set_header Upgrade $http_upgrade;\n    proxy_set_header Connection $connection_upgrade;\n    proxy_set_header X-Odoo-Dbfilter '^{}\\Z';\n    set $tenant_upstream \"{odoo_container}:8069\";\n    proxy_pass http://$tenant_upstream;\n  }}\n}}\n",
+        "server {{\n  listen 8080;\n  server_name {};\n  location / {{\n    proxy_http_version 1.1;\n    proxy_set_header Host $host;\n    proxy_set_header X-Forwarded-Host $host;\n    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n    proxy_set_header X-Forwarded-Proto $forwarded_proto;\n    proxy_set_header Upgrade $http_upgrade;\n    proxy_set_header Connection $connection_upgrade;\n    proxy_set_header X-Odoo-Dbfilter '^{}\\Z';\n    proxy_set_header X-Odoo-Database '{1}';\n    set $tenant_upstream \"{odoo_container}:8069\";\n    proxy_pass http://$tenant_upstream;\n  }}\n}}\n",
         proxy_names.join(" "),
         database_ref
     );
@@ -639,7 +639,7 @@ mod tests {
             ""
         };
         format!(
-            "server {{\n  listen 8080;\n  server_name shop.example.test tenant.example.test;\n  location / {{\n    proxy_http_version 1.1;\n    proxy_set_header Host $host;\n    proxy_set_header X-Forwarded-Host $host;\n    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n    proxy_set_header X-Forwarded-Proto $forwarded_proto;\n    proxy_set_header Upgrade $http_upgrade;\n    proxy_set_header Connection $connection_upgrade;\n    proxy_set_header X-Odoo-Dbfilter '^mb_018f0b902f624c878a9d20dc21a55701\\Z';\n    set $tenant_upstream \"odoo-green:8069\";\n    proxy_pass http://$tenant_upstream;\n  }}\n}}\nserver {{\n  listen 8080;\n  server_name a.example.test;\n  return 308 https://shop.example.test$request_uri;\n}}\nserver {{\n  listen 8080;\n  server_name docs.example.test;\n  location / {{\n{mutation_gate}    proxy_http_version 1.1;\n    proxy_set_header Host $host;\n    proxy_set_header X-Forwarded-Host $host;\n    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n    proxy_set_header X-Forwarded-Proto $forwarded_proto;\n    proxy_set_header Upgrade $http_upgrade;\n    proxy_set_header Connection $connection_upgrade;\n    set $tenant_upstream \"paperless-tenant:8000\";\n    proxy_pass http://$tenant_upstream;\n  }}\n}}\n"
+            "server {{\n  listen 8080;\n  server_name shop.example.test tenant.example.test;\n  location / {{\n    proxy_http_version 1.1;\n    proxy_set_header Host $host;\n    proxy_set_header X-Forwarded-Host $host;\n    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n    proxy_set_header X-Forwarded-Proto $forwarded_proto;\n    proxy_set_header Upgrade $http_upgrade;\n    proxy_set_header Connection $connection_upgrade;\n    proxy_set_header X-Odoo-Dbfilter '^mb_018f0b902f624c878a9d20dc21a55701\\Z';\n    proxy_set_header X-Odoo-Database 'mb_018f0b902f624c878a9d20dc21a55701';\n    set $tenant_upstream \"odoo-green:8069\";\n    proxy_pass http://$tenant_upstream;\n  }}\n}}\nserver {{\n  listen 8080;\n  server_name a.example.test;\n  return 308 https://shop.example.test$request_uri;\n}}\nserver {{\n  listen 8080;\n  server_name docs.example.test;\n  location / {{\n{mutation_gate}    proxy_http_version 1.1;\n    proxy_set_header Host $host;\n    proxy_set_header X-Forwarded-Host $host;\n    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n    proxy_set_header X-Forwarded-Proto $forwarded_proto;\n    proxy_set_header Upgrade $http_upgrade;\n    proxy_set_header Connection $connection_upgrade;\n    set $tenant_upstream \"paperless-tenant:8000\";\n    proxy_pass http://$tenant_upstream;\n  }}\n}}\n"
         )
     }
 
@@ -664,7 +664,7 @@ mod tests {
         assert_eq!(
             rendered.contents().unwrap(),
             format!(
-                "server {{\n  listen 8080;\n  server_name tenant.example.test;\n  location / {{\n    proxy_http_version 1.1;\n    proxy_set_header Host $host;\n    proxy_set_header X-Forwarded-Host $host;\n    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n    proxy_set_header X-Forwarded-Proto $forwarded_proto;\n    proxy_set_header Upgrade $http_upgrade;\n    proxy_set_header Connection $connection_upgrade;\n    proxy_set_header X-Odoo-Dbfilter '^{}\\Z';\n    set $tenant_upstream \"odoo-blue:8069\";\n    proxy_pass http://$tenant_upstream;\n  }}\n}}\n",
+                "server {{\n  listen 8080;\n  server_name tenant.example.test;\n  location / {{\n    proxy_http_version 1.1;\n    proxy_set_header Host $host;\n    proxy_set_header X-Forwarded-Host $host;\n    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n    proxy_set_header X-Forwarded-Proto $forwarded_proto;\n    proxy_set_header Upgrade $http_upgrade;\n    proxy_set_header Connection $connection_upgrade;\n    proxy_set_header X-Odoo-Dbfilter '^{}\\Z';\n    proxy_set_header X-Odoo-Database '{0}';\n    set $tenant_upstream \"odoo-blue:8069\";\n    proxy_pass http://$tenant_upstream;\n  }}\n}}\n",
                 parsed.database_ref().unwrap()
             )
         );
@@ -693,9 +693,9 @@ mod tests {
             assert_eq!(
                 rendered.rendered_digest(),
                 if read_only {
-                    "sha256:04d24723fdb6f8976d7612ce52d7d9a88261b471d0d1c435d9730e36b3a7408c"
+                    "sha256:15b9efdd3f2792fa03129f5e1d7cb62a981c8403d711cee287f9997178bd148a"
                 } else {
-                    "sha256:2b462a79e5b94267324549fca6714cbc26699b33aad01ea93898ad9619cf1996"
+                    "sha256:73d72889f9748c019c65a1dc559d294f1962bc4f96217d54e46a6155c888354b"
                 },
                 "{mode} full-feature route digest drifted"
             );

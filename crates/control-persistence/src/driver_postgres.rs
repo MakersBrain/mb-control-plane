@@ -460,7 +460,6 @@ pub async fn finish_workshop_route_maintenance_entry(
     .map_err(PersistenceError::from)?)
 }
 
-
 /// Existing idempotent driver-operation state returned by admission.
 pub struct DriverOperationRecord {
     /// Original request digest.
@@ -668,7 +667,6 @@ pub struct MaintenanceExitClaimRequest<'a> {
     pub workshop_id: Uuid,
 }
 
-
 /// Row returned by recovery maintenance admission.
 pub struct RecoveryMaintenanceAdmissionRecord {
     /// Durable admission outcome.
@@ -714,7 +712,6 @@ pub struct RecoveryMaintenanceAdmissionRequest<'a> {
     /// Effect lease duration in seconds.
     pub lease_seconds: i32,
 }
-
 
 /// Ensures that a login role and its owned database exist.
 ///
@@ -840,6 +837,54 @@ fn validate_database_and_owner(database: &str, owner: &str) -> Result<(), Driver
         return Err(DriverPostgresError::InvalidIdentifier);
     }
     Ok(())
+}
+
+/// Checks the immutable release prerequisite before admitting provisioning effects.
+pub async fn provision_release_available(pool: &PgPool) -> Result<bool, DriverPostgresError> {
+    sqlx::query_scalar(
+        "select exists(select 1 from control.application_releases where status='active')",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(PersistenceError::from)
+    .map_err(Into::into)
+}
+
+/// Exact current worker authority for a certified bootstrap provisioning retry.
+pub struct BootstrapProvisionReclaim<'a> {
+    /// Original durable provisioning operation.
+    pub operation_id: Uuid,
+    /// Current lease attempt.
+    pub attempt: i32,
+    /// Current lease owner.
+    pub owner: &'a str,
+    /// Original workshop.
+    pub workshop_id: Uuid,
+    /// Original physical database identity.
+    pub database_id: Uuid,
+    /// Original driver idempotency key.
+    pub idempotency_key: &'a str,
+    /// Exact original payload digest.
+    pub request_digest: &'a str,
+}
+
+/// Reopens only a pre-effect failure certified during initial release activation.
+pub async fn reclaim_bootstrap_pending_provision(
+    pool: &PgPool,
+    request: &BootstrapProvisionReclaim<'_>,
+) -> Result<bool, DriverPostgresError> {
+    sqlx::query_scalar("select control.reclaim_bootstrap_pending_provision($1,$2,$3,$4,$5,$6,$7)")
+        .bind(request.operation_id)
+        .bind(request.attempt)
+        .bind(request.owner)
+        .bind(request.workshop_id)
+        .bind(request.database_id)
+        .bind(request.idempotency_key)
+        .bind(request.request_digest)
+        .fetch_one(pool)
+        .await
+        .map_err(PersistenceError::from)
+        .map_err(Into::into)
 }
 
 #[cfg(test)]

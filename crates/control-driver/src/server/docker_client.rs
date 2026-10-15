@@ -288,13 +288,52 @@ pub(super) async fn docker_pull_image(
             response.status()
         )));
     }
-    // The engine returns a bounded progress stream. Consume it so the pull is
-    // complete before any identity inspection or container creation.
-    let bytes = response.bytes().await.map_err(DriverError::internal)?;
-    if bytes.len() > 8 * 1024 * 1024 {
+    // Docker can report a failed pull inside a successful HTTP response. Bound
+    // the stream while reading and validate every progress object before an
+    // existing local image can be mistaken for a successful new pull.
+    let mut stream = response.bytes_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(DriverError::internal)?;
+        if chunk.len() > MAX_PULL_PROGRESS_BYTES.saturating_sub(bytes.len()) {
+            return Err(DriverError::internal(
+                "image pull response exceeded its bound",
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    validate_pull_progress(&bytes)
+}
+
+const MAX_PULL_PROGRESS_BYTES: usize = 8 * 1024 * 1024;
+
+fn validate_pull_progress(bytes: &[u8]) -> Result<(), DriverError> {
+    if bytes.is_empty() || bytes.len() > MAX_PULL_PROGRESS_BYTES {
         return Err(DriverError::internal(
-            "image pull response exceeded its bound",
+            "image pull progress is empty or oversized",
         ));
+    }
+    let mut observed = false;
+    for event in serde_json::Deserializer::from_slice(bytes).into_iter::<Value>() {
+        let event = event.map_err(|_| DriverError::internal("image pull progress is malformed"))?;
+        let object = event
+            .as_object()
+            .ok_or_else(|| DriverError::internal("image pull progress is not an object"))?;
+        if object.get("error").is_some_and(|value| !value.is_null())
+            || object
+                .get("errorDetail")
+                .is_some_and(|value| !value.is_null())
+        {
+            // Registry error messages may contain sensitive URLs or upstream
+            // details, so never include their body in the driver response.
+            return Err(DriverError::internal(
+                "image pull failed in the engine progress stream",
+            ));
+        }
+        observed = true;
+    }
+    if !observed {
+        return Err(DriverError::internal("image pull progress is empty"));
     }
     Ok(())
 }
@@ -754,24 +793,40 @@ pub(super) async fn docker_wait_container(
     state: &DriverState,
     name: &str,
 ) -> Result<i64, DriverError> {
-    let response = state
-        .transport
-        .runtime
-        .client
-        .post(
-            state
-                .transport
-                .runtime
-                .endpoint(&format!("/containers/{name}/wait?condition=not-running")),
-        )
-        .send()
-        .await
-        .map_err(DriverError::internal)?;
-    let value: Value = response.json().await.map_err(DriverError::internal)?;
-    value
-        .get("StatusCode")
-        .and_then(Value::as_i64)
-        .ok_or_else(|| DriverError::internal("Docker wait response missing status"))
+    wait_executor(
+        || docker_inspect_container(state, name),
+        Duration::from_secs(6 * 60 * 60),
+    )
+    .await
+}
+
+async fn wait_executor<F, Fut>(mut inspect: F, timeout: Duration) -> Result<i64, DriverError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Value, DriverError>>,
+{
+    // Inspect requests are short. The executor deadline is independent of the
+    // runtime client's request timeout; failed observation never authorizes kill.
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let observed = inspect().await?;
+        match observed.pointer("/State/Status").and_then(Value::as_str) {
+            Some("exited") => {
+                return observed
+                    .pointer("/State/ExitCode")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| DriverError::internal("executor exit code missing"));
+            }
+            Some("running" | "created" | "restarting") => {}
+            _ => return Err(DriverError::internal("executor state is unknown")),
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(DriverError::internal(
+                "executor deadline exceeded; reconciliation required",
+            ));
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 pub(super) async fn docker_delete_container(
@@ -1007,6 +1062,79 @@ pub(super) async fn docker_put_archive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn executor_can_run_past_http_timeout_and_preserves_its_exit_status() {
+        let started = tokio::time::Instant::now();
+        let status = wait_executor(
+            || async {
+                Ok(if started.elapsed() >= Duration::from_secs(600) {
+                    json!({"State":{"Status":"exited","ExitCode":23}})
+                } else {
+                    json!({"State":{"Status":"running"}})
+                })
+            },
+            Duration::from_secs(601),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 23);
+        assert_eq!(started.elapsed(), Duration::from_secs(600));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn executor_observation_failure_or_deadline_is_not_success() {
+        assert!(
+            wait_executor(
+                || async { Err(DriverError::internal("lost observation")) },
+                Duration::from_secs(5)
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            wait_executor(
+                || async { Ok(json!({"State":{"Status":"running"}})) },
+                Duration::from_secs(5)
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            wait_executor(
+                || async { Ok(json!({"State":{"Status":"exited"}})) },
+                Duration::from_secs(5)
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn pull_progress_rejects_http_success_with_engine_error() {
+        assert!(
+            validate_pull_progress(
+                b"{\"status\":\"Pulling\"}\n{\"status\":\"Image is up to date\"}\n"
+            )
+            .is_ok()
+        );
+        for stream in [
+            b"{\"status\":\"Pulling\"}\n{\"error\":\"registry denied\"}".as_slice(),
+            b"{\"errorDetail\":{\"message\":\"registry denied\"}}".as_slice(),
+            b"{\"status\":\"Pulling\"}\n{".as_slice(),
+            b"[]".as_slice(),
+            b"\n\t".as_slice(),
+        ] {
+            assert!(validate_pull_progress(stream).is_err());
+        }
+    }
+
+    #[test]
+    fn pull_progress_is_bounded_and_error_details_are_not_returned() {
+        assert!(validate_pull_progress(&vec![b' '; MAX_PULL_PROGRESS_BYTES + 1]).is_err());
+        let error = validate_pull_progress(b"{\"error\":\"secret-token\"}").unwrap_err();
+        assert!(!format!("{error:?}").contains("secret-token"));
+    }
 
     #[test]
     fn docker_runtime_uses_the_supported_engine_api() {

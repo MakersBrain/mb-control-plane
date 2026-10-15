@@ -16,6 +16,10 @@ use crate::authentication::BearerCredential;
 /// crate. This type is the package-owned boundary between startup and the API
 /// application itself.
 pub struct ApiStateConfig {
+    /// Explicitly enabled synthetic-workspace local build capability.
+    pub local_release_builds: crate::local_release_builds::LocalBuildConfig,
+    /// Optional dedicated GitHub release CI capability configuration.
+    pub release_ci: Option<crate::release_ci::ReleaseCiConfig>,
     /// Public origin used in generated links and responses.
     pub public_origin: Url,
     /// CORS origin accepted by the API.
@@ -121,6 +125,9 @@ impl ApiProcessConfig {
             database_url: platform_database_url.into_boxed_str(),
             tenant_database_url: tenant_database_url.into_boxed_str(),
             state: ApiStateConfig {
+                release_ci: release_ci_configuration()?,
+                local_release_builds:
+                    crate::local_release_builds::LocalBuildConfig::from_environment()?,
                 public_origin: trusted_origin("CONTROL_PUBLIC_ORIGIN")?,
                 cors_origin: trusted_origin("CONTROL_CORS_ORIGIN")?,
                 oidc_issuer: trusted_origin("CONTROL_OIDC_ISSUER")?,
@@ -447,6 +454,28 @@ impl ApiSecret {
         value.set_sensitive(true);
         Ok(value)
     }
+}
+
+fn release_ci_configuration() -> Result<Option<crate::release_ci::ReleaseCiConfig>, ApiConfigError>
+{
+    let token =
+        control_runtime_secrets::environment("CONTROL_RELEASE_GITHUB_TOKEN").map_err(|_| {
+            ApiConfigError::Invalid {
+                name: "CONTROL_RELEASE_GITHUB_TOKEN",
+                reason: "must reference a readable mounted secret".into(),
+            }
+        })?;
+    Ok(token
+        .filter(|v| !v.trim().is_empty())
+        .map(|token| crate::release_ci::ReleaseCiConfig {
+            token: ApiSecret::from_secret(token.into()),
+            repository: std::env::var("CONTROL_RELEASE_GITHUB_REPOSITORY")
+                .unwrap_or_else(|_| "MakersBrain/mb-odoo-addons".into()),
+            workflow: std::env::var("CONTROL_RELEASE_GITHUB_WORKFLOW")
+                .unwrap_or_else(|_| "release.yml".into()),
+            branch: std::env::var("CONTROL_RELEASE_GITHUB_BRANCH")
+                .unwrap_or_else(|_| "main".into()),
+        }))
 }
 
 #[cfg(test)]

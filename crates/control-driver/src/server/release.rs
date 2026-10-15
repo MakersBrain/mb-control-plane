@@ -4,9 +4,6 @@ use async_trait::async_trait;
 
 use crate::executor_quiescence::{ReleaseExecutorBinding, ReleaseExecutorIdentity};
 use crate::outbound_http::TraceRequestBuilderExt as _;
-use crate::release_orchestration::{
-    ReleaseRouteCandidate, ReleaseRoutePublicationError, ReleaseRoutePublicationPort,
-};
 
 #[tracing::instrument(
     name = "deployment_driver.release.execute",
@@ -117,7 +114,6 @@ pub(super) async fn release_fleet(
         ));
     }
     renew_release_driver_lease(state, lease).await?;
-    let extension_volume = materialize_extension(state, &manifest, &lease.authority).await?;
     let (runtime_platform, extension_platform, pair_qualification) =
         crate::release_orchestration::selected_release_platform(&manifest)
             .map_err(|error| DriverError::bad(error.to_string()))?;
@@ -133,44 +129,75 @@ pub(super) async fn release_fleet(
     } else {
         "blue"
     };
+    // Rehearse against isolated snapshots while the current fleet is serving.
+    let extension_volume = materialize_extension(state, &manifest, &lease.authority).await?;
+    for tenant in &tenants {
+        renew_release_driver_lease(state, lease).await?;
+        drain_workshop_operations(state, tenant.workshop_id).await?;
+        let required = match control_persistence::driver_release_operation::required_tenant_addons(
+            &state.persistence.tenant_ledger,
+            tenant.workshop_id,
+            tenant.id,
+        )
+        .await
+        .map_err(DriverError::internal)?
+        {
+            Some(required) => required,
+            None => {
+                let pool = database_pool(state, &tenant.database_ref).await?;
+                let required = control_persistence::driver_release_database_identity::ReleaseDatabaseIdentityReader::new(pool)
+                    .required_addons(tenant.workshop_id, &manifest.addons).await.map_err(DriverError::internal)?;
+                control_persistence::driver_release_operation::record_required_tenant_addons(
+                    &state.persistence.tenant_ledger,
+                    &lease.authority,
+                    tenant,
+                    &required,
+                )
+                .await
+                .map_err(DriverError::internal)?;
+                required
+            }
+        };
+        super::release_rehearsal::rehearse(state, tenant, &manifest, &extension_volume, &required)
+            .await?;
+    }
+    let mut publication =
+        super::release_route_publication::prepare(state, lease, fleet_run, target_slot).await?;
+    let prior_runtime = control_persistence::driver_release_operation::active_runtime_identity(
+        &state.persistence.store,
+        &lease.authority,
+    )
+    .await
+    .map_err(DriverError::internal)?
+    .ok_or_else(|| DriverError::internal("active fleet runtime identity is absent"))?;
+    super::release_runtime_quiescence::quiesce_prior_runtime(state, lease, &prior_runtime).await?;
+
     let runtime_role = release_runtime_role(&manifest.odoo_runtime.subject_digest);
     let (runtime_password, runtime_role_authority) =
         ensure_release_runtime_role(state, &runtime_role, lease).await?;
 
-    for tenant in &tenants {
-        renew_release_driver_lease(state, lease).await?;
-        if let Err(error) = prepare_release_tenant(
-            state,
-            tenant,
-            &manifest,
-            &extension_volume,
-            &runtime_role_authority,
-            &runtime_password,
-            lease,
-        )
-        .await
-        {
+    for upgrade in [false, true] {
+        for tenant in &tenants {
             renew_release_driver_lease(state, lease).await?;
-            let failure = match rollback_failed_release_tenant(
+            if let Err(error) = prepare_release_tenant(
                 state,
                 tenant,
+                &manifest,
+                &extension_volume,
                 &runtime_role_authority,
+                &runtime_password,
                 lease,
+                &publication,
+                upgrade,
             )
             .await
             {
-                Ok(()) => control_persistence::driver_release_operation::ReleaseTenantPreparationFailure::RolledBack,
-                Err(rollback_error) => {
-                    tracing::error!(
-                        adoption_id=%tenant.id,
-                        error_class=rollback_error.safe_class(),
-                        "release preparation and verified recovery rollback both failed; maintenance remains enabled"
-                    );
-                    control_persistence::driver_release_operation::ReleaseTenantPreparationFailure::RollbackFailed
-                }
-            };
-            renew_release_driver_lease(state, lease).await?;
-            match control_persistence::driver_release_operation::fail_release_tenant_preparation(
+                renew_release_driver_lease(state, lease).await?;
+                // Recovery is fleet-wide. Never restore one database and attempt to
+                // restart a process shared by tenants that may have different schemas.
+                let failure = control_persistence::driver_release_operation::ReleaseTenantPreparationFailure::RecoveryRequired;
+                renew_release_driver_lease(state, lease).await?;
+                match control_persistence::driver_release_operation::fail_release_tenant_preparation(
                 &state.persistence.tenant_ledger,
                 &lease.authority,
                 tenant,
@@ -191,14 +218,15 @@ pub(super) async fn release_fleet(
                     return Err(DriverError::internal("release tenant failure phase conflicts with durable state"));
                 }
             }
-            control_persistence::driver_release_operation::pause_fleet_run(
-                &state.persistence.store,
-                &lease.authority,
-                &run,
-            )
-            .await
-            .map_err(DriverError::internal)?;
-            return Err(error);
+                control_persistence::driver_release_operation::pause_fleet_run(
+                    &state.persistence.store,
+                    &lease.authority,
+                    &run,
+                )
+                .await
+                .map_err(DriverError::internal)?;
+                return Err(error);
+            }
         }
     }
 
@@ -207,7 +235,7 @@ pub(super) async fn release_fleet(
     ensure_release_runtime(
         state,
         &runtime_container,
-        &manifest.odoo_runtime.deployment_ref,
+        &selected_runtime_reference(&manifest)?,
         &extension_volume,
         &runtime_role,
         &runtime_password,
@@ -244,7 +272,7 @@ pub(super) async fn release_fleet(
         ensure_release_runtime(
             state,
             &runtime_container,
-            &manifest.odoo_runtime.deployment_ref,
+            &selected_runtime_reference(&manifest)?,
             &extension_volume,
             &runtime_role,
             &runtime_password,
@@ -276,7 +304,7 @@ pub(super) async fn release_fleet(
         }
         existing
     } else {
-        let digest = planned_release_route_digest(state, &runtime_container, &tenants)?;
+        let digest = publication.candidate_digest().to_owned();
         let action_id = Uuid::new_v4();
         control_persistence::driver_release_operation::create_activation_intent(
             &state.persistence.store,
@@ -299,34 +327,12 @@ pub(super) async fn release_fleet(
     };
     let gateway_digest = intent.gateway_configuration_digest().to_owned();
     let action_id = intent.driver_action_id();
-    let gateway_identity = ReleaseGatewayGenerationIdentity::new(
-        fleet_run,
-        action_id,
-        lease.authority.fence_token(),
-        gateway_digest.clone(),
-        target_slot,
-    )?;
-    renew_release_driver_lease(state, lease).await?;
-    let observed = observed_release_route_digest(state, &tenants)?;
-    if observed.as_deref() != Some(&gateway_digest) {
-        let activated = activate_release_routes(
-            state,
-            &runtime_container,
-            &tenants,
-            lease,
-            &gateway_identity,
-        )
-        .await?;
-        if activated != gateway_digest {
-            return Err(DriverError::internal(
-                "activated gateway configuration differs from its intent",
-            ));
-        }
-    } else {
-        publish_release_gateway_identity(state, lease, &gateway_identity).await?;
+    if gateway_digest != publication.candidate_digest() {
+        return Err(DriverError::internal(
+            "activation intent differs from sealed immutable candidate",
+        ));
     }
-    observe_running_release_gateway_generation(state, &gateway_identity).await?;
-    remove_release_route_backups(state, lease, &tenants).await?;
+    super::release_route_publication::activate(state, lease, &mut publication).await?;
     let changed = control_persistence::driver_release_operation::observe_activation_intent(
         &state.persistence.store,
         &lease.authority,
@@ -373,8 +379,8 @@ pub(super) async fn release_fleet(
         "target_slot":target_slot,
         "runtime_container":runtime_container,
         "runtime_role":runtime_role,
-        "runtime_deployment_ref":manifest.odoo_runtime.deployment_ref,
-        "runtime_config_digest":release_runtime_config_digest(state, &manifest.odoo_runtime.deployment_ref, &runtime_role, &runtime_password),
+        "runtime_deployment_ref":selected_runtime_reference(&manifest)?,
+        "runtime_config_digest":release_runtime_config_digest(state, &selected_runtime_reference(&manifest)?, &runtime_role, &runtime_password),
         "prepared_tenants":prepared_tenants,
         "fleet_generation":run.fleet_generation(),
         "tenant_snapshot":run.tenant_snapshot(),
@@ -389,191 +395,6 @@ pub(super) async fn release_fleet(
         ,"retained_restart_policy":"no"
     });
     Ok(json!({"evidence":evidence}))
-}
-
-#[async_trait]
-trait ReleaseRollbackEffects: Sync {
-    type Admitted: Send;
-    type Applied: Send + Sync;
-
-    async fn admit(&self) -> Result<Self::Admitted, DriverError>;
-    async fn restore(&self, admitted: &Self::Admitted) -> Result<(), DriverError>;
-    async fn apply(&self, admitted: Self::Admitted) -> Result<Self::Applied, DriverError>;
-    async fn drain(&self, rollback: &Self::Applied) -> Result<(), DriverError>;
-    async fn verify(&self, rollback: &Self::Applied) -> Result<bool, DriverError>;
-    async fn smoke(&self, rollback: &Self::Applied) -> Result<(), DriverError>;
-    async fn read_previous_route(&self, rollback: &Self::Applied) -> Result<Vec<u8>, DriverError>;
-    async fn leave_maintenance(
-        &self,
-        rollback: &Self::Applied,
-        previous_route: &[u8],
-    ) -> Result<(), DriverError>;
-    async fn record(&self, rollback: &Self::Applied) -> Result<bool, DriverError>;
-}
-
-async fn execute_release_rollback<E: ReleaseRollbackEffects>(
-    effects: &E,
-) -> Result<(), DriverError> {
-    let admitted = effects.admit().await?;
-    effects.restore(&admitted).await?;
-    let rollback = effects.apply(admitted).await?;
-    effects.drain(&rollback).await?;
-    if !effects.verify(&rollback).await? {
-        return Err(DriverError::internal(
-            "release rollback database privilege proof failed",
-        ));
-    }
-    effects.smoke(&rollback).await?;
-    let previous_route = effects.read_previous_route(&rollback).await?;
-    effects
-        .leave_maintenance(&rollback, &previous_route)
-        .await?;
-    if !effects.record(&rollback).await? {
-        return Err(DriverError::internal(
-            "scoped release rollback evidence target was lost",
-        ));
-    }
-    Ok(())
-}
-
-struct LiveReleaseRollbackEffects<'a> {
-    state: &'a DriverState,
-    tenant: &'a ReleaseTenant,
-    failed_runtime_role: &'a control_persistence::driver_release_operation::ReleaseRuntimeRole,
-    lease: &'a ReleaseDriverLease,
-}
-
-#[async_trait]
-impl<'a> ReleaseRollbackEffects for LiveReleaseRollbackEffects<'a> {
-    type Admitted =
-        Box<control_persistence::driver_release_operation::AdmittedReleaseDatabaseRollback<'a>>;
-    type Applied = control_persistence::driver_release_operation::ReleaseDatabaseRollback;
-
-    async fn admit(&self) -> Result<Self::Admitted, DriverError> {
-        let store: &'a Store = &self.state.persistence.store;
-        match control_persistence::driver_release_operation::admit_release_database_rollback(
-            store,
-            &self.lease.authority,
-            self.tenant,
-            self.failed_runtime_role,
-        )
-        .await
-        .map_err(DriverError::internal)?
-        {
-            control_persistence::driver_release_operation::ReleaseDatabaseRollbackAdmission::Admitted(
-                admitted,
-            ) => Ok(admitted),
-            control_persistence::driver_release_operation::ReleaseDatabaseRollbackAdmission::AuthorityLost => {
-                Err(DriverError::internal("release rollback authority was lost"))
-            }
-            control_persistence::driver_release_operation::ReleaseDatabaseRollbackAdmission::IdentityMismatch => {
-                Err(DriverError::internal("release rollback database identity changed"))
-            }
-        }
-    }
-
-    async fn restore(&self, admitted: &Self::Admitted) -> Result<(), DriverError> {
-        restore_recovery_set(
-            self.state,
-            admitted.workshop_id(),
-            admitted.database_ref(),
-            admitted.recovery_storage_ref(),
-            admitted.recovery_component_scope(),
-            admitted.recovery_format_version(),
-        )
-        .await
-    }
-
-    async fn apply(&self, admitted: Self::Admitted) -> Result<Self::Applied, DriverError> {
-        control_persistence::driver_release_operation::apply_release_database_rollback(
-            &self.state.persistence.postgres,
-            admitted,
-        )
-        .await
-        .map_err(DriverError::internal)
-    }
-
-    async fn drain(&self, rollback: &Self::Applied) -> Result<(), DriverError> {
-        drain_database_sessions(self.state, rollback.database_ref()).await
-    }
-
-    async fn verify(&self, rollback: &Self::Applied) -> Result<bool, DriverError> {
-        control_persistence::driver_release_operation::verify_release_database_rollback(
-            &self.state.persistence.store,
-            &self.state.persistence.postgres,
-            &self.lease.authority,
-            rollback,
-        )
-        .await
-        .map(|proof| {
-            proof
-                == control_persistence::driver_release_operation::ReleaseDatabaseRollbackProof::Verified
-        })
-        .map_err(DriverError::internal)
-    }
-
-    async fn smoke(&self, rollback: &Self::Applied) -> Result<(), DriverError> {
-        let prior_container = self
-            .state
-            .config
-            .docker_resource(format!("odoo-{}", rollback.prior_slot()));
-        smoke_release_runtime_identity(
-            self.state,
-            &prior_container,
-            rollback.workshop_id(),
-            rollback.database_ref(),
-        )
-        .await
-    }
-
-    async fn read_previous_route(&self, rollback: &Self::Applied) -> Result<Vec<u8>, DriverError> {
-        let selected = selected_route_root(&self.state.config.route_root)?;
-        std::fs::read(selected.join(format!("{}.recovery.bak", rollback.workshop_id())))
-            .map_err(DriverError::internal)
-    }
-
-    async fn leave_maintenance(
-        &self,
-        rollback: &Self::Applied,
-        previous_route: &[u8],
-    ) -> Result<(), DriverError> {
-        leave_release_maintenance(
-            self.state,
-            rollback.workshop_id(),
-            previous_route,
-            self.lease,
-        )
-        .await
-    }
-
-    async fn record(&self, rollback: &Self::Applied) -> Result<bool, DriverError> {
-        control_persistence::driver_release_operation::record_release_database_rollback(
-            &self.state.persistence.store,
-            &self.lease.authority,
-            rollback,
-        )
-        .await
-        .map(|recording| {
-            recording
-                == control_persistence::driver_release_operation::ReleaseDatabaseRollbackRecording::Recorded
-        })
-        .map_err(DriverError::internal)
-    }
-}
-
-async fn rollback_failed_release_tenant(
-    state: &DriverState,
-    tenant: &ReleaseTenant,
-    failed_runtime_role: &control_persistence::driver_release_operation::ReleaseRuntimeRole,
-    lease: &ReleaseDriverLease,
-) -> Result<(), DriverError> {
-    execute_release_rollback(&LiveReleaseRollbackEffects {
-        state,
-        tenant,
-        failed_runtime_role,
-        lease,
-    })
-    .await
 }
 
 async fn prepare_initial_release(
@@ -714,7 +535,7 @@ async fn prepare_initial_release(
     ensure_release_runtime(
         state,
         &runtime_container,
-        &manifest.odoo_runtime.deployment_ref,
+        &selected_runtime_reference(&manifest)?,
         &extension_volume,
         &runtime_role,
         &runtime_password,
@@ -725,7 +546,7 @@ async fn prepare_initial_release(
         let inspect = docker_inspect_container(state, &runtime_container).await?;
         if !initial_runtime_inspection_matches(
             &inspect,
-            &manifest.odoo_runtime.deployment_ref,
+            &selected_runtime_reference(&manifest)?,
             &runtime_platform.config_digest,
             &extension_volume,
         ) {
@@ -753,8 +574,8 @@ async fn prepare_initial_release(
         "target_slot":target_slot,
         "runtime_container":runtime_container,
         "runtime_role":runtime_role,
-        "runtime_deployment_ref":manifest.odoo_runtime.deployment_ref,
-        "runtime_config_digest":release_runtime_config_digest(state, &manifest.odoo_runtime.deployment_ref, &runtime_role, &runtime_password),
+        "runtime_deployment_ref":selected_runtime_reference(&manifest)?,
+        "runtime_config_digest":release_runtime_config_digest(state, &selected_runtime_reference(&manifest)?, &runtime_role, &runtime_password),
         "provenance_verified":true,
         "runtime_inspection_verified":true,
         "verification":"empty_fleet_runtime_started_and_inspected"
@@ -841,7 +662,9 @@ pub(super) fn initial_runtime_inspection_matches(
             .and_then(Value::as_array)
             .is_some_and(|mounts| {
                 mounts.iter().any(|mount| {
-                    mount.get("Source").and_then(Value::as_str) == Some(expected_extension_volume)
+                    mount.get("Type").and_then(Value::as_str) == Some("volume")
+                        && mount.get("Name").and_then(Value::as_str)
+                            == Some(expected_extension_volume)
                         && mount.get("Destination").and_then(Value::as_str)
                             == Some("/opt/mb-extension")
                         && mount.get("RW").and_then(Value::as_bool) == Some(false)
@@ -938,28 +761,73 @@ async fn materialize_extension(
     const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
     let (runtime, extension, _) = crate::release_orchestration::selected_release_platform(manifest)
         .map_err(|error| DriverError::bad(error.to_string()))?;
-    docker_pull_image(state, &manifest.odoo_runtime.deployment_ref).await?;
-    docker_pull_image(state, &manifest.extension_bundle.oci_ref).await?;
+    let runtime_ref = selected_runtime_reference(manifest)?;
+    let extension_ref = selected_image_reference(
+        &manifest.extension_bundle.oci_ref,
+        &extension.manifest_digest,
+    )?;
+    for (subject_ref, subject_digest, selected_ref, selected_digest, config_digest) in [
+        (
+            &manifest.odoo_runtime.deployment_ref,
+            &manifest.odoo_runtime.subject_digest,
+            &runtime_ref,
+            &runtime.manifest_digest,
+            &runtime.config_digest,
+        ),
+        (
+            &manifest.extension_bundle.oci_ref,
+            &manifest.extension_bundle.subject_digest,
+            &extension_ref,
+            &extension.manifest_digest,
+            &extension.config_digest,
+        ),
+    ] {
+        docker_pull_image(state, subject_ref).await?;
+        verify_engine_image_identity(
+            &docker_inspect_image(state, subject_ref).await?,
+            subject_digest,
+            config_digest,
+        )?;
+        // Admission signs the subject/selected-manifest tuple. Pull and execute
+        // that exact child rather than relying on optional Engine Descriptor
+        // metadata (which is absent with the classic image store).
+        docker_pull_image(state, selected_ref).await?;
+        let selected_inspect = docker_inspect_image(state, selected_ref).await?;
+        verify_selected_engine_image_identity(&selected_inspect, selected_digest, config_digest)?;
+    }
     if state.config.extension_helper_image.contains("@sha256:") {
         docker_pull_image(state, &state.config.extension_helper_image).await?;
     }
-    verify_engine_image_identity(
-        &docker_inspect_image(state, &manifest.odoo_runtime.deployment_ref).await?,
-        &manifest.odoo_runtime.subject_digest,
-        &runtime.manifest_digest,
-        &runtime.config_digest,
-    )?;
-    verify_engine_image_identity(
-        &docker_inspect_image(state, &manifest.extension_bundle.oci_ref).await?,
-        &manifest.extension_bundle.subject_digest,
-        &extension.manifest_digest,
-        &extension.config_digest,
-    )?;
     let volume = state.config.docker_resource(format!(
         "ext-{}-{}",
         &extension.manifest_digest[7..23],
         &extension.payload_digest[7..23]
     ));
+    let preparation = match control_persistence::driver_release_operation::admit_extension_volume_preparation(
+        &state.persistence.store,
+        authority,
+        &control_persistence::driver_release_operation::ExtensionVolumePreparationRequest {
+            volume_name: &volume,
+            release_id: &manifest.release_id,
+            extension_manifest_digest: &extension.manifest_digest,
+            payload_digest: &extension.payload_digest,
+        },
+    )
+    .await
+    .map_err(DriverError::internal)?
+    {
+        control_persistence::driver_release_operation::ExtensionVolumeAdmission::Acquired(preparation)
+        | control_persistence::driver_release_operation::ExtensionVolumeAdmission::Replayed(preparation) => preparation,
+        control_persistence::driver_release_operation::ExtensionVolumeAdmission::Busy => {
+            return Err(DriverError::bad("extension volume has an active preparation lease"));
+        }
+        control_persistence::driver_release_operation::ExtensionVolumeAdmission::IdentityConflict => {
+            return Err(DriverError::bad("extension volume has conflicting immutable identity"));
+        }
+        control_persistence::driver_release_operation::ExtensionVolumeAdmission::AuthorityLost => {
+            return Err(DriverError::internal("extension-volume preparation lost release authority"));
+        }
+    };
     for _ in 0..16 {
         let claim = match control_persistence::driver_release_operation::claim_failed_extension_volume_gc(
             &state.persistence.store,
@@ -996,31 +864,6 @@ async fn materialize_extension(
             }
         }
     }
-    let preparation = match control_persistence::driver_release_operation::admit_extension_volume_preparation(
-        &state.persistence.store,
-        authority,
-        &control_persistence::driver_release_operation::ExtensionVolumePreparationRequest {
-            volume_name: &volume,
-            release_id: &manifest.release_id,
-            extension_manifest_digest: &extension.manifest_digest,
-            payload_digest: &extension.payload_digest,
-        },
-    )
-    .await
-    .map_err(DriverError::internal)?
-    {
-        control_persistence::driver_release_operation::ExtensionVolumeAdmission::Acquired(preparation)
-        | control_persistence::driver_release_operation::ExtensionVolumeAdmission::Replayed(preparation) => preparation,
-        control_persistence::driver_release_operation::ExtensionVolumeAdmission::Busy => {
-            return Err(DriverError::bad("extension volume has an active preparation lease"));
-        }
-        control_persistence::driver_release_operation::ExtensionVolumeAdmission::IdentityConflict => {
-            return Err(DriverError::bad("extension volume has conflicting immutable identity"));
-        }
-        control_persistence::driver_release_operation::ExtensionVolumeAdmission::AuthorityLost => {
-            return Err(DriverError::internal("extension-volume preparation lost release authority"));
-        }
-    };
     if docker_volume_exists(state, &volume).await? {
         let verifier = state
             .config
@@ -1065,7 +908,7 @@ async fn materialize_extension(
         docker_delete_container(state, &source).await?;
     }
     docker_create_container(state, &source, DockerRestartPolicy::No, json!({
-        "Image":manifest.extension_bundle.oci_ref,
+        "Image":extension_ref,
         "Entrypoint":["/bin/false"],
         "Cmd":[],
         "NetworkDisabled":true,
@@ -1127,10 +970,30 @@ async fn materialize_extension(
     Ok(volume)
 }
 
+fn selected_image_reference(
+    subject_reference: &str,
+    selected_digest: &str,
+) -> Result<String, DriverError> {
+    let (repository, _) = subject_reference
+        .rsplit_once('@')
+        .ok_or_else(|| DriverError::bad("release image reference is not digest pinned"))?;
+    Ok(format!("{repository}@{selected_digest}"))
+}
+
+pub(super) fn selected_runtime_reference(
+    manifest: &control_domain::release::ApplicationReleaseManifest,
+) -> Result<String, DriverError> {
+    let (runtime, _, _) = crate::release_orchestration::selected_release_platform(manifest)
+        .map_err(|error| DriverError::bad(error.to_string()))?;
+    selected_image_reference(
+        &manifest.odoo_runtime.deployment_ref,
+        &runtime.manifest_digest,
+    )
+}
+
 fn verify_engine_image_identity(
     inspect: &Value,
     expected_subject: &str,
-    expected_manifest: &str,
     expected_config: &str,
 ) -> Result<(), DriverError> {
     if inspect.get("Id").and_then(Value::as_str) != Some(expected_config) {
@@ -1154,16 +1017,20 @@ fn verify_engine_image_identity(
             "local image subject digest differs from the release contract",
         ));
     }
-    // API 1.48 exposes the OCI descriptor selected from an index. Requiring it
-    // prevents a subject/config-only check from silently accepting a different
-    // platform manifest that happens to point at the same configuration.
-    if inspect
-        .pointer("/Descriptor/digest")
-        .and_then(Value::as_str)
-        != Some(expected_manifest)
+    Ok(())
+}
+
+fn verify_selected_engine_image_identity(
+    inspect: &Value,
+    expected_manifest: &str,
+    expected_config: &str,
+) -> Result<(), DriverError> {
+    verify_engine_image_identity(inspect, expected_manifest, expected_config)?;
+    if let Some(descriptor) = inspect.get("Descriptor").filter(|value| !value.is_null())
+        && descriptor.get("digest").and_then(Value::as_str) != Some(expected_manifest)
     {
         return Err(DriverError::bad(
-            "selected platform manifest digest differs from the release contract",
+            "selected image descriptor differs from the release contract",
         ));
     }
     Ok(())
@@ -1270,6 +1137,10 @@ fn exact_release_tenant_preparation(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one tenant under a single release authority"
+)]
 async fn prepare_release_tenant(
     state: &DriverState,
     tenant: &ReleaseTenant,
@@ -1278,9 +1149,36 @@ async fn prepare_release_tenant(
     runtime_role_authority: &control_persistence::driver_release_operation::ReleaseRuntimeRole,
     runtime_password: &str,
     lease: &ReleaseDriverLease,
+    _publication: &super::release_route_publication::Publication,
+    upgrade: bool,
 ) -> Result<(), DriverError> {
     let runtime_role = runtime_role_authority.name();
     renew_release_driver_lease(state, lease).await?;
+    let required_addons =
+        match control_persistence::driver_release_operation::required_tenant_addons(
+            &state.persistence.tenant_ledger,
+            tenant.workshop_id,
+            tenant.id,
+        )
+        .await
+        .map_err(DriverError::internal)?
+        {
+            Some(required) => required,
+            None => {
+                let pool = database_pool(state, &tenant.database_ref).await?;
+                let required = control_persistence::driver_release_database_identity::ReleaseDatabaseIdentityReader::new(pool)
+                .required_addons(tenant.workshop_id, &manifest.addons).await.map_err(DriverError::internal)?;
+                control_persistence::driver_release_operation::record_required_tenant_addons(
+                    &state.persistence.tenant_ledger,
+                    &lease.authority,
+                    tenant,
+                    &required,
+                )
+                .await
+                .map_err(DriverError::internal)?;
+                required
+            }
+        };
     let mut preparation = exact_release_tenant_preparation(
         control_persistence::driver_release_operation::release_tenant_preparation(
             &state.persistence.tenant_ledger,
@@ -1310,7 +1208,6 @@ async fn prepare_release_tenant(
         == control_persistence::driver_release_operation::ReleaseTenantPreparationPhase::Isolating
     {
         renew_release_driver_lease(state, lease).await?;
-        enter_release_maintenance(state, tenant.workshop_id, lease).await?;
         drain_workshop_operations(state, tenant.workshop_id).await?;
         isolate_release_database(state, tenant, runtime_role_authority, lease).await?;
         renew_release_driver_lease(state, lease).await?;
@@ -1330,7 +1227,7 @@ async fn prepare_release_tenant(
         == control_persistence::driver_release_operation::ReleaseTenantPreparationPhase::BackingUp
     {
         renew_release_driver_lease(state, lease).await?;
-        create_recovery_set(
+        let receipt = create_recovery_set(
             state,
             tenant.workshop_id,
             tenant.backup_recovery_id,
@@ -1339,6 +1236,20 @@ async fn prepare_release_tenant(
             &tenant.component_scope,
         )
         .await?;
+        if !control_persistence::driver_release_operation::record_release_backup_receipt(
+            &state.persistence.tenant_ledger,
+            &lease.authority,
+            tenant,
+            &preparation,
+            &receipt,
+        )
+        .await
+        .map_err(DriverError::internal)?
+        {
+            return Err(DriverError::internal(
+                "release backup receipt authority was lost",
+            ));
+        }
         renew_release_driver_lease(state, lease).await?;
         preparation = exact_release_tenant_preparation(
             control_persistence::driver_release_operation::advance_release_tenant_preparation(
@@ -1354,15 +1265,34 @@ async fn prepare_release_tenant(
             .map_err(DriverError::internal)?,
         )?;
     }
+    if !upgrade {
+        return Ok(());
+    }
     if preparation.phase()
         == control_persistence::driver_release_operation::ReleaseTenantPreparationPhase::Upgrading
     {
         renew_release_driver_lease(state, lease).await?;
+        control_persistence::driver_release_operation::mark_tenant_upgrade_started(
+            &state.persistence.tenant_ledger,
+            &lease.authority,
+            tenant,
+        )
+        .await
+        .map_err(DriverError::internal)?;
+        preparation = exact_release_tenant_preparation(
+            control_persistence::driver_release_operation::release_tenant_preparation(
+                &state.persistence.tenant_ledger,
+                &lease.authority,
+                tenant,
+            )
+            .await
+            .map_err(DriverError::internal)?,
+        )?;
         run_odoo_release_upgrade(
             state,
             tenant,
             lease,
-            &manifest.odoo_runtime.deployment_ref,
+            &selected_runtime_reference(manifest)?,
             extension_volume,
             runtime_role,
             runtime_password,
@@ -1385,7 +1315,7 @@ async fn prepare_release_tenant(
         == control_persistence::driver_release_operation::ReleaseTenantPreparationPhase::Verifying
     {
         renew_release_driver_lease(state, lease).await?;
-        verify_release_database(state, tenant, manifest).await?;
+        verify_release_database(state, tenant, &required_addons).await?;
         renew_release_driver_lease(state, lease).await?;
         preparation = exact_release_tenant_preparation(
             control_persistence::driver_release_operation::advance_release_tenant_preparation(
@@ -1397,7 +1327,7 @@ async fn prepare_release_tenant(
                     control_persistence::driver_release_operation::VerifiedReleaseTenant {
                         odoo_subject_digest: &manifest.odoo_runtime.subject_digest,
                         extension_subject_digest: &manifest.extension_bundle.subject_digest,
-                        addon_versions: &manifest.addons,
+                        addon_versions: &required_addons,
                         postconditions: &manifest.required_postconditions,
                     },
                 ),
@@ -1482,6 +1412,14 @@ struct ReleaseUpgradeJobRequest {
     odoo_configuration: String,
 }
 
+pub(super) fn release_upgrade_command() -> Vec<&'static str> {
+    vec![
+        "/bin/sh",
+        "-ec",
+        "exec odoo --database=\"$MB_ODOO_DATABASE\" --stop-after-init --no-http --no-database-list --addons-path=/opt/mb-extension/addons,/usr/lib/python3/dist-packages/odoo/addons --update=all --without-demo=all",
+    ]
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "the pure builder records one explicit immutable dispatch boundary"
@@ -1508,10 +1446,7 @@ fn release_upgrade_job_request(
         ),
         body: json!({
             "Image":image,
-            "Cmd":[
-                "/bin/sh","-ec",
-                "exec odoo --database=\"$MB_ODOO_DATABASE\" --stop-after-init --no-http --no-database-list --addons-path=/opt/mb-extension/addons,/usr/lib/python3/dist-packages/odoo/addons --update=all --without-demo=all"
-            ],
+            "Cmd": release_upgrade_command(),
             "Env":[
                 format!("MB_ODOO_DATABASE={}",tenant.database_ref),
                 format!("HOST={postgres_host}"),
@@ -1614,14 +1549,51 @@ async fn run_odoo_release_upgrade(
 async fn verify_release_database(
     state: &DriverState,
     tenant: &ReleaseTenant,
-    manifest: &control_domain::release::ApplicationReleaseManifest,
+    required_addons: &std::collections::BTreeMap<String, String>,
 ) -> Result<(), DriverError> {
     let pool = database_pool(state, &tenant.database_ref).await?;
     control_persistence::driver_release_database_identity::ReleaseDatabaseIdentityReader::new(pool)
-        .verify(tenant.workshop_id, &manifest.addons)
+        .verify(tenant.workshop_id, required_addons)
         .await
         .map(|_| ())
         .map_err(DriverError::internal)
+}
+
+/// Rebuilds retained runtime files from the existing credential, never rotating it.
+pub(super) fn restore_retained_runtime_configuration(
+    state: &DriverState,
+    image: &str,
+    role: &str,
+    expected_digest: &str,
+) -> Result<(), DriverError> {
+    if !control_persistence::driver_postgres::safe_identifier(role) {
+        return Err(DriverError::internal("retained runtime role is invalid"));
+    }
+    let directory = runtime_secret_root(&state.config.job_secret_root)
+        .ok_or_else(|| DriverError::internal("retained runtime secret root is invalid"))?
+        .join("releases");
+    let password = std::fs::read_to_string(directory.join(role)).map_err(DriverError::internal)?;
+    let password = password.trim();
+    if password.is_empty()
+        || release_runtime_config_digest(state, image, role, password) != expected_digest
+    {
+        return Err(DriverError::internal(
+            "retained runtime credential differs from its recorded configuration",
+        ));
+    }
+    let bridge = std::fs::read_to_string(&state.config.odoo_bridge_token_path)
+        .map_err(DriverError::internal)?;
+    if bridge.trim().is_empty() {
+        return Err(DriverError::internal(
+            "retained runtime bridge credential is absent",
+        ));
+    }
+    write_protected_configuration(
+        &directory.join(format!("{role}.conf")),
+        &odoo_configuration(state, role, password)?,
+    )
+    .map_err(DriverError::internal)?;
+    write_secret(&directory.join("bridge-token"), bridge.trim()).map_err(DriverError::internal)
 }
 
 async fn ensure_release_runtime(
@@ -1637,6 +1609,15 @@ async fn ensure_release_runtime(
         .expect("validated job-secret root has a parent")
         .join("releases");
     secure_directory(&release_secret_directory).map_err(DriverError::internal)?;
+    // Initial release preparation precedes the first tenant provisioning, which
+    // normally creates this directory. Docker still requires the empty mount
+    // source to exist before it can start the bootstrap runtime.
+    secure_directory(
+        &runtime_secret_root(&state.config.job_secret_root)
+            .expect("validated job-secret root has a parent")
+            .join("odoo-clients"),
+    )
+    .map_err(DriverError::internal)?;
     let configuration_name = format!("{runtime_role}.conf");
     write_protected_configuration(
         &release_secret_directory.join(&configuration_name),
@@ -1823,7 +1804,7 @@ pub(super) async fn smoke_release_runtime_identity(
             database_ref,
             &tenant_bridge_token,
             None,
-        )
+        )?
         .with_current_trace_context()
         .send()
         .await;
@@ -1872,7 +1853,7 @@ pub(super) async fn observe_release_runtime_identity_once(
         database_ref,
         tenant_bridge_token,
         None,
-    )
+    )?
     .with_current_trace_context()
     .send()
     .await;
@@ -1889,211 +1870,6 @@ pub(super) async fn observe_release_runtime_identity_once(
     Ok(body.get("status").and_then(Value::as_str) == Some("ready")
         && body.get("database").and_then(Value::as_str) == Some(database_ref)
         && body.get("workshop_id").and_then(Value::as_str) == Some(workshop.to_string().as_str()))
-}
-
-async fn activate_release_routes(
-    state: &DriverState,
-    runtime_container: &str,
-    tenants: &[ReleaseTenant],
-    lease: &ReleaseDriverLease,
-    gateway_identity: &ReleaseGatewayGenerationIdentity,
-) -> Result<String, DriverError> {
-    for tenant in tenants {
-        require_release_route_reservation(lease, tenant.workshop_id)?;
-    }
-    renew_release_driver_lease(state, lease).await?;
-    let selected = selected_route_root(&state.config.route_root)?;
-    let mut replacements = Vec::with_capacity(tenants.len());
-    for tenant in tenants {
-        let backup = selected.join(format!("{}.recovery.bak", tenant.workshop_id));
-        let previous = std::fs::read(&backup).map_err(DriverError::internal)?;
-        let previous_text = std::str::from_utf8(&previous)
-            .map_err(|_| DriverError::internal("saved tenant route is not UTF-8"))?;
-        let candidate = select_odoo_route_upstream(previous_text, runtime_container)?.into_bytes();
-        replacements.push(ReleaseRouteCandidate::new(
-            tenant.workshop_id,
-            previous,
-            candidate,
-        ));
-    }
-    let digest = route_set_digest(
-        replacements
-            .iter()
-            .map(|candidate| (candidate.workshop_id(), candidate.candidate())),
-    );
-    if gateway_identity.gateway_configuration_digest != digest {
-        return Err(DriverError::internal(
-            "release gateway identity differs from its route candidate",
-        ));
-    }
-    let generation_path = selected.join(RELEASE_GATEWAY_GENERATION_FILE);
-    let previous_generation = std::fs::read(&generation_path).ok();
-    let generation = release_gateway_generation_config(gateway_identity)?;
-    let mut effects = LiveReleaseRoutePublication {
-        state,
-        lease,
-        selected: &selected,
-        generation_path: &generation_path,
-    };
-    crate::release_orchestration::publish_release_routes(
-        &mut effects,
-        &replacements,
-        generation.as_bytes(),
-        previous_generation.as_deref(),
-        &digest,
-    )
-    .await
-    .map_err(|error| match error {
-        ReleaseRoutePublicationError::Effect(error) => error,
-        ReleaseRoutePublicationError::Recovery { recovery, .. } => recovery,
-    })?;
-    Ok(digest)
-}
-
-struct LiveReleaseRoutePublication<'a> {
-    state: &'a DriverState,
-    lease: &'a ReleaseDriverLease,
-    selected: &'a Path,
-    generation_path: &'a Path,
-}
-
-#[async_trait]
-impl ReleaseRoutePublicationPort for LiveReleaseRoutePublication<'_> {
-    type Error = DriverError;
-
-    async fn write_route(
-        &mut self,
-        workshop_id: Uuid,
-        candidate: &[u8],
-    ) -> Result<(), Self::Error> {
-        renew_release_driver_lease(self.state, self.lease).await?;
-        let path = self.selected.join(format!("{workshop_id}.conf"));
-        let temporary = self.selected.join(format!("{workshop_id}.release.tmp"));
-        write_gateway_file(&temporary, candidate).map_err(DriverError::internal)?;
-        std::fs::rename(&temporary, &path).map_err(DriverError::internal)
-    }
-
-    async fn write_generation(&mut self, generation: &[u8]) -> Result<(), Self::Error> {
-        let temporary = self
-            .selected
-            .join(format!("{RELEASE_GATEWAY_GENERATION_FILE}.tmp"));
-        write_gateway_file(&temporary, generation).map_err(DriverError::internal)?;
-        std::fs::rename(&temporary, self.generation_path).map_err(DriverError::internal)
-    }
-
-    async fn reload(&mut self, digest: &str) -> Result<(), Self::Error> {
-        renew_release_driver_lease(self.state, self.lease).await?;
-        reload_gateway_runtime(self.state, digest).await
-    }
-
-    async fn restore_route(
-        &mut self,
-        workshop_id: Uuid,
-        previous: &[u8],
-    ) -> Result<(), Self::Error> {
-        renew_release_driver_lease(self.state, self.lease).await?;
-        let maintenance = previous_route_maintenance(previous)?;
-        write_gateway_file(
-            &self.selected.join(format!("{workshop_id}.conf")),
-            maintenance,
-        )
-        .map_err(DriverError::internal)
-    }
-
-    async fn restore_generation(&mut self, previous: Option<&[u8]>) -> Result<(), Self::Error> {
-        restore_release_gateway_identity(self.generation_path, previous)
-    }
-}
-
-async fn remove_release_route_backups(
-    state: &DriverState,
-    lease: &ReleaseDriverLease,
-    tenants: &[ReleaseTenant],
-) -> Result<(), DriverError> {
-    let selected = selected_route_root(&state.config.route_root)?;
-    for tenant in tenants {
-        renew_release_driver_lease(state, lease).await?;
-        let backup = selected.join(format!("{}.recovery.bak", tenant.workshop_id));
-        match std::fs::remove_file(backup) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(DriverError::internal(error)),
-        }
-    }
-    renew_release_driver_lease(state, lease).await
-}
-
-fn restore_release_gateway_identity(
-    path: &Path,
-    previous: Option<&[u8]>,
-) -> Result<(), DriverError> {
-    if let Some(previous) = previous {
-        write_gateway_file(path, previous).map_err(DriverError::internal)
-    } else {
-        match std::fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(DriverError::internal(error)),
-        }
-    }
-}
-
-async fn publish_release_gateway_identity(
-    state: &DriverState,
-    lease: &ReleaseDriverLease,
-    identity: &ReleaseGatewayGenerationIdentity,
-) -> Result<(), DriverError> {
-    let selected = selected_route_root(&state.config.route_root)?;
-    let path = selected.join(RELEASE_GATEWAY_GENERATION_FILE);
-    let temporary = selected.join(format!("{RELEASE_GATEWAY_GENERATION_FILE}.tmp"));
-    let previous = std::fs::read(&path).ok();
-    renew_release_driver_lease(state, lease).await?;
-    write_gateway_file(&temporary, release_gateway_generation_config(identity)?)
-        .map_err(DriverError::internal)?;
-    std::fs::rename(&temporary, &path).map_err(DriverError::internal)?;
-    renew_release_driver_lease(state, lease).await?;
-    if let Err(error) = reload_gateway_runtime(state, &identity.gateway_configuration_digest).await
-    {
-        restore_release_gateway_identity(&path, previous.as_deref())?;
-        return Err(error);
-    }
-    renew_release_driver_lease(state, lease).await
-}
-
-fn require_release_route_reservation(
-    lease: &ReleaseDriverLease,
-    workshop: Uuid,
-) -> Result<(), DriverError> {
-    if lease.reserved_workshops.binary_search(&workshop).is_err() {
-        return Err(DriverError::internal(
-            "release attempted a route effect outside its frozen reservation",
-        ));
-    }
-    Ok(())
-}
-
-async fn enter_release_maintenance(
-    state: &DriverState,
-    workshop: Uuid,
-    lease: &ReleaseDriverLease,
-) -> Result<Vec<u8>, DriverError> {
-    require_release_route_reservation(lease, workshop)?;
-    renew_release_driver_lease(state, lease).await?;
-    let previous = enter_workshop_maintenance(state, workshop).await?;
-    renew_release_driver_lease(state, lease).await?;
-    Ok(previous)
-}
-
-async fn leave_release_maintenance(
-    state: &DriverState,
-    workshop: Uuid,
-    previous: &[u8],
-    lease: &ReleaseDriverLease,
-) -> Result<(), DriverError> {
-    require_release_route_reservation(lease, workshop)?;
-    renew_release_driver_lease(state, lease).await?;
-    leave_workshop_maintenance(state, workshop, previous).await?;
-    renew_release_driver_lease(state, lease).await
 }
 
 fn release_tenant_evidence(tenants: &[ReleaseTenant]) -> Value {
@@ -2113,72 +1889,6 @@ fn release_tenant_evidence(tenants: &[ReleaseTenant]) -> Value {
     )
 }
 
-fn planned_release_route_digest(
-    state: &DriverState,
-    runtime_container: &str,
-    tenants: &[ReleaseTenant],
-) -> Result<String, DriverError> {
-    let selected = selected_route_root(&state.config.route_root)?;
-    let mut routes = Vec::with_capacity(tenants.len());
-    for tenant in tenants {
-        let previous = std::fs::read(selected.join(format!("{}.recovery.bak", tenant.workshop_id)))
-            .map_err(DriverError::internal)?;
-        let candidate = select_odoo_route_upstream(
-            std::str::from_utf8(&previous)
-                .map_err(|_| DriverError::internal("saved tenant route is not UTF-8"))?,
-            runtime_container,
-        )?;
-        routes.push((tenant.workshop_id, candidate.into_bytes()));
-    }
-    Ok(route_set_digest(
-        routes
-            .iter()
-            .map(|(workshop, route)| (*workshop, route.as_slice())),
-    ))
-}
-
-fn select_odoo_route_upstream(
-    previous: &str,
-    runtime_container: &str,
-) -> Result<String, DriverError> {
-    let marker = "set $tenant_upstream \"";
-    let start = previous
-        .find(marker)
-        .map(|index| index + marker.len())
-        .ok_or_else(|| DriverError::internal("saved tenant route has no Odoo upstream"))?;
-    let relative_end = previous[start..]
-        .find(":8069\";")
-        .ok_or_else(|| DriverError::internal("saved tenant route has no Odoo upstream"))?;
-    let end = start + relative_end + ":8069".len();
-    let mut selected = previous.to_owned();
-    selected.replace_range(start..end, &format!("{runtime_container}:8069"));
-    Ok(selected)
-}
-
-fn observed_release_route_digest(
-    state: &DriverState,
-    tenants: &[ReleaseTenant],
-) -> Result<Option<String>, DriverError> {
-    let selected = selected_route_root(&state.config.route_root)?;
-    let mut routes = Vec::with_capacity(tenants.len());
-    for tenant in tenants {
-        let path = selected.join(format!("{}.conf", tenant.workshop_id));
-        let route = std::fs::read(path).map_err(DriverError::internal)?;
-        if route
-            .windows("Retry-After".len())
-            .any(|value| value == b"Retry-After")
-        {
-            return Ok(None);
-        }
-        routes.push((tenant.workshop_id, route));
-    }
-    Ok(Some(route_set_digest(
-        routes
-            .iter()
-            .map(|(workshop, route)| (*workshop, route.as_slice())),
-    )))
-}
-
 pub(super) fn route_set_digest<'a>(routes: impl Iterator<Item = (Uuid, &'a [u8])>) -> String {
     let digest_input = routes
         .map(|(workshop, route)| format!("{workshop}:{}", String::from_utf8_lossy(route)))
@@ -2187,22 +1897,146 @@ pub(super) fn route_set_digest<'a>(routes: impl Iterator<Item = (Uuid, &'a [u8])
     format!("sha256:{:x}", Sha256::digest(digest_input.as_bytes()))
 }
 
-fn previous_route_maintenance(previous: &[u8]) -> Result<Vec<u8>, DriverError> {
-    let text = std::str::from_utf8(previous)
-        .map_err(|_| DriverError::internal("saved tenant route is not UTF-8"))?;
-    let hostnames = text
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("server_name "))
-        .map(|value| value.trim_end_matches(';'))
-        .collect::<Vec<_>>();
-    if hostnames.is_empty() {
-        return Err(DriverError::internal("saved tenant route has no hostname"));
+/// Forward recovery is entered only while the HTTP handler owns the shared
+/// cross-process host guard. It observes a never-started candidate; it does not
+/// manufacture a prepared slot or perform Docker effects before reacquisition.
+pub(super) async fn reacquire_observed_initial(
+    state: &DriverState,
+    _host_guard: &host_guard::SharedOdooHostGuard,
+    request: &control_persistence::driver_release_operation::AdmissionRequest<'_>,
+) -> Result<Option<control_persistence::driver_release_operation::Lease>, DriverError> {
+    if !matches!(state.backend, RuntimeBackend::Docker) {
+        return Ok(None);
     }
-    Ok(hostnames
-        .iter()
-        .map(|name| format!("server {{\n  listen 8080;\n  server_name {name};\n  add_header Retry-After 120 always;\n  location / {{ return 503; }}\n}}\n"))
-        .collect::<String>()
-        .into_bytes())
+    let Some(context) =
+        control_persistence::driver_release_operation::initial_forward_recovery_context(
+            &state.persistence.store,
+            request,
+        )
+        .await
+        .map_err(DriverError::internal)?
+    else {
+        return Ok(None);
+    };
+    let manifest: control_domain::release::ApplicationReleaseManifest =
+        serde_json::from_value(context.manifest.clone()).map_err(DriverError::internal)?;
+    manifest.validate().map_err(DriverError::internal)?;
+    let (runtime, extension, _) =
+        crate::release_orchestration::selected_release_platform(&manifest)
+            .map_err(DriverError::internal)?;
+    if context.extension_manifest_digest != extension.manifest_digest
+        || context.payload_digest != extension.payload_digest
+    {
+        return Ok(None);
+    }
+    let image_ref = selected_runtime_reference(&manifest)?;
+    let role = release_runtime_role(&manifest.odoo_runtime.subject_digest);
+    let secrets = runtime_secret_root(&state.config.job_secret_root)
+        .expect("validated job-secret root has a parent")
+        .join("releases");
+    let credential_path = secrets.join(&role);
+    let metadata = std::fs::symlink_metadata(&credential_path).map_err(DriverError::internal)?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > 4096 {
+        return Ok(None);
+    }
+    let password = std::fs::read_to_string(&credential_path).map_err(DriverError::internal)?;
+    let password = password.trim_end_matches(['\r', '\n']);
+    let config_digest = release_runtime_config_digest(state, &image_ref, &role, password);
+    let configuration_name = format!("{role}.conf");
+    let configuration =
+        std::fs::read(secrets.join(&configuration_name)).map_err(DriverError::internal)?;
+    if configuration != odoo_configuration(state, &role, password)?.as_bytes() {
+        return Ok(None);
+    }
+    let role_valid = sqlx::query_scalar::<_, bool>(
+        "select exists(select 1 from pg_roles where rolname=$1 and rolcanlogin and not rolsuper and not rolcreatedb and not rolcreaterole and not rolreplication and not rolbypassrls)",
+    ).bind(&role).fetch_one(&state.persistence.postgres).await.map_err(DriverError::internal)?;
+    if !role_valid {
+        return Ok(None);
+    }
+    let response = state
+        .transport
+        .runtime
+        .client
+        .get(
+            state
+                .transport
+                .runtime
+                .endpoint(&format!("/volumes/{}", context.volume_name)),
+        )
+        .send()
+        .await
+        .map_err(DriverError::internal)?;
+    if !response.status().is_success() {
+        return Ok(None);
+    }
+    let volume: Value = response.json().await.map_err(DriverError::internal)?;
+    if volume.get("Name").and_then(Value::as_str) != Some(context.volume_name.as_str())
+        || volume.pointer("/Labels/mb.kind").and_then(Value::as_str) != Some("odoo-extension")
+        || volume
+            .pointer("/Labels/mb.workspace")
+            .and_then(Value::as_str)
+            != Some(state.config.workspace_namespace.as_str())
+        || volume
+            .pointer("/Labels/mb.extension-manifest")
+            .and_then(Value::as_str)
+            != Some(extension.manifest_digest.as_str())
+        || volume.pointer("/Labels/mb.payload").and_then(Value::as_str)
+            != Some(extension.payload_digest.as_str())
+    {
+        return Ok(None);
+    }
+    let mut candidate = None;
+    for slot in ["blue", "green"] {
+        let name = state.config.docker_resource(format!("odoo-{slot}"));
+        if docker_container_exists(state, &name).await? {
+            if candidate.is_some() {
+                return Ok(None);
+            }
+            candidate = Some((
+                slot,
+                name.clone(),
+                docker_inspect_container(state, &name).await?,
+            ));
+        }
+    }
+    let Some((slot, name, inspect)) = candidate else {
+        return Ok(None);
+    };
+    let candidate_id = super::initial_release_recovery::inspect_created_candidate(
+        &inspect,
+        &super::initial_release_recovery::CandidateExpectation {
+            name: &name,
+            image_ref: &image_ref,
+            image_config: &runtime.config_digest,
+            config_digest: &config_digest,
+            extension_volume: &context.volume_name,
+            odoo_data_volume: &state.config.odoo_volume,
+            runtime_secret_source: &state.config.runtime_secret_source,
+            network: &state.config.docker_network,
+            role: &role,
+            control_url: &state.config.control_internal_url,
+            configuration_name: &configuration_name,
+            workspace: &state.config.workspace_namespace,
+            postgres_host: &state.config.postgres_host,
+            postgres_port: &state.config.postgres_port.to_string(),
+        },
+    )?;
+    let observation = json!({
+        "runtime_container_id":candidate_id,"runtime_container_name":name,"slot":slot,
+        "runtime_image_ref":image_ref,"runtime_image_config_digest":runtime.config_digest,
+        "runtime_config_digest":config_digest,"runtime_role":role,
+        "extension_manifest_digest":extension.manifest_digest,"payload_digest":extension.payload_digest,
+    });
+    let result = control_persistence::driver_release_operation::reacquire_observed_initial(
+        &state.persistence.store,
+        request,
+        &context,
+        &observation,
+    )
+    .await
+    .map_err(DriverError::internal)?;
+    Ok(result.into_authority())
 }
 
 #[cfg(test)]
@@ -2216,153 +2050,12 @@ mod tests {
         request: StdMutex<Option<ReleaseUpgradeJobRequest>>,
     }
 
-    const ROLLBACK_STEPS: [&str; 9] = [
-        "admit",
-        "restore",
-        "apply",
-        "drain",
-        "verify",
-        "smoke",
-        "read_previous_route",
-        "leave_maintenance",
-        "record",
-    ];
-
-    struct RecordingRollbackEffects {
-        events: StdMutex<Vec<&'static str>>,
-        fail_at: Option<&'static str>,
-        verified: bool,
-        recorded: bool,
-    }
-
-    impl RecordingRollbackEffects {
-        fn successful() -> Self {
-            Self {
-                events: StdMutex::new(Vec::new()),
-                fail_at: None,
-                verified: true,
-                recorded: true,
-            }
-        }
-
-        fn record_step(&self, step: &'static str) -> Result<(), DriverError> {
-            self.events.lock().unwrap().push(step);
-            if self.fail_at == Some(step) {
-                Err(DriverError::internal("injected rollback effect failure"))
-            } else {
-                Ok(())
-            }
-        }
-
-        fn recorded_events(&self) -> Vec<&'static str> {
-            self.events.lock().unwrap().clone()
-        }
-    }
-
-    struct RecordedAdmission;
-    struct RecordedRollback;
-
-    #[async_trait]
-    impl ReleaseRollbackEffects for RecordingRollbackEffects {
-        type Admitted = RecordedAdmission;
-        type Applied = RecordedRollback;
-
-        async fn admit(&self) -> Result<Self::Admitted, DriverError> {
-            self.record_step("admit")?;
-            Ok(RecordedAdmission)
-        }
-
-        async fn restore(&self, _admitted: &Self::Admitted) -> Result<(), DriverError> {
-            self.record_step("restore")
-        }
-
-        async fn apply(&self, _admitted: Self::Admitted) -> Result<Self::Applied, DriverError> {
-            self.record_step("apply")?;
-            Ok(RecordedRollback)
-        }
-
-        async fn drain(&self, _rollback: &Self::Applied) -> Result<(), DriverError> {
-            self.record_step("drain")
-        }
-
-        async fn verify(&self, _rollback: &Self::Applied) -> Result<bool, DriverError> {
-            self.record_step("verify")?;
-            Ok(self.verified)
-        }
-
-        async fn smoke(&self, _rollback: &Self::Applied) -> Result<(), DriverError> {
-            self.record_step("smoke")
-        }
-
-        async fn read_previous_route(
-            &self,
-            _rollback: &Self::Applied,
-        ) -> Result<Vec<u8>, DriverError> {
-            self.record_step("read_previous_route")?;
-            Ok(b"previous route".to_vec())
-        }
-
-        async fn leave_maintenance(
-            &self,
-            _rollback: &Self::Applied,
-            previous_route: &[u8],
-        ) -> Result<(), DriverError> {
-            assert_eq!(previous_route, b"previous route");
-            self.record_step("leave_maintenance")
-        }
-
-        async fn record(&self, _rollback: &Self::Applied) -> Result<bool, DriverError> {
-            self.record_step("record")?;
-            Ok(self.recorded)
-        }
-    }
-
     #[async_trait]
     impl ReleaseUpgradeDispatcher for RecordingReleaseUpgradeDispatcher {
         async fn dispatch(&self, request: ReleaseUpgradeJobRequest) -> Result<(), DriverError> {
             *self.request.lock().unwrap() = Some(request);
             Ok(())
         }
-    }
-
-    #[tokio::test]
-    async fn rollback_effects_execute_in_exact_reauthenticated_order() {
-        let effects = RecordingRollbackEffects::successful();
-        execute_release_rollback(&effects).await.unwrap();
-        assert_eq!(effects.recorded_events(), ROLLBACK_STEPS);
-    }
-
-    #[tokio::test]
-    async fn rollback_effect_failures_stop_every_later_effect() {
-        for (failure_index, failure) in ROLLBACK_STEPS.into_iter().enumerate() {
-            let effects = RecordingRollbackEffects {
-                fail_at: Some(failure),
-                ..RecordingRollbackEffects::successful()
-            };
-            assert!(execute_release_rollback(&effects).await.is_err());
-            assert_eq!(
-                effects.recorded_events(),
-                ROLLBACK_STEPS[..=failure_index],
-                "rollback continued after {failure} failed"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn rollback_refuses_unverified_privileges_and_unrecorded_completion() {
-        let unverified = RecordingRollbackEffects {
-            verified: false,
-            ..RecordingRollbackEffects::successful()
-        };
-        assert!(execute_release_rollback(&unverified).await.is_err());
-        assert_eq!(unverified.recorded_events(), ROLLBACK_STEPS[..=4]);
-
-        let unrecorded = RecordingRollbackEffects {
-            recorded: false,
-            ..RecordingRollbackEffects::successful()
-        };
-        assert!(execute_release_rollback(&unrecorded).await.is_err());
-        assert_eq!(unrecorded.recorded_events(), ROLLBACK_STEPS);
     }
 
     #[tokio::test]
@@ -2431,7 +2124,7 @@ mod tests {
         let inspect = json!({
             "State":{"Running":true},"Config":{"Image":image},"Image":config,
             "HostConfig":{"ReadonlyRootfs":true},
-            "Mounts":[{"Source":volume,"Destination":"/opt/mb-extension","RW":false}]
+            "Mounts":[{"Type":"volume","Name":volume,"Source":"/data/docker/volumes/example/_data","Destination":"/opt/mb-extension","RW":false}]
         });
         assert!(initial_runtime_inspection_matches(
             &inspect, &image, &config, volume,
@@ -2460,21 +2153,31 @@ mod tests {
     }
 
     #[test]
-    fn engine_identity_binds_subject_selected_manifest_and_configuration() {
+    fn engine_identity_accepts_classic_store_and_requires_exact_pulled_digest() {
         let subject = format!("sha256:{}", "a".repeat(64));
         let manifest = format!("sha256:{}", "b".repeat(64));
         let config = format!("sha256:{}", "c".repeat(64));
         let inspect = json!({
             "Id":config,
             "RepoDigests":[format!("registry.example/odoo@{subject}")],
-            "Descriptor":{"digest":manifest}
+            "Descriptor":null
         });
-        assert!(verify_engine_image_identity(&inspect, &subject, &manifest, &config).is_ok());
-
-        let mut wrong_manifest = inspect;
-        wrong_manifest["Descriptor"]["digest"] = json!(format!("sha256:{}", "d".repeat(64)));
+        assert!(verify_engine_image_identity(&inspect, &subject, &config).is_ok());
+        assert!(verify_engine_image_identity(&inspect, &manifest, &config).is_err());
+        let selected =
+            json!({"Id":config,"RepoDigests":[format!("registry.example/odoo@{manifest}")]});
+        assert!(verify_selected_engine_image_identity(&selected, &manifest, &config).is_ok());
+        let mut mismatched_descriptor = selected.clone();
+        mismatched_descriptor["Descriptor"] = json!({"digest":subject});
         assert!(
-            verify_engine_image_identity(&wrong_manifest, &subject, &manifest, &config).is_err()
+            verify_selected_engine_image_identity(&mismatched_descriptor, &manifest, &config)
+                .is_err()
+        );
+        assert!(verify_engine_image_identity(&selected, &manifest, &subject).is_err());
+        assert_eq!(
+            selected_image_reference(&format!("registry.example:5000/odoo@{subject}"), &manifest)
+                .unwrap(),
+            format!("registry.example:5000/odoo@{manifest}")
         );
     }
 

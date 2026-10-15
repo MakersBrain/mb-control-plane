@@ -35,6 +35,7 @@ tracing-opentelemetry = "0.33"
 utoipa = { version = "5", features = ["axum_extras", "uuid", "time", "preserve_order"] }
 url.workspace = true
 uuid.workspace = true
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 aws-lc-rs = "1"

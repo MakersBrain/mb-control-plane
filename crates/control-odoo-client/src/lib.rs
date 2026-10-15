@@ -11,6 +11,25 @@ use uuid::Uuid;
 use control_domain::IntegrationError;
 use futures_util::StreamExt as _;
 
+/// Builds the exact trusted tenant database filter accepted by the Odoo bridge.
+///
+/// # Errors
+/// Returns `ContractDrift` unless the reference is `mb_` followed by 32 lowercase hex digits.
+pub fn trusted_database_filter(
+    database_ref: &str,
+) -> Result<reqwest::header::HeaderValue, IntegrationError> {
+    if database_ref.len() != 35
+        || !database_ref.starts_with("mb_")
+        || !database_ref[3..]
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    {
+        return Err(IntegrationError::ContractDrift);
+    }
+    reqwest::header::HeaderValue::from_str(&format!(r"^{database_ref}\Z"))
+        .map_err(|_| IntegrationError::ContractDrift)
+}
+
 fn classify_status(status: reqwest::StatusCode) -> IntegrationError {
     match status.as_u16() {
         400 | 409 | 422 => IntegrationError::Rejected,
@@ -57,6 +76,7 @@ pub struct OdooClient {
     base_url: Url,
     authorization: reqwest::header::HeaderValue,
     database_filter: Option<reqwest::header::HeaderValue>,
+    database_name: Option<reqwest::header::HeaderValue>,
     timeout: Duration,
 }
 
@@ -311,26 +331,20 @@ impl OdooClient {
             .map_err(|_| IntegrationError::ContractDrift)?;
         authorization.set_sensitive(true);
         let database_filter = if let Some(database_ref) = database_ref {
-            if database_ref.len() != 35
-                || !database_ref.starts_with("mb_")
-                || !database_ref[3..]
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-            {
-                return Err(IntegrationError::ContractDrift);
-            }
-            Some(
-                reqwest::header::HeaderValue::from_str(&format!(r"^{database_ref}\Z"))
-                    .map_err(|_| IntegrationError::ContractDrift)?,
-            )
+            Some(trusted_database_filter(database_ref)?)
         } else {
             None
         };
+        let database_name = database_ref
+            .map(reqwest::header::HeaderValue::from_str)
+            .transpose()
+            .map_err(|_| IntegrationError::ContractDrift)?;
         Ok(Self {
             http,
             base_url,
             authorization,
             database_filter,
+            database_name,
             timeout,
         })
     }
@@ -341,8 +355,12 @@ impl OdooClient {
             .request(method, url)
             .header(reqwest::header::AUTHORIZATION, self.authorization.clone())
             .timeout(self.timeout);
-        if let Some(database_filter) = &self.database_filter {
-            request.header("x-odoo-dbfilter", database_filter.clone())
+        if let (Some(database_filter), Some(database_name)) =
+            (&self.database_filter, &self.database_name)
+        {
+            request
+                .header("x-odoo-dbfilter", database_filter.clone())
+                .header("x-odoo-database", database_name.clone())
         } else {
             request
         }
@@ -708,6 +726,10 @@ mod tests {
             first_request.headers()["x-odoo-dbfilter"],
             r"^mb_00000000000000000000000000000001\Z"
         );
+        assert_eq!(
+            first_request.headers()["x-odoo-database"],
+            "mb_00000000000000000000000000000001"
+        );
         assert_eq!(first_request.timeout(), Some(&Duration::from_secs(11)));
         assert_eq!(
             second_request.headers()[reqwest::header::AUTHORIZATION],
@@ -716,6 +738,10 @@ mod tests {
         assert_eq!(
             second_request.headers()["x-odoo-dbfilter"],
             r"^mb_00000000000000000000000000000002\Z"
+        );
+        assert_eq!(
+            second_request.headers()["x-odoo-database"],
+            "mb_00000000000000000000000000000002"
         );
         assert_eq!(second_request.timeout(), Some(&Duration::from_secs(29)));
         assert!(
@@ -728,6 +754,12 @@ mod tests {
             bare_transport_request
                 .headers()
                 .get("x-odoo-dbfilter")
+                .is_none()
+        );
+        assert!(
+            bare_transport_request
+                .headers()
+                .get("x-odoo-database")
                 .is_none()
         );
         assert_eq!(bare_transport_request.timeout(), None);
@@ -781,6 +813,10 @@ mod tests {
             .and(header(
                 "x-odoo-dbfilter",
                 r"^mb_00000000000000000000000000000001\Z",
+            ))
+            .and(header(
+                "x-odoo-database",
+                "mb_00000000000000000000000000000001",
             ))
             .and(body_json(&command))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -871,6 +907,10 @@ mod tests {
             .and(header(
                 "x-odoo-dbfilter",
                 r"^mb_00000000000000000000000000000001\Z",
+            ))
+            .and(header(
+                "x-odoo-database",
+                "mb_00000000000000000000000000000001",
             ))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "applied": true, "epoch": 3

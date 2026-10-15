@@ -52,6 +52,10 @@ pub struct RouteStates {
 }
 
 /// Builds all API route capabilities from startup-validated inputs.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "composition binds startup-validated route capabilities"
+)]
 pub fn route_states(
     store: Store,
     tenant_store: TenantStore,
@@ -148,11 +152,15 @@ pub fn route_states(
         ),
         Arc::new(crate::trace_context::current_trace_context),
     ));
-    let platform_release_mutation = Arc::new(ReleaseMutationState::new(
-        control_persistence::api_platform::PlatformOverviewStore::new(store.clone()),
-        control_persistence::api_platform::PlatformMutationStore::new(store, tenant_store),
-        Arc::new(crate::trace_context::current_trace_context),
-    ));
+    let platform_release_mutation = Arc::new(
+        ReleaseMutationState::new(
+            control_persistence::api_platform::PlatformOverviewStore::new(store.clone()),
+            control_persistence::api_platform::PlatformMutationStore::new(store, tenant_store),
+            Arc::new(crate::trace_context::current_trace_context),
+        )
+        .with_ci(transport.release_ci.clone())
+        .with_local_builds(transport.local_release_builds),
+    );
     RouteStates {
         identity_link,
         operations,

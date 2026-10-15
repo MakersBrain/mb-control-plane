@@ -269,6 +269,7 @@ pub fn success_statuses(path: &str, method: &str) -> &'static [&'static str] {
         | ("/v1/invitations/validate", "post")
         | ("/v1/workshops/{id}/email/smtp", "post")
         | ("/v1/workshops/{id}/email/smtp", "delete") => &["200"],
+        ("/v1/platform/release-builds/{id}/import", "post") => &["200", "201"],
         ("/v1/invitations/{id}", "delete") => &["202", "204"],
         ("/v1/platform/releases/{id}/retry-failed-tenants", "post") => &[],
         ("/v1/identity/link", "post") => &["200", "201", "202"],

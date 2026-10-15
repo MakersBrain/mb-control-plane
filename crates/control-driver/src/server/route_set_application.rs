@@ -11,7 +11,7 @@
 //! only sequences them.
 
 use control_persistence::driver_route_set_publication as publication;
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::Digest as _;
 use uuid::Uuid;
 
@@ -94,6 +94,12 @@ pub(super) async fn admit(
     disposition: &str,
     ttl_seconds: i32,
 ) -> Result<ProjectionAdmission, DriverError> {
+    if let Some(response) = publication::read_current_receipt(store, request, disposition)
+        .await
+        .map_err(internal)?
+    {
+        return Ok(ProjectionAdmission::Replay(response));
+    }
     let kind = RouteSetPublicationKind::Projection;
     let row = publication::admit(store, request).await.map_err(internal)?;
     match row.outcome.as_str() {
@@ -159,7 +165,9 @@ pub(super) async fn admit(
             }
         }
         "protocol_inactive" => Err(internal("route-set publication protocol is inactive")),
-        _ => Err(DriverError::bad("route-set publication admission was invalid")),
+        _ => Err(DriverError::bad(
+            "route-set publication admission was invalid",
+        )),
     }
 }
 
@@ -177,6 +185,36 @@ pub(super) async fn renew(
     Err(internal("route-set publication lease was lost"))
 }
 
+/// Reads the same prior identity from disk and the running gateway worker.
+pub(super) async fn observe_prior(
+    route_root: &std::path::Path,
+    observe_gateway: impl AsyncFnOnce() -> Result<
+        crate::route_generation_fs::RunningRouteWorkerIdentity,
+        DriverError,
+    >,
+) -> Result<(route_generation_fs::PriorSelector, Value), DriverError> {
+    use crate::route_generation_fs::RunningRouteWorkerIdentity;
+    let prior = route_generation_fs::observe_current_selector(route_root).map_err(internal)?;
+    let identity =
+        crate::startup_generation_fs::observe_prior_route_worker_identity(route_root, &prior)
+            .map_err(internal)?
+            .ok_or_else(|| {
+                internal("route publication requires an initialized gateway identity")
+            })?;
+    if observe_gateway().await? != identity
+        || route_generation_fs::observe_current_selector(route_root).map_err(internal)? != prior
+    {
+        return Err(internal("prior gateway identity or selector changed"));
+    }
+    let value = match identity {
+        RunningRouteWorkerIdentity::Startup(value) => serde_json::to_value(value),
+        RunningRouteWorkerIdentity::RouteSet(value) => serde_json::to_value(value),
+        RunningRouteWorkerIdentity::ReleaseOverlay(value) => serde_json::to_value(value),
+    }
+    .map_err(internal)?;
+    Ok((prior, value))
+}
+
 /// Publishes the frozen snapshot as one immutable generation and completes the
 /// publication.
 ///
@@ -189,9 +227,15 @@ pub(super) async fn publish(
     lease: &ProjectionLease,
     target_rendered: &[u8],
     target_rendered_digest: &str,
-    reload_gateway: impl AsyncFnOnce(&Value) -> Result<(), DriverError>,
+    observe_gateway: impl AsyncFnOnce() -> Result<
+        crate::route_generation_fs::RunningRouteWorkerIdentity,
+        DriverError,
+    >,
+    reload_gateway: impl AsyncFnOnce(
+        &crate::route_generation_fs::RouteSetGenerationIdentity,
+    ) -> Result<(), DriverError>,
 ) -> Result<Value, DriverError> {
-    let prior = route_generation_fs::observe_current_selector(route_root).map_err(internal)?;
+    let (prior, prior_identity) = observe_prior(route_root, observe_gateway).await?;
     publication::record_prior(
         store,
         &lease.durable(),
@@ -199,7 +243,7 @@ pub(super) async fn publish(
             selector: prior.target(),
             directory_device: i64::try_from(prior.directory_device()).map_err(internal)?,
             directory_inode: i64::try_from(prior.directory_inode()).map_err(internal)?,
-            loaded_identity: None,
+            loaded_identity: Some(&prior_identity),
         },
     )
     .await
@@ -240,7 +284,9 @@ pub(super) async fn publish(
                 let rendered_digest = if row.is_target {
                     target_rendered_digest.to_owned()
                 } else {
-                    row.applied_rendered_digest.clone()
+                    row.applied_rendered_digest
+                        .clone()
+                        .ok_or_else(|| internal("carried route baseline is absent"))?
                 };
                 stage_entry(&mut sealer, row, contents)?;
                 publication::record_entry(
@@ -251,7 +297,7 @@ pub(super) async fn publish(
                         projection_generation: row.generation,
                         projection_digest: &row.projection_digest,
                         disposition: &row.disposition,
-                        applied_rendered_digest: Some(row.applied_rendered_digest.as_str()),
+                        applied_rendered_digest: row.applied_rendered_digest.as_deref(),
                         rendered_digest: &rendered_digest,
                     },
                 )
@@ -262,12 +308,16 @@ pub(super) async fn publish(
             after = rows.last().map(|row| row.workshop_id);
         }
         if staged != lease.snapshot_count {
-            return Err(internal("snapshot page count did not match the frozen size"));
+            return Err(internal(
+                "snapshot page count did not match the frozen size",
+            ));
         }
         sealer.finish().map_err(internal)?
     };
 
-    let sealed = directory.seal(plan).map_err(|failure| internal(failure.error))?;
+    let sealed = directory
+        .seal(plan)
+        .map_err(|failure| internal(failure.error))?;
     let evidence = sealed.evidence();
     publication::seal(
         store,
@@ -293,13 +343,8 @@ pub(super) async fn publish(
         .publish(&prior)
         .map_err(|failure| internal(failure.error))?;
     let selected = published.observe_selected().map_err(internal)?;
-    let loaded_identity = json!({
-        "protocol_version": 1,
-        "publication_id": lease.publication_id,
-        "publication_kind": publication_kind(lease.kind),
-        "route_set_digest": selected.identity.route_set_digest,
-    });
-    reload_gateway(&loaded_identity).await?;
+    let loaded_identity = serde_json::to_value(&selected.identity).map_err(internal)?;
+    reload_gateway(&selected.identity).await?;
     publication::observe(
         store,
         &lease.durable(),
@@ -357,7 +402,26 @@ fn stage_entry(
     row: &publication::SnapshotRow,
     contents: Option<&[u8]>,
 ) -> Result<(), DriverError> {
-    let applied = row.applied_rendered_digest.as_str();
+    if row.applied_rendered_digest.is_none() {
+        if !row.is_target || row.disposition != "present" {
+            return Err(internal(
+                "only the first publication target may lack a baseline",
+            ));
+        }
+        return sealer
+            .stage_initial_target_present(
+                row.workshop_id,
+                row.generation,
+                &row.projection_digest,
+                contents.ok_or_else(|| internal("target contents absent"))?,
+            )
+            .map(|_| ())
+            .map_err(internal);
+    }
+    let applied = row
+        .applied_rendered_digest
+        .as_deref()
+        .expect("checked baseline");
     match (row.disposition.as_str(), contents) {
         ("present", Some(contents)) => sealer
             .stage_present(
@@ -402,10 +466,18 @@ fn carry_forward(
         ))
     })?;
     let digest = format!("sha256:{:x}", sha2::Sha256::digest(&contents));
-    if digest != row.applied_rendered_digest {
+    if Some(digest.as_str()) != row.applied_rendered_digest.as_deref() {
         return Err(internal(
             "carried route entry does not match its applied digest",
         ));
     }
     Ok(contents)
 }
+
+#[cfg(test)]
+#[path = "route_set_prior_tests.rs"]
+mod prior_tests;
+
+#[cfg(test)]
+#[path = "route_set_initial_tests.rs"]
+mod initial_tests;

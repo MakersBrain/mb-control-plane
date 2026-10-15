@@ -20,15 +20,15 @@ DEPLOY = CONTROL / "deploy"
 
 def rust_module_files(root: Path) -> list[Path]:
     """Return a Rust module root and every filesystem-backed child module."""
-    module_directory = root.with_suffix("")
+    module_directory = root.parent if root.name == "lib.rs" else root.with_suffix("")
     children = sorted(module_directory.rglob("*.rs")) if module_directory.is_dir() else []
-    return [root, *children]
+    return [root, *(child for child in children if child != root)]
 
 
 def rust_production_module_source(root: Path) -> str:
     """Read a complete Rust module tree while excluding unit-test modules."""
     return "\n".join(
-        path.read_text().split("#[cfg(test)]", 1)[0]
+        re.sub(r"(?ms)^([ \t]*)#\[cfg\(test\)\]\n\1(?:mod \w+;[^\n]*\n|[^\n]*\n.*?^\1}\n)", "", path.read_text())
         for path in rust_module_files(root)
     )
 
@@ -179,7 +179,7 @@ def validate_secret_mounts(
 
 
 def validate_runtime_environment(
-    specification: dict[str, object], compose_text: str
+    specification: dict[str, object], compose_text: str, overlays: list[str] | None = None
 ) -> list[str]:
     errors: list[str] = []
     contracts = specification.get("runtime_environment")
@@ -204,6 +204,12 @@ def validate_runtime_environment(
             errors.append(f"runtime environment contract for {service} has duplicates")
         try:
             actual = compose_service_environment(compose_text, service)
+            for overlay in overlays or []:
+                if re.search(rf"(?m)^  {re.escape(service)}:\n", overlay):
+                    try:
+                        actual.update(compose_service_environment(overlay, service))
+                    except ValueError:
+                        pass
         except ValueError as error:
             errors.append(str(error))
             continue
@@ -312,7 +318,7 @@ def validate_secret_boundaries() -> list[str]:
             "privacy export key boundary is unsafe: "
             f"{export_key_services}"
         )
-    production_part = rust_production_module_source(CONTROL / "src/docker_driver.rs")
+    production_part = rust_production_module_source(CONTROL / "crates/control-driver/src/lib.rs")
     if 'env!("CARGO_PKG_VERSION")' in production_part:
         errors.append("deployment driver uses the Rust package version as artifact identity")
     try:
@@ -488,7 +494,8 @@ def validate() -> list[str]:
         return [str(error)]
 
     errors.extend(
-        validate_runtime_environment(spec, (DEPLOY / "compose.yml").read_text())
+        validate_runtime_environment(spec, (DEPLOY / "compose.yml").read_text(),
+            [(DEPLOY / "compose.workspace.yml").read_text()])
     )
     errors.extend(
         validate_secret_mounts(
@@ -582,7 +589,7 @@ def validate() -> list[str]:
         "src/bin/control-backup-scheduler.rs": ["backup_scheduler"],
         "src/bin/document-extraction-broker.rs": ["document_extraction_broker"],
         "src/bin/control-mail-gateway.rs": ["mail_gateway"],
-        "src/bin/control-worker.rs": [
+        "crates/control-worker/src/runtime.rs": [
             "membership_worker", "provisioning_worker", "invoice_worker",
             "inventory_worker", "email_worker", "reconciliation_worker",
             "lifecycle_worker", "release_worker", "privacy_worker",
@@ -590,6 +597,10 @@ def validate() -> list[str]:
     }
     for source_path, processes in startup_entrypoints.items():
         source_text = (CONTROL / source_path).read_text()
+        if source_path == "crates/control-worker/src/runtime.rs":
+            source_text += (CONTROL / "crates/control-worker/src/queue_policy.rs").read_text()
+            if "control_worker::runtime::run_process" not in (CONTROL / "src/bin/control-worker.rs").read_text():
+                errors.append("control-worker binary bypasses validated process composition")
         if "startup_config::validate_process" not in source_text:
             errors.append(f"{source_path} bypasses the startup configuration gate")
         for process in processes:
@@ -608,6 +619,9 @@ def validate() -> list[str]:
         migrations = sorted((CONTROL / "migrations").glob("[0-9][0-9][0-9][0-9]_*.sql"))
         if not migrations or migrations[-1].stem != embedded.group(1):
             errors.append("embedded schema release is not the newest forward migration")
+
+    if contract.get("schema_compatibility") != f"={contract.get('schema_release')}":
+        errors.append("schema compatibility must name the shipped schema release")
 
     source = set(spec.get("source_environment", []))
     defaults = set(spec.get("implicit_development_defaults", []))

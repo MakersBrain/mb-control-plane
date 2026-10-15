@@ -11,6 +11,7 @@ use control_persistence::worker_release::{self, DriverReceipt, ReleasePersistenc
 use control_persistence::{LeasedOperation, Store};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt as _;
 use uuid::Uuid;
 
 use crate::deployment_driver::{
@@ -260,6 +261,10 @@ async fn preflight(
     let targets = worker_release::preflight_targets(store)
         .await
         .map_err(map_persistence)?;
+    if targets.readiness_inputs["registry"]["version"].as_i64() != Some(i64::from(active_registry))
+    {
+        return Err(IntegrationError::Rejected.into());
+    }
     if targets
         .active_sources
         .iter()
@@ -272,11 +277,19 @@ async fn preflight(
         operation,
         release_id,
         &snapshot.manifest_digest,
-        &targets.tenants,
+        &targets,
     )
     .await
     .map_err(map_persistence)?;
-    if targets.tenants.is_empty() {
+    let reuse_initial_preparation = targets.tenants.is_empty()
+        && worker_release::prepared_initial_receipt_exists(
+            store,
+            release_id,
+            &snapshot.manifest_digest,
+        )
+        .await
+        .map_err(map_persistence)?;
+    if targets.tenants.is_empty() && !reuse_initial_preparation {
         let target = format!("initial/{release_id}");
         let response = release_driver_request_with_key(
             lease(operation),
@@ -385,6 +398,25 @@ async fn activate(
     if run.state == "active" {
         return Ok(());
     }
+    if run.state == "failed" {
+        if !worker_release::preupgrade_abort_eligible(store, operation.id)
+            .await
+            .map_err(map_persistence)?
+        {
+            return Err(IntegrationError::Rejected.into());
+        }
+        // Recovery may restore the previous release, but cannot turn this
+        // failed deployment into successful activation evidence.
+        release_driver_request_with_key(
+            lease(operation),
+            &format!("release-fleet:{}", run.id),
+            &json!({"phase":"adopt-fleet","fleet_run_id":run.id,"release_id":release_id}),
+            deployment_driver,
+            decorate,
+        )
+        .await?;
+        return Err(IntegrationError::Rejected.into());
+    }
     if !matches!(run.state.as_str(), "preparing" | "activating") {
         return Err(IntegrationError::Rejected.into());
     }
@@ -422,21 +454,27 @@ async fn verify_release_provenance(
     manifest: &ApplicationReleaseManifest,
     provenance: &crate::config::ReleaseProvenanceInputs,
 ) -> Result<(), IntegrationError> {
-    run_cosign(
-        &provenance.cosign_executable,
-        &[
-            "verify",
+    let local = local_release_trust(&manifest.extension_bundle.oci_ref, provenance)?;
+    let mut image_arguments = vec!["verify", "--output=json"];
+    if let Some(trust) = local {
+        image_arguments.extend([
+            "--key",
+            &trust.public_key,
+            "--insecure-ignore-tlog",
+            "--allow-http-registry",
+        ]);
+    } else {
+        image_arguments.extend([
             "--certificate-oidc-issuer",
             &provenance.oidc_issuer,
             "--certificate-identity",
             &provenance.identity,
             "--certificate-github-workflow-repository",
             &provenance.repository,
-            "--output=json",
-            &manifest.extension_bundle.oci_ref,
-        ],
-    )
-    .await?;
+        ]);
+    }
+    image_arguments.push(&manifest.extension_bundle.oci_ref);
+    run_cosign(&provenance.cosign_executable, &image_arguments).await?;
     let mut evidence = vec![&manifest.admission_signature];
     for runtime in &manifest.odoo_runtime.platforms {
         evidence.push(&runtime.evidence.sbom);
@@ -449,7 +487,12 @@ async fn verify_release_provenance(
     }
     let mut admission_bundle = None;
     for item in evidence {
-        let bytes = fetch_evidence(&provenance.oras_executable, item).await?;
+        if let Some(trust) = local
+            && !item.reference.starts_with(&trust.repository_prefix)
+        {
+            return Err(IntegrationError::Rejected);
+        }
+        let bytes = fetch_evidence(&provenance.oras_executable, item, local.is_some()).await?;
         if std::ptr::eq(item, &manifest.admission_signature) {
             admission_bundle = Some(bytes);
         }
@@ -469,25 +512,229 @@ async fn verify_release_provenance(
         admission_bundle.ok_or(IntegrationError::ContractDrift)?,
     )
     .map_err(|_| IntegrationError::Unavailable)?;
-    let verification = run_cosign(
-        &provenance.cosign_executable,
-        &[
-            "verify-blob",
-            "--bundle",
-            path_text(&bundle)?,
+    let mut arguments = vec!["verify-blob", "--bundle", path_text(&bundle)?];
+    if let Some(trust) = local {
+        arguments.extend(["--key", &trust.public_key, "--insecure-ignore-tlog"]);
+    } else {
+        arguments.extend([
             "--certificate-oidc-issuer",
             &provenance.oidc_issuer,
             "--certificate-identity",
             &provenance.identity,
             "--certificate-github-workflow-repository",
             &provenance.repository,
-            path_text(&payload)?,
-        ],
-    )
-    .await;
+        ]);
+    }
+    arguments.push(path_text(&payload)?);
+    let verification = run_cosign(&provenance.cosign_executable, &arguments).await;
     let cleanup = std::fs::remove_dir_all(&root);
     verification?;
-    cleanup.map_err(|_| IntegrationError::Unavailable)
+    cleanup.map_err(|_| IntegrationError::Unavailable)?;
+    // Admission binds the expected tuple. Independently resolve its immutable
+    // OCI chain before the driver accepts classic Docker image stores, whose
+    // inspect response does not expose a selected manifest Descriptor.
+    for platform in &manifest.odoo_runtime.platforms {
+        verify_oci_image_chain(
+            &provenance.oras_executable,
+            ImageChain {
+                reference: &manifest.odoo_runtime.deployment_ref,
+                kind: manifest.odoo_runtime.subject_kind,
+                platform: &platform.platform,
+                manifest_digest: &platform.manifest_digest,
+                config_digest: &platform.config_digest,
+            },
+            local_release_trust(&manifest.odoo_runtime.deployment_ref, provenance)?.is_some(),
+        )
+        .await?;
+    }
+    for platform in &manifest.extension_bundle.platforms {
+        verify_oci_image_chain(
+            &provenance.oras_executable,
+            ImageChain {
+                reference: &manifest.extension_bundle.oci_ref,
+                kind: manifest.extension_bundle.subject_kind,
+                platform: &platform.platform,
+                manifest_digest: &platform.manifest_digest,
+                config_digest: &platform.config_digest,
+            },
+            local.is_some(),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+const MAX_OCI_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+
+struct ImageChain<'a> {
+    reference: &'a str,
+    kind: control_domain::release::SubjectKind,
+    platform: &'a control_domain::release::Platform,
+    manifest_digest: &'a str,
+    config_digest: &'a str,
+}
+
+async fn verify_oci_image_chain(
+    oras: &str,
+    chain: ImageChain<'_>,
+    plain_http: bool,
+) -> Result<(), IntegrationError> {
+    let subject = fetch_oci_manifest(oras, chain.reference, plain_http).await?;
+    let (repository, subject_digest) = chain
+        .reference
+        .rsplit_once('@')
+        .ok_or(IntegrationError::ContractDrift)?;
+    validate_oci_subject(&subject, subject_digest, &chain)?;
+    if subject_digest == chain.manifest_digest {
+        validate_oci_selected_manifest(&subject, &chain)
+    } else {
+        let selected_ref = format!("{repository}@{}", chain.manifest_digest);
+        let selected = fetch_oci_manifest(oras, &selected_ref, plain_http).await?;
+        validate_oci_selected_manifest(&selected, &chain)
+    }
+}
+
+async fn fetch_oci_manifest(
+    oras: &str,
+    reference: &str,
+    plain_http: bool,
+) -> Result<Vec<u8>, IntegrationError> {
+    let mut command = tokio::process::Command::new(oras);
+    command.args(["manifest", "fetch"]);
+    if plain_http {
+        command.arg("--plain-http");
+    }
+    let mut child = command
+        .arg(reference)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| IntegrationError::Unavailable)?;
+    let stdout = child.stdout.take().ok_or(IntegrationError::Unavailable)?;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut bytes = Vec::new();
+        stdout
+            .take((MAX_OCI_MANIFEST_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|_| IntegrationError::Unavailable)?;
+        if bytes.is_empty() || bytes.len() > MAX_OCI_MANIFEST_BYTES {
+            return Err(IntegrationError::Rejected);
+        }
+        if !child
+            .wait()
+            .await
+            .map_err(|_| IntegrationError::Unavailable)?
+            .success()
+        {
+            return Err(IntegrationError::Rejected);
+        }
+        Ok(bytes)
+    })
+    .await
+    .map_err(|_| IntegrationError::Unavailable)?
+}
+
+fn checked_oci_manifest(bytes: &[u8], expected_digest: &str) -> Result<Value, IntegrationError> {
+    if bytes.is_empty()
+        || bytes.len() > MAX_OCI_MANIFEST_BYTES
+        || format!("sha256:{:x}", Sha256::digest(bytes)) != expected_digest
+    {
+        return Err(IntegrationError::Rejected);
+    }
+    let value: Value =
+        serde_json::from_slice(bytes).map_err(|_| IntegrationError::ContractDrift)?;
+    if value.get("schemaVersion").and_then(Value::as_u64) != Some(2) {
+        return Err(IntegrationError::ContractDrift);
+    }
+    Ok(value)
+}
+
+fn validate_oci_subject(
+    bytes: &[u8],
+    subject_digest: &str,
+    chain: &ImageChain<'_>,
+) -> Result<(), IntegrationError> {
+    use control_domain::release::SubjectKind;
+    let subject = checked_oci_manifest(bytes, subject_digest)?;
+    match chain.kind {
+        SubjectKind::ImageManifest => {
+            if subject_digest != chain.manifest_digest {
+                return Err(IntegrationError::Rejected);
+            }
+            validate_oci_selected_manifest(bytes, chain)
+        }
+        SubjectKind::ImageIndex => {
+            if !matches!(
+                subject.get("mediaType").and_then(Value::as_str),
+                Some(
+                    "application/vnd.oci.image.index.v1+json"
+                        | "application/vnd.docker.distribution.manifest.list.v2+json"
+                )
+            ) {
+                return Err(IntegrationError::ContractDrift);
+            }
+            let entries = subject
+                .get("manifests")
+                .and_then(Value::as_array)
+                .ok_or(IntegrationError::ContractDrift)?;
+            let mut matches = entries.iter().filter(|entry| {
+                entry.pointer("/platform/os").and_then(Value::as_str)
+                    == Some(chain.platform.os.as_str())
+                    && entry
+                        .pointer("/platform/architecture")
+                        .and_then(Value::as_str)
+                        == Some(chain.platform.architecture.as_str())
+                    && entry.pointer("/platform/variant").and_then(Value::as_str)
+                        == chain.platform.variant.as_deref()
+            });
+            let selected = matches.next().ok_or(IntegrationError::Rejected)?;
+            if matches.next().is_some()
+                || selected.get("digest").and_then(Value::as_str) != Some(chain.manifest_digest)
+            {
+                return Err(IntegrationError::Rejected);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_oci_selected_manifest(
+    bytes: &[u8],
+    chain: &ImageChain<'_>,
+) -> Result<(), IntegrationError> {
+    let selected = checked_oci_manifest(bytes, chain.manifest_digest)?;
+    if !matches!(
+        selected.get("mediaType").and_then(Value::as_str),
+        Some(
+            "application/vnd.oci.image.manifest.v1+json"
+                | "application/vnd.docker.distribution.manifest.v2+json"
+        )
+    ) || selected.pointer("/config/digest").and_then(Value::as_str) != Some(chain.config_digest)
+    {
+        return Err(IntegrationError::Rejected);
+    }
+    Ok(())
+}
+
+fn local_release_trust<'a>(
+    reference: &str,
+    provenance: &'a crate::config::ReleaseProvenanceInputs,
+) -> Result<Option<&'a crate::config::LocalReleaseTrust>, IntegrationError> {
+    if let Some(trust) = provenance.local.as_ref()
+        && reference.starts_with(&trust.repository_prefix)
+    {
+        return Ok(Some(trust));
+    }
+    // A loopback artifact can never fall back to production keyless trust.
+    if reference.starts_with("127.")
+        || reference.starts_with("localhost:")
+        || reference.starts_with("[::1]")
+    {
+        return Err(IntegrationError::Rejected);
+    }
+    Ok(None)
 }
 
 fn path_text(path: &Path) -> Result<&str, IntegrationError> {
@@ -503,15 +750,18 @@ fn temporary_verification_root(kind: &str) -> Result<PathBuf, IntegrationError> 
 async fn fetch_evidence(
     oras: &str,
     evidence: &control_domain::release::EvidenceObject,
+    plain_http: bool,
 ) -> Result<Vec<u8>, IntegrationError> {
     const MAX_EVIDENCE_BYTES: u64 = 128 * 1024 * 1024;
     let root = temporary_verification_root("evidence")?;
+    let mut command = tokio::process::Command::new(oras);
+    command.args(["pull", "--output", path_text(&root)?]);
+    if plain_http {
+        command.arg("--plain-http");
+    }
     let output = tokio::time::timeout(
         Duration::from_secs(120),
-        tokio::process::Command::new(oras)
-            .args(["pull", "--output", path_text(&root)?, &evidence.reference])
-            .kill_on_drop(true)
-            .output(),
+        command.arg(&evidence.reference).kill_on_drop(true).output(),
     )
     .await
     .map_err(|_| IntegrationError::Unavailable)?
@@ -619,6 +869,126 @@ mod tests {
     use super::*;
     use uuid::Uuid;
 
+    fn oci_digest(bytes: &[u8]) -> String {
+        format!("sha256:{:x}", Sha256::digest(bytes))
+    }
+
+    #[test]
+    fn oci_chain_binds_index_platform_manifest_and_configuration() {
+        use control_domain::release::{Platform, SubjectKind};
+        let config = format!("sha256:{}", "a".repeat(64));
+        let selected = serde_json::to_vec(&json!({"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"digest":config},"layers":[]})).unwrap();
+        let selected_digest = oci_digest(&selected);
+        let index = json!({"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"digest":selected_digest,"platform":{"os":"linux","architecture":"amd64"}}]});
+        let bytes = serde_json::to_vec(&index).unwrap();
+        let platform = Platform {
+            os: "linux".into(),
+            architecture: "amd64".into(),
+            variant: None,
+        };
+        let chain = ImageChain {
+            reference: "unused",
+            kind: SubjectKind::ImageIndex,
+            platform: &platform,
+            manifest_digest: &selected_digest,
+            config_digest: &config,
+        };
+        validate_oci_subject(&bytes, &oci_digest(&bytes), &chain).unwrap();
+        validate_oci_selected_manifest(&selected, &chain).unwrap();
+        let mut corrupted = bytes.clone();
+        corrupted.push(b' ');
+        assert!(validate_oci_subject(&corrupted, &oci_digest(&bytes), &chain).is_err());
+        for changed in [
+            json!({"digest":format!("sha256:{}","b".repeat(64)),"platform":{"os":"linux","architecture":"amd64"}}),
+            json!({"digest":selected_digest,"platform":{"os":"linux","architecture":"arm64"}}),
+        ] {
+            let mut incorrect = index.clone();
+            incorrect["manifests"][0] = changed;
+            let bytes = serde_json::to_vec(&incorrect).unwrap();
+            assert!(validate_oci_subject(&bytes, &oci_digest(&bytes), &chain).is_err());
+        }
+        let wrong_config = ImageChain {
+            config_digest: "sha256:wrong",
+            ..chain
+        };
+        assert!(validate_oci_selected_manifest(&selected, &wrong_config).is_err());
+    }
+
+    #[test]
+    fn oci_chain_accepts_single_manifest_subject_and_rejects_ambiguous_platforms() {
+        use control_domain::release::{Platform, SubjectKind};
+        let config = format!("sha256:{}", "a".repeat(64));
+        let selected = serde_json::to_vec(&json!({"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json","config":{"digest":config},"layers":[]})).unwrap();
+        let selected_digest = oci_digest(&selected);
+        let platform = Platform {
+            os: "linux".into(),
+            architecture: "amd64".into(),
+            variant: None,
+        };
+        let chain = ImageChain {
+            reference: "unused",
+            kind: SubjectKind::ImageManifest,
+            platform: &platform,
+            manifest_digest: &selected_digest,
+            config_digest: &config,
+        };
+        validate_oci_subject(&selected, &selected_digest, &chain).unwrap();
+        let descriptor =
+            json!({"digest":selected_digest,"platform":{"os":"linux","architecture":"amd64"}});
+        let index = serde_json::to_vec(&json!({"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[descriptor,descriptor]})).unwrap();
+        assert!(
+            validate_oci_subject(
+                &index,
+                &oci_digest(&index),
+                &ImageChain {
+                    kind: SubjectKind::ImageIndex,
+                    ..chain
+                }
+            )
+            .is_err()
+        );
+        assert!(checked_oci_manifest(&vec![b'x'; MAX_OCI_MANIFEST_BYTES + 1], "ignored").is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CONTROL_TEST_OCI_RELEASE_MANIFEST and an oras executable"]
+    async fn real_oci_release_resolves_exact_subject_child_and_configuration() {
+        let path = std::env::var("CONTROL_TEST_OCI_RELEASE_MANIFEST").unwrap();
+        let oras = std::env::var("CONTROL_TEST_ORAS").unwrap_or_else(|_| "oras".into());
+        let manifest: ApplicationReleaseManifest =
+            serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        for platform in &manifest.odoo_runtime.platforms {
+            verify_oci_image_chain(
+                &oras,
+                ImageChain {
+                    reference: &manifest.odoo_runtime.deployment_ref,
+                    kind: manifest.odoo_runtime.subject_kind,
+                    platform: &platform.platform,
+                    manifest_digest: &platform.manifest_digest,
+                    config_digest: &platform.config_digest,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        for platform in &manifest.extension_bundle.platforms {
+            verify_oci_image_chain(
+                &oras,
+                ImageChain {
+                    reference: &manifest.extension_bundle.oci_ref,
+                    kind: manifest.extension_bundle.subject_kind,
+                    platform: &platform.platform,
+                    manifest_digest: &platform.manifest_digest,
+                    config_digest: &platform.config_digest,
+                },
+                manifest.extension_bundle.oci_ref.starts_with("127.0.0.1:"),
+            )
+            .await
+            .unwrap();
+        }
+    }
+
     struct RecordingVerifier {
         provenance_calls: AtomicUsize,
     }
@@ -664,6 +1034,7 @@ mod tests {
             identity: "release@example.test".into(),
             repository: "example/repository".into(),
             oras_executable: "must-not-run".into(),
+            local: None,
         };
         let verifier = ProcessReleaseVerifier(&provenance);
         assert!(matches!(
@@ -678,6 +1049,42 @@ mod tests {
             })),
             Err(IntegrationError::ContractDrift)
         ));
+    }
+
+    #[test]
+    fn development_trust_cannot_cross_workspace_or_fall_back_to_keyless() {
+        let mut provenance = crate::config::ReleaseProvenanceInputs {
+            cosign_executable: "unused".into(),
+            oidc_issuer: "https://issuer.example".into(),
+            identity: "release@example.test".into(),
+            repository: "example/repository".into(),
+            oras_executable: "unused".into(),
+            local: None,
+        };
+        let local_ref = "127.0.0.1:5180/mb-dev1/extension@sha256:abc";
+        assert!(local_release_trust(local_ref, &provenance).is_err());
+        provenance.local = Some(crate::config::LocalReleaseTrust {
+            public_key: "/run/secrets/dev.pub".into(),
+            repository_prefix: "127.0.0.1:5180/mb-dev1/".into(),
+        });
+        assert!(
+            local_release_trust(local_ref, &provenance)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            local_release_trust("127.0.0.1:5180/mb-dev10/extension@sha256:abc", &provenance)
+                .is_err()
+        );
+        assert!(
+            local_release_trust("127.0.0.1:5181/mb-dev1/extension@sha256:abc", &provenance)
+                .is_err()
+        );
+        assert!(
+            local_release_trust("ghcr.io/makersbrain/extension@sha256:abc", &provenance)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

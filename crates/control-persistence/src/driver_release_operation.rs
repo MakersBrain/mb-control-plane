@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use control_domain::release::Postcondition;
 use serde_json::Value;
-use sqlx::{AssertSqlSafe, FromRow, PgPool, Postgres, Transaction};
+use sqlx::{AssertSqlSafe, Connection, FromRow, PgConnection, PgPool, Postgres, Transaction};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -348,6 +348,8 @@ pub enum ReleaseTenantPreparationOutcome {
 /// Closed failure classification for a preparation whose recovery was attempted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReleaseTenantPreparationFailure {
+    /// Fleet-wide recovery must verify all databases before any runtime restart.
+    RecoveryRequired,
     /// The preparation effect failed and verified recovery completed.
     RolledBack,
     /// Both preparation and verified recovery failed.
@@ -357,6 +359,7 @@ pub enum ReleaseTenantPreparationFailure {
 impl ReleaseTenantPreparationFailure {
     const fn as_str(self) -> &'static str {
         match self {
+            Self::RecoveryRequired => "release_recovery_required",
             Self::RolledBack => "release_preparation_failed_rolled_back",
             Self::RollbackFailed => "release_preparation_rollback_failed",
         }
@@ -764,34 +767,66 @@ pub async fn admit(
     // The durable function owns admission classification. In particular,
     // malformed and stale upstream authority have distinct public outcomes;
     // intercepting them here would collapse the existing HTTP contract.
-    let row = sqlx::query_as::<
-        _,
-        (
-            String,
-            Option<Uuid>,
-            Option<i64>,
-            Option<Value>,
-            Option<Vec<Uuid>>,
-        ),
-    >(
-        "select outcome,driver_operation_id,fence_token,stored_response,reserved_workshops
+    let row = if request.fleet_run_id.is_some() {
+        sqlx::query_as::<
+            _,
+            (
+                String,
+                Option<Uuid>,
+                Option<i64>,
+                Option<Value>,
+                Option<Vec<Uuid>>,
+            ),
+        >(
+            "select outcome,driver_operation_id,fence_token,stored_response,reserved_workshops
+         from control.admit_release_driver_operation($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+        )
+        .bind(request.control_operation_id)
+        .bind(request.control_operation_attempt)
+        .bind(request.control_operation_owner)
+        .bind(request.idempotency_key)
+        .bind(request.target_key)
+        .bind(request.fleet_run_id)
+        .bind(request.request_digest)
+        .bind(request.instance_owner)
+        .bind(request.execution_token)
+        .bind(request.resource_lease_token)
+        .bind(request.ttl_seconds)
+        .bind(1_i16)
+        .bind(2_i16)
+        .fetch_one(store.pool())
+        .await
+        .map_err(mutation_error)?
+    } else {
+        sqlx::query_as::<
+            _,
+            (
+                String,
+                Option<Uuid>,
+                Option<i64>,
+                Option<Value>,
+                Option<Vec<Uuid>>,
+            ),
+        >(
+            "select outcome,driver_operation_id,fence_token,stored_response,reserved_workshops
          from control.admit_release_driver_operation($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
-    )
-    .bind(request.control_operation_id)
-    .bind(request.control_operation_attempt)
-    .bind(request.control_operation_owner)
-    .bind(request.idempotency_key)
-    .bind(request.target_key)
-    .bind(request.fleet_run_id)
-    .bind(request.request_digest)
-    .bind(request.instance_owner)
-    .bind(request.execution_token)
-    .bind(request.resource_lease_token)
-    .bind(request.ttl_seconds)
-    .bind(1_i16)
-    .fetch_one(store.pool())
-    .await
-    .map_err(mutation_error)?;
+        )
+        .bind(request.control_operation_id)
+        .bind(request.control_operation_attempt)
+        .bind(request.control_operation_owner)
+        .bind(request.idempotency_key)
+        .bind(request.target_key)
+        .bind(request.fleet_run_id)
+        .bind(request.request_digest)
+        .bind(request.instance_owner)
+        .bind(request.execution_token)
+        .bind(request.resource_lease_token)
+        .bind(request.ttl_seconds)
+        .bind(1_i16)
+        .fetch_one(store.pool())
+        .await
+        .map_err(mutation_error)?
+    };
     let authority = (row.0 == "acquired")
         .then(|| {
             Some(Lease {
@@ -845,6 +880,27 @@ pub async fn admit_extension_volume_preparation(
     lease: &Lease,
     request: &ExtensionVolumePreparationRequest<'_>,
 ) -> Result<ExtensionVolumeAdmission, ReleaseOperationError> {
+    // The definer helper locks the upstream operation and shared resource in
+    // recovery's order without granting direct lease-table UPDATE privileges.
+    // The locks remain held by this transaction until the barrier commits.
+    let mut transaction = store.begin().await?;
+    let authorized = sqlx::query_scalar::<_, bool>(
+        "select control.lock_release_preparation_authority($1,$2,$3,$4,$5,$6,$7,$8)",
+    )
+    .bind(lease.driver_operation_id)
+    .bind(lease.control_operation_id)
+    .bind(lease.control_operation_attempt)
+    .bind(lease.control_operation_owner.as_str())
+    .bind(lease.instance_owner)
+    .bind(lease.execution_token)
+    .bind(lease.resource_lease_token)
+    .bind(lease.fence_token)
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(mutation_error)?;
+    if !authorized {
+        return Ok(ExtensionVolumeAdmission::AuthorityLost);
+    }
     let row = sqlx::query_as::<_, (bool, Option<String>, Option<String>, Option<String>, Option<Uuid>, Option<Uuid>)>(
         "with authority as (
            select 1
@@ -858,13 +914,13 @@ pub async fn admit_extension_volume_preparation(
               and driver.control_operation_attempt=$8
               and driver.control_operation_lease_owner=$9
               and driver.execution_token=$5 and driver.state='in_progress'
-              and driver.lease_expires_at>now()
+              and driver.lease_expires_at>clock_timestamp()
               and operation.id=$7 and operation.state='in_flight'
               and operation.attempt=$8 and operation.leased_by=$9
-              and operation.lease_expires_at>now()
+              and operation.lease_expires_at>clock_timestamp()
               and resource.state='held' and resource.authority_kind='release'
               and resource.lease_owner=$10 and resource.lease_token=$11
-              and resource.fence_token=$12 and resource.lease_expires_at>now()
+              and resource.fence_token=$12 and resource.lease_expires_at>clock_timestamp()
               and (($13::uuid is null and driver.target_key='initial/'||$2)
                 or ($13::uuid is not null and driver.target_key='fleet/'||$13::text
                   and exists(select 1 from control.release_fleet_runs fleet
@@ -879,7 +935,7 @@ pub async fn admit_extension_volume_preparation(
          ), admitted as (
            insert into control.extension_volume_preparations(
              volume_name,release_id,extension_manifest_digest,payload_digest,lease_id,lease_expires_at)
-           select $1,$2,$3,$4,$5,now()+interval '2 hours' from authority
+           select $1,$2,$3,$4,$5,clock_timestamp()+interval '2 hours' from authority
            on conflict(volume_name) do update set
              release_id=excluded.release_id,lease_id=excluded.lease_id,
              lease_expires_at=excluded.lease_expires_at,verified_at=null,updated_at=now()
@@ -908,7 +964,7 @@ pub async fn admit_extension_volume_preparation(
     .bind(lease.resource_lease_token)
     .bind(lease.fence_token)
     .bind(lease.fleet_run_id)
-    .fetch_one(store.pool())
+    .fetch_one(&mut *transaction)
     .await
     .map_err(mutation_error)?;
     if !row.0 {
@@ -926,6 +982,27 @@ pub async fn admit_extension_volume_preparation(
             ExtensionVolumeAdmission::IdentityConflict
         });
     };
+    // This retained marker survives preparation GC. A lost commit response
+    // never authorizes effects, and recovery must refuse a committed marker.
+    let marked = sqlx::query_scalar::<_, bool>(
+        "select control.mark_release_preparation_effects_started($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+    )
+    .bind(lease.driver_operation_id)
+    .bind(lease.control_operation_id)
+    .bind(lease.control_operation_attempt)
+    .bind(lease.control_operation_owner.as_str())
+    .bind(lease.instance_owner)
+    .bind(lease.execution_token)
+    .bind(lease.resource_lease_token)
+    .bind(lease.fence_token)
+    .bind(request.volume_name)
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(mutation_error)?;
+    if !marked {
+        return Ok(ExtensionVolumeAdmission::AuthorityLost);
+    }
+    transaction.commit().await.map_err(mutation_error)?;
     let preparation = ExtensionVolumePreparation {
         volume_name: request.volume_name.to_owned(),
         release_id: request.release_id.to_owned(),
@@ -1378,6 +1455,84 @@ pub async fn release_tenant_preparation(
     Ok(ReleaseTenantPreparationOutcome::Ready(
         preparation_from_locked(tenant, release_id, phase, version),
     ))
+}
+
+/// Reads the immutable required addon set captured before tenant upgrade.
+pub async fn required_tenant_addons(
+    tenant_store: &TenantStore,
+    workshop: Uuid,
+    adoption: Uuid,
+) -> Result<Option<BTreeMap<String, String>>, ReleaseOperationError> {
+    let mut tx = tenant_store.begin(workshop).await?;
+    let value: Option<Value> = sqlx::query_scalar(
+        "select evidence->'required_addon_versions' from control.tenant_release_adoptions where id=$1 and workshop_id=$2")
+        .bind(adoption).bind(workshop).fetch_optional(&mut *tx).await
+        .map_err(mutation_error)?.flatten();
+    tx.commit().await?;
+    value
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| ReleaseOperationError::InvalidRequest)
+}
+
+/// Records the frozen installed-module target under the exact release authority.
+/// Replays must match; an upgrade can never invent a new expectation afterward.
+pub async fn record_required_tenant_addons(
+    tenant_store: &TenantStore,
+    lease: &Lease,
+    tenant: &ReleaseTenant,
+    required: &BTreeMap<String, String>,
+) -> Result<(), ReleaseOperationError> {
+    if required.is_empty() {
+        return Err(ReleaseOperationError::InvalidRequest);
+    }
+    let mut tx = tenant_store.begin(tenant.workshop_id).await?;
+    let (release_id, _) = locked_release_database_authority(tx.as_transaction(), lease)
+        .await?
+        .ok_or(ReleaseOperationError::InvalidRequest)?;
+    let (phase, _, evidence, _, _, _) =
+        locked_tenant_preparation(tx.as_transaction(), lease, tenant, &release_id)
+            .await?
+            .ok_or(ReleaseOperationError::InvalidRequest)?;
+    let value =
+        serde_json::to_value(required).map_err(|_| ReleaseOperationError::InvalidRequest)?;
+    if let Some(existing) = evidence.get("required_addon_versions") {
+        if existing != &value {
+            return Err(ReleaseOperationError::InvalidRequest);
+        }
+    } else {
+        if !matches!(phase.as_str(), "pending" | "isolating" | "backing_up") {
+            return Err(ReleaseOperationError::InvalidRequest);
+        }
+        sqlx::query("update control.tenant_release_adoptions set version=version+1,evidence=evidence || jsonb_build_object('required_addon_versions',$3::jsonb) where id=$1 and workshop_id=$2")
+            .bind(tenant.id).bind(tenant.workshop_id).bind(value).execute(&mut *tx).await.map_err(mutation_error)?;
+    }
+    tx.commit().await.map_err(tenant_mutation_commit)
+}
+
+/// Durably marks possible database mutation before dispatching the upgrade job.
+pub async fn mark_tenant_upgrade_started(
+    tenant_store: &TenantStore,
+    lease: &Lease,
+    tenant: &ReleaseTenant,
+) -> Result<(), ReleaseOperationError> {
+    let mut tx = tenant_store.begin(tenant.workshop_id).await?;
+    let (release_id, _) = locked_release_database_authority(tx.as_transaction(), lease)
+        .await?
+        .ok_or(ReleaseOperationError::InvalidRequest)?;
+    let (phase, _, evidence, _, _, _) =
+        locked_tenant_preparation(tx.as_transaction(), lease, tenant, &release_id)
+            .await?
+            .ok_or(ReleaseOperationError::InvalidRequest)?;
+    if phase != "upgrading"
+        || evidence.get("verified_recovery_point_id")
+            != Some(&serde_json::json!(tenant.backup_recovery_id))
+    {
+        return Err(ReleaseOperationError::InvalidRequest);
+    }
+    sqlx::query("update control.tenant_release_adoptions set version=version+1,evidence=evidence || '{\"upgrade_started\":true}'::jsonb where id=$1 and workshop_id=$2")
+        .bind(tenant.id).bind(tenant.workshop_id).execute(&mut *tx).await.map_err(mutation_error)?;
+    tx.commit().await.map_err(tenant_mutation_commit)
 }
 
 fn preparation_advance_contract(
@@ -2086,10 +2241,35 @@ pub async fn record_prepared_initial_runtime(
     })
 }
 
+async fn lock_release_preparation_authority(
+    authority: &mut Transaction<'_, Postgres>,
+    lease: &Lease,
+) -> Result<bool, ReleaseOperationError> {
+    let authorized = sqlx::query_scalar::<_, bool>(
+        "select control.lock_release_preparation_authority($1,$2,$3,$4,$5,$6,$7,$8)",
+    )
+    .bind(lease.driver_operation_id)
+    .bind(lease.control_operation_id)
+    .bind(lease.control_operation_attempt)
+    .bind(lease.control_operation_owner.as_str())
+    .bind(lease.instance_owner)
+    .bind(lease.execution_token)
+    .bind(lease.resource_lease_token)
+    .bind(lease.fence_token)
+    .fetch_one(&mut **authority)
+    .await
+    .map_err(mutation_error)?;
+    Ok(authorized)
+}
+
 async fn locked_release_runtime_role(
     authority: &mut Transaction<'_, Postgres>,
     lease: &Lease,
 ) -> Result<Option<String>, ReleaseOperationError> {
+    let authorized = lock_release_preparation_authority(authority, lease).await?;
+    if !authorized {
+        return Ok(None);
+    }
     let expected_role = if let Some(fleet_run_id) = lease.fleet_run_id {
         sqlx::query_scalar::<_, String>(
             "select 'mb_runtime_'||substr(release.odoo_subject_digest,8,16)
@@ -2112,7 +2292,7 @@ async fn locked_release_runtime_role(
             and resource.state='held' and resource.authority_kind='release'
             and resource.lease_owner=$5 and resource.lease_token=$7
             and resource.fence_token=$8 and resource.lease_expires_at>now()
-          for share of driver,operation,resource,fleet,release",
+          for share of driver,operation,fleet,release",
         )
         .bind(lease.driver_operation_id)
         .bind(lease.control_operation_id)
@@ -2145,7 +2325,7 @@ async fn locked_release_runtime_role(
             and resource.state='held' and resource.authority_kind='release'
             and resource.lease_owner=$5 and resource.lease_token=$7
             and resource.fence_token=$8 and resource.lease_expires_at>now()
-          for share of driver,operation,resource,release",
+          for share of driver,operation,release",
         )
         .bind(lease.driver_operation_id)
         .bind(lease.control_operation_id)
@@ -2234,6 +2414,9 @@ async fn locked_release_database_authority(
     let Some(fleet_run_id) = lease.fleet_run_id else {
         return Err(ReleaseOperationError::InvalidRequest);
     };
+    if !lock_release_preparation_authority(authority, lease).await? {
+        return Ok(None);
+    }
     sqlx::query_as::<_, (String, String)>(
         "select release.id,
                 'mb_runtime_'||substr(release.odoo_subject_digest,8,16)
@@ -2262,7 +2445,7 @@ async fn locked_release_database_authority(
             and resource.state='held' and resource.authority_kind='release'
             and resource.lease_owner=$5 and resource.lease_token=$7
             and resource.fence_token=$8 and resource.lease_expires_at>now()
-          for share of driver,operation,resource,fleet,release",
+          for share of driver,operation,fleet,release",
     )
     .bind(lease.driver_operation_id)
     .bind(lease.control_operation_id)
@@ -2704,6 +2887,29 @@ pub async fn isolate_release_database(
     .execute(postgres)
     .await
     .map_err(mutation_error)?;
+    // Database ownership was deliberately removed from the runtime. Public is
+    // owned by pg_database_owner on modern PostgreSQL, so CONNECT alone cannot
+    // authorize Odoo's schema migrations, even CREATE TABLE IF NOT EXISTS.
+    let options = postgres
+        .connect_options()
+        .as_ref()
+        .clone()
+        .database(&database_ref);
+    let mut database = PgConnection::connect_with(&options)
+        .await
+        .map_err(mutation_error)?;
+    sqlx::query(AssertSqlSafe(format!(
+        r#"grant usage,create on schema public to "{expected_role}""#
+    )))
+    .execute(&mut database)
+    .await
+    .map_err(mutation_error)?;
+    let can_upgrade: bool = sqlx::query_scalar("select has_schema_privilege($1,'public','USAGE') and has_schema_privilege($1,'public','CREATE')")
+        .bind(&expected_role).fetch_one(&mut database).await.map_err(mutation_error)?;
+    if !can_upgrade {
+        return Err(ReleaseOperationError::InvalidRequest);
+    }
+    database.close().await.map_err(mutation_error)?;
     Ok(ReleaseDatabaseIsolation::Isolated(
         IsolatedReleaseDatabase {
             adoption_id: tenant.id,
@@ -2820,6 +3026,89 @@ pub async fn active_runtime_slot(
     .map_err(|error| ReleaseOperationError::Persistence(PersistenceError::from(error)))?
     .ok_or(ReleaseOperationError::InvalidRequest)
     .map(|row| row.0.zip(row.1))
+}
+
+/// Exact durable identity of the prior shared runtime under release authority.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveReleaseRuntimeIdentity {
+    /// Selected runtime slot.
+    pub slot: String,
+    /// Selected application release.
+    pub release_id: String,
+    /// Qualified image reference used by the runtime.
+    pub deployment_ref: String,
+    /// Runtime configuration digest.
+    pub config_digest: String,
+}
+
+/// Reads the exact prior runtime identity under the live fleet release lease.
+pub async fn active_runtime_identity(
+    store: &Store,
+    lease: &Lease,
+) -> Result<Option<ActiveReleaseRuntimeIdentity>, ReleaseOperationError> {
+    let fleet_run_id = lease
+        .fleet_run_id
+        .ok_or(ReleaseOperationError::InvalidRequest)?;
+    sqlx::query_as::<
+        _,
+        (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ),
+    >(
+        "select runtime.slot,runtime.release_id,
+                runtime.evidence->>'runtime_deployment_ref',runtime.evidence->>'runtime_config_digest'
+           from control.release_fleet_runs fleet
+           join control.operations operation on operation.id=fleet.operation_id
+           join control.deployment_driver_operations driver
+             on driver.id=$2 and driver.control_operation_id=operation.id
+           join control.deployment_driver_resource_leases resource
+             on resource.resource_key='runtime/shared-odoo'
+            and resource.driver_operation_id=driver.id
+           left join control.runtime_release_slots runtime
+             on runtime.runtime_key='shared-odoo' and runtime.state='active'
+          where fleet.id=$1
+            and operation.id=$3 and operation.state='in_flight'
+            and operation.attempt=$4 and operation.leased_by=$5
+            and operation.lease_expires_at>now()
+            and driver.state='in_progress' and driver.control_operation_attempt=$4
+            and driver.control_operation_lease_owner=$5
+            and driver.execution_token=$7 and driver.lease_expires_at>now()
+            and resource.state='held' and resource.authority_kind='release'
+            and resource.lease_owner=$6 and resource.lease_token=$8
+            and resource.fence_token=$9 and resource.lease_expires_at>now()",
+    )
+    .bind(fleet_run_id)
+    .bind(lease.driver_operation_id)
+    .bind(lease.control_operation_id)
+    .bind(lease.control_operation_attempt)
+    .bind(lease.control_operation_owner.as_str())
+    .bind(lease.instance_owner)
+    .bind(lease.execution_token)
+    .bind(lease.resource_lease_token)
+    .bind(lease.fence_token)
+    .fetch_optional(store.pool())
+    .await
+    .map_err(|error| ReleaseOperationError::Persistence(PersistenceError::from(error)))?
+    .ok_or(ReleaseOperationError::InvalidRequest)
+    .and_then(|row| match row {
+        (None, None, None, None) => Ok(None),
+        (Some(slot), Some(release_id), Some(deployment_ref), Some(config_digest))
+            if matches!(slot.as_str(), "blue" | "green")
+                && !deployment_ref.is_empty()
+                && !config_digest.is_empty() =>
+        {
+            Ok(Some(ActiveReleaseRuntimeIdentity {
+                slot,
+                release_id,
+                deployment_ref,
+                config_digest,
+            }))
+        }
+        _ => Err(ReleaseOperationError::InvalidRequest),
+    })
 }
 
 /// Pauses a preparing fleet after tenant materialization fails.
@@ -3171,3 +3460,346 @@ pub struct FleetRunCannotBeForged;
 /// gateway_identity_version: Some(1) };
 /// ```
 pub struct ActivationIntentCannotBeForged;
+
+/// Reacquires an initial release only after durable proof that no effects began.
+/// The database records the aborted attempt and mints a strictly higher fence.
+///
+/// # Errors
+/// Returns a persistence failure or an ambiguous mutation outcome.
+pub async fn reacquire_unprepared_initial(
+    store: &Store,
+    request: &AdmissionRequest<'_>,
+) -> Result<AdmissionResult, ReleaseOperationError> {
+    if request.fleet_run_id.is_some() {
+        return Err(ReleaseOperationError::InvalidRequest);
+    }
+    let row = sqlx::query_as::<_, (String, Option<Uuid>, Option<i64>)>(
+        "select outcome,driver_operation_id,fence_token from control.reacquire_unprepared_initial_release($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+    )
+    .bind(request.control_operation_id)
+    .bind(request.control_operation_attempt)
+    .bind(request.control_operation_owner)
+    .bind(request.idempotency_key)
+    .bind(request.target_key)
+    .bind(request.request_digest)
+    .bind(request.instance_owner)
+    .bind(request.execution_token)
+    .bind(request.resource_lease_token)
+    .bind(request.ttl_seconds)
+    .fetch_one(store.pool()).await.map_err(mutation_error)?;
+    let authority = (row.0 == "acquired")
+        .then(|| {
+            Some(Lease {
+                driver_operation_id: row.1?,
+                control_operation_id: request.control_operation_id,
+                control_operation_attempt: request.control_operation_attempt,
+                control_operation_owner: request.control_operation_owner.to_owned(),
+                instance_owner: request.instance_owner,
+                execution_token: request.execution_token,
+                resource_lease_token: request.resource_lease_token,
+                fence_token: row.2?,
+                fleet_run_id: None,
+            })
+        })
+        .flatten();
+    Ok(AdmissionResult {
+        outcome: row.0,
+        stored_response: None,
+        reserved_workshops: vec![],
+        authority,
+    })
+}
+
+/// Durable identity read before observing a stopped bootstrap candidate.
+#[derive(sqlx::FromRow)]
+pub struct InitialForwardRecoveryContext {
+    /// Original fenced operation.
+    pub driver_operation_id: Uuid,
+    /// Exact quarantined fence.
+    pub fence_token: i64,
+    /// Admitted immutable release manifest.
+    pub manifest: Value,
+    /// Admitted manifest digest.
+    pub manifest_digest: String,
+    /// Verified preparation volume.
+    pub volume_name: String,
+    /// Verified extension manifest.
+    pub extension_manifest_digest: String,
+    /// Verified extension payload.
+    pub payload_digest: String,
+}
+
+/// Reads an exact unknown initial preparation; mutation rechecks every identity.
+///
+/// # Errors
+/// Returns database errors.
+pub async fn initial_forward_recovery_context(
+    store: &Store,
+    request: &AdmissionRequest<'_>,
+) -> Result<Option<InitialForwardRecoveryContext>, ReleaseOperationError> {
+    sqlx::query_as::<_, InitialForwardRecoveryContext>(
+        "select d.id as driver_operation_id,r.fence_token,a.manifest,a.manifest_digest,
+                p.volume_name,p.extension_manifest_digest,p.payload_digest
+         from control.deployment_driver_operations d
+         join control.deployment_driver_resource_leases r on r.driver_operation_id=d.id
+         join control.application_releases a on d.target_key='initial/'||a.id
+         join control.extension_volume_preparations p on p.release_id=a.id and p.verified_at is not null
+         where r.resource_key='runtime/shared-odoo' and r.state='quarantined'
+           and r.authority_kind='release' and d.action='release' and d.state='in_progress'
+           and d.safe_error='runtime_outcome_unknown' and d.control_operation_id=$1
+           and d.idempotency_key=$2 and d.target_key=$3 and d.request_digest=$4
+           and a.status='preflighting' and (select count(*) from control.extension_volume_preparations)=1",
+    ).bind(request.control_operation_id).bind(request.idempotency_key)
+     .bind(request.target_key).bind(request.request_digest).fetch_optional(store.pool()).await
+     .map_err(|error| ReleaseOperationError::Persistence(PersistenceError::from(error)))
+}
+
+/// Reacquires only the exact forward recovery observed under the shared host guard.
+///
+/// # Errors
+/// Returns a persistence failure or an ambiguous mutation outcome.
+pub async fn reacquire_observed_initial(
+    store: &Store,
+    request: &AdmissionRequest<'_>,
+    context: &InitialForwardRecoveryContext,
+    observation: &Value,
+) -> Result<AdmissionResult, ReleaseOperationError> {
+    if request.fleet_run_id.is_some() {
+        return Err(ReleaseOperationError::InvalidRequest);
+    }
+    let row = sqlx::query_as::<_, (String, Option<Uuid>, Option<i64>)>(
+        "select outcome,driver_operation_id,fence_token from control.reacquire_prepared_initial_release($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)",
+    ).bind(request.control_operation_id).bind(request.control_operation_attempt)
+    .bind(request.control_operation_owner).bind(request.idempotency_key)
+    .bind(request.target_key).bind(request.request_digest).bind(request.instance_owner)
+    .bind(request.execution_token).bind(request.resource_lease_token).bind(request.ttl_seconds)
+    .bind(context.driver_operation_id).bind(context.fence_token).bind(&context.manifest_digest)
+    .bind(&context.volume_name).bind(observation).fetch_one(store.pool()).await.map_err(mutation_error)?;
+    let authority = (row.0 == "acquired")
+        .then(|| {
+            Some(Lease {
+                driver_operation_id: row.1?,
+                control_operation_id: request.control_operation_id,
+                control_operation_attempt: request.control_operation_attempt,
+                control_operation_owner: request.control_operation_owner.to_owned(),
+                instance_owner: request.instance_owner,
+                execution_token: request.execution_token,
+                resource_lease_token: request.resource_lease_token,
+                fence_token: row.2?,
+                fleet_run_id: None,
+            })
+        })
+        .flatten();
+    Ok(AdmissionResult {
+        outcome: row.0,
+        stored_response: None,
+        reserved_workshops: vec![],
+        authority,
+    })
+}
+
+/// Reads an exact quarantined fleet that has not begun any tenant preparation.
+///
+/// # Errors
+/// Returns a bounded database failure.
+pub async fn pending_fleet_recovery_context(
+    store: &Store,
+    request: &AdmissionRequest<'_>,
+) -> Result<Option<Value>, ReleaseOperationError> {
+    let fleet = request
+        .fleet_run_id
+        .ok_or(ReleaseOperationError::InvalidRequest)?;
+    sqlx::query_scalar("select control.read_pending_fleet_release_recovery($1,$2,$3,$4,$5,$6)")
+        .bind(request.control_operation_id)
+        .bind(request.control_operation_attempt)
+        .bind(request.control_operation_owner)
+        .bind(fleet)
+        .bind(request.idempotency_key)
+        .bind(request.request_digest)
+        .fetch_one(store.pool())
+        .await
+        .map_err(|error| ReleaseOperationError::Persistence(PersistenceError::from(error)))
+}
+
+/// Reacquires the same pending fleet after exact runtime observation under the host guard.
+///
+/// # Errors
+/// Returns an invalid request or bounded mutation failure.
+pub async fn reacquire_pending_fleet(
+    store: &Store,
+    request: &AdmissionRequest<'_>,
+    expected: &Value,
+    observed: &Value,
+) -> Result<AdmissionResult, ReleaseOperationError> {
+    let fleet = request
+        .fleet_run_id
+        .ok_or(ReleaseOperationError::InvalidRequest)?;
+    let row: (String, Option<Uuid>, Option<i64>, Option<Vec<Uuid>>) = sqlx::query_as(
+        "select outcome,driver_operation_id,fence_token,reserved_workshops from control.reacquire_pending_fleet_release($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)")
+        .bind(request.control_operation_id).bind(request.control_operation_attempt)
+        .bind(request.control_operation_owner).bind(fleet).bind(request.idempotency_key)
+        .bind(request.request_digest).bind(request.instance_owner).bind(request.execution_token)
+        .bind(request.resource_lease_token).bind(request.ttl_seconds).bind(expected).bind(observed)
+        .fetch_one(store.pool()).await.map_err(mutation_error)?;
+    let authority = if row.0 == "acquired" {
+        Some(Lease {
+            driver_operation_id: row.1.ok_or(ReleaseOperationError::InvalidRequest)?,
+            control_operation_id: request.control_operation_id,
+            control_operation_attempt: request.control_operation_attempt,
+            control_operation_owner: request.control_operation_owner.to_owned(),
+            instance_owner: request.instance_owner,
+            execution_token: request.execution_token,
+            resource_lease_token: request.resource_lease_token,
+            fence_token: row.2.ok_or(ReleaseOperationError::InvalidRequest)?,
+            fleet_run_id: Some(fleet),
+        })
+    } else {
+        None
+    };
+    Ok(AdmissionResult {
+        outcome: row.0,
+        stored_response: None,
+        reserved_workshops: row.3.unwrap_or_default(),
+        authority,
+    })
+}
+
+/// Persists a verified backup before the release can advance to database upgrade.
+/// The current release lease and exact tenant preparation remain locked through commit.
+pub async fn record_release_backup_receipt(
+    tenant_store: &TenantStore,
+    lease: &Lease,
+    tenant: &ReleaseTenant,
+    preparation: &ReleaseTenantPreparation,
+    receipt: &Value,
+) -> Result<bool, ReleaseOperationError> {
+    if !preparation_matches_tenant(preparation, tenant)
+        || preparation.phase != ReleaseTenantPreparationPhase::BackingUp
+        || !valid_release_backup_receipt(tenant, receipt)
+    {
+        return Err(ReleaseOperationError::InvalidRequest);
+    }
+    let mut tx = tenant_store.begin(tenant.workshop_id).await?;
+    let Some((release_id, _)) =
+        locked_release_database_authority(tx.as_transaction(), lease).await?
+    else {
+        return Ok(false);
+    };
+    let Some((phase, version, _, _, _, _)) =
+        locked_tenant_preparation(tx.as_transaction(), lease, tenant, &release_id).await?
+    else {
+        return Ok(false);
+    };
+    if phase != "backing_up"
+        || version != preparation.version
+        || release_id != preparation.release_id
+    {
+        return Ok(false);
+    }
+    let changed = sqlx::query("update control.workshop_recovery_points r set state='ready',storage_ref=$4::jsonb->>'storage_ref',size_bytes=($4::jsonb->>'size_bytes')::bigint,ready_at=coalesce(ready_at,now()),verification_state='verified',verified_at=coalesce(verified_at,now()),manifest_digest=$4::jsonb->>'manifest_digest',format_version=$4::jsonb->>'format_version',storage_location=$4::jsonb->>'storage_location',source_release=$4::jsonb->>'source_release',paperless_version=$4::jsonb->>'paperless_version',encryption_key_id=$4::jsonb->>'encryption_key_id',object_prefix=$4::jsonb->>'object_prefix',expires_at=coalesce(expires_at,now()+make_interval(days=>($4::jsonb->>'retention_days')::integer)),archive_object_key=$4::jsonb->>'archive_object_key',archive_size_bytes=($4::jsonb->>'archive_size_bytes')::bigint,archive_digest=$4::jsonb->>'archive_digest' where r.id=$1 and r.workshop_id=$2 and r.database_id=$3 and r.kind='backup' and r.state in ('queued','creating') and exists(select 1 from control.tenant_release_adoptions a where a.id=$5 and a.backup_recovery_id=r.id and a.source_release_id=$4::jsonb->>'source_release')")
+        .bind(tenant.backup_recovery_id).bind(tenant.workshop_id).bind(tenant.database_id).bind(receipt).bind(tenant.id)
+        .execute(&mut *tx).await.map_err(PersistenceError::from)?.rows_affected();
+    if changed != 1 {
+        let exact: bool = sqlx::query_scalar("select exists(select 1 from control.workshop_recovery_points r where r.id=$1 and r.workshop_id=$2 and r.state='ready' and r.verification_state='verified' and r.source_release=$3::jsonb->>'source_release' and r.storage_ref=$3::jsonb->>'storage_ref' and r.size_bytes=($3::jsonb->>'size_bytes')::bigint and r.manifest_digest=$3::jsonb->>'manifest_digest' and r.archive_object_key=$3::jsonb->>'archive_object_key' and r.archive_size_bytes=($3::jsonb->>'archive_size_bytes')::bigint and r.archive_digest=$3::jsonb->>'archive_digest' and r.object_prefix=$3::jsonb->>'object_prefix' and r.encryption_key_id=$3::jsonb->>'encryption_key_id' and r.paperless_version is not distinct from ($3::jsonb->>'paperless_version') and (select count(*) from control.workshop_recovery_components c where c.recovery_point_id=r.id)=jsonb_array_length($3::jsonb->'components') and not exists(select 1 from jsonb_array_elements($3::jsonb->'components') item(value) where not exists(select 1 from control.workshop_recovery_components c where c.recovery_point_id=r.id and c.component=item.value->>'name' and c.object_key=item.value->>'path' and c.size_bytes=(item.value->>'size_bytes')::bigint and c.digest=item.value->>'sha256' and c.plaintext_digest is not distinct from (item.value->>'plaintext_sha256') and c.state='verified')))")
+            .bind(tenant.backup_recovery_id).bind(tenant.workshop_id).bind(receipt).fetch_one(&mut *tx).await.map_err(PersistenceError::from)?;
+        tx.commit().await.map_err(tenant_mutation_commit)?;
+        return Ok(exact);
+    }
+
+    for component in receipt["components"]
+        .as_array()
+        .expect("validated components")
+    {
+        sqlx::query("insert into control.workshop_recovery_components(recovery_point_id,workshop_id,component,object_key,size_bytes,digest,plaintext_digest,state,verified_at) values($1,$2,$3::jsonb->>'name',$3::jsonb->>'path',($3::jsonb->>'size_bytes')::bigint,$3::jsonb->>'sha256',$3::jsonb->>'plaintext_sha256','verified',now())")
+            .bind(tenant.backup_recovery_id).bind(tenant.workshop_id).bind(component)
+            .execute(&mut *tx).await.map_err(PersistenceError::from)?;
+    }
+    tx.commit().await.map_err(tenant_mutation_commit)?;
+    Ok(true)
+}
+
+/// Validates the complete S3 backup receipt before accepting release recovery evidence.
+pub fn valid_release_backup_receipt(tenant: &ReleaseTenant, receipt: &Value) -> bool {
+    let digest = |value: &Value| {
+        value.as_str().is_some_and(|text| {
+            text.len() == 64
+                && text
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+    };
+    let text = |key: &str| {
+        receipt[key]
+            .as_str()
+            .is_some_and(|v| !v.is_empty() && v.len() <= 1024)
+    };
+    let prefix = format!(
+        "workshops/{}/recovery/{}",
+        tenant.workshop_id, tenant.backup_recovery_id
+    );
+    let Some(parts) = receipt["components"].as_array() else {
+        return false;
+    };
+    let expected = if tenant.component_scope.iter().any(|v| v == "paperless") {
+        vec![
+            "odoo-database",
+            "odoo-filestore",
+            "paperless-database",
+            "paperless-data",
+            "paperless-media",
+            "paperless-consume",
+            "manifest",
+            "commit-marker",
+            "portable-archive",
+        ]
+    } else {
+        vec![
+            "odoo-database",
+            "odoo-filestore",
+            "manifest",
+            "commit-marker",
+            "portable-archive",
+        ]
+    };
+    receipt["format_version"] == "mb-workshop-recovery-v2"
+        && receipt["storage_location"] == "s3"
+        && text("storage_ref")
+        && receipt["storage_ref"]
+            .as_str()
+            .is_some_and(|v| v.starts_with("s3://") && v.ends_with(&format!("/{prefix}")))
+        && text("source_release")
+        && text("encryption_key_id")
+        && receipt["object_prefix"] == prefix
+        && receipt["archive_object_key"] == format!("{prefix}/mb-workshop-backup.tar")
+        && digest(&receipt["manifest_digest"])
+        && digest(&receipt["archive_digest"])
+        && receipt["size_bytes"].as_i64().is_some_and(|n| n > 0)
+        && receipt["archive_size_bytes"] == receipt["size_bytes"]
+        && receipt["retention_days"]
+            .as_i64()
+            .is_some_and(|n| (1..=3650).contains(&n))
+        && parts.len() == expected.len()
+        && expected
+            .iter()
+            .all(|name| parts.iter().filter(|p| p["name"] == *name).count() == 1)
+        && parts.iter().all(|p| {
+            digest(&p["sha256"])
+                && (p["plaintext_sha256"].is_null() || digest(&p["plaintext_sha256"]))
+                && p["size_bytes"].as_i64().is_some_and(|n| n > 0)
+                && p["path"].as_str().is_some_and(|v| {
+                    !v.is_empty()
+                        && v.len() <= 1024
+                        && !v.starts_with('/')
+                        && !v.split('/').any(|s| s == "..")
+                })
+        })
+        && parts.iter().any(|p| {
+            p["name"] == "portable-archive"
+                && p["path"] == "mb-workshop-backup.tar"
+                && p["sha256"] == receipt["archive_digest"]
+                && p["size_bytes"] == receipt["archive_size_bytes"]
+        })
+        && parts
+            .iter()
+            .any(|p| p["name"] == "manifest" && p["sha256"] == receipt["manifest_digest"])
+}

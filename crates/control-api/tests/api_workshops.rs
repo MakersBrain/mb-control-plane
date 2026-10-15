@@ -1318,6 +1318,14 @@ async fn production_invite_revalidates_authority_then_replays_without_repeating_
     fixture.cleanup().await;
 }
 
+async fn creation_release_fixture(store: &Store, status: &str) -> String {
+    let id = format!("odoo-2026.09.14-{}", Uuid::new_v4().simple());
+    let digest = format!("sha256:{}", Uuid::new_v4().simple().to_string().repeat(2));
+    sqlx::query("insert into control.application_releases(id,source_commit,odoo_version,odoo_subject_digest,extension_subject_digest,odoo_runtime,extension_bundle,pair_qualifications,manifest_digest,addon_versions,compatibility,bridge_contract,schema_epoch,change_class,required_postconditions,manifest,signature_bundle_ref,extension_signature_ref,sbom_ref,published_at,publication_idempotency_key,publication_request_digest,status,version) values($1,repeat('a',40),'19.0',$2,$2,'{}','{}','[{}]',$2,'{}','{}','mb_control/v1',1,'A','[]','{}','oci://signature','oci://extension-signature','oci://sbom',now(),$1,$3,$4,1)")
+        .bind(&id).bind(&digest).bind(vec![7_u8;32]).bind(status).execute(store.pool()).await.unwrap();
+    id
+}
+
 #[tokio::test]
 #[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
 async fn production_create_replays_exact_response_without_duplicate_tenant_or_operation() {
@@ -1336,6 +1344,35 @@ async fn production_create_replays_exact_response_without_duplicate_tenant_or_op
         country_code: Some("FR".into()),
         time_zone: "Europe/Paris".into(),
     };
+    // Missing or merely prepared releases must leave no tenant or command behind.
+    for release_status in [None, Some("prepared")] {
+        if let Some(status) = release_status {
+            creation_release_fixture(&fixture.store, status).await;
+        }
+        let error = match create_workshop(
+            &state,
+            actor,
+            "production-create-replay",
+            body(),
+            W3cTraceContext::default(),
+        )
+        .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("creation must require a deployed release"),
+        };
+        assert!(
+            matches!(error,WorkshopError::Conflict(message) if message.contains("deploy a release"))
+        );
+        use axum::response::IntoResponse;
+        assert_eq!(
+            error.into_response().status(),
+            axum::http::StatusCode::CONFLICT
+        );
+        let counts:(i64,i64,i64,i64)=sqlx::query_as("select (select count(*) from control.workshops),(select count(*) from control.odoo_databases),(select count(*) from control.operations where kind='tenant.provision'),(select count(*) from control.commands where idempotency_key='production-create-replay')").fetch_one(fixture.store.pool()).await.unwrap();
+        assert_eq!(counts, (0, 0, 0, 0));
+    }
+    let active_release = creation_release_fixture(&fixture.store, "active").await;
     let first = create_workshop(
         &state,
         actor,
@@ -1345,6 +1382,14 @@ async fn production_create_replays_exact_response_without_duplicate_tenant_or_op
     )
     .await
     .expect("create workshop");
+    // A completed intent still replays if the active release later changes.
+    sqlx::query(
+        "update control.application_releases set status='retained',version=version+1 where id=$1",
+    )
+    .bind(&active_release)
+    .execute(fixture.store.pool())
+    .await
+    .unwrap();
     let replay = create_workshop(
         &state,
         actor,
@@ -1368,6 +1413,109 @@ async fn production_create_replays_exact_response_without_duplicate_tenant_or_op
     .await
     .expect("count workshop creation effects");
     assert_eq!(counts, (1, 1, 1));
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL with control_api role and creates a disposable database"]
+async fn workshop_creation_reports_route_publication_fence_and_rolls_back_command() {
+    use axum::response::IntoResponse;
+
+    let fixture = fixture().await;
+    creation_release_fixture(&fixture.store, "active").await;
+    let actor = user(&fixture.store, "fenced-creator").await;
+    sqlx::raw_sql(
+        "update control.route_set_publication_protocol_state
+         set mode='generation_v1',activation_epoch=1,activated_at=now(),
+             normal_ready=true,recovery_ready=true,startup_ready=true,release_ready=true;
+         insert into control.deployment_driver_operations
+             (idempotency_key,action,request_digest,safe_error)
+         values ('workshop-fence-test','release',repeat('a',64),'runtime_outcome_unknown');
+         update control.deployment_driver_resource_leases
+         set state='quarantined',authority_kind='release',fence_token=1,
+             driver_operation_id=(select id from control.deployment_driver_operations
+                                  where idempotency_key='workshop-fence-test'),
+             lease_owner=gen_random_uuid(),heartbeat_at=now(),quarantined_at=now(),
+             safe_error='runtime_outcome_unknown'
+         where resource_key='runtime/shared-odoo';",
+    )
+    .execute(fixture.store.pool())
+    .await
+    .expect("seed routing quarantine");
+
+    let admin_url = std::env::var("CONTROL_TEST_ADMIN_URL").expect("admin URL");
+    let slash = admin_url.rfind('/').expect("database path");
+    let role_url = format!(
+        "{}{}?options=-c%20role%3Dcontrol_api",
+        &admin_url[..=slash],
+        fixture.database_name,
+    );
+    let api_store = Store::connect(&role_url).await.expect("connect API role");
+    let role: String = sqlx::query_scalar("select current_user::text")
+        .fetch_one(api_store.pool())
+        .await
+        .expect("check API role");
+    assert_eq!(role, "control_api");
+    let state = WorkshopState::new(
+        WorkshopPersistence::new(api_store.clone(), api_store.worker_tenant_scope()),
+        "example.test".into(),
+        "test-signing-key".into(),
+        fixture.invitation_verifier.clone(),
+    );
+    let body = || CreateWorkshop {
+        slug: "fenced-workshop".into(),
+        display_name: "Fenced workshop".into(),
+        country_code: Some("FR".into()),
+        time_zone: "Europe/Paris".into(),
+    };
+    let error = match create_workshop(
+        &state,
+        actor,
+        "fenced-create",
+        body(),
+        W3cTraceContext::default(),
+    )
+    .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("quarantined routing must block creation"),
+    };
+    assert!(
+        matches!(error, WorkshopError::Conflict(message) if message.contains("platform routing"))
+    );
+    assert_eq!(
+        error.into_response().status(),
+        axum::http::StatusCode::CONFLICT
+    );
+    let counts: (i64, i64) = sqlx::query_as(
+        "select (select count(*) from control.workshops where slug='fenced-workshop'),
+                (select count(*) from control.commands where idempotency_key='fenced-create')",
+    )
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("check rollback");
+    assert_eq!(counts, (0, 0));
+
+    sqlx::query(
+        "update control.deployment_driver_resource_leases
+         set state='idle',authority_kind=null,driver_operation_id=null,lease_owner=null,
+             heartbeat_at=null,quarantined_at=null,safe_error=null
+         where resource_key='runtime/shared-odoo'",
+    )
+    .execute(fixture.store.pool())
+    .await
+    .expect("finish routing recovery");
+    let result = create_workshop(
+        &state,
+        actor,
+        "fenced-create",
+        body(),
+        W3cTraceContext::default(),
+    )
+    .await
+    .expect("same command succeeds after recovery");
+    assert_eq!(result.status, axum::http::StatusCode::ACCEPTED);
+    drop((state, api_store));
     fixture.cleanup().await;
 }
 
@@ -1819,5 +1967,91 @@ async fn ownership_transfer_is_bound_replayable_and_atomic() {
         create_ownership_transfer(&state, authority, outsider, 3, "transfer-stale-authority").await,
         Err(WorkshopError::Forbidden)
     ));
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL with control_api role and creates a disposable database"]
+async fn members_read_pending_and_reconciled_projections_under_api_role() {
+    let admin_url = std::env::var("CONTROL_TEST_ADMIN_URL").expect("admin URL");
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&admin_url)
+        .await
+        .expect("connect role setup");
+    sqlx::raw_sql("do $$ begin if not exists(select 1 from pg_roles where rolname='control_tenant_api') then create role control_tenant_api nologin nosuperuser nobypassrls; end if; end $$;")
+        .execute(&admin).await.expect("ensure tenant API test role before migrations");
+    admin.close().await;
+    let fixture = fixture().await;
+    let actor = user(&fixture.store, "members-owner").await;
+    let outsider = user(&fixture.store, "members-outsider").await;
+    let workshop_id = workshop(&fixture.store, "pending-members").await;
+    let other = workshop(&fixture.store, "other-members").await;
+    membership(&fixture.store, workshop_id, actor, "owner", 1).await;
+    membership(&fixture.store, other, outsider, "owner", 1).await;
+
+    let admin_url = std::env::var("CONTROL_TEST_ADMIN_URL").expect("admin URL");
+    let slash = admin_url.rfind('/').expect("database path");
+    let role_url = format!(
+        "{}{}?options=-c%20role%3Dcontrol_api",
+        &admin_url[..=slash],
+        fixture.database_name,
+    );
+    let api_store = Store::connect(&role_url).await.expect("connect API role");
+    let role: String = sqlx::query_scalar("select current_user::text")
+        .fetch_one(api_store.pool())
+        .await
+        .expect("read API role");
+    assert_eq!(role, "control_api");
+    let tenant_url = role_url.replace("role%3Dcontrol_api", "role%3Dcontrol_tenant_api");
+    let tenant_store = control_persistence::TenantStore::connect(&tenant_url)
+        .await
+        .expect("connect tenant API role");
+    let state = WorkshopState::new(
+        WorkshopPersistence::new(api_store.clone(), tenant_store),
+        "example.test".into(),
+        "key".into(),
+        fixture.invitation_verifier.clone(),
+    );
+    let claim = state
+        .authorize(
+            workshop_id,
+            actor,
+            WorkshopRole::Owner,
+            1,
+            WorkshopPermission::ViewWorkshop,
+        )
+        .await
+        .expect("authorize member read");
+    let members = control_api::workshops::members(&state, claim)
+        .await
+        .expect("read pending members");
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].id, actor);
+    assert!(members[0].targets.is_empty());
+    assert_eq!(members[0].operation_id, None);
+    assert_eq!(members[0].operation_state, None);
+
+    sqlx::query("insert into control.membership_targets(workshop_id,user_id,target,desired_epoch) values($1,$2,'odoo',1)")
+        .bind(workshop_id).bind(actor).execute(fixture.store.pool()).await.expect("insert pending target");
+    let operation = Uuid::new_v4();
+    sqlx::query("insert into control.operations(id,kind,queue,workshop_id,target_user_id,payload,requested_by,correlation_id,idempotency_key) values($1,'membership.reconcile','membership',$2,$3,'{}',$3,$4,$5)")
+        .bind(operation).bind(workshop_id).bind(actor).bind(Uuid::new_v4())
+        .bind(format!("members-{operation}")).execute(fixture.store.pool()).await.expect("insert reconciliation");
+    let members = control_api::workshops::members(&state, claim)
+        .await
+        .expect("read reconciliation projection");
+    assert_eq!(members.len(), 1);
+    assert_eq!(
+        members[0].id, actor,
+        "member identity must not decode the operation id"
+    );
+    assert_eq!(members[0].operation_id, Some(operation));
+    assert_eq!(members[0].operation_state.as_deref(), Some("pending"));
+    assert_eq!(
+        serde_json::to_value(&members[0].targets).unwrap()["odoo"]["state"],
+        "pending"
+    );
+    api_store.pool().close().await;
     fixture.cleanup().await;
 }

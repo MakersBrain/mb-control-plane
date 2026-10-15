@@ -34,16 +34,19 @@ pub(super) fn odoo_readiness_request(
     database_ref: &str,
     token: &str,
     timeout: Option<Duration>,
-) -> reqwest::RequestBuilder {
+) -> Result<reqwest::RequestBuilder, DriverError> {
+    let database_filter = control_odoo_client::trusted_database_filter(database_ref)
+        .map_err(DriverError::internal)?;
     let request = client
         .get(url)
-        .header("X-Odoo-Dbfilter", database_ref)
+        .header("X-Odoo-Dbfilter", database_filter)
+        .header("X-Odoo-Database", database_ref)
         .bearer_auth(token);
-    if let Some(timeout) = timeout {
+    Ok(if let Some(timeout) = timeout {
         request.timeout(timeout)
     } else {
         request
-    }
+    })
 }
 
 #[derive(Debug)]
@@ -846,17 +849,43 @@ async fn admit_staged_startup_publication(
     .await
 }
 
+fn worker_identity_value(
+    identity: &crate::route_generation_fs::RunningRouteWorkerIdentity,
+) -> Result<Value, DriverError> {
+    use crate::route_generation_fs::RunningRouteWorkerIdentity as Identity;
+    match identity {
+        Identity::Startup(value) => serde_json::to_value(value),
+        Identity::RouteSet(value) => serde_json::to_value(value),
+        Identity::ReleaseOverlay(value) => serde_json::to_value(value),
+    }
+    .map_err(DriverError::internal)
+}
 fn prior_gateway_observation(
     prior: &startup_generation_fs::PriorSelector,
-    identity: Option<&GatewayGenerationIdentity>,
-) -> startup_publication::GatewayPublicationObservation {
-    startup_publication::GatewayPublicationObservation {
+    identity: Option<&crate::route_generation_fs::RunningRouteWorkerIdentity>,
+) -> Result<startup_publication::GatewayPublicationObservation, DriverError> {
+    let loaded_identity = identity.map(worker_identity_value).transpose()?;
+    let effect_run_id = loaded_identity
+        .as_ref()
+        .and_then(|v| {
+            v.get("startup_effect_run_id")
+                .or_else(|| v.get("effect_run_id"))
+        })
+        .and_then(Value::as_str)
+        .and_then(|v| Uuid::parse_str(v).ok());
+    let projection_set_digest = loaded_identity
+        .as_ref()
+        .and_then(|v| v.get("route_set_digest").or_else(|| v.get("sealed_digest")))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Ok(startup_publication::GatewayPublicationObservation {
         selector: prior.target().to_owned(),
         directory_device: prior.directory_device(),
         directory_inode: prior.directory_inode(),
-        effect_run_id: identity.map(|value| value.effect_run_id),
-        projection_set_digest: identity.map(|value| value.sealed_digest.clone()),
-    }
+        effect_run_id,
+        projection_set_digest,
+        loaded_identity,
+    })
 }
 
 fn recorded_prior_selector(
@@ -872,13 +901,28 @@ fn recorded_prior_selector(
 
 fn recorded_gateway_identity(
     prior: &startup_publication::GatewayPublicationObservation,
-) -> Result<Option<GatewayGenerationIdentity>, DriverError> {
+) -> Result<Option<crate::route_generation_fs::RunningRouteWorkerIdentity>, DriverError> {
+    use crate::route_generation_fs::RunningRouteWorkerIdentity as Identity;
+    if let Some(value) = prior.loaded_identity.as_ref().filter(|v| !v.is_null()) {
+        if let Ok(identity) = serde_json::from_value(value.clone()) {
+            return Ok(Some(Identity::RouteSet(identity)));
+        }
+        if let Ok(identity) = serde_json::from_value(value.clone()) {
+            return Ok(Some(Identity::Startup(identity)));
+        }
+        if let Ok(identity) = serde_json::from_value(value.clone()) {
+            return Ok(Some(Identity::ReleaseOverlay(identity)));
+        }
+        return Err(DriverError::internal("recorded prior identity is invalid"));
+    }
     match (&prior.effect_run_id, &prior.projection_set_digest) {
-        (Some(effect_run_id), Some(sealed_digest)) => Ok(Some(GatewayGenerationIdentity {
-            effect_run_id: *effect_run_id,
-            sealed_digest: sealed_digest.clone(),
-        })),
         (None, None) => Ok(None),
+        (Some(effect_run_id), Some(sealed_digest)) => {
+            Ok(Some(Identity::Startup(GatewayGenerationIdentity {
+                effect_run_id: *effect_run_id,
+                sealed_digest: sealed_digest.clone(),
+            })))
+        }
         _ => Err(DriverError::internal(
             "recorded prior gateway identity is incomplete",
         )),
@@ -946,6 +990,33 @@ impl InterruptedPublicationEvidence {
     }
 }
 
+fn dispose_unpublished_startup_candidate(
+    route_root: &Path,
+    publication_id: Uuid,
+    effect_run_id: Uuid,
+) -> Result<(), DriverError> {
+    match crate::route_set_generation_fs::dispose_startup_recovery_candidate(
+        route_root,
+        publication_id,
+        effect_run_id,
+    ) {
+        Ok(_) => Ok(()),
+        // Pre-cutover startup used the same directory name without a canonical
+        // intent. Only its absence permits the strict legacy cleanup fallback.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match startup_generation_fs::dispose_exact_unpublished_candidate(
+                route_root,
+                publication_id,
+            ) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(DriverError::internal(error)),
+            }
+        }
+        Err(error) => Err(DriverError::internal(error)),
+    }
+}
+
 async fn reconcile_interrupted_publication_claim(
     state: &DriverState,
     route_root: &Path,
@@ -966,7 +1037,7 @@ async fn reconcile_interrupted_publication_claim(
     let prior = recorded_prior_selector(prior_observation)?;
     let expected_prior_identity = recorded_gateway_identity(prior_observation)?;
     let filesystem_prior_identity =
-        startup_generation_fs::observe_prior_gateway_identity(route_root, &prior)
+        startup_generation_fs::observe_prior_route_worker_identity(route_root, &prior)
             .map_err(DriverError::internal)?;
     if filesystem_prior_identity != expected_prior_identity {
         return Ok(Resolution::Inconclusive);
@@ -980,26 +1051,26 @@ async fn reconcile_interrupted_publication_claim(
         }
         match claim.interrupted_phase {
             Phase::Staging => {
-                match startup_generation_fs::dispose_exact_unpublished_candidate(
+                dispose_unpublished_startup_candidate(
                     route_root,
+                    claim.publication_id,
                     claim.effect_run_id,
-                ) {
-                    Ok(()) => {}
-                    // Admission can expire before candidate directory creation.
-                    // With the exact prior still selected, absence is the exact
-                    // expected pre-effect state rather than guessed cleanup.
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(DriverError::internal(error)),
-                }
+                )?;
             }
             Phase::Sealed => {
                 let seal = claim.seal.as_ref().ok_or_else(|| {
                     DriverError::internal("interrupted startup publication seal is missing")
                 })?;
-                startup_generation_fs::StartupGeneration::<startup_generation_fs::Sealed>::open_existing(
+                crate::route_set_generation_fs::RouteSetGenerationDirectory::<
+                    crate::route_set_generation_fs::Sealed,
+                >::open_existing_sealed(
                     route_root,
-                    claim.publication_id,
-                    claim.effect_run_id,
+                    crate::route_set_generation_fs::RouteSetGenerationIntent::new_startup(
+                        claim.publication_id,
+                        claim.effect_run_id,
+                        claim.original_global_fence_token,
+                    )
+                    .map_err(DriverError::internal)?,
                     &seal.projection_set_digest,
                     seal.candidate_count,
                     seal.present_count,
@@ -1024,12 +1095,16 @@ async fn reconcile_interrupted_publication_claim(
     if selected.target() == claim.staging_selector {
         let mut evidence = InterruptedPublicationEvidence::new();
         evidence.advance(InterruptedPublicationEvidenceStep::Selected)?;
-        let generation = startup_generation_fs::StartupGeneration::<
-            startup_generation_fs::PublicationStarted,
-        >::open_existing(
+        let generation = crate::route_set_generation_fs::RouteSetGenerationDirectory::<
+            crate::route_set_generation_fs::PublicationStarted,
+        >::open_existing_published(
             route_root,
-            claim.publication_id,
-            claim.effect_run_id,
+            crate::route_set_generation_fs::RouteSetGenerationIntent::new_startup(
+                claim.publication_id,
+                claim.effect_run_id,
+                claim.original_global_fence_token,
+            )
+            .map_err(DriverError::internal)?,
             &seal.projection_set_digest,
             seal.candidate_count,
             seal.present_count,
@@ -1041,11 +1116,14 @@ async fn reconcile_interrupted_publication_claim(
         evidence.advance(InterruptedPublicationEvidenceStep::Candidate)?;
         reload_gateway_runtime(state, &seal.projection_set_digest).await?;
         evidence.advance(InterruptedPublicationEvidenceStep::Published)?;
-        let expected = GatewayGenerationIdentity {
-            effect_run_id: claim.effect_run_id,
-            sealed_digest: seal.projection_set_digest.clone(),
-        };
-        observe_running_gateway_generation(state, &expected).await?;
+        let expected = crate::route_generation_fs::RouteSetGenerationIdentity::new_startup(
+            claim.publication_id,
+            claim.effect_run_id,
+            claim.original_global_fence_token,
+            seal.projection_set_digest.clone(),
+        )
+        .map_err(DriverError::internal)?;
+        gateway::observe_running_route_set_generation(state, &expected).await?;
         evidence.advance(InterruptedPublicationEvidenceStep::GatewayReloaded)?;
         let confirmed = startup_generation_fs::observe_current_selector(route_root)
             .map_err(DriverError::internal)?;
@@ -1064,6 +1142,9 @@ async fn reconcile_interrupted_publication_claim(
                 directory_inode: confirmed.directory_inode(),
                 effect_run_id: Some(claim.effect_run_id),
                 projection_set_digest: Some(seal.projection_set_digest.clone()),
+                loaded_identity: Some(
+                    serde_json::to_value(&expected).map_err(DriverError::internal)?,
+                ),
             },
             gateway_reload_digest: seal.projection_set_digest.clone(),
         });
@@ -1075,7 +1156,7 @@ async fn reconcile_interrupted_publication_claim(
         return Ok(Resolution::Inconclusive);
     }
     let runtime_matches_prior = match expected_prior_identity.as_ref() {
-        Some(expected) => gateway::observe_running_gateway_generation_identity(state)
+        Some(expected) => gateway::observe_running_route_worker_identity(state)
             .await
             .is_ok_and(|observed| observed == *expected),
         // `boot-live` is the sole legacy generation without an embedded
@@ -1094,10 +1175,16 @@ async fn reconcile_interrupted_publication_claim(
     // A database publication-start transition can commit before the local
     // marker is installed. Exact sealed-without-marker bytes are still safely
     // disposable when both selector and worker prove the prior generation.
-    match startup_generation_fs::StartupGeneration::<startup_generation_fs::Sealed>::open_existing(
+    match crate::route_set_generation_fs::RouteSetGenerationDirectory::<
+        crate::route_set_generation_fs::Sealed,
+    >::open_existing_sealed(
         route_root,
-        claim.publication_id,
-        claim.effect_run_id,
+        crate::route_set_generation_fs::RouteSetGenerationIntent::new_startup(
+            claim.publication_id,
+            claim.effect_run_id,
+            claim.original_global_fence_token,
+        )
+        .map_err(DriverError::internal)?,
         &seal.projection_set_digest,
         seal.candidate_count,
         seal.present_count,
@@ -1107,10 +1194,16 @@ async fn reconcile_interrupted_publication_claim(
             .dispose_after_reconciliation()
             .map_err(DriverError::internal)?,
         Err(_) => {
-            startup_generation_fs::StartupGeneration::<startup_generation_fs::PublicationStarted>::open_existing(
+            crate::route_set_generation_fs::RouteSetGenerationDirectory::<
+                crate::route_set_generation_fs::PublicationStarted,
+            >::open_existing_published(
                 route_root,
-                claim.publication_id,
-                claim.effect_run_id,
+                crate::route_set_generation_fs::RouteSetGenerationIntent::new_startup(
+                    claim.publication_id,
+                    claim.effect_run_id,
+                    claim.original_global_fence_token,
+                )
+                .map_err(DriverError::internal)?,
                 &seal.projection_set_digest,
                 seal.candidate_count,
                 seal.present_count,
@@ -1499,8 +1592,10 @@ async fn staged_startup_heartbeat(
 
 type PostSealStartupFailure = crate::route_set_orchestration::SealedRouteSetFailure<
     startup_generation_fs::PriorSelector,
-    startup_generation_fs::StartupGeneration<startup_generation_fs::Sealed>,
-    Box<startup_generation_fs::RecoveryRequired>,
+    crate::route_set_generation_fs::RouteSetGenerationDirectory<
+        crate::route_set_generation_fs::Sealed,
+    >,
+    Box<crate::route_set_generation_fs::RouteSetRecoveryRequired>,
     DriverError,
 >;
 
@@ -1544,6 +1639,18 @@ impl From<DriverError> for StagedStartupExecutionError {
     }
 }
 
+fn startup_active_runtime(
+    runtime: Option<&startup_publication::ActiveRuntimeIdentity>,
+    reserved_count: usize,
+) -> Result<Option<&startup_publication::ActiveRuntimeIdentity>, DriverError> {
+    if runtime.is_none() && reserved_count != 0 {
+        return Err(DriverError::internal(
+            "frozen active Odoo runtime identity is unavailable",
+        ));
+    }
+    Ok(runtime)
+}
+
 #[tracing::instrument(
     name = "deployment_driver.startup_publication.execute",
     skip_all,
@@ -1555,11 +1662,15 @@ async fn execute_staged_startup_publication(
 ) -> Result<usize, StagedStartupExecutionError> {
     let prior = startup_generation_fs::observe_current_selector(&state.config.route_root)
         .map_err(DriverError::internal)?;
-    let prior_identity =
-        startup_generation_fs::observe_prior_gateway_identity(&state.config.route_root, &prior)
-            .map_err(DriverError::internal)?;
-    if let Some(identity) = prior_identity.as_ref() {
-        observe_running_gateway_generation(state, identity).await?;
+    let prior_identity = startup_generation_fs::observe_prior_route_worker_identity(
+        &state.config.route_root,
+        &prior,
+    )
+    .map_err(DriverError::internal)?;
+    if let Some(identity) = prior_identity.as_ref()
+        && gateway::observe_running_route_worker_identity(state).await? != *identity
+    {
+        return Err(DriverError::internal("running gateway prior identity differs").into());
     }
     let confirmed_prior = startup_generation_fs::observe_current_selector(&state.config.route_root)
         .map_err(DriverError::internal)?;
@@ -1569,7 +1680,7 @@ async fn execute_staged_startup_publication(
         )
         .into());
     }
-    let prior_observation = prior_gateway_observation(&prior, prior_identity.as_ref());
+    let prior_observation = prior_gateway_observation(&prior, prior_identity.as_ref())?;
     startup_publication::record_prior(state, lease, &prior_observation).await?;
     startup_publication::begin(state, lease).await?;
 
@@ -1585,21 +1696,24 @@ async fn execute_staged_startup_publication(
                 "frozen startup publication release authority is unresolved",
             ));
         }
-        let active_runtime = lease.active_runtime.as_ref().ok_or_else(|| {
-            DriverError::internal("frozen active Odoo runtime identity is unavailable")
-        })?;
+        // A fresh fleet has no application release yet. Its empty route set
+        // must become authoritative before the first release can be prepared.
+        let active_runtime =
+            startup_active_runtime(lease.active_runtime.as_ref(), lease.reserved_count)?;
         let inventory_bound = lease
             .reserved_count
             .checked_add(1_024)
             .ok_or_else(|| DriverError::internal("runtime inventory bound overflowed"))?;
         observe_runtime_inventory_bounded(state, inventory_bound).await?;
-        let active_container = reconcile_frozen_active_odoo(state, active_runtime).await?;
+        let active_container = match active_runtime {
+            Some(runtime) => Some(reconcile_frozen_active_odoo(state, runtime).await?),
+            None => None,
+        };
 
         staging_generation = Some(
-            startup_generation_fs::StartupGenerationDirectory::create(
+            crate::route_set_generation_fs::RouteSetGenerationDirectory::create_or_open(
                 &state.config.route_root,
-                lease.publication_id,
-                lease.effect_run_id,
+                crate::route_set_generation_fs::RouteSetGenerationIntent::new_startup(lease.publication_id,lease.effect_run_id,lease.global_fence_token).map_err(DriverError::internal)?,
             )
             .map_err(DriverError::internal)?,
         );
@@ -1638,6 +1752,12 @@ async fn execute_staged_startup_publication(
                             None,
                         ),
                         startup_publication::RouteDisposition::Present => {
+                            let active_container =
+                                active_container.as_deref().ok_or_else(|| {
+                                    DriverError::internal(
+                                        "present startup route has no active runtime",
+                                    )
+                                })?;
                             let database_ref = route.database_ref.clone().ok_or_else(|| {
                                 DriverError::internal(
                                     "frozen startup database reference is missing",
@@ -1649,7 +1769,7 @@ async fn execute_staged_startup_publication(
                                 paperless_base_url: route.paperless_service_base_url.clone(),
                                 unresolved_operation: false,
                             };
-                            verify_odoo_tenant(state, &active_container, &tenant).await?;
+                            verify_odoo_tenant(state, active_container, &tenant).await?;
                             reconcile_frozen_paperless(state, route).await?;
                             (
                                 startup_publication::StartupRuntimeObservation::ready(
@@ -1657,7 +1777,7 @@ async fn execute_staged_startup_publication(
                                     route,
                                     time::OffsetDateTime::now_utc().unix_timestamp().to_string(),
                                 )?,
-                                render_staged_startup_route(state, route, &active_container)?,
+                                render_staged_startup_route(state, route, active_container)?,
                             )
                         }
                     };
@@ -1666,19 +1786,21 @@ async fn execute_staged_startup_publication(
                             DriverError::internal("startup opened route count overflowed")
                         })?;
                         sealer
-                            .stage_present(
+                            .stage_startup_present(
                                 route.workshop_id,
                                 route.generation,
                                 &route.projection_digest,
+                                route.baseline_applied_rendered_digest.as_deref(),
                                 contents.as_bytes(),
                             )
                             .map_err(DriverError::internal)?
                     } else {
                         sealer
-                            .stage_absent(
+                            .stage_startup_absent(
                                 route.workshop_id,
                                 route.generation,
                                 &route.projection_digest,
+                                route.baseline_applied_rendered_digest.as_deref(),
                             )
                             .map_err(DriverError::internal)?
                     };
@@ -1705,7 +1827,7 @@ async fn execute_staged_startup_publication(
                     "startup publication reserved count changed while staging",
                 ));
             }
-            let plan = sealer.finish();
+            let plan = sealer.finish().map_err(DriverError::internal)?;
             (plan, opened)
         };
 
@@ -1717,10 +1839,10 @@ async fn execute_staged_startup_publication(
             Ok(sealed) => sealed,
             Err(failure) => {
                 match failure.outcome {
-                    startup_generation_fs::SealFailureOutcome::Unpublished(candidate) => {
+                    crate::route_set_generation_fs::RouteSetSealFailureOutcome::Unpublished(candidate) => {
                         cleanup_candidate = Some(candidate);
                     }
-                    startup_generation_fs::SealFailureOutcome::RecoveryRequired(_) => {
+                    crate::route_set_generation_fs::RouteSetSealFailureOutcome::RecoveryRequired(_) => {
                         recovery_required = true;
                     }
                 }
@@ -1732,8 +1854,8 @@ async fn execute_staged_startup_publication(
 
         let seal = startup_publication::StartupPublicationSeal {
             candidate_count: sealed.route_count,
-            present_count: sealed.present_route_count(),
-            projection_set_digest: sealed.sealed_digest.clone(),
+            present_count: sealed.present_route_count,
+            projection_set_digest: sealed.identity.route_set_digest.clone(),
         };
         if seal.candidate_count != lease.reserved_count {
             return Err(DriverError::internal(
@@ -1770,7 +1892,7 @@ async fn execute_staged_startup_publication(
         };
         published_generation = Some(published.into_published());
         reload_gateway_runtime(state, &seal.projection_set_digest).await?;
-        observe_running_gateway_generation(state, &sealed.identity).await?;
+        gateway::observe_running_route_set_generation(state, &sealed.identity).await?;
         published_generation
             .as_ref()
             .ok_or_else(|| {
@@ -1789,6 +1911,7 @@ async fn execute_staged_startup_publication(
             directory_inode: selected.directory_inode(),
             effect_run_id: Some(lease.effect_run_id),
             projection_set_digest: Some(seal.projection_set_digest.clone()),
+            loaded_identity: Some(serde_json::to_value(&sealed.identity).map_err(DriverError::internal)?),
         };
         startup_publication::observe(state, lease, &observation).await?;
         startup_publication::finish(state, lease, &seal, &seal.projection_set_digest).await?;
@@ -2422,7 +2545,7 @@ pub(super) async fn verify_odoo_tenant(
             &tenant.database_ref,
             token.trim(),
             Some(Duration::from_secs(3)),
-        )
+        )?
         .with_current_trace_context()
         .send()
         .await;
@@ -2537,6 +2660,22 @@ async fn load_tenant_routes(state: &DriverState) -> Result<Vec<TenantRoute>, Dri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_without_an_active_release_is_allowed_only_for_an_empty_fleet() {
+        assert!(startup_active_runtime(None, 0).unwrap().is_none());
+        assert!(startup_active_runtime(None, 1).is_err());
+        let runtime = startup_publication::ActiveRuntimeIdentity {
+            slot: "blue".into(),
+            release_id: "release-1".into(),
+            subject_digest: format!("sha256:{}", "a".repeat(64)),
+            deployment_ref: "odoo@sha256:abc".into(),
+            config_digest: format!("sha256:{}", "b".repeat(64)),
+            slot_version: 1,
+        };
+        assert!(startup_active_runtime(Some(&runtime), 0).unwrap().is_some());
+        assert!(startup_active_runtime(Some(&runtime), 1).unwrap().is_some());
+    }
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -2671,6 +2810,66 @@ mod tests {
     }
 
     #[test]
+    fn staging_recovery_discards_exact_unpublished_legacy_or_canonical_candidate() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        for legacy in [true, false] {
+            let root =
+                std::env::temp_dir().join(format!("startup-cutover-recovery-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(root.join("generations/boot-live")).unwrap();
+            for path in [
+                &root,
+                &root.join("generations"),
+                &root.join("generations/boot-live"),
+            ] {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o750)).unwrap();
+            }
+            symlink("generations/boot-live", root.join("current")).unwrap();
+            let prior = startup_generation_fs::observe_current_selector(&root).unwrap();
+            let publication = Uuid::new_v4();
+            let effect = Uuid::new_v4();
+            if legacy {
+                let mut generation = startup_generation_fs::StartupGenerationDirectory::create(
+                    &root,
+                    publication,
+                    effect,
+                )
+                .unwrap();
+                let plan = generation.begin_seal().unwrap().finish();
+                let _sealed = generation.seal(plan).unwrap();
+            } else {
+                let intent = crate::route_set_generation_fs::RouteSetGenerationIntent::new_startup(
+                    publication,
+                    effect,
+                    7,
+                )
+                .unwrap();
+                let mut generation =
+                    crate::route_set_generation_fs::RouteSetGenerationDirectory::create_or_open(
+                        &root, intent,
+                    )
+                    .unwrap();
+                let plan = generation.begin_seal().unwrap().finish().unwrap();
+                let _sealed = generation.seal(plan).unwrap();
+            }
+            dispose_unpublished_startup_candidate(&root, publication, effect).unwrap();
+            assert_eq!(
+                startup_generation_fs::observe_current_selector(&root).unwrap(),
+                prior
+            );
+            assert!(
+                !root
+                    .join(format!(
+                        "generations/route-{}-startup",
+                        publication.simple()
+                    ))
+                    .exists()
+            );
+            dispose_unpublished_startup_candidate(&root, publication, effect).unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
     fn interrupted_publication_crash_matrix_preserves_selector_evidence_order() {
         let mut evidence = InterruptedPublicationEvidence::new();
         for step in [
@@ -2784,6 +2983,7 @@ mod tests {
             "first-tenant-token",
             Some(Duration::from_secs(3)),
         )
+        .unwrap()
         .build()
         .unwrap();
         let second = odoo_readiness_request(
@@ -2793,6 +2993,7 @@ mod tests {
             "second-tenant-token",
             None,
         )
+        .unwrap()
         .build()
         .unwrap();
         let bare = first_transport
@@ -2806,6 +3007,10 @@ mod tests {
         );
         assert_eq!(
             first.headers()["x-odoo-dbfilter"],
+            r"^mb_00000000000000000000000000000001\Z"
+        );
+        assert_eq!(
+            first.headers()["x-odoo-database"],
             "mb_00000000000000000000000000000001"
         );
         assert_eq!(first.timeout(), Some(&Duration::from_secs(3)));
@@ -2815,11 +3020,39 @@ mod tests {
         );
         assert_eq!(
             second.headers()["x-odoo-dbfilter"],
+            r"^mb_00000000000000000000000000000002\Z"
+        );
+        assert_eq!(
+            second.headers()["x-odoo-database"],
             "mb_00000000000000000000000000000002"
         );
         assert_eq!(second.timeout(), None);
         assert!(bare.headers().get(reqwest::header::AUTHORIZATION).is_none());
         assert!(bare.headers().get("x-odoo-dbfilter").is_none());
+        assert!(bare.headers().get("x-odoo-database").is_none());
+    }
+
+    #[test]
+    fn odoo_readiness_rejects_noncanonical_database_references() {
+        let client = odoo_readiness_client().unwrap();
+        for reference in [
+            "mb_.*",
+            "mb_0000000000000000000000000000000A",
+            "^mb_00000000000000000000000000000001\\Z",
+            "mb_00000000000000000000000000000001\n",
+            "atelier-test-1",
+        ] {
+            assert!(
+                odoo_readiness_request(
+                    &client,
+                    "http://odoo.example.test/mb_control/v1/health",
+                    reference,
+                    "tenant-token",
+                    None
+                )
+                .is_err()
+            );
+        }
     }
 
     #[tokio::test]
@@ -2836,8 +3069,12 @@ mod tests {
             ))
             .and(header("authorization", "Bearer tenant-token"))
             .and(header(
-                "x-odoo-dbfilter",
+                "x-odoo-database",
                 "mb_00000000000000000000000000000001",
+            ))
+            .and(header(
+                "x-odoo-dbfilter",
+                r"^mb_00000000000000000000000000000001\Z",
             ))
             .respond_with(ResponseTemplate::new(204))
             .expect(1)
@@ -2851,6 +3088,7 @@ mod tests {
             "tenant-token",
             Some(Duration::from_secs(2)),
         )
+        .unwrap()
         .send()
         .await
         .unwrap();

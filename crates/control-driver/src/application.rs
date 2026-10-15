@@ -768,9 +768,14 @@ impl DriverError {
     }
 
     /// Projects an internal adapter failure without exposing its details.
-    pub fn internal(_error: impl std::fmt::Display) -> Self {
+    #[track_caller]
+    pub fn internal<E: std::fmt::Display>(_error: E) -> Self {
+        let location = std::panic::Location::caller();
         tracing::error!(
             error_class = "deployment_backend",
+            source_type = std::any::type_name::<E>(),
+            source_file = location.file(),
+            source_line = location.line(),
             "Docker deployment operation failed"
         );
         Self(
@@ -1687,5 +1692,16 @@ mod tests {
             runtime_secret_root(Path::new("jobs")),
             Some(PathBuf::from("runtime"))
         );
+    }
+
+    #[tokio::test]
+    async fn uncertain_release_response_keeps_worker_reconciliation_owned() {
+        let response = fleet_reconciliation_inconclusive().into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error_code"], "release_reconciliation_inconclusive");
     }
 }

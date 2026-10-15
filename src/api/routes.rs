@@ -13,7 +13,7 @@ pub(crate) use control_api::composition::{
 };
 use control_api::router::{PublicRouteSpec, RouteAccess};
 #[cfg(test)]
-use control_domain::{WorkshopPermission, WorkshopRole};
+use control_domain::WorkshopPermission;
 
 use control_persistence::api_internal::InternalPersistence;
 
@@ -419,7 +419,7 @@ where
 }
 
 async fn bridge_platform_read_authority(
-    Extension(state): Extension<Arc<control_api::platform::PlatformReadState>>,
+    State(state): State<Arc<control_api::platform::PlatformReadState>>,
     Extension(scope): Extension<PlatformScope>,
     mut request: AxumRequest,
     next: axum::middleware::Next,
@@ -433,7 +433,7 @@ async fn bridge_platform_read_authority(
 }
 
 async fn bridge_platform_mutation_authority(
-    Extension(state): Extension<Arc<control_api::platform::PlatformMutationState>>,
+    State(state): State<Arc<control_api::platform::PlatformMutationState>>,
     Extension(scope): Extension<PlatformScope>,
     mut request: AxumRequest,
     next: axum::middleware::Next,
@@ -447,7 +447,7 @@ async fn bridge_platform_mutation_authority(
 }
 
 async fn bridge_privacy_mutation_authority(
-    Extension(state): Extension<Arc<control_api::platform::PrivacyMutationState>>,
+    State(state): State<Arc<control_api::platform::PrivacyMutationState>>,
     Extension(scope): Extension<PlatformScope>,
     mut request: AxumRequest,
     next: axum::middleware::Next,
@@ -461,7 +461,7 @@ async fn bridge_privacy_mutation_authority(
 }
 
 async fn bridge_release_mutation_authority(
-    Extension(state): Extension<Arc<control_api::platform::ReleaseMutationState>>,
+    State(state): State<Arc<control_api::platform::ReleaseMutationState>>,
     Extension(scope): Extension<PlatformScope>,
     mut request: AxumRequest,
     next: axum::middleware::Next,
@@ -483,7 +483,8 @@ where
 {
     let [list, grant, _revoke] = control_api::platform::mutation_route_specs();
     let reads = control_api::platform::roles_router::<S>(state.clone())
-        .route_layer(axum::middleware::from_fn(
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
             bridge_platform_mutation_authority,
         ))
         .route_layer(axum::middleware::from_fn_with_state(
@@ -494,7 +495,8 @@ where
             enforce_route_access,
         ));
     let mutations = control_api::platform::role_mutation_router::<S>(state.clone())
-        .route_layer(axum::middleware::from_fn(
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
             bridge_platform_mutation_authority,
         ))
         .route_layer(axum::middleware::from_fn_with_state(
@@ -506,7 +508,8 @@ where
         ));
     let [deletion, reconcile] = control_api::platform::workshop_mutation_route_specs();
     let deletion_router = control_api::platform::workshop_deletion_router::<S>(state.clone())
-        .route_layer(axum::middleware::from_fn(
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
             bridge_platform_mutation_authority,
         ))
         .route_layer(axum::middleware::from_fn_with_state(
@@ -516,8 +519,9 @@ where
             },
             enforce_route_access,
         ));
-    let reconcile_router = control_api::platform::workshop_reconcile_router::<S>(state)
-        .route_layer(axum::middleware::from_fn(
+    let reconcile_router = control_api::platform::workshop_reconcile_router::<S>(state.clone())
+        .route_layer(axum::middleware::from_fn_with_state(
+            state,
             bridge_platform_mutation_authority,
         ))
         .route_layer(axum::middleware::from_fn_with_state(
@@ -540,9 +544,12 @@ fn platform_read_router<S>(
 where
     S: Clone + Send + Sync + 'static,
 {
-    let router = control_api::platform::read_router::<S>(state);
+    let router = control_api::platform::read_router::<S>(state.clone());
     router
-        .route_layer(axum::middleware::from_fn(bridge_platform_read_authority))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state,
+            bridge_platform_read_authority,
+        ))
         .route_layer(axum::middleware::from_fn_with_state(
             RouteAuthorization {
                 lookup,
@@ -562,7 +569,10 @@ where
     let [overview, _platform_requests, requests, _request] =
         control_api::platform::privacy_read_route_specs();
     let platform = control_api::platform::platform_privacy_read_router::<S>(state.clone())
-        .route_layer(axum::middleware::from_fn(bridge_platform_read_authority))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            bridge_platform_read_authority,
+        ))
         .route_layer(axum::middleware::from_fn_with_state(
             RouteAuthorization {
                 lookup: lookup.clone(),
@@ -601,7 +611,10 @@ where
     let route =
         |router: Router<S>, access: RouteAccess, lookup: Arc<dyn RouteAuthorizationLookup>| {
             router
-                .route_layer(axum::middleware::from_fn(bridge_privacy_mutation_authority))
+                .route_layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    bridge_privacy_mutation_authority,
+                ))
                 .route_layer(axum::middleware::from_fn_with_state(
                     RouteAuthorization { lookup, access },
                     enforce_route_access,
@@ -661,16 +674,31 @@ fn release_mutation_router<S>(
 where
     S: Clone + Send + Sync + 'static,
 {
-    let spec = control_api::platform::release_mutation_route_specs()[0];
-    control_api::platform::release_mutation_router::<S>(state)
-        .route_layer(axum::middleware::from_fn(bridge_release_mutation_authority))
+    let reads = control_api::platform::release_build_read_router::<S>(state.clone())
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            bridge_release_mutation_authority,
+        ))
+        .route_layer(axum::middleware::from_fn_with_state(
+            RouteAuthorization {
+                lookup: lookup.clone(),
+                access: RouteAccess::Platform(PlatformPermission::ViewPlatform),
+            },
+            enforce_route_access,
+        ));
+    let writes = control_api::platform::release_mutation_router::<S>(state.clone())
+        .route_layer(axum::middleware::from_fn_with_state(
+            state,
+            bridge_release_mutation_authority,
+        ))
         .route_layer(axum::middleware::from_fn_with_state(
             RouteAuthorization {
                 lookup,
-                access: spec.access,
+                access: RouteAccess::Platform(PlatformPermission::OperateFleet),
             },
             enforce_route_access,
-        ))
+        ));
+    reads.merge(writes)
 }
 
 async fn bridge_email_domain_scope(
@@ -2583,6 +2611,236 @@ mod tests {
             .await
             .expect("route matrix response")
             .status()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires a disposable CONTROL_TEST_DATABASE_URL"]
+    async fn actual_platform_routes_supply_bridge_state() {
+        let database_url = std::env::var("CONTROL_TEST_DATABASE_URL")
+            .expect("CONTROL_TEST_DATABASE_URL for composed platform routes");
+        let state = Arc::new(
+            AppState::for_route_test(&database_url)
+                .await
+                .expect("platform route application state"),
+        );
+        let principal = Principal {
+            user_id: Uuid::new_v4(),
+            issuer: "https://identity.example.test".into(),
+            subject: "platform-route-regression".into(),
+            email: format!("platform-route-{}@example.test", Uuid::new_v4()),
+            recent_strong_authentication: true,
+        };
+        sqlx::query("insert into control.users(id,email) values($1,$2)")
+            .bind(principal.user_id)
+            .bind(&principal.email)
+            .execute(state.store.pool())
+            .await
+            .expect("platform operator fixture");
+        sqlx::query("insert into control.platform_role_assignments(id,user_id,role,granted_by,grant_reason_code) values($1,$2,'technical_admin',$2,'test')")
+            .bind(Uuid::new_v4())
+            .bind(principal.user_id)
+            .execute(state.store.pool())
+            .await
+            .expect("durable platform authority fixture");
+        let release_id = format!(
+            "odoo-2026.09.14-{}",
+            &Uuid::new_v4().simple().to_string()[..12]
+        );
+        sqlx::query(
+            "insert into control.application_releases(
+             id,source_commit,odoo_version,odoo_subject_digest,extension_subject_digest,
+             odoo_runtime,extension_bundle,pair_qualifications,manifest_digest,addon_versions,
+             compatibility,bridge_contract,schema_epoch,change_class,required_postconditions,
+             manifest,signature_bundle_ref,extension_signature_ref,sbom_ref,published_at,
+             publication_idempotency_key,publication_request_digest)
+             values($1,$2,'19.0',$3,$3,'{}','{}','[{}]',$3,'{}','{}','>=3.2.0,<4.0.0',1,
+             'A','[]','{}','oci://signature','oci://extension-signature','oci://sbom',now(),$1,$4)",
+        )
+        .bind(&release_id)
+        .bind("a".repeat(40))
+        .bind(format!(
+            "sha256:{}",
+            Uuid::new_v4().simple().to_string().repeat(2)
+        ))
+        .bind(vec![7_u8; 32])
+        .execute(state.store.pool())
+        .await
+        .expect("release fixture");
+        let lookup: Arc<dyn RouteAuthorizationLookup> = Arc::new(FakeLookup {
+            principal: principal.clone(),
+            authority: None,
+            platform_roles: vec!["technical_admin".into()],
+            platform_failure: false,
+            platform_role_lookups: Arc::new(AtomicUsize::new(0)),
+        });
+        // Exercise the production composition: the authority middleware wraps the
+        // package routers, whose handler extensions are installed further inside.
+        let app = build(
+            lookup,
+            crate::api::identity_link_state(&state),
+            crate::api::operation_state(&state),
+            crate::api::workshop_state(&state),
+            crate::api::workshop_origins(&state),
+            crate::api::email_domains_state(&state),
+            crate::api::smtp_state(&state),
+            crate::api::recovery_state(&state),
+            crate::api::carrier_secrets_state(&state),
+            crate::api::domains_state(&state),
+            crate::api::webshop_state(&state),
+            crate::api::platform_read_state(&state),
+            crate::api::platform_mutation_state(&state),
+            crate::api::platform_privacy_mutation_state(&state),
+            crate::api::platform_release_mutation_state(&state),
+        )
+        .with_state(state.clone());
+        let release_path = format!("/v1/platform/releases/{release_id}");
+        let preflight_path = format!("{release_path}/preflight");
+        let reconcile_path = format!("/v1/platform/workshops/{}/reconcile", Uuid::new_v4());
+        for (method, path, body, expected) in [
+            (Method::GET, "/v1/platform/releases", "", StatusCode::OK),
+            (
+                Method::GET,
+                "/v1/platform/release-builds",
+                "",
+                StatusCode::OK,
+            ),
+            (
+                Method::GET,
+                "/v1/platform/local-release-builds",
+                "",
+                StatusCode::OK,
+            ),
+            (Method::GET, release_path.as_str(), "", StatusCode::OK),
+            (Method::GET, "/v1/platform/roles", "", StatusCode::OK),
+            (Method::GET, "/v1/platform/privacy", "", StatusCode::OK),
+            (
+                Method::POST,
+                preflight_path.as_str(),
+                "",
+                StatusCode::PRECONDITION_REQUIRED,
+            ),
+            (
+                Method::POST,
+                reconcile_path.as_str(),
+                "",
+                StatusCode::PRECONDITION_REQUIRED,
+            ),
+            (
+                Method::POST,
+                "/v1/platform/privacy/retention-runs",
+                r#"{"policy_version":1,"dry_run":true}"#,
+                StatusCode::PRECONDITION_REQUIRED,
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method.clone())
+                        .uri(path)
+                        .header(header::AUTHORIZATION, "Bearer platform-route-test")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .expect("platform route request"),
+                )
+                .await
+                .expect("platform route response");
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .expect("platform response body");
+            assert_eq!(
+                status,
+                expected,
+                "{method} {path}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            let json: serde_json::Value =
+                serde_json::from_slice(&body).expect("platform handler returns structured JSON");
+            if method == Method::GET && path == release_path {
+                assert_eq!(json["id"], release_id);
+            }
+            if status == StatusCode::PRECONDITION_REQUIRED {
+                assert!(String::from_utf8_lossy(&body).contains("Idempotency-Key is required"));
+            }
+        }
+
+        // Viewer authority can inspect both build sources but cannot enqueue a build.
+        sqlx::query("delete from control.platform_role_assignments where user_id=$1")
+            .bind(principal.user_id)
+            .execute(state.store.pool())
+            .await
+            .expect("remove operator grant");
+        sqlx::query("insert into control.platform_role_assignments(id,user_id,role,granted_by,grant_reason_code) values($1,$2,'auditor',$2,'test')")
+            .bind(Uuid::new_v4()).bind(principal.user_id).execute(state.store.pool()).await.expect("grant viewer role");
+        for path in [
+            "/v1/platform/release-builds",
+            "/v1/platform/local-release-builds",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .header(header::AUTHORIZATION, "Bearer platform-route-test")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "viewer reads {path}");
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(path)
+                        .header(header::AUTHORIZATION, "Bearer platform-route-test")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(format!(
+                            r#"{{"request_id":"{}"}}"#,
+                            Uuid::new_v4()
+                        )))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "viewer cannot enqueue {path}"
+            );
+        }
+
+        // A cached outer guard grant must not replace the durable revalidation
+        // performed by each bridge.
+        sqlx::query("delete from control.platform_role_assignments where user_id=$1")
+            .bind(principal.user_id)
+            .execute(state.store.pool())
+            .await
+            .expect("revoke durable platform authority");
+        for (method, path) in [
+            (Method::GET, release_path.as_str()),
+            (Method::GET, "/v1/platform/release-builds"),
+            (Method::GET, "/v1/platform/local-release-builds"),
+            (Method::GET, "/v1/platform/roles"),
+            (Method::POST, preflight_path.as_str()),
+            (Method::POST, "/v1/platform/privacy/retention-runs"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header(header::AUTHORIZATION, "Bearer platform-route-test")
+                        .body(Body::empty())
+                        .expect("revoked platform request"),
+                )
+                .await
+                .expect("revoked platform response");
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

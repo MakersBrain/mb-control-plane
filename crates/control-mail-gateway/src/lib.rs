@@ -44,18 +44,19 @@ mod outbound_http {
             });
             let mut request = self;
             let mut injected = false;
-            if let Some(value) = carrier.get("traceparent") {
-                if let Ok(mut value) = HeaderValue::from_str(value) {
-                    value.set_sensitive(true);
-                    request = request.header("traceparent", value);
-                    injected = true;
-                }
+            if let Some(value) = carrier.get("traceparent")
+                && let Ok(mut value) = HeaderValue::from_str(value)
+            {
+                value.set_sensitive(true);
+                request = request.header("traceparent", value);
+                injected = true;
             }
-            if injected && let Some(value) = carrier.get("tracestate") {
-                if let Ok(mut value) = HeaderValue::from_str(value) {
-                    value.set_sensitive(true);
-                    request = request.header("tracestate", value);
-                }
+            if injected
+                && let Some(value) = carrier.get("tracestate")
+                && let Ok(mut value) = HeaderValue::from_str(value)
+            {
+                value.set_sensitive(true);
+                request = request.header("tracestate", value);
             }
             request
         }

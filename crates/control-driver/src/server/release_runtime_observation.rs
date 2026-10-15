@@ -22,8 +22,8 @@ use control_persistence::driver_release_runtime_observation::{
 
 use super::*;
 
-struct LiveExecutorRuntimeObservation<'a> {
-    state: &'a DriverState,
+pub(super) struct LiveExecutorRuntimeObservation<'a> {
+    pub(super) state: &'a DriverState,
 }
 
 #[async_trait]
@@ -315,6 +315,8 @@ pub(super) struct VerifiedReleaseRuntimeObservation {
     payload_digest: String,
     extension_volume: String,
     runtime_container: String,
+    #[serde(skip)]
+    runtime_deployment_ref: String,
     runtime_config_digest: String,
     external_executor_quiescent: bool,
     candidate_runtime_verified: bool,
@@ -369,7 +371,7 @@ impl VerifiedReleaseRuntimeObservation {
             "target_slot":self.observed_target_slot,
             "runtime_container":self.runtime_container,
             "runtime_role":self.runtime_role,
-            "runtime_deployment_ref":manifest.odoo_runtime.deployment_ref,
+            "runtime_deployment_ref":self.runtime_deployment_ref,
             "runtime_config_digest":self.runtime_config_digest,
             "prepared_tenants":self.prepared_tenants,
             "fleet_generation":fleet_generation,
@@ -457,9 +459,10 @@ async fn observe_release_runtime_with_fs<F: ReleaseRuntimeObservationFsPort>(
         .map(|tenant| tenant.workshop_id)
         .collect::<Vec<_>>();
     let files = load_verified_release_runtime_files(filesystem, &workshops).await?;
+    let runtime_deployment_ref = super::release::selected_runtime_reference(request.manifest)?;
     let runtime_config_digest = super::release::release_runtime_config_digest(
         state,
-        &request.manifest.odoo_runtime.deployment_ref,
+        &runtime_deployment_ref,
         &runtime_role,
         files.runtime_password.expose(),
     );
@@ -498,7 +501,7 @@ async fn observe_release_runtime_with_fs<F: ReleaseRuntimeObservationFsPort>(
     let candidate = inspect_container(state, &runtime_container).await?;
     if !runtime_inspect_matches(
         &candidate,
-        &request.manifest.odoo_runtime.deployment_ref,
+        &runtime_deployment_ref,
         &runtime_platform.config_digest,
         &runtime_config_digest,
         &extension_volume,
@@ -528,11 +531,20 @@ async fn observe_release_runtime_with_fs<F: ReleaseRuntimeObservationFsPort>(
         {
             return Err(DriverError::internal("database authority drifted"));
         }
+        let required_addons =
+            control_persistence::driver_release_operation::required_tenant_addons(
+                &state.persistence.tenant_ledger,
+                tenant.workshop_id,
+                tenant.adoption_id,
+            )
+            .await
+            .map_err(DriverError::internal)?
+            .ok_or_else(|| DriverError::internal("frozen tenant addon expectation missing"))?;
         let database = super::recovery::database_pool(state, &tenant.database_ref).await?;
         control_persistence::driver_release_database_identity::ReleaseDatabaseIdentityReader::new(
             database,
         )
-        .verify(tenant.workshop_id, &request.manifest.addons)
+        .verify(tenant.workshop_id, &required_addons)
         .await
         .map_err(DriverError::internal)?;
         if !super::release::observe_release_runtime_identity_once(
@@ -568,6 +580,7 @@ async fn observe_release_runtime_with_fs<F: ReleaseRuntimeObservationFsPort>(
         payload_digest: extension_platform.payload_digest.clone(),
         extension_volume,
         runtime_container,
+        runtime_deployment_ref,
         runtime_config_digest,
         external_executor_quiescent: true,
         candidate_runtime_verified: true,
@@ -906,6 +919,7 @@ mod tests {
             payload_digest: format!("sha256:{}", "5".repeat(64)),
             extension_volume: "mb-control-ext-3333333333333333-5555555555555555".into(),
             runtime_container: "mb-control-odoo-blue".into(),
+            runtime_deployment_ref: format!("docker.io/library/odoo@sha256:{}", "1".repeat(64)),
             runtime_config_digest: format!("sha256:{}", "6".repeat(64)),
             external_executor_quiescent: true,
             candidate_runtime_verified: true,

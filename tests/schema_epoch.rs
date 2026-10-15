@@ -7892,3 +7892,337 @@ async fn empty_fleet_activation_refuses_nonempty_or_mismatched_state() {
     store.pool().close().await;
     drop_database(&admin, &database).await;
 }
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL CONTROL_TEST_ADMIN_URL with CREATEDB"]
+async fn startup_recovery_reader_exposes_unsealed_evidence_to_exact_restricted_claim() {
+    let admin_url = std::env::var("CONTROL_TEST_ADMIN_URL").unwrap();
+    let database = format!("control_startup_reader_{}", Uuid::new_v4().simple());
+    let admin = create_database(&admin_url, &database).await;
+    let roles_exist: bool = sqlx::query_scalar(
+        "select exists(select 1 from pg_roles where rolname='control_driver_ledger')",
+    )
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    if !roles_exist {
+        create_runtime_roles(&admin).await;
+    }
+    let store = Store::connect(&database_url(&admin_url, &database))
+        .await
+        .unwrap();
+    control_persistence::migrate_embedded_registry(&store)
+        .await
+        .unwrap();
+    let prior_instance = Uuid::new_v4();
+    let execution = Uuid::new_v4();
+    let global = Uuid::new_v4();
+    let route = Uuid::new_v4();
+    let prior_admission:(Uuid,Uuid,i64)=sqlx::query_as("select publication_id,effect_run_id,global_fence_token from control.admit_route_set_startup_publication($1,'reader-regression',repeat('b',64),$2,$3,$4,$5,300,1::smallint)")
+        .bind(Uuid::new_v4()).bind(prior_instance).bind(execution).bind(global).bind(route).fetch_one(store.pool()).await.unwrap();
+    let recorded:String=sqlx::query_scalar("select control.record_route_set_startup_prior($1,$2,$3,$4,$5,$6,'generations/boot-live',21,22,null)")
+        .bind(prior_admission.0).bind(prior_instance).bind(execution).bind(global).bind(route).bind(prior_admission.2).fetch_one(store.pool()).await.unwrap();
+    assert_eq!(recorded, "recorded");
+    // Simulate the dead process's elapsed lease only in this disposable fixture.
+    sqlx::query("update control.workshop_route_effect_runs set lease_expires_at=now()-interval '1 second' where id=$1").bind(prior_admission.1).execute(store.pool()).await.unwrap();
+    sqlx::query("update control.deployment_driver_resource_leases set lease_expires_at=now()-interval '1 second' where route_set_publication_id=$1").bind(prior_admission.0).execute(store.pool()).await.unwrap();
+    let recovery_owner = Uuid::new_v4();
+    let recovery_token = Uuid::new_v4();
+    let claim:(String,i64,String)=sqlx::query_as("select outcome,claim_fence,claim_mode from control.claim_interrupted_route_set_startup_publication($1,$2,$3,300)")
+        .bind(prior_admission.0).bind(recovery_owner).bind(recovery_token).fetch_one(store.pool()).await.unwrap();
+    assert_eq!(claim, ("acquired".into(), 1, "write_cleanup".into()));
+    // The driver is deliberately denied table reads; its live claim must expose
+    // the complete immutable evidence without inventing a seal from snapshot_count.
+    let mut reader = store.begin().await.unwrap();
+    sqlx::query("set local role control_driver_ledger")
+        .execute(&mut *reader)
+        .await
+        .unwrap();
+    let direct_read: bool = sqlx::query_scalar("select has_table_privilege(current_user,'control.workshop_route_set_publications','select')")
+        .fetch_one(&mut *reader).await.unwrap();
+    assert!(!direct_read);
+    let evidence: Value=sqlx::query_scalar("select state from control.read_interrupted_route_set_startup_publication_state($1,$2,$3,1)")
+        .bind(prior_admission.0).bind(recovery_owner).bind(recovery_token).fetch_one(&mut *reader).await.unwrap();
+    assert_eq!(evidence["original_instance_owner"], json!(prior_instance));
+    assert_eq!(evidence["global_fence_token"], json!(prior_admission.2));
+    assert_eq!(evidence["snapshot_count"], 0);
+    assert_eq!(evidence["sealed_count"], Value::Null);
+    assert_eq!(evidence["sealed_present_count"], Value::Null);
+    assert_eq!(evidence["route_set_digest"], Value::Null);
+    assert_eq!(evidence["prior_loaded_identity"], Value::Null);
+    let stolen: (String, Option<Value>)=sqlx::query_as("select outcome,state from control.read_interrupted_route_set_startup_publication_state($1,$2,$3,1)")
+        .bind(prior_admission.0).bind(recovery_owner).bind(Uuid::new_v4()).fetch_one(&mut *reader).await.unwrap();
+    assert_eq!(stolen, ("claim_lost".into(), None));
+    reader.rollback().await.unwrap();
+
+    let mut terminal = store.begin().await.unwrap();
+    sqlx::query("set local role control_driver_ledger")
+        .execute(&mut *terminal)
+        .await
+        .unwrap();
+    let resolved:String=sqlx::query_scalar("select control.resolve_interrupted_route_set_startup_publication_observation($1,$2,$3,1,'prior',$4)")
+        .bind(prior_admission.0).bind(recovery_owner).bind(recovery_token).bind(json!({"publication_id":prior_admission.0,"resolution_kind":"prior","observed_selector":"generations/boot-live","observed_directory_device":21,"observed_directory_inode":22,"observed_loaded_identity":null})).fetch_one(&mut *terminal).await.unwrap();
+    assert_eq!(resolved, "recorded");
+    let digest:String=sqlx::query_scalar("select control.route_set_startup_terminal_decision_digest($1,1,$2,'prior','cancel_unstarted')").bind(prior_admission.0).bind(recovery_owner).fetch_one(&mut *terminal).await.unwrap();
+    let finished:String=sqlx::query_scalar("select outcome from control.finish_route_set_startup_publication_recovery($1,1,$2,$3,'prior','cancel_unstarted',$4)").bind(prior_admission.0).bind(recovery_owner).bind(recovery_token).bind(digest).fetch_one(&mut *terminal).await.unwrap();
+    assert_eq!(finished, "not_applied");
+    terminal.commit().await.unwrap();
+    let lease_state:String=sqlx::query_scalar("select state from control.deployment_driver_resource_leases where resource_key='runtime/shared-odoo'").fetch_one(store.pool()).await.unwrap();
+    assert_eq!(lease_state, "idle");
+    store.pool().close().await;
+    drop_database(&admin, &database).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a PostgreSQL 17 CONTROL_TEST_ADMIN_URL with CREATEDB"]
+async fn pending_rejected_workshop_preserves_first_release_activation() {
+    let admin_url = std::env::var("CONTROL_TEST_ADMIN_URL").unwrap();
+    let database = format!("control_pending_bootstrap_{}", Uuid::new_v4().simple());
+    let admin = create_database(&admin_url, &database).await;
+    let store = Store::connect(&database_url(&admin_url, &database))
+        .await
+        .unwrap();
+    control_persistence::migrate_embedded_registry(&store)
+        .await
+        .unwrap();
+    let (release, image, manifest) = insert_prepared_release(&store, 1).await;
+    insert_runtime_slot(&store, &release, &image, &manifest, "prepared", true, true).await;
+    let workshop = Uuid::new_v4();
+    let db = Uuid::new_v4();
+    let op = Uuid::new_v4();
+    sqlx::query("insert into control.workshops(id,slug,display_name,time_zone,status) values($1,$2,'Pending','Europe/Paris','provisioning')")
+        .bind(workshop).bind(format!("pending-{}",workshop.simple())).execute(store.pool()).await.unwrap();
+    sqlx::query("insert into control.odoo_databases(id,workshop_id,kind,database_ref,public_hostname,label,routable,state) values($1,$2,'primary',$3,'pending.example.test','Primary',true,'provisioning')")
+        .bind(db).bind(workshop).bind(format!("mb_{}",db.simple())).execute(store.pool()).await.unwrap();
+    let payload = serde_json::json!({"database_id":db,"database_ref":format!("mb_{}",db.simple()),"generation":1});
+    sqlx::query("insert into control.operations(id,kind,queue,workshop_id,payload,correlation_id,idempotency_key,state,attempt) values($1,'tenant.provision','tenant-provisioning',$2,$3,$1,$4,'dead_letter',1)")
+        .bind(op).bind(workshop).bind(payload).bind(op.to_string()).execute(store.pool()).await.unwrap();
+    assert!(
+        !sqlx::query_scalar::<_, bool>("select control.initial_release_bootstrap_eligible()")
+            .fetch_one(store.pool())
+            .await
+            .unwrap()
+    );
+    sqlx::query("insert into control.deployment_driver_operations(idempotency_key,workshop_id,action,request_digest,state,safe_error) values($1,$2,'provision',$3,'failed','request_rejected')")
+        .bind(op.to_string()).bind(workshop).bind("a".repeat(64)).execute(store.pool()).await.unwrap();
+    // Startup takes/relinquishes route authority without publishing this pending tenant.
+    sqlx::query(
+        "update control.workshop_route_application_leases set fence_token=1 where workshop_id=$1",
+    )
+    .bind(workshop)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>("select control.initial_release_bootstrap_eligible()")
+            .fetch_one(store.pool())
+            .await
+            .unwrap()
+    );
+    sqlx::query("update control.workshop_route_application_leases set state='uninitialized',initialization_required=true where workshop_id=$1").bind(workshop).execute(store.pool()).await.unwrap();
+    assert!(
+        !sqlx::query_scalar::<_, bool>("select control.initial_release_bootstrap_eligible()")
+            .fetch_one(store.pool())
+            .await
+            .unwrap()
+    );
+    sqlx::query("update control.workshop_route_application_leases set state='idle',initialization_required=false where workshop_id=$1").bind(workshop).execute(store.pool()).await.unwrap();
+
+    let readiness: serde_json::Value =
+        sqlx::query_scalar("select control.release_readiness_inputs()")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(readiness["tenants"], serde_json::json!([]));
+    // The durable table forbids an idle lease from retaining any owner capability.
+    assert!(sqlx::query("update control.workshop_route_application_leases set lease_owner=$2 where workshop_id=$1")
+        .bind(workshop).bind(Uuid::new_v4()).execute(store.pool()).await.is_err());
+    // A successful/ambiguous driver receipt must never become an empty-fleet exception.
+    sqlx::query("update control.deployment_driver_operations set state='in_progress',safe_error='runtime_outcome_unknown' where workshop_id=$1").bind(workshop).execute(store.pool()).await.unwrap();
+    assert!(
+        !sqlx::query_scalar::<_, bool>("select control.initial_release_bootstrap_eligible()")
+            .fetch_one(store.pool())
+            .await
+            .unwrap()
+    );
+    sqlx::query("update control.deployment_driver_operations set state='failed',safe_error='request_rejected' where workshop_id=$1").bind(workshop).execute(store.pool()).await.unwrap();
+    let driver_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(|connection, _| {
+            Box::pin(async move {
+                sqlx::query("set role control_driver_ledger")
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&database_url(&admin_url, &database))
+        .await
+        .unwrap();
+    assert!(
+        !control_persistence::driver_postgres::provision_release_available(&driver_pool)
+            .await
+            .unwrap()
+    );
+    // Exercise the complete command as the actual API database role: admission,
+    // evidence locks, bootstrap certification, slot promotion, audit and replay.
+    let api_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(|connection, _| {
+            Box::pin(async move {
+                sqlx::query("set role control_api")
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&database_url(&admin_url, &database))
+        .await
+        .unwrap();
+    for table in [
+        "control.capability_registry_versions",
+        "control.runtime_release_slots",
+    ] {
+        assert!(
+            !sqlx::query_scalar::<_, bool>("select has_table_privilege(current_user,$1,'UPDATE')")
+                .bind(table)
+                .fetch_one(&api_pool)
+                .await
+                .unwrap()
+        );
+    }
+    let actor = Uuid::new_v4();
+    sqlx::query("insert into control.users(id,email) values($1,'initial-operator@example.test')")
+        .bind(actor)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    sqlx::query("insert into control.platform_role_assignments(id,user_id,role,granted_by,grant_reason_code) values($1,$2,'technical_admin',$2,'test')")
+        .bind(Uuid::new_v4()).bind(actor).execute(store.pool()).await.unwrap();
+    sqlx::query("insert into control.operations(id,kind,queue,payload,correlation_id,idempotency_key,state,checkpoint) values($1,'odoo.release.adopt','release-adoption',$2,$1,$3,'succeeded',jsonb_build_object('readiness_inputs',control.release_readiness_inputs()))")
+        .bind(Uuid::new_v4()).bind(json!({"release_id":release,"phase":"preflight"}))
+        .bind(format!("checked-{release}")).execute(store.pool()).await.unwrap();
+    let api_store = Store::from_existing_pool(api_pool.clone());
+    let tenant_store =
+        control_persistence::TenantStore::connect(&database_url(&admin_url, &database))
+            .await
+            .unwrap();
+    let mutations =
+        control_persistence::api_platform::PlatformMutationStore::new(api_store, tenant_store);
+    let key = format!("activate-{release}");
+    for _ in 0..2 {
+        let activated = mutations
+            .adopt_release(control_persistence::api_platform::ReleaseAdoptionCommand {
+                actor,
+                release_id: &release,
+                confirmation: &release,
+                idempotency_key: &key,
+                expected_version: 1,
+                max_fleet_tenants: 100,
+                operation_id: Uuid::new_v4(),
+                fleet_run_id: Uuid::new_v4(),
+                correlation_id: Uuid::new_v4(),
+                trace_context: control_persistence::W3cTraceContext::default(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(activated.status, 200);
+        assert_eq!(activated.body["status"], "active");
+        assert_eq!(activated.version, 2);
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from control.audit_events where action='release.activate_initial'"
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap(),
+        1
+    );
+    assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from control.commands where command_kind='release.adopt' and state='completed'").fetch_one(store.pool()).await.unwrap(),1);
+    api_pool.close().await;
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("select status from control.workshops where id=$1")
+            .bind(workshop)
+            .fetch_one(store.pool())
+            .await
+            .unwrap(),
+        "provisioning"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("select state from control.odoo_databases where id=$1")
+            .bind(db)
+            .fetch_one(store.pool())
+            .await
+            .unwrap(),
+        "provisioning"
+    );
+    assert!(
+        !sqlx::query_scalar::<_, bool>("select control.initial_release_bootstrap_eligible()")
+            .fetch_one(store.pool())
+            .await
+            .unwrap()
+    );
+    let readiness: serde_json::Value =
+        sqlx::query_scalar("select control.release_readiness_inputs()")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(readiness["tenants"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from control.bootstrap_pending_provision_receipts"
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap(),
+        1
+    );
+    sqlx::query("update control.operations set state='in_flight',attempt=2,leased_by='bootstrap-retry',lease_expires_at=now()+interval '5 minutes' where id=$1")
+        .bind(op).execute(store.pool()).await.unwrap();
+    assert!(
+        control_persistence::driver_postgres::provision_release_available(&driver_pool)
+            .await
+            .unwrap()
+    );
+    for (owner, requested_db, digest, expected) in [
+        ("wrong-owner", db, "a".repeat(64), false),
+        ("bootstrap-retry", Uuid::new_v4(), "a".repeat(64), false),
+        ("bootstrap-retry", db, "b".repeat(64), false),
+        ("bootstrap-retry", db, "a".repeat(64), true),
+        ("bootstrap-retry", db, "a".repeat(64), false),
+    ] {
+        let admitted = control_persistence::driver_postgres::reclaim_bootstrap_pending_provision(
+            &driver_pool,
+            &control_persistence::driver_postgres::BootstrapProvisionReclaim {
+                operation_id: op,
+                attempt: 2,
+                owner,
+                workshop_id: workshop,
+                database_id: requested_db,
+                idempotency_key: &op.to_string(),
+                request_digest: &digest,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(admitted, expected);
+    }
+
+    let driver:(String,String,String)=sqlx::query_as("select state,idempotency_key,request_digest from control.deployment_driver_operations where workshop_id=$1")
+        .bind(workshop).fetch_one(store.pool()).await.unwrap();
+    assert_eq!(
+        driver,
+        ("in_progress".into(), op.to_string(), "a".repeat(64))
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from control.bootstrap_provision_reclaims")
+            .fetch_one(store.pool())
+            .await
+            .unwrap(),
+        1
+    );
+    driver_pool.close().await;
+    store.pool().close().await;
+    drop_database(&admin, &database).await;
+}
