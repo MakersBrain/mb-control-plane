@@ -8,3 +8,8 @@
 /deploy/workspaces/
 __pycache__/
 *.pyc
+.agents/
+.claude/
+.direnv/
+.envrc
+skills-lock.json
