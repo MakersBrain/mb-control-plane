@@ -197,5 +197,94 @@ class WorkerQueueLedgerTests(unittest.TestCase):
             architecture_ledgers.check_worker_queues()
 
 
+
+class ApplicationBoundaryTests(unittest.TestCase):
+    PACKAGES = (
+        "control-worker",
+        "control-api",
+        "control-driver",
+        "control-driver-os",
+        "control-domain",
+        "control-contracts",
+        "control-extraction-client",
+        "control-odoo-client",
+        "control-paperless-client",
+        "control-persistence",
+        "control-process-runtime",
+    )
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        (self.root / "docs" / "architecture").mkdir(parents=True)
+        (self.root / "src").mkdir()
+        for package in self.PACKAGES:
+            target = self.root / "crates" / package
+            target.mkdir(parents=True)
+            shutil.copy2(
+                architecture_ledgers.ROOT / "crates" / package / "Cargo.toml",
+                target / "Cargo.toml",
+            )
+        (self.root / "crates" / "control-driver" / "src").mkdir()
+        shutil.copy2(
+            architecture_ledgers.ARCH / "rust-sql-ownership-ledger.tsv",
+            self.root / "docs" / "architecture" / "rust-sql-ownership-ledger.tsv",
+        )
+        self.old_root = architecture_ledgers.ROOT
+        self.old_arch = architecture_ledgers.ARCH
+        architecture_ledgers.ROOT = self.root
+        architecture_ledgers.ARCH = self.root / "docs" / "architecture"
+
+    def tearDown(self) -> None:
+        architecture_ledgers.ROOT = self.old_root
+        architecture_ledgers.ARCH = self.old_arch
+        self.temporary.cleanup()
+
+    def test_current_manifests_satisfy_the_edge_policy(self) -> None:
+        architecture_ledgers.check_package_edges()
+
+    def test_driver_may_not_depend_on_sqlx_in_production(self) -> None:
+        manifest = self.root / "crates" / "control-driver" / "Cargo.toml"
+        text = manifest.read_text(encoding="utf-8")
+        manifest.write_text(
+            text.replace("[dependencies]\n", '[dependencies]\nsqlx = "0.9"\n', 1),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(
+            architecture_ledgers.LedgerError, "control-driver has forbidden normal dependencies"
+        ):
+            architecture_ledgers.check_package_edges()
+
+    def test_driver_keeps_sqlx_only_as_a_development_dependency(self) -> None:
+        import tomllib
+
+        manifest = tomllib.loads(
+            (self.root / "crates" / "control-driver" / "Cargo.toml").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertNotIn("sqlx", manifest["dependencies"])
+        self.assertIn("sqlx", manifest["dev-dependencies"])
+        architecture_ledgers.check_package_edges()
+
+    def test_driver_production_sql_is_rejected_but_test_fixtures_are_not(self) -> None:
+        source = self.root / "crates" / "control-driver" / "src" / "queries.rs"
+        source.write_text(
+            'fn read() { let _ = sqlx::query("select 1"); }\n', encoding="utf-8"
+        )
+        with self.assertRaisesRegex(architecture_ledgers.LedgerError, "SQL source ledger differs"):
+            architecture_ledgers.check_sql()
+        source.write_text(
+            "fn read() {}\n#[cfg(test)]\nmod tests {\n"
+            '    fn fixture() { let _ = sqlx::query("select 1"); }\n}\n',
+            encoding="utf-8",
+        )
+        (self.root / "src" / "api").mkdir()
+        (self.root / "src" / "api" / "routes.rs").write_text(
+            'fn fixture() { let _ = sqlx::query("select 1"); }\n', encoding="utf-8"
+        )
+        architecture_ledgers.check_sql()
+
+
 if __name__ == "__main__":
     unittest.main()

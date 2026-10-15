@@ -2,7 +2,8 @@
 //!
 //! These workflows span the driver's administrative pool and a bounded pool
 //! onto one managed tenant database, so they take the composed
-//! [`DriverPersistence`] and always close the tenant pool before returning.
+//! [`DriverPersistence`](crate::driver_persistence::DriverPersistence) and always
+//! close the tenant pool before returning.
 
 use std::collections::BTreeSet;
 

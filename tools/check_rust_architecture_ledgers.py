@@ -527,13 +527,9 @@ def check_package_edges() -> None:
     workspace_nodes = applications | foundational | {"control-driver-os", "mb-control-plane"}
     for package in applications:
         dependencies = normal_dependencies(ROOT / "crates" / package / "Cargo.toml")
-        # The deployment driver owns the startup/recovery persistence protocol
-        # inside its application boundary; its SQL is not a dependency edge
-        # back into the compatibility root. Other applications remain behind
-        # control-persistence and may not depend on sqlx directly.
-        forbidden_names = {"mb-control-plane", "anyhow"} | applications
-        if package != "control-driver":
-            forbidden_names.add("sqlx")
+        # Every application reaches PostgreSQL only through control-persistence,
+        # so none may depend on sqlx outside tests.
+        forbidden_names = {"mb-control-plane", "anyhow", "sqlx"} | applications
         forbidden = dependencies & forbidden_names
         forbidden.discard(package)
         if forbidden:

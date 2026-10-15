@@ -52,6 +52,21 @@ Current measured state:
   removed without changing the canonical persistence migrations or active route
   publication orchestration.
 
+- D1 (driver persistence adapters) is complete: `control-driver` holds no
+  production SQL and `sqlx` is only a development dependency of the package.
+  Startup publication and interrupted recovery call
+  `control_persistence::driver_route_set_startup_publication`;
+  `driver_recovery`, `driver_recovery_content` and `driver_privacy_export` own
+  recovery, restore fencing and the privacy export snapshot;
+  `DriverPersistence::tenant_database_pool` and
+  `driver_release_runtime_observation::runtime_role_identity` own the
+  tenant-database and runtime-role pools; and
+  `driver_postgres::{database_connection_limit,role_is_unprivileged_login}`
+  cover the remaining administrative reads. Each new workflow has disposable
+  PostgreSQL proof under `crates/control-persistence/tests/driver_*_postgres.rs`.
+  `check_rust_architecture_ledgers.py` now forbids a driver SQL ledger row and
+  any normal `sqlx` edge on every application, and
+  `verify-postgres-suites.sh` runs the driver library's ignored tests.
 - The unreachable legacy `flat_v1` startup route rebuild is deleted from
   `control-driver` (D1 tranche T1): `reconcile_legacy`, its 16 SQL sites, the
   tenant-snapshot pager, `docker_workspace_containers`, `write_gateway_file`

@@ -22,7 +22,6 @@ control-persistence = { path = "../control-persistence" }
 control-process-runtime = { path = "../control-process-runtime" }
 control-runtime-secrets = { path = "../control-runtime-secrets" }
 opentelemetry = "0.32"
-sqlx.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true
 rand.workspace = true
@@ -39,6 +38,7 @@ uuid.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+sqlx.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "time"] }
 wiremock = "0.6"
