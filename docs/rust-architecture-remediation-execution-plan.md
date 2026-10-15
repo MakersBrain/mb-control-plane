@@ -52,6 +52,13 @@ Current measured state:
   removed without changing the canonical persistence migrations or active route
   publication orchestration.
 
+- The unreachable legacy `flat_v1` startup route rebuild is deleted from
+  `control-driver` (D1 tranche T1): `reconcile_legacy`, its 16 SQL sites, the
+  tenant-snapshot pager, `docker_workspace_containers`, `write_gateway_file`
+  and four tests that exercised only that path. Startup on a deployment whose
+  route-set protocol is not yet active now reports `route_protocol_inactive`
+  instead of falling through; activation (migration 0055) is the operator
+  action that enables startup route publication.
 - Internal metrics HTTP ownership is complete in `control-api`: the package
   owns both credential-gated handlers, exact headers, route metadata, bounded
   error projection, and least-capability durable/runtime state. The root

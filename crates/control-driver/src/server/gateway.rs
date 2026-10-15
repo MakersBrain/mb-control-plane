@@ -498,12 +498,6 @@ pub(super) struct RouteRenderSpec<'a> {
     pub custom_hostnames: &'a [CustomHostnameRoute],
 }
 
-pub(super) fn write_gateway_file(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::write(path, contents)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o640))
-}
-
 /// Renders one workshop's gateway configuration without publishing it.
 ///
 /// The route-set protocol stages rendered bytes into a new immutable

@@ -570,36 +570,6 @@ pub(super) async fn docker_workspace_container_page(
     parse_workspace_runtime_page(rows, limit)
 }
 
-pub(super) async fn docker_workspace_containers(
-    state: &DriverState,
-) -> Result<Vec<String>, DriverError> {
-    let mut names = Vec::new();
-    let mut before = None;
-    loop {
-        let page =
-            docker_workspace_container_page(state, before.as_deref(), WORKSPACE_RUNTIME_PAGE_LIMIT)
-                .await?;
-        let full = page.names.len() == WORKSPACE_RUNTIME_PAGE_LIMIT;
-        if full && page.next_cursor.as_deref() == before.as_deref() {
-            return Err(DriverError::internal(
-                "workspace runtime cursor did not advance",
-            ));
-        }
-        before = page.next_cursor;
-        names.extend(page.names);
-        if !full {
-            break;
-        }
-    }
-    names.sort();
-    if names.windows(2).any(|pair| pair[0] == pair[1]) {
-        return Err(DriverError::internal(
-            "workspace runtime inventory contains duplicate names",
-        ));
-    }
-    Ok(names)
-}
-
 pub(super) async fn docker_create_container(
     state: &DriverState,
     name: &str,
