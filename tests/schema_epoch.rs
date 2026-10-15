@@ -7559,6 +7559,9 @@ async fn pending_rejected_workshop_preserves_first_release_activation() {
     let admin_url = std::env::var("CONTROL_TEST_ADMIN_URL").unwrap();
     let database = format!("control_pending_bootstrap_{}", Uuid::new_v4().simple());
     let admin = create_database(&admin_url, &database).await;
+    // The driver and API pools below `set role` to these cluster-wide roles, and
+    // grants are only installed for roles that exist when the migrations run.
+    create_runtime_roles(&admin).await;
     let store = Store::connect(&database_url(&admin_url, &database))
         .await
         .unwrap();
@@ -7805,4 +7808,5 @@ async fn pending_rejected_workshop_preserves_first_release_activation() {
     driver_pool.close().await;
     store.pool().close().await;
     drop_database(&admin, &database).await;
+    drop_runtime_roles(&admin).await;
 }
