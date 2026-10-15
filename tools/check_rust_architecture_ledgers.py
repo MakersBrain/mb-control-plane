@@ -135,11 +135,16 @@ def check_sql() -> None:
     sources = [entry["source"] for entry in entries]
     if len(sources) != len(set(sources)):
         raise LedgerError("SQL ledger contains duplicate source files")
-    sql_pattern = re.compile(r"\bsqlx::(?:query|query_as|query_scalar)\b")
+    sql_pattern = re.compile(r"\bsqlx::(?:query|query_as|query_scalar|raw_sql)\b")
+    # Application crates must reach PostgreSQL through control-persistence.
+    # Dedicated test modules (*_tests.rs) are fixtures, not production SQL.
+    scanned = (ROOT / "src", ROOT / "crates" / "control-driver" / "src")
     actual = {
         path.relative_to(ROOT).as_posix()
-        for path in (ROOT / "src").rglob("*.rs")
-        if sql_pattern.search(path.read_text(encoding="utf-8"))
+        for root in scanned
+        for path in root.rglob("*.rs")
+        if not path.name.endswith("_tests.rs")
+        and sql_pattern.search(path.read_text(encoding="utf-8"))
     }
     if set(sources) != actual:
         raise LedgerError(

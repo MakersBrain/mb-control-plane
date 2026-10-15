@@ -483,6 +483,15 @@ run_lib_gate() {
     fi
 }
 
+run_package_lib_gate() {
+    package=$1
+    if [ "$mode" = list ]; then
+        echo "cargo test --locked --manifest-path Cargo.toml --package $package --lib -- --ignored --test-threads=1"
+    elif [ "$mode" = run ]; then
+        cargo test --locked --manifest-path Cargo.toml --package "$package" --lib -- --ignored --test-threads=1
+    fi
+}
+
 isolated_lib_gate_count=0
 run_isolated_lib_gate() {
     filter=$1
@@ -509,7 +518,7 @@ run_isolated_lib_gate() {
 # Workshop admission correctly observes global fleet-release fencing. Keep this
 # route-level gate independent of active fleet fixtures retained by prior suites.
 run_isolated_lib_gate api::routes::tests::actual_ "mb_root_actual_$$"
-run_lib_gate docker_driver::
+run_package_lib_gate control-driver
 run_lib_gate backup_scheduler::
 run_lib_gate workers::privacy::
 
