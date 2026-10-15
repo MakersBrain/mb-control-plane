@@ -1201,7 +1201,8 @@ async fn assert_webshop_domain_claim_compatibility(
     .fetch_one(owner_store.pool())
     .await
     .unwrap();
-    assert_eq!(policy_count, 6);
+    // Six from 0051 plus the workshop-scoped, read-only provisioning policy of 0069.
+    assert_eq!(policy_count, 7);
 
     let tenant_url = login_database_url(
         admin_url,

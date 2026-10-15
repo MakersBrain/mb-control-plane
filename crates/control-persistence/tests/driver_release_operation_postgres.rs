@@ -1793,12 +1793,17 @@ async fn initial_runtime_materialization_requires_exact_live_release_authority()
     );
     assert_eq!(stored.evidence, *request.evidence);
 
-    sqlx::query(
-        "insert into control.workshops(id,slug,display_name,time_zone)
-         values($1,$2,'Late fleet member','Europe/Paris')",
-    )
-    .bind(Uuid::new_v4())
-    .bind(format!("late-fleet-{}", Uuid::new_v4().simple()))
+    // The activated protocol fences membership while a release holds the shared
+    // runtime lease, so simulate the race by bypassing that guard for one insert:
+    // recording must still revalidate the empty-fleet gate on its own.
+    let late_workshop = Uuid::new_v4();
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "alter table control.workshops disable trigger workshops_route_set_membership_guard;
+         insert into control.workshops(id,slug,display_name,time_zone)
+           values('{late_workshop}','late-fleet-{}','Late fleet member','Europe/Paris');
+         alter table control.workshops enable trigger workshops_route_set_membership_guard;",
+        late_workshop.simple()
+    )))
     .execute(fixture.store.pool())
     .await
     .expect("make fleet non-empty after external preparation");

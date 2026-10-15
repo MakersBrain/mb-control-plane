@@ -2765,6 +2765,21 @@ mod tests {
             }
         }
 
+        // The database requires one technical administrator at all times, so another
+        // user holds that role while the principal is reduced to viewer authority.
+        let keeper = Uuid::new_v4();
+        sqlx::query("insert into control.users(id,email) values($1,$2)")
+            .bind(keeper)
+            .bind(format!("platform-keeper-{}@example.test", keeper.simple()))
+            .execute(state.store.pool())
+            .await
+            .expect("second technical administrator user");
+        sqlx::query("insert into control.platform_role_assignments(id,user_id,role,granted_by,grant_reason_code) values($1,$2,'technical_admin',$2,'test')")
+            .bind(Uuid::new_v4())
+            .bind(keeper)
+            .execute(state.store.pool())
+            .await
+            .expect("second technical administrator");
         // Viewer authority can inspect both build sources but cannot enqueue a build.
         sqlx::query("delete from control.platform_role_assignments where user_id=$1")
             .bind(principal.user_id)
@@ -3109,6 +3124,15 @@ mod tests {
             .execute(state.store.pool())
             .await
             .expect("trace test principal");
+        // Workshop creation requires a deployed (active) application release.
+        let release_id = format!("odoo-2026.09.14-{}", Uuid::new_v4().simple());
+        sqlx::query("insert into control.application_releases(id,source_commit,odoo_version,odoo_subject_digest,extension_subject_digest,odoo_runtime,extension_bundle,pair_qualifications,manifest_digest,addon_versions,compatibility,bridge_contract,schema_epoch,change_class,required_postconditions,manifest,signature_bundle_ref,extension_signature_ref,sbom_ref,published_at,publication_idempotency_key,publication_request_digest,status,version) values($1,repeat('a',40),'19.0',$2,$2,'{}','{}','[{}]',$2,'{}','{}','mb_control/v1',1,'A','[]','{}','oci://signature','oci://extension-signature','oci://sbom',now(),$1,$3,'active',1)")
+            .bind(&release_id)
+            .bind(format!("sha256:{}", Uuid::new_v4().simple().to_string().repeat(2)))
+            .bind(vec![7_u8; 32])
+            .execute(state.store.pool())
+            .await
+            .expect("active release fixture");
         let lookup: Arc<dyn RouteAuthorizationLookup> = Arc::new(FakeLookup {
             principal: principal.clone(),
             authority: None,

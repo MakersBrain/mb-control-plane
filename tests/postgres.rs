@@ -1960,6 +1960,35 @@ async fn capability_restriction_requires_downstream_evidence() {
         .execute(store.pool()).await.unwrap();
 }
 
+/// Gives a fleet workshop a currently applied, idle, canonical route projection,
+/// the state a snapshot-v2 release admission freezes for every tenant.
+async fn seed_applied_route_projection(
+    pool: &sqlx::PgPool,
+    workshop: Uuid,
+    database_id: Uuid,
+    database_ref: &str,
+    public_hostname: &str,
+) {
+    let projection_digest = format!("sha256:{}", "a".repeat(64));
+    let rendered_digest = format!("sha256:{}", "b".repeat(64));
+    let source = Uuid::new_v4();
+    sqlx::query("insert into control.operations(id,kind,queue,workshop_id,payload,correlation_id,idempotency_key,state) values($1,'tenant.provision','tenant-provisioning',$2,'{}',$1,$3,'succeeded')")
+        .bind(source).bind(workshop).bind(source.to_string())
+        .execute(pool).await.unwrap();
+    let projection = json!({"database_id":database_id,"database_ref":database_ref,"public_hostname":public_hostname,"paperless_mode":"absent","paperless_hostname":null,"custom_hostnames":[]});
+    sqlx::query("insert into control.workshop_route_projections(workshop_id,generation,projection_digest,projection,source_operation_id,source_operation_attempt,disposition) values($1,1,$2,$3,$4,1,'present')")
+        .bind(workshop).bind(&projection_digest).bind(projection).bind(source)
+        .execute(pool).await.unwrap();
+    sqlx::query("insert into control.deployment_driver_operations(id,action,idempotency_key,request_digest,state,response,workshop_id,route_generation,route_projection_digest,route_fence_token,target_key) values($1,'route-project',$2,repeat('a',64),'succeeded','{}',$3,1,$4,4,'route/'||$3::text)")
+        .bind(source).bind(source.to_string()).bind(workshop).bind(&projection_digest)
+        .execute(pool).await.unwrap();
+    sqlx::query("insert into control.workshop_route_projection_state(workshop_id,desired_generation,desired_digest,desired_disposition,applied_generation,applied_digest,applied_disposition,applied_rendered_digest,applied_driver_operation_id,applied_fence_token) values($1,1,$2,'present',1,$2,'present',$3,$4,4) on conflict(workshop_id) do update set desired_generation=1,desired_digest=$2,desired_disposition='present',applied_generation=1,applied_digest=$2,applied_disposition='present',applied_rendered_digest=$3,applied_driver_operation_id=$4,applied_fence_token=4")
+        .bind(workshop).bind(&projection_digest).bind(&rendered_digest).bind(source)
+        .execute(pool).await.unwrap();
+    sqlx::query("insert into control.workshop_route_application_leases(workshop_id,state,fence_token,initialization_required) values($1,'idle',4,false) on conflict(workshop_id) do update set state='idle',fence_token=4,initialization_required=false")
+        .bind(workshop).execute(pool).await.unwrap();
+}
+
 #[tokio::test]
 #[ignore = "requires a disposable CONTROL_TEST_DATABASE_URL with control_driver_ledger"]
 async fn driver_recovery_read_capabilities_require_exact_live_authority() {
@@ -2047,6 +2076,23 @@ async fn driver_recovery_read_capabilities_require_exact_live_authority() {
             .unwrap();
     }
     setup.commit().await.unwrap();
+    for (_, workshop, database) in &adoptions {
+        let (database_ref, public_hostname): (String, Option<String>) = sqlx::query_as(
+            "select database_ref,public_hostname from control.odoo_databases where id=$1",
+        )
+        .bind(database)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        seed_applied_route_projection(
+            store.pool(),
+            *workshop,
+            *database,
+            &database_ref,
+            &public_hostname.unwrap_or_else(|| format!("{}.example.test", workshop.simple())),
+        )
+        .await;
+    }
 
     let release_admission = release.named_admission();
     let admission =
@@ -2438,6 +2484,41 @@ async fn named_release_operation_preserves_outcomes_receipts_fences_and_quaranti
         .await
         .unwrap();
     admin.close().await;
+}
+
+/// Removes a workshop while a release still holds the shared-runtime lease.
+async fn delete_workshop_past_membership_guard(store: &Store, id: Uuid) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "alter table control.workshops disable trigger workshops_route_set_membership_guard;
+         delete from control.workshops where id='{id}';
+         alter table control.workshops enable trigger workshops_route_set_membership_guard;"
+    )))
+    .execute(store.pool())
+    .await
+    .expect("delete a workshop past the membership guard");
+}
+
+/// Adds a workshop while a release holds the shared-runtime lease.
+///
+/// `guard_route_set_fleet_membership` makes that impossible through the normal
+/// path, so the race these tests model (a member appearing mid-release) can only
+/// be simulated by disabling the guard for this one atomic insert. The release
+/// functions must still revalidate the fleet on their own.
+async fn insert_workshop_past_membership_guard(
+    store: &Store,
+    id: Uuid,
+    slug: &str,
+    display_name: &str,
+) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "alter table control.workshops disable trigger workshops_route_set_membership_guard;
+         insert into control.workshops(id,slug,display_name,time_zone)
+           values('{id}','{slug}','{display_name}','Europe/Paris');
+         alter table control.workshops enable trigger workshops_route_set_membership_guard;"
+    )))
+    .execute(store.pool())
+    .await
+    .expect("insert a workshop past the membership guard");
 }
 
 #[tokio::test]
@@ -2878,15 +2959,13 @@ async fn release_driver_lease_serializes_replicas_replays_and_quarantines_expiry
     .await
     .unwrap();
     let late_workshop = Uuid::new_v4();
-    sqlx::query(
-        "insert into control.workshops(id,slug,display_name,time_zone)
-         values($1,$2,'Late initial reconciliation fleet member','Europe/Paris')",
+    insert_workshop_past_membership_guard(
+        &store,
+        late_workshop,
+        &format!("late-initial-{}", late_workshop.simple()),
+        "Late initial reconciliation fleet member",
     )
-    .bind(late_workshop)
-    .bind(format!("late-initial-{}", late_workshop.simple()))
-    .execute(store.pool())
-    .await
-    .unwrap();
+    .await;
     assert!(
         !sqlx::query_scalar::<_, bool>(
             "select control.finish_initial_release_reconciliation($1,$2,$3,'succeeded',$4)",
@@ -2918,11 +2997,7 @@ async fn release_driver_lease_serializes_replicas_replays_and_quarantines_expiry
         .execute(store.pool())
         .await
         .unwrap();
-    sqlx::query("delete from control.workshops where id=$1")
-        .bind(late_workshop)
-        .execute(store.pool())
-        .await
-        .unwrap();
+    delete_workshop_past_membership_guard(&store, late_workshop).await;
     assert!(
         sqlx::query_scalar::<_, bool>(
             "select control.finish_initial_release_reconciliation($1,$2,$3,'succeeded',$4)",
