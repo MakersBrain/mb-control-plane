@@ -2,20 +2,39 @@
 	import OperatorGuard from '$lib/components/OperatorGuard.svelte';
 	import PlatformNav from '$lib/components/PlatformNav.svelte';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
+	import ReleaseBuilds from '$lib/components/ReleaseBuilds.svelte';
 	import { formatInstant } from '$lib/format';
+	import { releasePresentation } from '$lib/releases';
 	import { request } from '$lib/session.svelte';
 	import type { ApplicationReleaseResponse } from '$lib/generated/control-api';
 	let releases = $state<ApplicationReleaseResponse[]>([]), error = $state(''), loading = $state(true);
-	$effect(() => { void load(); });
-	async function load() { try { releases = await request<ApplicationReleaseResponse[]>('/v1/platform/releases'); error = ''; } catch (cause) { error = cause instanceof Error ? cause.message : String(cause); } finally { loading = false; } }
+	$effect(() => {
+		let stopped = false;
+		let timer: ReturnType<typeof setTimeout>;
+		async function refresh() {
+			await load(() => !stopped);
+			if (!stopped) timer = setTimeout(refresh, 5000);
+		}
+		void refresh();
+		return () => { stopped = true; clearTimeout(timer); };
+	});
+	async function load(current = () => true) {
+		try { const result = await request<ApplicationReleaseResponse[]>('/v1/platform/releases'); if (current()) { releases = result; error = ''; } }
+		catch (cause) { if (current()) error = cause instanceof Error ? cause.message : String(cause); }
+		finally { if (current()) loading = false; }
+	}
 </script>
 
 <svelte:head><title>Application releases · MakersBrain</title></svelte:head>
 <OperatorGuard>
-	<header class="page-header"><div><p class="eyebrow">Platform administration</p><h1>Application releases</h1><p class="muted">Immutable Odoo artifacts and their fleet-adoption state.</p></div><button class="secondary" onclick={load}>Refresh</button></header>
+	<header class="page-header"><div><p class="eyebrow">Platform administration</p><h1>Application releases</h1><p class="muted">Readiness checks run automatically. Choose a ready release to deploy.</p></div><button class="secondary" onclick={() => load()}>Refresh</button></header>
 	<PlatformNav />
-	{#if error}<p class="error" role="alert">{error}</p>{/if}
-	{#if loading}<div class="card empty">Loading releases…</div>{:else}<div class="card table-wrap">{#if releases.length === 0}<div class="empty">No verified release manifests have been published.</div>{:else}<table><thead><tr><th>Release</th><th>State</th><th>Class</th><th>Odoo</th><th>Published</th></tr></thead><tbody>{#each releases as release (release.id)}<tr><td><a href={`/platform/releases/${release.id}`}><strong>{release.id}</strong></a><div class="muted digest">Runtime {release.odoo_subject_digest}</div><div class="muted digest">Extension {release.extension_subject_digest}</div></td><td><StatusBadge state={release.status} /></td><td>{release.change_class}</td><td>{release.odoo_version}</td><td>{formatInstant(release.published_at)}</td></tr>{/each}</tbody></table>{/if}</div>{/if}
+	<ReleaseBuilds onImported={() => load()} />
+	<h2>Releases</h2>
+	{#if error}<p class="error" role="alert">Could not refresh releases: {error}</p>{/if}
+	{#if loading}<div class="card empty">Loading releases…</div>{:else}<div class="card table-wrap">{#if releases.length === 0}<div class="empty">No releases added yet. Choose an existing build or start a new build above.</div>{:else}<table><thead><tr><th>Release</th><th>Status</th><th>Affected workshops</th><th>Published</th></tr></thead><tbody>{#each releases as release (release.id)}{@const display = releasePresentation(release.status, release.fleet_state, release.readiness_state, release.fleet_operation_state, release.runtime_availability)}<tr><td><a href={`/platform/releases/${release.id}`}><strong>{release.id}</strong></a></td><td><StatusBadge state={display.tone} label={display.label} /></td><td>{release.affected_workshops}</td><td>{formatInstant(release.published_at)}</td></tr>{/each}</tbody></table>{/if}</div>{/if}
 </OperatorGuard>
 
-<style>.digest{font-family:monospace;font-size:.72rem;max-width:32rem;overflow:hidden;text-overflow:ellipsis}</style>
+<style>
+	td:first-child{min-width:12rem;overflow-wrap:anywhere}
+</style>

@@ -9,7 +9,9 @@
     "generate:api": "cargo run --quiet --manifest-path ../Cargo.toml --bin control-openapi -- --typescript src/lib/generated/control-api.ts",
     "dev": "vite dev --port 4175",
     "build": "vite build",
-    "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json"
+    "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
+    "test:releases": "node --test scripts/releases.test.mjs",
+    "test:session": "node --test scripts/session.test.mjs"
   },
   "devDependencies": {
     "@sveltejs/adapter-static": "^3.0.8",
