@@ -205,7 +205,9 @@ language sql stable security definer set search_path=pg_catalog,control as $func
  else 'unobserved' end
 $function$;
 revoke all on function control.shared_runtime_availability() from public;
-grant execute on function control.shared_runtime_availability() to control_api;
+do $migration$ begin if exists(select 1 from pg_roles where rolname='control_api') then
+ grant execute on function control.shared_runtime_availability() to control_api;
+end if; end $migration$;
 
 -- A failed isolated rehearsal has not touched any live route or tenant database.
 -- Cancel under the still-held exact authority without quarantining the live fleet.
@@ -248,7 +250,9 @@ begin
  return true;
 end $function$;
 revoke all on function control.cancel_release_before_maintenance(uuid,uuid,uuid,uuid,uuid,bigint) from public;
-grant execute on function control.cancel_release_before_maintenance(uuid,uuid,uuid,uuid,uuid,bigint) to control_driver_ledger;
+do $migration$ begin if exists(select 1 from pg_roles where rolname='control_driver_ledger') then
+ grant execute on function control.cancel_release_before_maintenance(uuid,uuid,uuid,uuid,uuid,bigint) to control_driver_ledger;
+end if; end $migration$;
 
 create or replace function control.validate_release_route_publication_update()
 returns trigger language plpgsql set search_path=pg_catalog,control as $function$
