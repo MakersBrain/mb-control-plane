@@ -29,30 +29,6 @@ begin
  return 'recorded';
 end $function$;
 
--- The activated immutable publisher uses the same globally fenced snapshot-v2
--- authority in generation mode. Keep the cutover readiness gate fail-closed.
-create or replace function control.admit_immutable_release_route_publication(
- p_driver_operation_id uuid,p_instance_owner uuid,p_execution_token uuid,
- p_global_lease_token uuid,p_route_lease_token uuid,p_global_fence_token bigint,
- p_ttl_seconds integer
-) returns table(outcome text,target_slot text,maintenance_selector text,
- candidate_selector text,reserved_workshops uuid[])
-language plpgsql security definer set search_path=pg_catalog,control as $function$
-declare v_protocol control.route_set_publication_protocol_state%rowtype;
-begin
- select * into strict v_protocol from control.route_set_publication_protocol_state
- where singleton for update;
- if v_protocol.mode<>'flat_v1' and not (v_protocol.mode='generation_v1'
-  and v_protocol.normal_ready and v_protocol.recovery_ready
-  and v_protocol.startup_ready and v_protocol.release_ready) then
-  return query select 'protocol_conflict'::text,null::text,null::text,null::text,null::uuid[];
-  return;
- end if;
- return query select * from control.admit_immutable_release_route_publication_flat_v1(
-  p_driver_operation_id,p_instance_owner,p_execution_token,p_global_lease_token,
-  p_route_lease_token,p_global_fence_token,p_ttl_seconds);
-end $function$;
-
 -- Docker runs the exact qualified platform manifest, which can differ from
 -- the OCI index subject. Bind the executed reference and config to that signed
 -- platform without relaxing subject or worker activation evidence checks.

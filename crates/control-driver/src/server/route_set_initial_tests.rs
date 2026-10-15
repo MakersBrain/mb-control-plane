@@ -28,7 +28,6 @@ async fn first_tenant_route_publishes_from_startup_with_restricted_roles() {
     control_persistence::migrate_embedded_registry(&store)
         .await
         .unwrap();
-    sqlx::query("update control.route_set_publication_protocol_state set normal_ready=true,recovery_ready=true,startup_ready=true,release_ready=true,mode='generation_v1',activation_epoch=1,activated_at=now() where singleton").execute(store.pool()).await.unwrap();
     let driver = Store::connect(&format!("{url}?options=-c%20role%3Dcontrol_driver_ledger"))
         .await
         .unwrap();

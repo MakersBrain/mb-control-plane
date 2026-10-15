@@ -1,8 +1,8 @@
--- Dormant admission and immutable snapshot boundary for complete projection-
--- derived route-set generations.  This migration deliberately leaves the
--- singleton in flat_v1 and exposes no activation or selector-transition API.
--- Recovery/startup/release readiness remains false until their flat writers
--- are replaced by later reviewed migrations.
+-- Admission and immutable snapshot boundary for complete projection-derived
+-- route-set generations.  Route-set publication is the only protocol: the
+-- singleton is seeded activated and every surface is ready, so there is no
+-- flat mode, activation transition or readiness query.  The row remains as the
+-- global serialization point that every route-set function locks `for update`.
 
 create table control.route_set_publication_protocol_state (
     singleton boolean primary key default true check(singleton),
@@ -17,20 +17,18 @@ create table control.route_set_publication_protocol_state (
     created_at timestamptz not null default now(),
     updated_at timestamptz not null default now(),
     constraint route_set_publication_protocol_mode_check
-      check(mode in ('flat_v1','activating_v1','generation_v1')),
+      check(mode='generation_v1'),
     constraint route_set_publication_protocol_version_check
       check(protocol_version=1),
     constraint route_set_publication_protocol_activation_check check(
-      (mode='flat_v1' and activation_epoch=0 and activated_at is null)
-      or (mode='activating_v1' and activation_epoch>0 and activated_at is null
-          and normal_ready and recovery_ready and startup_ready and release_ready)
-      or (mode='generation_v1' and activation_epoch>0 and activated_at is not null
-          and normal_ready and recovery_ready and startup_ready and release_ready))
+      activation_epoch>0 and activated_at is not null
+      and normal_ready and recovery_ready and startup_ready and release_ready)
 );
 
 insert into control.route_set_publication_protocol_state(
-  mode,protocol_version,normal_ready,recovery_ready,startup_ready,release_ready
-) values('flat_v1',1,false,false,false,false);
+  mode,protocol_version,normal_ready,recovery_ready,startup_ready,release_ready,
+  activation_epoch,activated_at
+) values('generation_v1',1,true,true,true,true,1,now());
 
 create table control.workshop_route_set_publications (
     publication_id uuid primary key default gen_random_uuid(),
@@ -313,8 +311,8 @@ returns text language sql stable security definer set search_path=pg_catalog,con
  where record.publication_id=p_publication_id
 $function$;
 
--- Add exact polymorphic publication ownership without changing any active
--- flat-v1 caller while the singleton remains flat_v1.
+-- Add exact polymorphic publication ownership alongside the existing
+-- selected-generation lease authority.
 alter table control.deployment_driver_resource_leases
   drop constraint deployment_driver_resource_leases_authority_check,
   drop constraint deployment_driver_resource_leases_shape_v2_check,
@@ -759,6 +757,6 @@ do $migration$ declare v_role text; begin
 end $migration$;
 
 comment on table control.route_set_publication_protocol_state is
-'Dormant one-way coordinated gate; flat_v1 remains active until every selected-generation writer is immutable.';
+'Constant generation_v1 singleton: the global serialization row locked by every route-set publication function.';
 comment on table control.workshop_route_set_publications is
 'Dormant immutable full-fleet route-set admission evidence; migration 0027 supplies projection admission only.';

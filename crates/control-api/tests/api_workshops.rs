@@ -1425,10 +1425,7 @@ async fn workshop_creation_reports_route_publication_fence_and_rolls_back_comman
     creation_release_fixture(&fixture.store, "active").await;
     let actor = user(&fixture.store, "fenced-creator").await;
     sqlx::raw_sql(
-        "update control.route_set_publication_protocol_state
-         set mode='generation_v1',activation_epoch=1,activated_at=now(),
-             normal_ready=true,recovery_ready=true,startup_ready=true,release_ready=true;
-         insert into control.deployment_driver_operations
+        "insert into control.deployment_driver_operations
              (idempotency_key,action,request_digest,safe_error)
          values ('workshop-fence-test','release',repeat('a',64),'runtime_outcome_unknown');
          update control.deployment_driver_resource_leases

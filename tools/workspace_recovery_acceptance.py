@@ -545,16 +545,9 @@ on conflict(runtime_key,slot) do nothing;
 """
     psql(workspace, insert)
 
-    # A disposable database starts with the reviewed route protocol dormant.
-    # Activate the fixture protocol before adding a workshop, so the driver's
-    # first authoritative boot can establish the route-set baseline.
-    psql(workspace, """
-update control.route_set_publication_protocol_state
-   set mode='generation_v1', normal_ready=true, recovery_ready=true,
-       startup_ready=true, release_ready=true, activation_epoch=1,
-       activated_at=coalesce(activated_at, now()), updated_at=now()
- where singleton;
-""")
+    # The migrations install the route-set protocol activated. Restart the driver
+    # before adding a workshop so its first authoritative boot establishes the
+    # route-set baseline.
     restart_driver(workspace)
 
     tenant = uuid.uuid4()

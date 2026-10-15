@@ -6,7 +6,7 @@
 use control_persistence::Store;
 use control_persistence::driver_route_set_startup_publication::{
     StartupPublicationError, StartupPublicationLease, abandon, abort_prepublication,
-    discover_abandoned, startup_protocol_ready,
+    discover_abandoned,
 };
 use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
@@ -73,17 +73,6 @@ async fn abort_rejects_an_invalid_lease_before_any_query() {
             .unwrap_err(),
         StartupPublicationError::InvalidRequest
     );
-}
-
-#[tokio::test]
-#[ignore = "requires disposable CONTROL_TEST_ADMIN_URL"]
-async fn startup_readiness_is_active_on_a_migrated_database() {
-    let fixture = fixture("driver_startup_publication").await;
-    assert!(
-        startup_protocol_ready(&fixture.store).await.unwrap(),
-        "migration 0057 activates the protocol for every migrated database"
-    );
-    fixture.cleanup().await;
 }
 
 #[tokio::test]

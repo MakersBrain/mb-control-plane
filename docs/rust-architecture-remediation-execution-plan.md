@@ -67,13 +67,17 @@ Current measured state:
   `check_rust_architecture_ledgers.py` now forbids a driver SQL ledger row and
   any normal `sqlx` edge on every application, and
   `verify-postgres-suites.sh` runs the driver library's ignored tests.
-- The unreachable legacy `flat_v1` startup route rebuild is deleted from
-  `control-driver` (D1 tranche T1): `reconcile_legacy`, its 16 SQL sites, the
-  tenant-snapshot pager, `docker_workspace_containers`, `write_gateway_file`
-  and four tests that exercised only that path. Migration 0057 activates the
-  route-set protocol for every migrated database, so the flat branch was
-  unreachable by construction; a database still in `flat_v1` now reports
-  `route_protocol_inactive` instead of falling through to it.
+- The flat (`flat_v1`) route-writer protocol is removed end to end. The driver's
+  unreachable legacy startup rebuild (`reconcile_legacy` and its SQL) was
+  deleted first; the schema then dropped the mode itself. Migration 0027 seeds
+  the route-set protocol singleton activated and constant (`generation_v1`, all
+  surfaces ready), 0032 now retires the flat and staged writers instead of
+  wrapping them, and 0054 to 0057 (readiness query, activation functions,
+  protocol-independent release wrappers, activation) are deleted. Release and
+  reconciliation admissions keep their original functions; startup admission
+  keeps only the reservation and finalization it reuses
+  (`admit_startup_route_rebuild_generation_v1`, its `_impl`, and
+  `finish_startup_route_rebuild(_v2)`). Databases are recreated, not migrated.
 - Internal metrics HTTP ownership is complete in `control-api`: the package
   owns both credential-gated handlers, exact headers, route metadata, bounded
   error projection, and least-capability durable/runtime state. The root

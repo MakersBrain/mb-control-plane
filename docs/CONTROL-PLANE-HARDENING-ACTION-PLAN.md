@@ -177,7 +177,7 @@ Current implementation progress:
   activation gating, and active protocol v2 remain incomplete;
 - migration `0027_route_set_publication_admission` adds a second dormant,
   function-only boundary for projection-derived full-fleet generations. Its
-  coordinated mode singleton starts in `flat_v1` with every writer capability
+  coordinated mode singleton starts in `flat_v1` (historical: migrations 0027/0032 were later rewritten and the flat mode no longer exists) with every writer capability
   false. Projection admission therefore remains unreachable until later
   migrations replace and guard normal, recovery, startup, and release flat
   writers and perform one atomic activation. The admission ledger freezes the
@@ -224,7 +224,7 @@ Current implementation progress:
   Both release the quarantined route and global resource rows only in the same
   full-authority transaction. Inconclusive evidence remains quarantined and
   nonterminal. The protocol gate and all Rust call sites remain unchanged;
-- migration `0032_route_set_flat_writer_guardrails` makes every retained normal,
+- migration `0032_route_set_flat_writer_guardrails` (since replaced by `0032_retire_flat_route_writers`) makes every retained normal,
   recovery-maintenance, startup, rolling-compatible release, quarantined-release
   reconciliation, interrupted startup/recovery-exit claim, and dormant
   immutable-release publication admission lock the route-set protocol singleton

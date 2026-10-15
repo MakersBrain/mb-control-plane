@@ -965,18 +965,6 @@ pub async fn abandon(
     }
 }
 
-/// Whether the route-set publication protocol is active for the startup surface.
-///
-/// An unknown surface answer fails closed as an invalid outcome.
-pub async fn startup_protocol_ready(store: &Store) -> Result<bool, StartupPublicationError> {
-    let ready: Option<bool> =
-        sqlx::query_scalar("select control.route_set_publication_protocol_ready('startup')")
-            .fetch_one(store.pool())
-            .await
-            .map_err(PersistenceError::from)?;
-    ready.ok_or(StartupPublicationError::InvalidOutcome)
-}
-
 async fn transition_six(
     store: &Store,
     lease: &StartupPublicationLease,

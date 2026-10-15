@@ -65,35 +65,47 @@ async fn drop_database(admin: &sqlx::PgPool, database: &str) {
     .expect("drop disposable schema-epoch database");
 }
 
+/// Runtime roles are cluster-wide, so a test that fails before dropping them
+/// must not make every later test fail on `role already exists`.
+const RUNTIME_ROLES: [&str; 13] = [
+    "control_api",
+    "control_tenant_api",
+    "control_backup_scheduler",
+    "control_driver_ledger",
+    "control_email_worker",
+    "control_inventory_worker",
+    "control_invoice_worker",
+    "control_lifecycle_worker",
+    "control_membership_worker",
+    "control_provisioning_worker",
+    "control_reconciliation_worker",
+    "control_release_worker",
+    "control_privacy_worker",
+];
+
 async fn create_runtime_roles(admin: &sqlx::PgPool) {
-    sqlx::query(
-        "do $$ begin
-           create role control_api; create role control_tenant_api;
-           create role control_backup_scheduler;
-           create role control_driver_ledger; create role control_email_worker;
-           create role control_inventory_worker; create role control_invoice_worker;
-           create role control_lifecycle_worker; create role control_membership_worker;
-           create role control_provisioning_worker; create role control_reconciliation_worker;
-           create role control_release_worker; create role control_privacy_worker;
-         end $$",
-    )
-    .execute(admin)
-    .await
-    .expect("create runtime roles for complete ACL catalog assertion");
+    for role in RUNTIME_ROLES {
+        sqlx::query(AssertSqlSafe(format!(
+            "do $$ begin
+               if not exists(select 1 from pg_roles where rolname='{role}') then
+                 create role {role};
+               end if;
+             end $$"
+        )))
+        .execute(admin)
+        .await
+        .expect("create runtime roles for complete ACL catalog assertion");
+    }
 }
 
 async fn drop_runtime_roles(admin: &sqlx::PgPool) {
-    sqlx::query(
-        "do $$ begin
-           drop role control_api,control_tenant_api,control_backup_scheduler,control_driver_ledger,
-             control_email_worker,control_inventory_worker,control_invoice_worker,
-             control_lifecycle_worker,control_membership_worker,control_provisioning_worker,
-             control_reconciliation_worker,control_release_worker,control_privacy_worker;
-         end $$",
-    )
-    .execute(admin)
-    .await
-    .expect("drop runtime roles after ACL catalog assertion");
+    for role in RUNTIME_ROLES {
+        // A role may still own privileges in a database an earlier failed test
+        // left behind; leave it for the next test's idempotent creation.
+        let _ = sqlx::query(AssertSqlSafe(format!("drop role if exists {role}")))
+            .execute(admin)
+            .await;
+    }
 }
 
 struct RouteSetTerminalDecisionAuthorization<'a> {
@@ -437,6 +449,7 @@ async fn blank_database_migrates_and_second_startup_is_a_no_op() {
     control_persistence::migrate_embedded_registry(&store)
         .await
         .expect("apply fresh baseline");
+    let embedded_migrations = i64::try_from(sqlx::migrate!("./migrations").iter().count()).unwrap();
     let first = sqlx::query_as::<_, (i64, i64, i64)>(
         "select
             (select count(*) from public._sqlx_migrations),
@@ -446,7 +459,7 @@ async fn blank_database_migrates_and_second_startup_is_a_no_op() {
     .fetch_one(store.pool())
     .await
     .unwrap();
-    assert_eq!(first.0, 53);
+    assert_eq!(first.0, embedded_migrations);
     assert_eq!(first.1, 1);
     assert_eq!(first.2, i64::try_from(CATALOG.len()).unwrap());
 
@@ -458,7 +471,7 @@ async fn blank_database_migrates_and_second_startup_is_a_no_op() {
         .await
         .unwrap();
     assert_eq!(
-        second, 53,
+        second, embedded_migrations,
         "the second startup must not append a ledger row"
     );
     store.pool().close().await;
@@ -831,15 +844,6 @@ async fn release_generation_retention_schema_is_null_strict_and_function_only() 
     .unwrap();
     assert_eq!(invalid_finish, "invalid");
 
-    sqlx::query(
-        "update control.route_set_publication_protocol_state
-         set normal_ready=true,recovery_ready=true,startup_ready=true,release_ready=true,
-             mode='generation_v1',activation_epoch=1,activated_at=now(),updated_at=now()
-         where singleton",
-    )
-    .execute(store.pool())
-    .await
-    .unwrap();
     let operation = Uuid::new_v4();
     let fleet = Uuid::new_v4();
     let selector = format!("generations/release-{}-maintenance", fleet.simple());
@@ -1210,7 +1214,7 @@ async fn release_generation_retention_schema_is_null_strict_and_function_only() 
 
 #[tokio::test]
 #[ignore = "requires a PostgreSQL 17 CONTROL_TEST_ADMIN_URL with CREATEDB"]
-async fn route_set_publication_admission_is_dormant_and_function_only() {
+async fn route_set_publication_admission_is_function_only() {
     let admin_url = std::env::var("CONTROL_TEST_ADMIN_URL").expect("CONTROL_TEST_ADMIN_URL");
     let database = format!("control_route_set_gate_{}", Uuid::new_v4().simple());
     let admin = PgPoolOptions::new()
@@ -1236,24 +1240,8 @@ async fn route_set_publication_admission_is_dormant_and_function_only() {
     .fetch_one(store.pool())
     .await
     .unwrap();
-    assert_eq!(gate, ("flat_v1".into(), false, false, false, false));
+    assert_eq!(gate, ("generation_v1".into(), true, true, true, true));
 
-    let dormant_maintenance_reader: String = sqlx::query_scalar(
-        "select outcome from control.read_route_set_recovery_maintenance_admission(
-          gen_random_uuid(),gen_random_uuid(),1,'fixture','reader-key',repeat('a',64))",
-    )
-    .fetch_one(store.pool())
-    .await
-    .unwrap();
-    assert_eq!(dormant_maintenance_reader, "protocol_inactive");
-    let dormant_restore_reader: String = sqlx::query_scalar(
-        "select outcome from control.read_route_set_recovery_restore_admission(
-          gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),1,'fixture')",
-    )
-    .fetch_one(store.pool())
-    .await
-    .unwrap();
-    assert_eq!(dormant_restore_reader, "protocol_inactive");
     let absent_recovery_result: String = sqlx::query_scalar(
         "select outcome from control.read_route_set_recovery_publication_result(
           gen_random_uuid(),gen_random_uuid(),gen_random_uuid())",
@@ -1286,27 +1274,6 @@ async fn route_set_publication_admission_is_dormant_and_function_only() {
     .execute(store.pool())
     .await
     .unwrap();
-    let outcome: String = sqlx::query_scalar(
-        "select outcome from control.admit_route_set_publication(
-          $1,1,'fixture',$2,'projection','route-set-gate-driver',repeat('a',64),
-          1,'sha256:'||repeat('b',64),$3,$4,$5,$6,300)",
-    )
-    .bind(operation_id)
-    .bind(workshop_id)
-    .bind(Uuid::new_v4())
-    .bind(Uuid::new_v4())
-    .bind(Uuid::new_v4())
-    .bind(Uuid::new_v4())
-    .fetch_one(store.pool())
-    .await
-    .unwrap();
-    assert_eq!(outcome, "protocol_inactive");
-    let publications: i64 =
-        sqlx::query_scalar("select count(*) from control.workshop_route_set_publications")
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
-    assert_eq!(publications, 0);
 
     let acl: (bool, bool, bool, bool, bool, bool) = sqlx::query_as(
         "select
@@ -1564,17 +1531,6 @@ async fn route_set_publication_admission_is_dormant_and_function_only() {
         .unwrap();
     assert_eq!(result_before_admission, ("absent".into(), None, None, None));
 
-    // Test-only activation proves the acquired branch without exposing an
-    // activation API or changing the production-default dormant gate.
-    sqlx::query(
-        "update control.route_set_publication_protocol_state
-         set normal_ready=true,recovery_ready=true,startup_ready=true,release_ready=true,
-             mode='generation_v1',activation_epoch=1,activated_at=now(),updated_at=now()
-         where singleton",
-    )
-    .execute(store.pool())
-    .await
-    .unwrap();
     let other_workshop = Uuid::new_v4();
     let other_operation = Uuid::new_v4();
     sqlx::query(
@@ -3526,15 +3482,6 @@ async fn route_set_publication_admission_is_dormant_and_function_only() {
         recovered_result.1.as_ref().unwrap(),
         &terminal.1.as_ref().unwrap()["driver_response"]
     );
-    sqlx::query(
-        "update control.route_set_publication_protocol_state
-         set mode='flat_v1',normal_ready=false,recovery_ready=false,startup_ready=false,
-             release_ready=false,activation_epoch=0,activated_at=null,updated_at=now()
-         where singleton",
-    )
-    .execute(&mut *observed_recovery)
-    .await
-    .unwrap();
     let replay: String = sqlx::query_scalar(
         "select outcome from control.finish_route_set_publication_recovery(
           $1,1,$2,1,'recovery-fixture',$3,$4,'candidate','accept',$5)",
@@ -5114,348 +5061,6 @@ async fn old_epoch_ledger_fails_closed_without_modification() {
 
 #[tokio::test]
 #[ignore = "requires a PostgreSQL 17 CONTROL_TEST_ADMIN_URL with CREATEDB"]
-async fn flat_writer_guardrails_are_protocol_first_and_runtime_closed() {
-    let admin_url = std::env::var("CONTROL_TEST_ADMIN_URL").expect("CONTROL_TEST_ADMIN_URL");
-    let database = format!("control_flat_guard_{}", Uuid::new_v4().simple());
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&admin_url)
-        .await
-        .unwrap();
-    create_runtime_roles(&admin).await;
-    sqlx::query(AssertSqlSafe(format!("create database \"{database}\"")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    let store = Store::connect(&database_url(&admin_url, &database))
-        .await
-        .unwrap();
-    control_persistence::migrate_embedded_registry(&store)
-        .await
-        .unwrap();
-    let dormant_gate: (String, bool, bool, bool, bool, i64, bool) = sqlx::query_as(
-        "select mode,normal_ready,recovery_ready,startup_ready,release_ready,
-                activation_epoch,activated_at is null
-         from control.route_set_publication_protocol_state where singleton",
-    )
-    .fetch_one(store.pool())
-    .await
-    .unwrap();
-    assert_eq!(
-        dormant_gate,
-        ("flat_v1".into(), false, false, false, false, 0, true)
-    );
-
-    // Invalid vectors are mutation-free and exercise delegation without a
-    // large fixture. Their outcomes are the vocabulary consumed by the old
-    // driver call sites, and must remain identical in flat_v1.
-    let flat_vectors = [
-        (
-            "select outcome from control.admit_workshop_route_application(null,0,null,null,null,null,null,0,null,null,null,null,0)",
-            "select outcome from control.admit_workshop_route_application_flat_v1(null,0,null,null,null,null,null,0,null,null,null,null,0)",
-            "upstream_lease_lost",
-        ),
-        (
-            "select outcome from control.admit_workshop_route_maintenance(null,0,null,null,null,null,null,null,null,null,0)",
-            "select outcome from control.admit_workshop_route_maintenance_flat_v1(null,0,null,null,null,null,null,null,null,null,0)",
-            "invalid",
-        ),
-        (
-            "select outcome from control.admit_startup_route_rebuild(null,null,null,null,null,null,null,0)",
-            "select outcome from control.admit_startup_route_rebuild_flat_v1(null,null,null,null,null,null,null,0)",
-            "invalid",
-        ),
-        (
-            "select outcome from control.admit_staged_startup_route_publication(null,null,null,null,null,null,null,0,1::smallint)",
-            "select outcome from control.admit_startup_route_rebuild_flat_v1(null,null,null,null,null,null,null,0)",
-            "invalid",
-        ),
-        (
-            "select outcome from control.claim_interrupted_startup_route_publication(null,null,0)",
-            "select outcome from control.claim_interrupted_startup_route_publication_flat_v1(null,null,0)",
-            "invalid",
-        ),
-        (
-            "select outcome from control.claim_workshop_route_maintenance_exit(null,null,0,null,null,null,null,0)",
-            "select outcome from control.claim_workshop_route_maintenance_exit_flat_v1(null,null,0,null,null,null,null,0)",
-            "invalid",
-        ),
-        (
-            "select outcome from control.admit_release_driver_operation(null,0,null,null,null,null,null,null,null,null,0)",
-            "select outcome from control.admit_release_driver_operation_flat_v1(null,0,null,null,null,null,null,null,null,null,0)",
-            "invalid",
-        ),
-        (
-            "select outcome from control.admit_release_driver_operation(null,0,null,null,null,null,null,null,null,null,0,1::smallint)",
-            "select outcome from control.admit_release_driver_operation_flat_v1(null,0,null,null,null,null,null,null,null,null,0,1::smallint)",
-            "invalid",
-        ),
-        (
-            "select outcome from control.admit_release_driver_operation(null,0,null,null,null,null,null,null,null,null,0,1::smallint,1::smallint)",
-            "select outcome from control.admit_release_driver_operation_flat_v1(null,0,null,null,null,null,null,null,null,null,0,1::smallint,1::smallint)",
-            "invalid",
-        ),
-        (
-            "select outcome from control.admit_initial_release_reconciliation(null,0,null,null,null,null,null,null,0)",
-            "select outcome from control.admit_initial_release_reconciliation_flat_v1(null,0,null,null,null,null,null,null,0)",
-            "invalid",
-        ),
-        (
-            "select outcome from control.admit_fleet_release_reconciliation(null,0,null,null,null,null,null,null,null,0)",
-            "select outcome from control.admit_fleet_release_reconciliation_flat_v1(null,0,null,null,null,null,null,null,null,0)",
-            "invalid",
-        ),
-        (
-            "select outcome from control.admit_immutable_release_route_publication(null,null,null,null,null,0,0)",
-            "select outcome from control.admit_immutable_release_route_publication_flat_v1(null,null,null,null,null,0,0)",
-            "invalid",
-        ),
-    ];
-    for (public_sql, internal_sql, expected) in flat_vectors {
-        let public: String = sqlx::query_scalar(public_sql)
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
-        let internal: String = sqlx::query_scalar(internal_sql)
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
-        assert_eq!(public, internal);
-        assert_eq!(public, expected);
-    }
-
-    let internal_acl_violations: i64 = sqlx::query_scalar(
-        "select count(*) from unnest(array[
-           'control_api','control_tenant_api','control_membership_worker',
-           'control_provisioning_worker','control_invoice_worker','control_inventory_worker',
-           'control_email_worker','control_reconciliation_worker','control_lifecycle_worker',
-           'control_backup_scheduler','control_driver_ledger','control_release_worker',
-           'control_privacy_worker']) role_name
-         cross join (select p.oid from pg_proc p join pg_namespace n on n.oid=p.pronamespace
-           where n.nspname='control' and (p.proname like 'admit%\\_flat\\_v1' escape '\\'
-             or p.proname like 'claim%\\_flat\\_v1' escape '\\')) guarded
-         where has_function_privilege(role_name,guarded.oid,'execute')",
-    )
-    .fetch_one(store.pool())
-    .await
-    .unwrap();
-    assert_eq!(internal_acl_violations, 0);
-    let public_acl_count: i64 = sqlx::query_scalar(
-        "select count(*) from pg_proc p join pg_namespace n on n.oid=p.pronamespace
-         where n.nspname='control'
-           and p.proname in ('admit_workshop_route_application','admit_workshop_route_maintenance',
-             'admit_startup_route_rebuild','admit_release_driver_operation',
-             'admit_initial_release_reconciliation','admit_fleet_release_reconciliation',
-             'admit_immutable_release_route_publication',
-             'claim_interrupted_startup_route_publication',
-             'claim_workshop_route_maintenance_exit')
-           and has_function_privilege('control_driver_ledger',p.oid,'execute')
-           and not has_function_privilege('control_api',p.oid,'execute')",
-    )
-    .fetch_one(store.pool())
-    .await
-    .unwrap();
-    assert_eq!(
-        public_acl_count, 11,
-        "all public overloads stay driver-only"
-    );
-
-    let mut runtime = store.pool().begin().await.unwrap();
-    sqlx::query("set local role control_driver_ledger")
-        .execute(&mut *runtime)
-        .await
-        .unwrap();
-    let runtime_outcome: String = sqlx::query_scalar(
-        "select outcome from control.admit_workshop_route_application(null,0,null,null,null,null,null,0,null,null,null,null,0)",
-    ).fetch_one(&mut *runtime).await.unwrap();
-    assert_eq!(
-        runtime_outcome, "upstream_lease_lost",
-        "SECURITY DEFINER wrapper must retain operational access to its private delegate"
-    );
-    runtime.rollback().await.unwrap();
-    let mut forbidden = store.pool().begin().await.unwrap();
-    sqlx::query("set local role control_driver_ledger")
-        .execute(&mut *forbidden)
-        .await
-        .unwrap();
-    let direct_internal = sqlx::query_scalar::<_, String>(
-        "select outcome from control.admit_workshop_route_application_flat_v1(null,0,null,null,null,null,null,0,null,null,null,null,0)",
-    ).fetch_one(&mut *forbidden).await.unwrap_err();
-    assert_eq!(
-        direct_internal
-            .as_database_error()
-            .and_then(|error| error.code())
-            .as_deref(),
-        Some("42501")
-    );
-    forbidden.rollback().await.unwrap();
-
-    let before: (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(
-        "select (select count(*) from control.deployment_driver_operations),
-          (select count(*) from control.workshop_route_effect_runs),
-          (select count(*) from control.workshop_route_startup_publications),
-          (select count(*) from control.release_driver_reconciliations),
-          (select count(*) from control.fleet_release_reconciliations),
-          (select count(*) from control.fleet_release_route_publications),
-          (select count(*) from control.fleet_release_route_publication_owners),
-          (select count(*) from control.fleet_release_route_snapshots),
-          (select count(*) from control.workshop_route_effect_reservations),
-          (select count(*) from control.workshop_route_application_leases),
-          (select count(*) from control.deployment_driver_resource_leases)",
-    )
-    .fetch_one(store.pool())
-    .await
-    .unwrap();
-
-    // Hold the singleton while an old admission begins. It must wait, then see
-    // the mode committed by the activation transaction and refuse.
-    let mut activation = store.pool().begin().await.unwrap();
-    sqlx::query(
-        "select mode from control.route_set_publication_protocol_state where singleton for update",
-    )
-    .execute(&mut *activation)
-    .await
-    .unwrap();
-    let pool = store.pool().clone();
-    let mut admission = tokio::spawn(async move {
-        sqlx::query_scalar::<_, String>(
-            "select outcome from control.admit_workshop_route_application(null,0,null,null,null,null,null,0,null,null,null,null,0)",
-        ).fetch_one(&pool).await.unwrap()
-    });
-    let pool = store.pool().clone();
-    let mut startup_recovery =
-        tokio::spawn(async move {
-            sqlx::query_scalar::<_, String>(
-            "select outcome from control.claim_interrupted_startup_route_publication(null,null,0)",
-        ).fetch_one(&pool).await.unwrap()
-        });
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(100), &mut admission)
-            .await
-            .is_err(),
-        "legacy admission must serialize behind the protocol row"
-    );
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(100), &mut startup_recovery)
-            .await
-            .is_err(),
-        "legacy recovery claim must serialize behind the protocol row"
-    );
-    sqlx::query(
-        "update control.route_set_publication_protocol_state set
-          mode='activating_v1',normal_ready=true,recovery_ready=true,startup_ready=true,
-          release_ready=true,activation_epoch=1,updated_at=now() where singleton",
-    )
-    .execute(&mut *activation)
-    .await
-    .unwrap();
-    activation.commit().await.unwrap();
-    assert_eq!(
-        tokio::time::timeout(std::time::Duration::from_secs(10), admission)
-            .await
-            .unwrap()
-            .unwrap(),
-        "fleet_busy"
-    );
-    assert_eq!(
-        tokio::time::timeout(std::time::Duration::from_secs(10), startup_recovery)
-            .await
-            .unwrap()
-            .unwrap(),
-        "none"
-    );
-
-    let refused_vectors = [
-        (
-            "select outcome from control.admit_workshop_route_application(null,0,null,null,null,null,null,0,null,null,null,null,0)",
-            "fleet_busy",
-        ),
-        (
-            "select outcome from control.admit_workshop_route_maintenance(null,0,null,null,null,null,null,null,null,null,0)",
-            "fleet_busy",
-        ),
-        (
-            "select outcome from control.admit_startup_route_rebuild(null,null,null,null,null,null,null,0)",
-            "busy",
-        ),
-        (
-            "select outcome from control.admit_staged_startup_route_publication(null,null,null,null,null,null,null,0,1::smallint)",
-            "busy",
-        ),
-        (
-            "select outcome from control.claim_interrupted_startup_route_publication(null,null,0)",
-            "none",
-        ),
-        (
-            "select outcome from control.claim_workshop_route_maintenance_exit(null,null,0,null,null,null,null,0)",
-            "fleet_busy",
-        ),
-        (
-            "select outcome from control.admit_release_driver_operation(null,0,null,null,null,null,null,null,null,null,0)",
-            "busy",
-        ),
-        (
-            "select outcome from control.admit_release_driver_operation(null,0,null,null,null,null,null,null,null,null,0,1::smallint)",
-            "busy",
-        ),
-        (
-            "select outcome from control.admit_release_driver_operation(null,0,null,null,null,null,null,null,null,null,0,1::smallint,1::smallint)",
-            "busy",
-        ),
-        (
-            "select outcome from control.admit_initial_release_reconciliation(null,0,null,null,null,null,null,null,0)",
-            "busy",
-        ),
-        (
-            "select outcome from control.admit_fleet_release_reconciliation(null,0,null,null,null,null,null,null,null,0)",
-            "busy",
-        ),
-        (
-            "select outcome from control.admit_immutable_release_route_publication(null,null,null,null,null,0,0)",
-            "protocol_conflict",
-        ),
-    ];
-    for mode in ["activating_v1", "generation_v1"] {
-        if mode == "generation_v1" {
-            sqlx::query("update control.route_set_publication_protocol_state set mode=$1,activated_at=now(),updated_at=now() where singleton")
-                .bind(mode).execute(store.pool()).await.unwrap();
-        }
-        for (sql, expected) in refused_vectors {
-            let outcome: String = sqlx::query_scalar(sql)
-                .fetch_one(store.pool())
-                .await
-                .unwrap();
-            assert_eq!(outcome, expected, "wrong refusal in {mode}");
-        }
-    }
-    let after: (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(
-        "select (select count(*) from control.deployment_driver_operations),
-          (select count(*) from control.workshop_route_effect_runs),
-          (select count(*) from control.workshop_route_startup_publications),
-          (select count(*) from control.release_driver_reconciliations),
-          (select count(*) from control.fleet_release_reconciliations),
-          (select count(*) from control.fleet_release_route_publications),
-          (select count(*) from control.fleet_release_route_publication_owners),
-          (select count(*) from control.fleet_release_route_snapshots),
-          (select count(*) from control.workshop_route_effect_reservations),
-          (select count(*) from control.workshop_route_application_leases),
-          (select count(*) from control.deployment_driver_resource_leases)",
-    )
-    .fetch_one(store.pool())
-    .await
-    .unwrap();
-    assert_eq!(
-        after, before,
-        "non-flat refusal must not mutate writer state"
-    );
-
-    store.pool().close().await;
-    drop_database(&admin, &database).await;
-    drop_runtime_roles(&admin).await;
-}
-
-#[tokio::test]
-#[ignore = "requires a PostgreSQL 17 CONTROL_TEST_ADMIN_URL with CREATEDB"]
 async fn recovery_route_set_publication_entry_restore_and_replay_are_exact() {
     let admin_url = std::env::var("CONTROL_TEST_ADMIN_URL").expect("CONTROL_TEST_ADMIN_URL");
     let database = format!("control_recovery_route_set_{}", Uuid::new_v4().simple());
@@ -5466,14 +5071,6 @@ async fn recovery_route_set_publication_entry_restore_and_replay_are_exact() {
     control_persistence::migrate_embedded_registry(&store)
         .await
         .unwrap();
-    sqlx::query(
-        "update control.route_set_publication_protocol_state set mode='generation_v1',
-         normal_ready=true,recovery_ready=true,startup_ready=true,release_ready=true,
-         activation_epoch=1,activated_at=now(),updated_at=now() where singleton",
-    )
-    .execute(store.pool())
-    .await
-    .unwrap();
     let workshop = Uuid::new_v4();
     let operation = Uuid::new_v4();
     let projection_digest = format!("sha256:{}", "1".repeat(64));
@@ -6092,23 +5689,6 @@ async fn startup_route_set_publication_is_exact_replayable_and_terminally_recove
         .unwrap();
 
     let boot = Uuid::new_v4();
-    let inactive: String = sqlx::query_scalar(
-        "select outcome from control.read_route_set_startup_admission($1,'startup-zero',repeat('a',64))",
-    )
-    .bind(boot)
-    .fetch_one(store.pool())
-    .await
-    .unwrap();
-    assert_eq!(inactive, "protocol_inactive");
-    sqlx::query(
-        "update control.route_set_publication_protocol_state
-         set normal_ready=true,recovery_ready=true,startup_ready=true,release_ready=true,
-             mode='generation_v1',activation_epoch=1,activated_at=now(),updated_at=now()
-         where singleton",
-    )
-    .execute(store.pool())
-    .await
-    .unwrap();
 
     let identity_types: (bool, bool, bool) = sqlx::query_as(
         "select

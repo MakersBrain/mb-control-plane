@@ -131,16 +131,6 @@ async fn route_set_retention_adapter_is_bounded_closed_and_fenced() {
         .expect("classify missing route-set retention finish"),
         "not_found"
     );
-    sqlx::query(
-        "update control.route_set_publication_protocol_state
-            set mode='generation_v1',activation_epoch=greatest(activation_epoch,1),
-                activated_at=coalesce(activated_at,now()),normal_ready=true,
-                recovery_ready=true,startup_ready=true,release_ready=true,updated_at=now()
-          where singleton",
-    )
-    .execute(store.pool())
-    .await
-    .expect("activate generation protocol for eligible route-set retention");
 
     let workshop = Uuid::new_v4();
     sqlx::query(
@@ -451,16 +441,6 @@ async fn release_retention_adapter_is_bounded_closed_and_fenced() {
         .expect("classify completion without an exact durable subject"),
         "not_found"
     );
-    sqlx::query(
-        "update control.route_set_publication_protocol_state
-            set mode='generation_v1',activation_epoch=greatest(activation_epoch,1),
-                activated_at=coalesce(activated_at,now()),normal_ready=true,
-                recovery_ready=true,startup_ready=true,release_ready=true,updated_at=now()
-          where singleton",
-    )
-    .execute(store.pool())
-    .await
-    .expect("activate generation protocol for eligible release retention");
 
     let control_operation = Uuid::new_v4();
     let driver_operation = Uuid::new_v4();
@@ -1101,26 +1081,6 @@ async fn paperless_runtime_spec_persistence_is_exact_and_tenant_service_bound() 
 
 #[tokio::test]
 #[ignore = "requires a disposable CONTROL_TEST_DATABASE_URL"]
-async fn startup_route_reader_catalog_preserves_bounded_gap_free_keyset_contract() {
-    let store = store().await;
-    let definition = sqlx::query_scalar::<_, String>(
-        "select pg_get_functiondef(
-           'control.read_startup_route_rebuild_batch(uuid,uuid,uuid,uuid,bigint,uuid,integer)'
-           ::regprocedure)",
-    )
-    .fetch_one(store.pool())
-    .await
-    .expect("read installed route reader definition");
-    let normalized: String = definition.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(
-        normalized.contains("p_after_workshop is null or reservation.workshop_id>p_after_workshop")
-    );
-    assert!(normalized.contains("order by reservation.workshop_id limit p_limit"));
-    assert!(normalized.contains("p_limit between 1 and 500"));
-}
-
-#[tokio::test]
-#[ignore = "requires a disposable CONTROL_TEST_DATABASE_URL"]
 async fn read_adapters_bind_postgres_types_and_validate_returned_identities() {
     let store = store().await;
     let connected = connected_identity(store.pool())
@@ -1368,16 +1328,6 @@ async fn route_publication_mutation_replay_and_fences_are_enforced_end_to_end() 
     .execute(store.pool())
     .await
     .expect("ensure the referenced capability registry version exists");
-    sqlx::query(
-        "update control.route_set_publication_protocol_state
-         set normal_ready=true,recovery_ready=true,startup_ready=true,release_ready=true,
-             mode='generation_v1',activation_epoch=greatest(activation_epoch,1),
-             activated_at=coalesce(activated_at,now()),updated_at=now()
-         where singleton",
-    )
-    .execute(store.pool())
-    .await
-    .expect("activate generation protocol in disposable database");
 
     let workshop = Uuid::new_v4();
     let other_workshop = Uuid::new_v4();
@@ -2061,15 +2011,6 @@ async fn route_publication_mutation_replay_and_fences_are_enforced_end_to_end() 
     .expect("finish prior recovery without repeating external effects");
     assert_eq!(recovery_finished.outcome, "completed");
 
-    sqlx::query(
-        "update control.route_set_publication_protocol_state set
-           mode='flat_v1',activation_epoch=0,activated_at=null,
-           normal_ready=false,recovery_ready=false,startup_ready=false,release_ready=false,
-           updated_at=now() where singleton",
-    )
-    .execute(store.pool())
-    .await
-    .expect("select the fleet reconciliation protocol owned by this adapter");
     let fleet_release_id = format!("odoo-2026.09.05-{}", Uuid::new_v4().simple());
     let (fleet_manifest, pair_qualification_digest) = fleet_release_manifest(&fleet_release_id);
     let fleet_subject_digest = tagged_digest('1');

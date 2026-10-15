@@ -166,11 +166,7 @@ if [ "$mode" = run ]; then
     }
 fi
 
-startup_publication_tests='staged_startup_publication_is_paged_cursor_fenced_and_observed
-seal_rejects_post_admission_workshops_and_expiry_reconciles_prior
-admitted_but_unstarted_publication_reconciles_without_filesystem_evidence
-interrupted_loaded_candidate_reconciles_forward_without_replay
-startup_publication_ledgers_are_function_only'
+startup_publication_tests='startup_publication_ledgers_are_function_only'
 startup_publication_test_count=0
 isolated_databases=
 shared_suite_database="mb_postgres_suite_$$"
@@ -379,8 +375,8 @@ case "$scheduled_targets" in
         exit 1
         ;;
 esac
-[ "$startup_publication_test_count" -eq 5 ] || {
-    echo "expected exactly five isolated startup_publication tests" >&2
+[ "$startup_publication_test_count" -eq 1 ] || {
+    echo "expected exactly one isolated startup_publication test" >&2
     exit 1
 }
 [ "$shared_suite_database_count" -eq 1 ] || {

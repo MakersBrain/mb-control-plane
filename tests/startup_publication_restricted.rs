@@ -36,7 +36,6 @@ async fn empty_generation_v1_startup_completes_as_restricted_driver() {
     control_persistence::migrate_embedded_registry(&store)
         .await
         .unwrap();
-    sqlx::query("update control.route_set_publication_protocol_state set normal_ready=true,recovery_ready=true,startup_ready=true,release_ready=true,mode='generation_v1',activation_epoch=1,activated_at=now(),updated_at=now() where singleton").execute(store.pool()).await.unwrap();
     let mut connection = store.pool().acquire().await.unwrap();
     sqlx::query("set role control_driver_ledger")
         .execute(&mut *connection)
@@ -197,7 +196,6 @@ async fn exact_owner_aborts_before_candidate_creation_without_expiry() {
     let mut migrator = sqlx::migrate!("./migrations");
     migrator.dangerous_set_table_name("public._sqlx_migrations");
     migrator.run(store.pool()).await.unwrap();
-    sqlx::query("update control.route_set_publication_protocol_state set normal_ready=true,recovery_ready=true,startup_ready=true,release_ready=true,mode='generation_v1',activation_epoch=1,activated_at=now(),updated_at=now() where singleton").execute(store.pool()).await.unwrap();
     let mut connection = store.pool().acquire().await.unwrap();
     sqlx::query("set role control_driver_ledger")
         .execute(&mut *connection)

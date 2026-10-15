@@ -1,9 +1,8 @@
--- Dormant fleet-scoped startup publications on the universal route-set ledger.
+-- Fleet-scoped startup publications on the universal route-set ledger.
 --
 -- Startup has no target workshop and no control operation.  Its existing
--- startup-rebuild effect run is the sole logical owner.  This migration does
--- not change protocol mode/readiness and adds no active dispatch or activation
--- API.  The flat-v1 startup tables and functions remain byte-compatible.
+-- startup-rebuild effect run is the sole logical owner, so the startup
+-- rebuild reservation and finalization functions are reused unchanged.
 
 alter table control.workshop_route_set_publications
   alter column control_operation_id drop not null,

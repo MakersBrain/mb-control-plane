@@ -1226,39 +1226,7 @@ fn staged_unavailable_error_class(
     }
 }
 
-/// Whether this database has activated the route-set startup protocol.
-///
-/// The protocol state is a single global switch: until it reaches
-/// `generation_v1`, the route-set functions answer `protocol_inactive`, and
-/// every flat wrapper answers busy once it leaves `flat_v1`. Boot therefore
-/// follows whichever protocol is actually active rather than assuming the
-/// migration has completed.
-async fn route_set_startup_activated(state: &DriverState) -> Result<bool, DriverError> {
-    control_persistence::driver_route_set_startup_publication::startup_protocol_ready(
-        &state.persistence.store,
-    )
-    .await
-    .map_err(DriverError::internal)
-}
-
 pub(super) async fn reconcile(state: &DriverState) -> StartupReport {
-    // Dispatch before taking the shared host guard. Migration 0057 activates the
-    // route-set protocol, so an inactive protocol is a broken database rather
-    // than a supported mode: boot reports it instead of publishing through a
-    // flat path that no longer exists.
-    match route_set_startup_activated(state).await {
-        Ok(true) => {}
-        Ok(false) => {
-            let mut report = StartupReport::default();
-            report.degraded("gateway", "route_protocol_inactive");
-            return report;
-        }
-        Err(error) => {
-            let mut report = StartupReport::default();
-            report.degraded("gateway", error.safe_class());
-            return report;
-        }
-    }
     let mut report = StartupReport::default();
     let _shared_odoo_host_guard =
         match host_guard::SharedOdooHostGuard::acquire(&state.config.route_root).await {
