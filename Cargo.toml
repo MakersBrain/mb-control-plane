@@ -139,7 +139,7 @@ control-invoice = { path = "crates/control-invoice" }
 control-mail-gateway = { path = "crates/control-mail-gateway" }
 control-odoo-client = { path = "crates/control-odoo-client" }
 control-paperless-client = { path = "crates/control-paperless-client" }
-control-persistence = { path = "crates/control-persistence", features = ["driver-route-set-drafts"] }
+control-persistence = { path = "crates/control-persistence" }
 control-privacy-crypto = { path = "crates/control-privacy-crypto" }
 control-process-runtime = { path = "crates/control-process-runtime" }
 control-runtime-secrets = { path = "crates/control-runtime-secrets" }

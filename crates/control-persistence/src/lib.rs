@@ -75,12 +75,10 @@ pub mod driver_route_set_publication;
 /// Durable recovery claims and decisions for interrupted route-set publication.
 pub mod driver_route_set_recovery;
 /// Durable recovery route-set publication admission and completion.
-#[cfg(feature = "driver-route-set-drafts")]
 pub mod driver_route_set_recovery_publication;
 /// Immutable route-set generation retention claims and completion.
 pub mod driver_route_set_retention;
 /// Durable startup route-set publication and interrupted recovery.
-#[cfg(feature = "driver-route-set-drafts")]
 pub mod driver_route_set_startup_publication;
 /// Durable service-runtime facts used by deployment orchestration.
 pub mod driver_services;

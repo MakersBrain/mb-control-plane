@@ -1234,19 +1234,18 @@ fn staged_unavailable_error_class(
 /// follows whichever protocol is actually active rather than assuming the
 /// migration has completed.
 async fn route_set_startup_activated(state: &DriverState) -> Result<bool, DriverError> {
-    sqlx::query_scalar::<_, Option<bool>>(
-        "select control.route_set_publication_protocol_ready('startup')",
+    control_persistence::driver_route_set_startup_publication::startup_protocol_ready(
+        &state.persistence.store,
     )
-    .fetch_one(&state.persistence.ledger)
     .await
-    .map_err(DriverError::internal)?
-    .ok_or_else(|| DriverError::internal("route-set protocol readiness is unknown"))
+    .map_err(DriverError::internal)
 }
 
 pub(super) async fn reconcile(state: &DriverState) -> StartupReport {
-    // Dispatch before taking the shared host guard. Until the operator activates
-    // the route-set protocol no startup surface may publish routes, so boot
-    // reports the inactive protocol instead of rebuilding through a flat path.
+    // Dispatch before taking the shared host guard. Migration 0057 activates the
+    // route-set protocol, so an inactive protocol is a broken database rather
+    // than a supported mode: boot reports it instead of publishing through a
+    // flat path that no longer exists.
     match route_set_startup_activated(state).await {
         Ok(true) => {}
         Ok(false) => {

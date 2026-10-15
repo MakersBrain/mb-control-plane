@@ -55,10 +55,10 @@ Current measured state:
 - The unreachable legacy `flat_v1` startup route rebuild is deleted from
   `control-driver` (D1 tranche T1): `reconcile_legacy`, its 16 SQL sites, the
   tenant-snapshot pager, `docker_workspace_containers`, `write_gateway_file`
-  and four tests that exercised only that path. Startup on a deployment whose
-  route-set protocol is not yet active now reports `route_protocol_inactive`
-  instead of falling through; activation (migration 0055) is the operator
-  action that enables startup route publication.
+  and four tests that exercised only that path. Migration 0057 activates the
+  route-set protocol for every migrated database, so the flat branch was
+  unreachable by construction; a database still in `flat_v1` now reports
+  `route_protocol_inactive` instead of falling through to it.
 - Internal metrics HTTP ownership is complete in `control-api`: the package
   owns both credential-gated handlers, exact headers, route metadata, bounded
   error projection, and least-capability durable/runtime state. The root
@@ -778,10 +778,10 @@ Execute the remaining work in this order:
    and exactly-once fenced finalization, including durable inconclusive
    finalization on invalid observation identity. Its root facade is deleted;
    runtime transport observation remains.
-   The remaining zero-consumer release-route persistence drafts are now
-   feature-isolated behind `driver-release-route-drafts`; they are absent from
-   the default application graph and compiled only by the explicit all-features
-   audit, preserving a checked path for future proven activation or deletion.
+   The `driver-release-route-drafts` feature gated no code and is removed. The
+   `driver-route-set-drafts` feature is removed as well: both route-set
+   persistence modules it named were already compiled into the driver, and the
+   startup module now owns every startup-publication query the driver issues.
    The explicit all-features persistence target passes its parked-draft
    semantic tests (88 passed, 13 environment-gated), while the default target
    excludes those modules.
@@ -1712,11 +1712,10 @@ targets, digest values, crash recovery, and bounded pagination.
 
 For each dormant module choose activation, feature isolation, or deletion. Do
 not keep a source scan whose only purpose is proving that a module has no
-callsite. The two parked persistence drafts
-(`driver_route_set_startup_publication` and
-`driver_route_set_recovery_publication`) are now explicitly feature-isolated
-behind `driver-route-set-drafts`; the default graph no longer compiles dormant
-draft code, while the feature-enabled package still checks successfully.
+callsite. The two persistence modules once treated as
+parked drafts (`driver_route_set_startup_publication` and
+`driver_route_set_recovery_publication`) are active production code and are no
+longer feature-gated.
 
 ### S7. Zero ratchet
 

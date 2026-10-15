@@ -6,5 +6,3 @@ crates/control-driver/src/server.rs	control-persistence	driver-sql	D1	mixed
 crates/control-driver/src/server/privacy.rs	control-persistence	driver-sql	D1	mixed
 crates/control-driver/src/server/recovery.rs	control-persistence	driver-sql	D1	mixed
 crates/control-driver/src/server/release.rs	control-persistence	driver-sql	D1	mixed
-crates/control-driver/src/server/startup.rs	control-persistence	driver-sql	D1	mixed
-crates/control-driver/src/server/startup_publication.rs	control-persistence	driver-sql	D1	mixed

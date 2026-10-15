@@ -886,6 +886,97 @@ pub async fn quarantine(
     .map_err(mutation_error)
 }
 
+/// Aborts a startup publication that never began, recording the exact prior
+/// gateway state the driver re-observed.
+///
+/// Returns `false` when the fenced authority no longer matches.
+pub async fn abort_prepublication(
+    store: &Store,
+    lease: &StartupPublicationLease,
+    observed_prior: &Value,
+) -> Result<bool, StartupPublicationError> {
+    lease.validate()?;
+    sqlx::query_scalar(
+        "select control.abort_route_set_startup_prepublication($1,$2,$3,$4,$5,$6,$7)",
+    )
+    .bind(lease.publication_id)
+    .bind(lease.instance_owner)
+    .bind(lease.execution_token)
+    .bind(lease.global_lease_token)
+    .bind(lease.route_lease_token)
+    .bind(lease.global_fence_token)
+    .bind(observed_prior)
+    .fetch_one(store.pool())
+    .await
+    .map_err(mutation_error)
+}
+
+/// Discovers a bounded set of startup publications whose authority was lost
+/// before they could quarantine themselves.
+pub async fn discover_abandoned(
+    store: &Store,
+    limit: i32,
+) -> Result<Vec<Uuid>, StartupPublicationError> {
+    if !(1..=MAX_PAGE).contains(&limit) {
+        return Err(StartupPublicationError::InvalidRequest);
+    }
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "select publication_id
+           from control.discover_abandoned_route_set_startup_publications($1)",
+    )
+    .bind(limit)
+    .fetch_all(store.pool())
+    .await
+    .map_err(PersistenceError::from)?;
+    if ids.len() > usize::try_from(limit).unwrap_or(usize::MAX) || ids.iter().any(Uuid::is_nil) {
+        return Err(StartupPublicationError::InvalidOutcome);
+    }
+    Ok(ids)
+}
+
+/// Quarantines one abandoned startup publication so ordinary recovery can claim it.
+///
+/// A publication whose authority is still live is refused by the database
+/// function and reported through the returned closed label.
+pub async fn abandon(
+    store: &Store,
+    publication_id: Uuid,
+) -> Result<String, StartupPublicationError> {
+    if publication_id.is_nil() {
+        return Err(StartupPublicationError::InvalidRequest);
+    }
+    let outcome: String =
+        sqlx::query_scalar("select control.abandon_route_set_startup_publication($1)")
+            .bind(publication_id)
+            .fetch_one(store.pool())
+            .await
+            .map_err(mutation_error)?;
+    if matches!(
+        outcome.as_str(),
+        "quarantined"
+            | "already_quarantined"
+            | "authority_live"
+            | "authority_reassigned"
+            | "not_found"
+    ) {
+        Ok(outcome)
+    } else {
+        Err(StartupPublicationError::InvalidOutcome)
+    }
+}
+
+/// Whether the route-set publication protocol is active for the startup surface.
+///
+/// An unknown surface answer fails closed as an invalid outcome.
+pub async fn startup_protocol_ready(store: &Store) -> Result<bool, StartupPublicationError> {
+    let ready: Option<bool> =
+        sqlx::query_scalar("select control.route_set_publication_protocol_ready('startup')")
+            .fetch_one(store.pool())
+            .await
+            .map_err(PersistenceError::from)?;
+    ready.ok_or(StartupPublicationError::InvalidOutcome)
+}
+
 async fn transition_six(
     store: &Store,
     lease: &StartupPublicationLease,

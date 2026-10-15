@@ -18,7 +18,7 @@ control-extraction-client = { path = "../control-extraction-client" }
 control-odoo-client = { path = "../control-odoo-client" }
 control-paperless-client = { path = "../control-paperless-client" }
 control-privacy-crypto = { path = "../control-privacy-crypto" }
-control-persistence = { path = "../control-persistence", features = ["driver-route-set-drafts"] }
+control-persistence = { path = "../control-persistence" }
 control-process-runtime = { path = "../control-process-runtime" }
 control-runtime-secrets = { path = "../control-runtime-secrets" }
 opentelemetry = "0.32"

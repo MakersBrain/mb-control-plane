@@ -5,13 +5,11 @@
 //! migration 0024, and every returned row is validated before it is exposed to
 //! the startup orchestrator.
 
-#![allow(dead_code)] // Protocol substrate becomes reachable in the startup-orchestrator cutover.
-
 pub(super) use super::route_projection::PaperlessRouteMode;
 use super::route_projection::{RouteDisposition as ProjectionDisposition, RouteProjection};
 use super::*;
+use control_persistence::driver_route_set_startup_publication as startup_store;
 
-pub(super) const STARTUP_PUBLICATION_PROTOCOL_VERSION: i16 = 1;
 /// Bound on abandoned publications reclaimed in one boot sweep.
 const INTERRUPTED_DISCOVERY_LIMIT: i32 = 100;
 pub(super) const STARTUP_PUBLICATION_MAX_BATCH: usize = 500;
@@ -46,13 +44,6 @@ pub(super) enum RouteAction {
 }
 
 impl RouteAction {
-    pub(super) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Render => "render",
-            Self::RemoveAbsent => "remove-absent",
-        }
-    }
-
     fn parse(value: &str) -> Result<Self, DriverError> {
         match value {
             "render" => Ok(Self::Render),
@@ -270,7 +261,6 @@ pub(super) struct InterruptedStartupPublication {
     pub(super) reconciliation_owner: Uuid,
     pub(super) reconciliation_token: Uuid,
     pub(super) interrupted_phase: InterruptedPublicationPhase,
-    pub(super) original_instance_owner: Uuid,
     pub(super) original_global_fence_token: i64,
     pub(super) prior: Option<GatewayPublicationObservation>,
     pub(super) staging_selector: String,
@@ -297,71 +287,23 @@ pub(super) enum InterruptedPublicationResolution {
     Inconclusive,
 }
 
-#[derive(sqlx::FromRow)]
-struct AdmissionRow {
-    outcome: String,
-    publication_id: Option<Uuid>,
-    effect_run_id: Option<Uuid>,
-    global_fence_token: Option<i64>,
-    reserved_count: Option<i32>,
-    staging_selector: Option<String>,
-    active_runtime_slot: Option<String>,
-    active_runtime_release_id: Option<String>,
-    active_runtime_subject_digest: Option<String>,
-    active_runtime_deployment_ref: Option<String>,
-    active_runtime_config_digest: Option<String>,
-    active_runtime_slot_version: Option<i64>,
-    fleet_release_unresolved: Option<bool>,
-    stored_response: Option<Value>,
-}
-
-#[derive(sqlx::FromRow)]
-struct RouteRow {
-    workshop_id: Uuid,
-    database_id: Option<Uuid>,
-    database_ref: Option<String>,
-    public_hostname: Option<String>,
-    generation: i64,
-    projection_digest: String,
-    baseline_applied_rendered_digest: Option<String>,
-    disposition: String,
-    action: String,
-    paperless_mode: String,
-    paperless_hostname: Option<String>,
-    paperless_service_id: Option<Uuid>,
-    paperless_service_health: Option<String>,
-    paperless_service_base_url: Option<String>,
-    paperless_service_desired_epoch: Option<i32>,
-    paperless_service_applied_epoch: Option<i32>,
-    paperless_runtime_spec: Option<Value>,
-    unresolved_operation: bool,
-    route_fence_token: i64,
-    projection: Value,
-}
-
-#[derive(sqlx::FromRow)]
-struct ClaimRow {
-    outcome: String,
-    effect_run_id: Option<Uuid>,
-    interrupted_phase: Option<String>,
-    original_instance_owner: Option<Uuid>,
-    original_global_fence_token: Option<i64>,
-    prior_selector: Option<String>,
-    prior_directory_device: Option<i64>,
-    prior_directory_inode: Option<i64>,
-    staging_selector: Option<String>,
-    prior_gateway_effect_run_id: Option<Uuid>,
-    prior_gateway_set_digest: Option<String>,
-    sealed_count: Option<i32>,
-    sealed_present_count: Option<i32>,
-    projection_set_digest: Option<String>,
-}
-
-#[derive(sqlx::FromRow)]
-struct GenerationRecoveryClaimRow {
-    outcome: String,
-    claim_fence: Option<i64>,
-    claim_mode: Option<String>,
+fn ledger_lease(
+    lease: &StartupPublicationLease,
+    ttl_seconds: i32,
+) -> Result<startup_store::StartupPublicationLease, DriverError> {
+    Ok(startup_store::StartupPublicationLease {
+        publication_id: lease.publication_id,
+        effect_run_id: lease.effect_run_id,
+        boot_id: lease.boot_id,
+        instance_owner: lease.instance_owner,
+        execution_token: lease.execution_token,
+        global_lease_token: lease.global_lease_token,
+        route_lease_token: lease.route_lease_token,
+        global_fence_token: lease.global_fence_token,
+        snapshot_count: i32::try_from(lease.reserved_count)
+            .map_err(|_| contract_error("startup publication reserved count is invalid"))?,
+        ttl_seconds,
+    })
 }
 
 #[tracing::instrument(
@@ -377,31 +319,21 @@ pub(super) async fn admit(
     let execution_token = Uuid::new_v4();
     let global_lease_token = Uuid::new_v4();
     let route_lease_token = Uuid::new_v4();
-    let rows = sqlx::query_as::<_, AdmissionRow>(
-        "select outcome,publication_id,effect_run_id,global_fence_token,snapshot_count as reserved_count,
-                selector as staging_selector,active_runtime_slot,
-                active_runtime_release_id,active_runtime_subject_digest,
-                active_runtime_deployment_ref,active_runtime_config_digest,
-                active_runtime_slot_version,fleet_release_unresolved,stored_response
-           from control.admit_route_set_startup_publication(
-                $1,$2,$3,$4,$5,$6,$7,$8,$9)",
+    let row = startup_store::admit(
+        &state.persistence.store,
+        &startup_store::StartupAdmission {
+            boot_id: request.boot_id,
+            idempotency_key: request.idempotency_key,
+            request_digest: request.request_digest,
+            instance_owner: state.instance_id,
+            execution_token,
+            global_lease_token,
+            route_lease_token,
+            ttl_seconds: request.ttl_seconds,
+        },
     )
-    .bind(request.boot_id)
-    .bind(request.idempotency_key)
-    .bind(request.request_digest)
-    .bind(state.instance_id)
-    .bind(execution_token)
-    .bind(global_lease_token)
-    .bind(route_lease_token)
-    .bind(request.ttl_seconds)
-    .bind(STARTUP_PUBLICATION_PROTOCOL_VERSION)
-    .fetch_all(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
-    let row = exactly_one(
-        rows,
-        "startup publication admission returned an invalid row count",
-    )?;
     tracing::Span::current().record("publication.outcome", row.outcome.as_str());
     parse_admission(
         row,
@@ -429,26 +361,17 @@ pub(super) async fn record_prior(
             json!({"effect_run_id": effect_run_id, "sealed_digest": sealed_digest})
         })
     });
-    transition_outcome(
-        sqlx::query_scalar::<_, String>(
-            "select control.record_route_set_startup_prior(
-                $1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
-        )
-        .bind(lease.publication_id)
-        .bind(lease.instance_owner)
-        .bind(lease.execution_token)
-        .bind(lease.global_lease_token)
-        .bind(lease.route_lease_token)
-        .bind(lease.global_fence_token)
-        .bind(&observation.selector)
-        .bind(pg_file_identity(observation.directory_device)?)
-        .bind(pg_file_identity(observation.directory_inode)?)
-        .bind(loaded_identity)
-        .fetch_one(&state.persistence.ledger)
-        .await
-        .map_err(DriverError::internal)?,
-        "startup publication prior observation was fenced",
+    let outcome = startup_store::record_prior(
+        &state.persistence.store,
+        &ledger_lease(lease, ROUTE_APPLICATION_LEASE_SECONDS)?,
+        &observation.selector,
+        pg_file_identity(observation.directory_device)?,
+        pg_file_identity(observation.directory_inode)?,
+        loaded_identity.as_ref(),
     )
+    .await
+    .map_err(DriverError::internal)?;
+    transition_outcome(outcome, "startup publication prior observation was fenced")
 }
 
 pub(super) async fn begin(
@@ -467,19 +390,10 @@ pub(super) async fn renew(
     ttl_seconds: i32,
 ) -> Result<(), DriverError> {
     validate_ttl(ttl_seconds)?;
-    let renewed = sqlx::query_scalar::<_, bool>(
-        "select control.renew_route_set_startup_publication($1,$2,$3,$4,$5,$6,$7)",
-    )
-    .bind(lease.publication_id)
-    .bind(lease.instance_owner)
-    .bind(lease.execution_token)
-    .bind(lease.global_lease_token)
-    .bind(lease.route_lease_token)
-    .bind(lease.global_fence_token)
-    .bind(ttl_seconds)
-    .fetch_one(&state.persistence.ledger)
-    .await
-    .map_err(DriverError::internal)?;
+    let renewed =
+        startup_store::renew(&state.persistence.store, &ledger_lease(lease, ttl_seconds)?)
+            .await
+            .map_err(DriverError::internal)?;
     transition(renewed, "startup publication lease was lost")
 }
 
@@ -495,25 +409,12 @@ pub(super) async fn read_batch(
     limit: usize,
 ) -> Result<StartupRouteBatch, DriverError> {
     let limit = validate_batch_limit(limit)?;
-    let rows = sqlx::query_as::<_, RouteRow>(
-        "select workshop_id,database_id,database_ref,public_hostname,generation,
-                projection_digest,disposition,action,paperless_mode,paperless_hostname,
-                paperless_service_id,paperless_service_health,
-                paperless_service_base_url,paperless_service_desired_epoch,
-                paperless_service_applied_epoch,paperless_runtime_spec,
-                unresolved_operation,route_fence_token,canonical_projection as projection,
-                baseline_applied_rendered_digest
-           from control.read_route_set_startup_snapshot_batch($1,$2,$3,$4,$5,$6,$7,$8)",
+    let rows = startup_store::read_snapshot_batch(
+        &state.persistence.store,
+        &ledger_lease(lease, ROUTE_APPLICATION_LEASE_SECONDS)?,
+        after,
+        limit,
     )
-    .bind(lease.publication_id)
-    .bind(lease.instance_owner)
-    .bind(lease.execution_token)
-    .bind(lease.global_lease_token)
-    .bind(lease.route_lease_token)
-    .bind(lease.global_fence_token)
-    .bind(after)
-    .bind(limit)
-    .fetch_all(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     if rows.len() > limit as usize {
@@ -545,26 +446,21 @@ pub(super) async fn record_candidate(
     validate_route(route)?;
     validate_sha256(rendered_digest, "startup rendered digest is invalid")?;
     validate_runtime_observation(lease, route, observation)?;
-    let recorded = sqlx::query_scalar::<_, String>(
-        "select control.record_route_set_startup_entry(
-            $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)",
+    let recorded = startup_store::record_entry(
+        &state.persistence.store,
+        &ledger_lease(lease, ROUTE_APPLICATION_LEASE_SECONDS)?,
+        &startup_store::StartupRecordEntry {
+            workshop_id: route.workshop_id,
+            generation: route.generation,
+            projection_digest: &route.projection_digest,
+            disposition: route.disposition.as_str(),
+            baseline_applied_rendered_digest: route.baseline_applied_rendered_digest.as_deref(),
+            route_fence_token: route.route_fence_token,
+            runtime_outcome: observation.outcome.as_str(),
+            runtime_evidence: &observation.evidence,
+            rendered_digest,
+        },
     )
-    .bind(lease.publication_id)
-    .bind(lease.instance_owner)
-    .bind(lease.execution_token)
-    .bind(lease.global_lease_token)
-    .bind(lease.route_lease_token)
-    .bind(lease.global_fence_token)
-    .bind(route.workshop_id)
-    .bind(route.generation)
-    .bind(&route.projection_digest)
-    .bind(route.disposition.as_str())
-    .bind(route.baseline_applied_rendered_digest.as_deref())
-    .bind(route.route_fence_token)
-    .bind(observation.outcome.as_str())
-    .bind(&observation.evidence)
-    .bind(rendered_digest)
-    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     if expected_after.is_some_and(|cursor| route.workshop_id <= cursor) {
@@ -591,24 +487,17 @@ pub(super) async fn seal(
         &lease.staging_selector,
     )
     .map_err(DriverError::internal)?;
-    let sealed = sqlx::query_scalar::<_, String>(
-        "select control.seal_route_set_startup_publication($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+    let present_count = i32::try_from(seal.present_count)
+        .map_err(|_| contract_error("startup publication present count is invalid"))?;
+    let sealed = startup_store::seal(
+        &state.persistence.store,
+        &ledger_lease(lease, ROUTE_APPLICATION_LEASE_SECONDS)?,
+        count,
+        present_count,
+        &seal.projection_set_digest,
+        pg_file_identity(directory.directory_device())?,
+        pg_file_identity(directory.directory_inode())?,
     )
-    .bind(lease.publication_id)
-    .bind(lease.instance_owner)
-    .bind(lease.execution_token)
-    .bind(lease.global_lease_token)
-    .bind(lease.route_lease_token)
-    .bind(lease.global_fence_token)
-    .bind(count)
-    .bind(
-        i32::try_from(seal.present_count)
-            .map_err(|_| contract_error("startup publication present count is invalid"))?,
-    )
-    .bind(&seal.projection_set_digest)
-    .bind(pg_file_identity(directory.directory_device())?)
-    .bind(pg_file_identity(directory.directory_inode())?)
-    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     transition_outcome(sealed, "startup publication seal was fenced")
@@ -623,16 +512,10 @@ pub(super) async fn start_publication(
         projection_set_digest,
         "startup publication set digest is invalid",
     )?;
-    let started = sqlx::query_scalar::<_, String>(
-        "select control.start_route_set_startup_publication($1,$2,$3,$4,$5,$6)",
+    let started = startup_store::start(
+        &state.persistence.store,
+        &ledger_lease(lease, ROUTE_APPLICATION_LEASE_SECONDS)?,
     )
-    .bind(lease.publication_id)
-    .bind(lease.instance_owner)
-    .bind(lease.execution_token)
-    .bind(lease.global_lease_token)
-    .bind(lease.route_lease_token)
-    .bind(lease.global_fence_token)
-    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     transition_outcome(started, "startup publication start was fenced")
@@ -665,18 +548,12 @@ pub(super) async fn observe(
             "startup publication loaded authority differs from the candidate",
         ));
     }
-    let observed = sqlx::query_scalar::<_, String>(
-        "select control.observe_route_set_startup_publication($1,$2,$3,$4,$5,$6,$7,$8)",
+    let observed = startup_store::observe(
+        &state.persistence.store,
+        &ledger_lease(lease, ROUTE_APPLICATION_LEASE_SECONDS)?,
+        &observation.selector,
+        &expected_identity,
     )
-    .bind(lease.publication_id)
-    .bind(lease.instance_owner)
-    .bind(lease.execution_token)
-    .bind(lease.global_lease_token)
-    .bind(lease.route_lease_token)
-    .bind(lease.global_fence_token)
-    .bind(&observation.selector)
-    .bind(&observation.loaded_identity)
-    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     transition_outcome(observed, "startup publication observation was fenced")
@@ -700,20 +577,16 @@ pub(super) async fn finish(
         seal,
         gateway_reload_digest,
     )?;
-    let finished = sqlx::query_as::<_, (String, Value)>(
-        "select outcome,response from control.finish_route_set_startup_publication($1,$2,$3,$4,$5,$6)",
+    let finished = startup_store::finish(
+        &state.persistence.store,
+        &ledger_lease(lease, ROUTE_APPLICATION_LEASE_SECONDS)?,
     )
-    .bind(lease.publication_id)
-    .bind(lease.instance_owner)
-    .bind(lease.execution_token)
-    .bind(lease.global_lease_token)
-    .bind(lease.route_lease_token)
-    .bind(lease.global_fence_token)
-    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
-    finish_outcome(&finished.0)?;
-    Ok(finished.1)
+    finish_outcome(&finished.outcome)?;
+    finished
+        .response
+        .ok_or_else(|| contract_error("startup publication finalization response is missing"))
 }
 
 pub(super) async fn abort(
@@ -763,17 +636,11 @@ pub(super) async fn abort(
     }
     let prior = serde_json::json!({"selector":current.target(),"directory_device":current.directory_device(),
         "directory_inode":current.directory_inode(),"loaded_identity":identity,"candidate_absent":true});
-    let aborted = sqlx::query_scalar::<_, bool>(
-        "select control.abort_route_set_startup_prepublication($1,$2,$3,$4,$5,$6,$7)",
+    let aborted = startup_store::abort_prepublication(
+        &state.persistence.store,
+        &ledger_lease(lease, ROUTE_APPLICATION_LEASE_SECONDS)?,
+        &prior,
     )
-    .bind(lease.publication_id)
-    .bind(lease.instance_owner)
-    .bind(lease.execution_token)
-    .bind(lease.global_lease_token)
-    .bind(lease.route_lease_token)
-    .bind(lease.global_fence_token)
-    .bind(prior)
-    .fetch_one(&state.persistence.ledger)
     .await
     .map_err(DriverError::internal)?;
     transition(aborted, "startup prepublication abort was fenced")
@@ -793,22 +660,15 @@ pub(super) async fn abort(
 /// hands them to the ordinary claim and recovery path; a publication whose
 /// authority is still live is refused by the function.
 pub(super) async fn quarantine_abandoned(state: &DriverState) -> Result<usize, DriverError> {
-    let abandoned: Vec<Uuid> = sqlx::query_scalar(
-        "select publication_id
-           from control.discover_abandoned_route_set_startup_publications($1)",
-    )
-    .bind(INTERRUPTED_DISCOVERY_LIMIT)
-    .fetch_all(&state.persistence.ledger)
-    .await
-    .map_err(DriverError::internal)?;
+    let abandoned =
+        startup_store::discover_abandoned(&state.persistence.store, INTERRUPTED_DISCOVERY_LIMIT)
+            .await
+            .map_err(DriverError::internal)?;
     let mut reclaimed = 0;
     for publication_id in abandoned {
-        let outcome: String =
-            sqlx::query_scalar("select control.abandon_route_set_startup_publication($1)")
-                .bind(publication_id)
-                .fetch_one(&state.persistence.ledger)
-                .await
-                .map_err(DriverError::internal)?;
+        let outcome = startup_store::abandon(&state.persistence.store, publication_id)
+            .await
+            .map_err(DriverError::internal)?;
         match outcome.as_str() {
             "quarantined" => {
                 reclaimed += 1;
@@ -836,26 +696,28 @@ pub(super) async fn claim_interrupted(
 ) -> Result<InterruptedPublicationClaim, DriverError> {
     validate_ttl(ttl_seconds)?;
     let reconciliation_token = Uuid::new_v4();
-    let publication_id: Option<Uuid> = sqlx::query_scalar(
-        "select publication_id from control.discover_interrupted_route_set_startup_publications(null,$1) limit 1",
-    )
-    .bind(1_i32)
-    .fetch_optional(&state.persistence.ledger)
-    .await
-    .map_err(DriverError::internal)?;
-    let Some(publication_id) = publication_id else {
+    let discovered = startup_store::discover_interrupted(&state.persistence.store, None, 1)
+        .await
+        .map_err(DriverError::internal)?;
+    let Some(publication_id) = discovered.first().map(|row| row.publication_id) else {
         return Ok(InterruptedPublicationClaim::None);
     };
-    let claim: GenerationRecoveryClaimRow = sqlx::query_as(
-        "select outcome,claim_fence,claim_mode from control.claim_interrupted_route_set_startup_publication($1,$2,$3,$4)",
+    let claim = match startup_store::claim_recovery(
+        &state.persistence.store,
+        publication_id,
+        state.instance_id,
+        reconciliation_token,
+        ttl_seconds,
     )
-    .bind(publication_id)
-    .bind(state.instance_id)
-    .bind(reconciliation_token)
-    .bind(ttl_seconds)
-    .fetch_one(&state.persistence.ledger)
     .await
-    .map_err(DriverError::internal)?;
+    {
+        Ok(claim) => claim,
+        // An outcome outside the closed protocol is an invalid claim, not a crash.
+        Err(startup_store::StartupPublicationError::InvalidOutcome) => {
+            return Ok(InterruptedPublicationClaim::Invalid);
+        }
+        Err(error) => return Err(DriverError::internal(error)),
+    };
     tracing::Span::current().record("reconciliation.outcome", claim.outcome.as_str());
     if claim.outcome != "acquired" {
         return Ok(
@@ -869,16 +731,16 @@ pub(super) async fn claim_interrupted(
     let claim_fence = claim
         .claim_fence
         .ok_or_else(|| contract_error("startup recovery claim fence is missing"))?;
-    let state_json: Value = sqlx::query_scalar(
-        "select state from control.read_interrupted_route_set_startup_publication_state($1,$2,$3,$4)",
+    let state_json = read_claimed_state(
+        state,
+        &startup_store::StartupRecoveryClaim {
+            publication_id,
+            owner: state.instance_id,
+            token: reconciliation_token,
+            claim_fence,
+        },
     )
-    .bind(publication_id)
-    .bind(state.instance_id)
-    .bind(reconciliation_token)
-    .bind(claim_fence)
-    .fetch_one(&state.persistence.ledger)
-    .await
-    .map_err(DriverError::internal)?;
+    .await?;
     let object = state_json
         .as_object()
         .ok_or_else(|| contract_error("startup recovery state is invalid"))?;
@@ -913,7 +775,8 @@ pub(super) async fn claim_interrupted(
         "prior_loaded_identity",
     )?;
     let seal = parse_recovery_seal(object)?;
-    let original_instance_owner = uuid("original_instance_owner")?;
+    // The claim must name its original owner even though only the fence is reused.
+    uuid("original_instance_owner")?;
     if (interrupted_phase == InterruptedPublicationPhase::Staging) != seal.is_none() {
         return Err(contract_error(
             "startup recovery seal does not match interrupted phase",
@@ -927,7 +790,6 @@ pub(super) async fn claim_interrupted(
             reconciliation_owner: state.instance_id,
             reconciliation_token,
             interrupted_phase,
-            original_instance_owner,
             original_global_fence_token: object
                 .get("global_fence_token")
                 .and_then(Value::as_i64)
@@ -960,17 +822,14 @@ pub(super) async fn finish_interrupted(
     // Prior recovery must replay the immutable prior identity, including a
     // null identity for boot-live. The interrupted candidate's identity is
     // evidence only when that candidate was observed running.
+    let authority = startup_store::StartupRecoveryClaim {
+        publication_id: claim.publication_id,
+        owner: claim.reconciliation_owner,
+        token: claim.reconciliation_token,
+        claim_fence: claim.claim_fence,
+    };
     let prior_loaded_identity = if outcome == "prior" {
-        let state_json: Value = sqlx::query_scalar(
-            "select state from control.read_interrupted_route_set_startup_publication_state($1,$2,$3,$4)",
-        )
-        .bind(claim.publication_id)
-        .bind(claim.reconciliation_owner)
-        .bind(claim.reconciliation_token)
-        .bind(claim.claim_fence)
-        .fetch_one(&state.persistence.ledger)
-        .await
-        .map_err(DriverError::internal)?;
+        let state_json = read_claimed_state(state, &authority).await?;
         let object = state_json
             .as_object()
             .ok_or_else(|| contract_error("startup recovery claim was lost"))?;
@@ -1004,10 +863,14 @@ pub(super) async fn finish_interrupted(
             "observed_loaded_identity": Value::Null,
         })
     };
-    let resolved: String = sqlx::query_scalar("select control.resolve_interrupted_route_set_startup_publication_observation($1,$2,$3,$4,$5,$6)")
-        .bind(claim.publication_id).bind(claim.reconciliation_owner).bind(claim.reconciliation_token)
-        .bind(claim.claim_fence).bind(outcome).bind(evidence)
-        .fetch_one(&state.persistence.ledger).await.map_err(DriverError::internal)?;
+    let resolved = startup_store::resolve_recovery_observation(
+        &state.persistence.store,
+        &authority,
+        outcome,
+        &evidence,
+    )
+    .await
+    .map_err(DriverError::internal)?;
     if !matches!(resolved.as_str(), "recorded" | "replay") {
         return Err(contract_error(
             "interrupted startup recovery observation was rejected",
@@ -1018,23 +881,12 @@ pub(super) async fn finish_interrupted(
     } else {
         "cancel_unstarted"
     };
-    let digest: String = sqlx::query_scalar(
-        "select control.route_set_startup_terminal_decision_digest($1,$2,$3,$4,$5)",
-    )
-    .bind(claim.publication_id)
-    .bind(claim.claim_fence)
-    .bind(claim.reconciliation_owner)
-    .bind(outcome)
-    .bind(decision)
-    .fetch_one(&state.persistence.ledger)
-    .await
-    .map_err(DriverError::internal)?;
-    let finished: (String, Option<Value>) = sqlx::query_as("select outcome,response from control.finish_route_set_startup_publication_recovery($1,$2,$3,$4,$5,$6,$7)")
-        .bind(claim.publication_id).bind(claim.claim_fence).bind(claim.reconciliation_owner).bind(claim.reconciliation_token)
-        .bind(outcome).bind(decision).bind(digest)
-        .fetch_one(&state.persistence.ledger).await.map_err(DriverError::internal)?;
+    let finished =
+        startup_store::finish_recovery(&state.persistence.store, &authority, outcome, decision)
+            .await
+            .map_err(DriverError::internal)?;
     if matches!(
-        finished.0.as_str(),
+        finished.outcome.as_str(),
         "applied_recovered" | "not_applied" | "replay"
     ) {
         Ok(())
@@ -1043,6 +895,22 @@ pub(super) async fn finish_interrupted(
             "interrupted startup recovery finalization was rejected",
         ))
     }
+}
+
+/// Reads the frozen recovery state under an exact claim, failing closed when
+/// the claim was lost or the state is absent.
+async fn read_claimed_state(
+    state: &DriverState,
+    claim: &startup_store::StartupRecoveryClaim,
+) -> Result<Value, DriverError> {
+    let read = startup_store::read_recovery_state(&state.persistence.store, claim)
+        .await
+        .map_err(DriverError::internal)?;
+    if read.outcome != "claimed" {
+        return Err(contract_error("startup recovery claim was lost"));
+    }
+    read.state
+        .ok_or_else(|| contract_error("startup recovery state is invalid"))
 }
 
 fn recovery_loaded_identity(
@@ -1079,7 +947,7 @@ fn startup_selector_target(publication_id: Uuid) -> String {
 }
 
 fn parse_admission(
-    row: AdmissionRow,
+    row: startup_store::AdmissionRow,
     boot_id: Uuid,
     instance_owner: Uuid,
     execution_token: Uuid,
@@ -1097,10 +965,10 @@ fn parse_admission(
                 )?,
                 "startup publication fence is invalid",
             )?;
-            let reserved_count = nonnegative_count(row.reserved_count)?;
+            let reserved_count = nonnegative_count(row.snapshot_count)?;
             let active_runtime = parse_active_runtime(&row)?;
             let staging_selector = required(
-                row.staging_selector,
+                row.selector,
                 "startup publication staging selector is missing",
             )?;
             validate_selector(&staging_selector)?;
@@ -1145,7 +1013,7 @@ fn parse_admission(
                 )?,
                 "startup publication replay fence is invalid",
             )?;
-            let count = nonnegative_count(row.reserved_count)?;
+            let count = nonnegative_count(row.snapshot_count)?;
             validate_completion_response(&response, effect_run_id, fence, count, None)?;
             Ok(StartupPublicationAdmission::Replay(response))
         }
@@ -1170,7 +1038,7 @@ fn parse_admission(
 }
 
 fn unavailable(
-    row: AdmissionRow,
+    row: startup_store::AdmissionRow,
     reason: StartupPublicationUnavailable,
 ) -> Result<StartupPublicationAdmission, DriverError> {
     if row.stored_response.is_some()
@@ -1184,10 +1052,10 @@ fn unavailable(
     if let Some(fence) = row.global_fence_token {
         positive(fence, "unavailable startup publication fence is invalid")?;
     }
-    if let Some(count) = row.reserved_count {
+    if let Some(count) = row.snapshot_count {
         nonnegative_count(Some(count))?;
     }
-    if let Some(selector) = row.staging_selector.as_deref() {
+    if let Some(selector) = row.selector.as_deref() {
         validate_selector(selector)?;
         let publication_id = required(
             row.publication_id,
@@ -1205,11 +1073,11 @@ fn unavailable(
     Ok(StartupPublicationAdmission::Unavailable(reason))
 }
 
-fn admission_payload_is_empty(row: &AdmissionRow) -> bool {
+fn admission_payload_is_empty(row: &startup_store::AdmissionRow) -> bool {
     row.effect_run_id.is_none()
         && row.global_fence_token.is_none()
-        && row.reserved_count.is_none()
-        && row.staging_selector.is_none()
+        && row.snapshot_count.is_none()
+        && row.selector.is_none()
         && row.active_runtime_slot.is_none()
         && row.active_runtime_release_id.is_none()
         && row.active_runtime_subject_digest.is_none()
@@ -1220,7 +1088,9 @@ fn admission_payload_is_empty(row: &AdmissionRow) -> bool {
         && row.stored_response.is_none()
 }
 
-fn parse_active_runtime(row: &AdmissionRow) -> Result<Option<ActiveRuntimeIdentity>, DriverError> {
+fn parse_active_runtime(
+    row: &startup_store::AdmissionRow,
+) -> Result<Option<ActiveRuntimeIdentity>, DriverError> {
     let all_absent = row.active_runtime_slot.is_none()
         && row.active_runtime_release_id.is_none()
         && row.active_runtime_subject_digest.is_none()
@@ -1280,7 +1150,7 @@ fn parse_active_runtime(row: &AdmissionRow) -> Result<Option<ActiveRuntimeIdenti
 }
 
 fn validate_route_rows(
-    rows: Vec<RouteRow>,
+    rows: Vec<startup_store::StartupSnapshotRow>,
     after: Option<Uuid>,
 ) -> Result<Vec<StagedStartupRoute>, DriverError> {
     let mut routes = Vec::with_capacity(rows.len());
@@ -1311,7 +1181,7 @@ fn validate_route_rows(
             paperless_runtime_spec: row.paperless_runtime_spec,
             unresolved_operation: row.unresolved_operation,
             route_fence_token: row.route_fence_token,
-            projection: row.projection,
+            projection: row.canonical_projection,
         };
         validate_route(&route)?;
         previous = Some(route.workshop_id);
@@ -1628,110 +1498,6 @@ fn runtime_evidence(
     })
 }
 
-fn parse_claim(
-    row: ClaimRow,
-    publication_id: Uuid,
-    reconciliation_owner: Uuid,
-    reconciliation_token: Uuid,
-) -> Result<InterruptedPublicationClaim, DriverError> {
-    match row.outcome.as_str() {
-        "none" => {
-            if !claim_payload_is_empty(&row) {
-                return Err(contract_error(
-                    "empty startup publication claim has an invalid shape",
-                ));
-            }
-            Ok(InterruptedPublicationClaim::None)
-        }
-        "invalid" if claim_payload_is_empty(&row) => Ok(InterruptedPublicationClaim::Invalid),
-        "invalid" => Err(contract_error(
-            "invalid startup publication claim has an invalid shape",
-        )),
-        "acquired" => {
-            let effect_run_id =
-                required(row.effect_run_id, "interrupted publication run is missing")?;
-            let interrupted_phase = InterruptedPublicationPhase::parse(&required(
-                row.interrupted_phase,
-                "interrupted publication phase is missing",
-            )?)?;
-            let prior = parse_prior_observation(
-                row.prior_selector,
-                row.prior_directory_device,
-                row.prior_directory_inode,
-                row.prior_gateway_effect_run_id,
-                row.prior_gateway_set_digest,
-            )?;
-            let staging_selector = required(
-                row.staging_selector,
-                "interrupted publication selector is missing",
-            )?;
-            validate_selector(&staging_selector)?;
-            if staging_selector != startup_selector_target(publication_id) {
-                return Err(contract_error(
-                    "interrupted publication selector is invalid",
-                ));
-            }
-            let seal = parse_interrupted_seal(
-                row.sealed_count,
-                row.sealed_present_count,
-                row.projection_set_digest,
-            )?;
-            let shape_is_valid = match interrupted_phase {
-                InterruptedPublicationPhase::Staging => seal.is_none(),
-                _ => seal.is_some() && prior.is_some(),
-            };
-            if !shape_is_valid {
-                return Err(contract_error(
-                    "interrupted publication seal shape is invalid",
-                ));
-            }
-            Ok(InterruptedPublicationClaim::Acquired(Box::new(
-                InterruptedStartupPublication {
-                    publication_id: effect_run_id,
-                    claim_fence: 1,
-                    effect_run_id,
-                    reconciliation_owner,
-                    reconciliation_token,
-                    interrupted_phase,
-                    original_instance_owner: required(
-                        row.original_instance_owner,
-                        "interrupted publication owner is missing",
-                    )?,
-                    original_global_fence_token: positive(
-                        required(
-                            row.original_global_fence_token,
-                            "interrupted publication fence is missing",
-                        )?,
-                        "interrupted publication fence is invalid",
-                    )?,
-                    prior,
-                    staging_selector,
-                    seal,
-                },
-            )))
-        }
-        _ => Err(contract_error(
-            "interrupted startup publication claim outcome is invalid",
-        )),
-    }
-}
-
-fn claim_payload_is_empty(row: &ClaimRow) -> bool {
-    row.effect_run_id.is_none()
-        && row.interrupted_phase.is_none()
-        && row.original_instance_owner.is_none()
-        && row.original_global_fence_token.is_none()
-        && row.prior_selector.is_none()
-        && row.prior_directory_device.is_none()
-        && row.prior_directory_inode.is_none()
-        && row.staging_selector.is_none()
-        && row.prior_gateway_effect_run_id.is_none()
-        && row.prior_gateway_set_digest.is_none()
-        && row.sealed_count.is_none()
-        && row.sealed_present_count.is_none()
-        && row.projection_set_digest.is_none()
-}
-
 fn interrupted_resolution(
     claim: &InterruptedStartupPublication,
     resolution: &InterruptedPublicationResolution,
@@ -1801,41 +1567,6 @@ fn interrupted_resolution(
         }
         InterruptedPublicationResolution::Inconclusive => Ok(("inconclusive", None, None)),
     }
-}
-
-fn parse_prior_observation(
-    selector: Option<String>,
-    directory_device: Option<i64>,
-    directory_inode: Option<i64>,
-    effect_run_id: Option<Uuid>,
-    digest: Option<String>,
-) -> Result<Option<GatewayPublicationObservation>, DriverError> {
-    let Some(selector) = selector else {
-        if directory_device.is_some()
-            || directory_inode.is_some()
-            || effect_run_id.is_some()
-            || digest.is_some()
-        {
-            return Err(contract_error("prior gateway observation is incomplete"));
-        }
-        return Ok(None);
-    };
-    let observation = GatewayPublicationObservation {
-        selector,
-        directory_device: positive_file_identity(required(
-            directory_device,
-            "prior selector device is missing",
-        )?)?,
-        directory_inode: positive_file_identity(required(
-            directory_inode,
-            "prior selector inode is missing",
-        )?)?,
-        effect_run_id,
-        projection_set_digest: digest,
-        loaded_identity: None,
-    };
-    validate_gateway_observation(&observation)?;
-    Ok(Some(observation))
 }
 
 fn parse_prior_identity(
@@ -2145,13 +1876,6 @@ fn transition_outcome(outcome: String, message: &'static str) -> Result<(), Driv
         "recorded" | "sealed" | "started" | "observed" | "replay" => Ok(()),
         _ => Err(contract_error(message)),
     }
-}
-
-fn exactly_one<T>(mut rows: Vec<T>, message: &'static str) -> Result<T, DriverError> {
-    if rows.len() != 1 {
-        return Err(contract_error(message));
-    }
-    Ok(rows.remove(0))
 }
 
 fn required<T>(value: Option<T>, message: &'static str) -> Result<T, DriverError> {
@@ -2515,7 +2239,6 @@ mod tests {
             reconciliation_owner: Uuid::new_v4(),
             reconciliation_token: Uuid::new_v4(),
             interrupted_phase: InterruptedPublicationPhase::Staging,
-            original_instance_owner: Uuid::new_v4(),
             original_global_fence_token: 4,
             prior: None,
             staging_selector: format!("generations/startup-{}", Uuid::new_v4()),
@@ -2579,7 +2302,6 @@ mod tests {
             reconciliation_owner: Uuid::new_v4(),
             reconciliation_token: Uuid::new_v4(),
             interrupted_phase: InterruptedPublicationPhase::Observed,
-            original_instance_owner: Uuid::new_v4(),
             original_global_fence_token: 4,
             prior: Some(observation.clone()),
             staging_selector: format!("generations/startup-{}", Uuid::new_v4()),
