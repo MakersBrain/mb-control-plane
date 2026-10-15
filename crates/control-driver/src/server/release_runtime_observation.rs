@@ -540,13 +540,11 @@ async fn observe_release_runtime_with_fs<F: ReleaseRuntimeObservationFsPort>(
             .await
             .map_err(DriverError::internal)?
             .ok_or_else(|| DriverError::internal("frozen tenant addon expectation missing"))?;
-        let database = super::recovery::database_pool(state, &tenant.database_ref).await?;
-        control_persistence::driver_release_database_identity::ReleaseDatabaseIdentityReader::new(
-            database,
-        )
-        .verify(tenant.workshop_id, &required_addons)
-        .await
-        .map_err(DriverError::internal)?;
+        super::recovery::release_database_reader(state, &tenant.database_ref)
+            .await?
+            .verify(tenant.workshop_id, &required_addons)
+            .await
+            .map_err(DriverError::internal)?;
         if !super::release::observe_release_runtime_identity_once(
             state,
             &runtime_container,

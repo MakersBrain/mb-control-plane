@@ -2,5 +2,3 @@
 # "mixed" means inline fixtures must be separated from production capability SQL during extraction.
 source	destination	vertical	tranche	scope
 src/api/routes.rs	control-persistence	api-route-fixtures	R2	mixed
-crates/control-driver/src/server.rs	control-persistence	driver-sql	D1	mixed
-crates/control-driver/src/server/recovery.rs	control-persistence	driver-sql	D1	mixed

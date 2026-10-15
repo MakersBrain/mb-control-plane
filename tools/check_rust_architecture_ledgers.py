@@ -136,15 +136,28 @@ def check_sql() -> None:
     if len(sources) != len(set(sources)):
         raise LedgerError("SQL ledger contains duplicate source files")
     sql_pattern = re.compile(r"\bsqlx::(?:query|query_as|query_scalar|raw_sql)\b")
-    # Application crates must reach PostgreSQL through control-persistence.
-    # Dedicated test modules (*_tests.rs) are fixtures, not production SQL.
-    scanned = (ROOT / "src", ROOT / "crates" / "control-driver" / "src")
+    test_module = re.compile(
+        r"\n#\[cfg\(test\)\]\s*\n\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod \w+"
+    )
+
+    def production_text(path: Path) -> str:
+        text = path.read_text(encoding="utf-8")
+        marker = test_module.search(text)
+        return text[: marker.start()] if marker else text
+
     actual = {
         path.relative_to(ROOT).as_posix()
-        for root in scanned
-        for path in root.rglob("*.rs")
+        for path in (ROOT / "src").rglob("*.rs")
+        if sql_pattern.search(path.read_text(encoding="utf-8"))
+    }
+    # Application crates must reach PostgreSQL through control-persistence, so
+    # test fixtures (a trailing #[cfg(test)] module or a *_tests.rs file) are
+    # exempt but production constructors are not.
+    actual |= {
+        path.relative_to(ROOT).as_posix()
+        for path in (ROOT / "crates" / "control-driver" / "src").rglob("*.rs")
         if not path.name.endswith("_tests.rs")
-        and sql_pattern.search(path.read_text(encoding="utf-8"))
+        and sql_pattern.search(production_text(path))
     }
     if set(sources) != actual:
         raise LedgerError(
@@ -154,6 +167,10 @@ def check_sql() -> None:
     for entry in entries:
         if entry["destination"] != "control-persistence":
             raise LedgerError(f"raw SQL must resolve to control-persistence: {entry!r}")
+        if entry["source"].startswith("crates/control-driver/"):
+            raise LedgerError(
+                f"control-driver may not hold production SQL, even temporarily: {entry!r}"
+            )
 
 
 def check_source_tests() -> None:

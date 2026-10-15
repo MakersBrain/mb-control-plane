@@ -262,6 +262,20 @@ pub async fn release_fleet_provisioning_fenced(pool: &PgPool) -> Result<bool, Dr
     .map_err(PersistenceError::from)?)
 }
 
+/// Reads the connection limit of a managed database.
+pub async fn database_connection_limit(
+    pool: &PgPool,
+    database: &str,
+) -> Result<i32, DriverPostgresError> {
+    Ok(
+        sqlx::query_scalar("select datconnlimit from pg_database where datname=$1")
+            .bind(database)
+            .fetch_one(pool)
+            .await
+            .map_err(PersistenceError::from)?,
+    )
+}
+
 /// Reports whether `role` is a login role with no elevated attributes.
 ///
 /// A release runtime role must be able to log in and must not be a superuser or

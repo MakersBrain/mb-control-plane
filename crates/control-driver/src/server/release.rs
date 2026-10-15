@@ -144,9 +144,11 @@ pub(super) async fn release_fleet(
         {
             Some(required) => required,
             None => {
-                let pool = database_pool(state, &tenant.database_ref).await?;
-                let required = control_persistence::driver_release_database_identity::ReleaseDatabaseIdentityReader::new(pool)
-                    .required_addons(tenant.workshop_id, &manifest.addons).await.map_err(DriverError::internal)?;
+                let required = release_database_reader(state, &tenant.database_ref)
+                    .await?
+                    .required_addons(tenant.workshop_id, &manifest.addons)
+                    .await
+                    .map_err(DriverError::internal)?;
                 control_persistence::driver_release_operation::record_required_tenant_addons(
                     &state.persistence.tenant_ledger,
                     &lease.authority,
@@ -1165,9 +1167,11 @@ async fn prepare_release_tenant(
         {
             Some(required) => required,
             None => {
-                let pool = database_pool(state, &tenant.database_ref).await?;
-                let required = control_persistence::driver_release_database_identity::ReleaseDatabaseIdentityReader::new(pool)
-                .required_addons(tenant.workshop_id, &manifest.addons).await.map_err(DriverError::internal)?;
+                let required = release_database_reader(state, &tenant.database_ref)
+                    .await?
+                    .required_addons(tenant.workshop_id, &manifest.addons)
+                    .await
+                    .map_err(DriverError::internal)?;
                 control_persistence::driver_release_operation::record_required_tenant_addons(
                     &state.persistence.tenant_ledger,
                     &lease.authority,
@@ -1551,8 +1555,8 @@ async fn verify_release_database(
     tenant: &ReleaseTenant,
     required_addons: &std::collections::BTreeMap<String, String>,
 ) -> Result<(), DriverError> {
-    let pool = database_pool(state, &tenant.database_ref).await?;
-    control_persistence::driver_release_database_identity::ReleaseDatabaseIdentityReader::new(pool)
+    release_database_reader(state, &tenant.database_ref)
+        .await?
         .verify(tenant.workshop_id, required_addons)
         .await
         .map(|_| ())

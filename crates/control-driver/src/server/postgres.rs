@@ -1,25 +1,30 @@
 use super::*;
 
 pub(super) async fn ensure_database(
-    pool: &PgPool,
+    persistence: &control_persistence::driver_persistence::DriverPersistence,
     database: &str,
     role: &str,
     password: Option<&str>,
 ) -> Result<bool, DriverError> {
-    control_persistence::driver_postgres::ensure_database_on_pool(pool, database, role, password)
-        .await
-        .map_err(|error| match error {
-            control_persistence::driver_postgres::DriverPostgresError::InvalidIdentifier => {
-                DriverError::bad("unsafe PostgreSQL identifier")
-            }
-            control_persistence::driver_postgres::DriverPostgresError::MissingPassword => {
-                DriverError::bad("database role is missing")
-            }
-            control_persistence::driver_postgres::DriverPostgresError::InvalidPassword => {
-                DriverError::bad("unsafe generated database password")
-            }
-            other => DriverError::internal(other),
-        })
+    control_persistence::driver_postgres::ensure_database_on_pool(
+        &persistence.postgres,
+        database,
+        role,
+        password,
+    )
+    .await
+    .map_err(|error| match error {
+        control_persistence::driver_postgres::DriverPostgresError::InvalidIdentifier => {
+            DriverError::bad("unsafe PostgreSQL identifier")
+        }
+        control_persistence::driver_postgres::DriverPostgresError::MissingPassword => {
+            DriverError::bad("database role is missing")
+        }
+        control_persistence::driver_postgres::DriverPostgresError::InvalidPassword => {
+            DriverError::bad("unsafe generated database password")
+        }
+        other => DriverError::internal(other),
+    })
 }
 
 pub(super) async fn replace_database(

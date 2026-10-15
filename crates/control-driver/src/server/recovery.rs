@@ -3,15 +3,15 @@ use control_paperless_client::PaperlessClient;
 
 #[derive(Clone, Copy)]
 struct FleetRecoveryLedger<'a> {
-    store: &'a PgPool,
+    store: &'a control_persistence::Store,
 }
 
 impl<'a> FleetRecoveryLedger<'a> {
     const fn new(state: &'a DriverState) -> Self {
-        Self::from_pool(&state.persistence.ledger)
+        Self::from_store(&state.persistence.store)
     }
 
-    const fn from_pool(store: &'a PgPool) -> Self {
+    const fn from_store(store: &'a control_persistence::Store) -> Self {
         Self { store }
     }
 }
@@ -36,14 +36,15 @@ async fn release_odoo_ref(
     ledger: FleetRecoveryLedger<'_>,
     release_id: &str,
 ) -> Result<String, DriverError> {
-    let manifest = sqlx::query_scalar::<_, Value>(
-        "select manifest from control.application_releases where id=$1",
-    )
-    .bind(release_id)
-    .fetch_optional(ledger.store)
-    .await
-    .map_err(DriverError::internal)?
-    .ok_or_else(|| DriverError::internal("recovery source release is absent"))?;
+    use control_persistence::worker_release::ReleasePersistenceError;
+    let manifest = control_persistence::worker_release::release_manifest(ledger.store, release_id)
+        .await
+        .map_err(|error| match error {
+            ReleasePersistenceError::NotFound => {
+                DriverError::internal("recovery source release is absent")
+            }
+            other => DriverError::internal(other),
+        })?;
     let manifest: control_domain::release::ApplicationReleaseManifest =
         serde_json::from_value(manifest)
             .map_err(|_| DriverError::internal("recovery source release manifest is invalid"))?;
@@ -59,24 +60,14 @@ pub(super) async fn download_backup(
     payload: &Value,
 ) -> Result<Value, DriverError> {
     let recovery = payload_uuid(payload, "recovery_point_id")?;
-    let mut tx = state
-        .persistence
-        .tenant_ledger
-        .begin(workshop)
-        .await
-        .map_err(DriverError::internal)?;
-    let object_key = sqlx::query_scalar::<_, String>(
-        "select archive_object_key from control.workshop_recovery_points
-         where id=$1 and workshop_id=$2 and kind='backup' and state='ready'
-           and verification_state='verified' and archive_object_key is not null",
+    let object_key = control_persistence::driver_recovery::backup_archive_object_key(
+        &state.persistence.tenant_ledger,
+        workshop,
+        recovery,
     )
-    .bind(recovery)
-    .bind(workshop)
-    .fetch_optional(&mut *tx)
     .await
     .map_err(DriverError::internal)?
     .ok_or_else(|| DriverError::bad("backup archive is not ready for download"))?;
-    tx.commit().await.map_err(DriverError::internal)?;
     let s3 = state
         .config
         .s3_backup
@@ -302,46 +293,33 @@ pub(super) async fn apply_restored_erasure(
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty() && value.len() <= 255)
         .ok_or_else(|| DriverError::bad("invalid erasure subject lookup"))?;
-    let mut tx = state
-        .persistence
-        .tenant_ledger
-        .begin(workshop)
-        .await
-        .map_err(DriverError::internal)?;
-    let authorized = sqlx::query_scalar::<_, bool>(
-        "select exists(
-             select 1 from control.erasure_restore_replays r
-             join control.erasure_tombstones t on t.id=r.tombstone_id
-             where r.id=$1 and r.tombstone_id=$2 and r.operation_id=$3
-               and r.workshop_id=$4 and t.workshop_id=r.workshop_id
-               and r.state='applying' and $5=any(r.required_locations)
-         )",
+    use control_persistence::driver_recovery::{ErasureReplayLookup, ErasureReplayRequest};
+    let row = match control_persistence::driver_recovery::erasure_replay_target(
+        &state.persistence.tenant_ledger,
+        workshop,
+        &ErasureReplayRequest {
+            replay,
+            tombstone,
+            operation: restore_operation,
+            location,
+        },
     )
-    .bind(replay)
-    .bind(tombstone)
-    .bind(restore_operation)
-    .bind(workshop)
-    .bind(location)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(DriverError::internal)?;
-    if !authorized {
-        return Err(DriverError::bad("erasure replay is not authorized"));
-    }
-    let row = sqlx::query_as::<_, (String, String, Option<String>)>(
-        "select si.base_url,si.secret_ref,od.database_ref
-         from control.service_instances si
-         left join control.odoo_databases od on od.workshop_id=si.workshop_id
-           and od.kind='primary' and od.deleted_at is null and si.service='odoo'
-         where si.workshop_id=$1 and si.service=$2",
-    )
-    .bind(workshop)
-    .bind(location)
-    .fetch_optional(&mut *tx)
     .await
     .map_err(DriverError::internal)?
-    .ok_or_else(|| DriverError(StatusCode::NOT_FOUND, "processor service not found".into()))?;
-    tx.commit().await.map_err(DriverError::internal)?;
+    {
+        ErasureReplayLookup::NotAuthorized => {
+            return Err(DriverError::bad("erasure replay is not authorized"));
+        }
+        ErasureReplayLookup::ServiceNotFound => {
+            return Err(DriverError(
+                StatusCode::NOT_FOUND,
+                "processor service not found".into(),
+            ));
+        }
+        ErasureReplayLookup::Found(target) => {
+            (target.base_url, target.secret_ref, target.database_ref)
+        }
+    };
     let expected_reference = format!("docker/{workshop}/{location}");
     if row.1 != expected_reference {
         return Err(DriverError::bad(
@@ -409,36 +387,25 @@ async fn lifecycle_quiesced(
     let database_id = payload_uuid(payload, "database_id")?;
     let database_ref =
         database_ref(WorkshopRecoveryLedger::new(state, workshop), database_id).await?;
-    let previous_limit =
-        sqlx::query_scalar::<_, i32>("select datconnlimit from pg_database where datname=$1")
-            .bind(&database_ref)
-            .fetch_one(&state.persistence.postgres)
-            .await
-            .map_err(DriverError::internal)?;
-    let mut marker_tx = state
-        .persistence
-        .tenant_ledger
-        .begin(workshop)
-        .await
-        .map_err(DriverError::internal)?;
-    let changed = sqlx::query(
-        "update control.odoo_databases
-            set connection_limit_before_lifecycle=$3
-          where id=$1 and workshop_id=$2",
+    let previous_limit = control_persistence::driver_postgres::database_connection_limit(
+        &state.persistence.postgres,
+        &database_ref,
     )
-    .bind(database_id)
-    .bind(workshop)
-    .bind(previous_limit)
-    .execute(&mut *marker_tx)
     .await
-    .map_err(DriverError::internal)?
-    .rows_affected();
-    if changed != 1 {
-        return Err(DriverError::internal(
-            "scoped lifecycle database target was lost",
-        ));
-    }
-    marker_tx.commit().await.map_err(DriverError::internal)?;
+    .map_err(DriverError::internal)?;
+    control_persistence::driver_recovery::record_connection_limit_marker(
+        &state.persistence.tenant_ledger,
+        workshop,
+        database_id,
+        previous_limit,
+    )
+    .await
+    .map_err(|error| match error {
+        control_persistence::driver_recovery::DriverRecoveryError::TargetLost => {
+            DriverError::internal("scoped lifecycle database target was lost")
+        }
+        other => DriverError::internal(other),
+    })?;
     set_database_connection_limit(state, &database_ref, 0).await?;
     let result = async {
         drain_database_sessions(state, &database_ref).await?;
@@ -506,24 +473,18 @@ async fn lifecycle_quiesced(
                     .await
                     {
                         Ok(()) => {
-                            let mut tx = state
-                                .persistence.tenant_ledger
-                                .begin(workshop)
-                                .await
-                                .map_err(DriverError::internal)?;
-                            let changed = sqlx::query("update control.odoo_databases set state='ready' where id=$1 and workshop_id=$2")
-                                .bind(database_id)
-                                .bind(workshop)
-                                .execute(&mut *tx)
-                                .await
-                                .map_err(DriverError::internal)?
-                                .rows_affected();
-                            if changed != 1 {
-                                return Err(DriverError::internal(
-                                    "scoped rollback database target was lost",
-                                ));
-                            }
-                            tx.commit().await.map_err(DriverError::internal)?;
+                            control_persistence::driver_recovery::mark_database_ready(
+                                &state.persistence.tenant_ledger,
+                                workshop,
+                                database_id,
+                            )
+                            .await
+                            .map_err(|error| match error {
+                                control_persistence::driver_recovery::DriverRecoveryError::TargetLost => {
+                                    DriverError::internal("scoped rollback database target was lost")
+                                }
+                                other => DriverError::internal(other),
+                            })?;
                             tracing::error!(recovery=%recovery_id,"restore failed and was rolled back to the verified safety backup");
                             Ok(
                                 json!({"action":"restore","restore_status":"rolled_back","safe_error":"restore_failed_rolled_back","safety_recovery_point":safety_recovery_point}),
@@ -587,31 +548,19 @@ async fn lifecycle_quiesced(
         set_database_connection_limit(state, &database_ref, previous_limit).await
     };
     if resume.is_ok() && !retain_quarantine {
-        let mut marker_tx = state
-            .persistence
-            .tenant_ledger
-            .begin(workshop)
-            .await
-            .map_err(DriverError::internal)?;
-        let changed = sqlx::query(
-            "update control.odoo_databases
-                set connection_limit_before_lifecycle=null
-              where id=$1 and workshop_id=$2
-                and connection_limit_before_lifecycle=$3",
+        control_persistence::driver_recovery::clear_connection_limit_marker(
+            &state.persistence.tenant_ledger,
+            workshop,
+            database_id,
+            previous_limit,
         )
-        .bind(database_id)
-        .bind(workshop)
-        .bind(previous_limit)
-        .execute(&mut *marker_tx)
         .await
-        .map_err(DriverError::internal)?
-        .rows_affected();
-        if changed != 1 {
-            return Err(DriverError::internal(
-                "scoped lifecycle marker clear lost its compare-and-set",
-            ));
-        }
-        marker_tx.commit().await.map_err(DriverError::internal)?;
+        .map_err(|error| match error {
+            control_persistence::driver_recovery::DriverRecoveryError::TargetLost => {
+                DriverError::internal("scoped lifecycle marker clear lost its compare-and-set")
+            }
+            other => DriverError::internal(other),
+        })?;
     }
     match (result, resume) {
         (Ok(value), Ok(())) => Ok(value),
@@ -867,44 +816,23 @@ async fn mark_recovery_ready_in_driver(
         .get("components")
         .and_then(Value::as_array)
         .ok_or_else(|| DriverError::internal("recovery result missing components"))?;
-    let mut tx = ledger
-        .store
-        .begin(ledger.workshop)
-        .await
-        .map_err(DriverError::internal)?;
-    let workshop = ledger.workshop;
     let retention_days = result
         .get("retention_days")
         .and_then(Value::as_i64)
         .unwrap_or(35);
-    let changed = sqlx::query("update control.workshop_recovery_points set state='ready',storage_ref=$3,size_bytes=$4,ready_at=now(),verification_state='verified',verified_at=now(),manifest_digest=$5,format_version=$6,storage_location=$7,source_release=$8,paperless_version=$9,encryption_key_id=$10,object_prefix=$11,expires_at=now()+make_interval(days=>$12) where id=$1 and workshop_id=$2")
-        .bind(recovery)
-        .bind(workshop)
-        .bind(get("storage_ref")?)
-        .bind(size)
-        .bind(get("manifest_digest")?)
-        .bind(get("format_version")?)
-        .bind(get("storage_location")?)
-        .bind(get("source_release")?)
-        .bind(result.get("paperless_version").and_then(Value::as_str))
-        .bind(result.get("encryption_key_id").and_then(Value::as_str))
-        .bind(result.get("object_prefix").and_then(Value::as_str))
-        .bind(i32::try_from(retention_days).map_err(DriverError::internal)?)
-        .execute(&mut *tx)
-        .await
-        .map_err(DriverError::internal)?
-        .rows_affected();
-    if changed != 1 {
-        return Err(DriverError::internal(
-            "scoped recovery result target was lost",
-        ));
-    }
-    sqlx::query("delete from control.workshop_recovery_components where recovery_point_id=$1 and workshop_id=$2")
-        .bind(recovery)
-        .bind(workshop)
-        .execute(&mut *tx)
-        .await
-        .map_err(DriverError::internal)?;
+    let ready = control_persistence::driver_recovery::RecoveryReady {
+        storage_ref: get("storage_ref")?,
+        size_bytes: size,
+        manifest_digest: get("manifest_digest")?,
+        format_version: get("format_version")?,
+        storage_location: get("storage_location")?,
+        source_release: get("source_release")?,
+        paperless_version: result.get("paperless_version").and_then(Value::as_str),
+        encryption_key_id: result.get("encryption_key_id").and_then(Value::as_str),
+        object_prefix: result.get("object_prefix").and_then(Value::as_str),
+        retention_days: i32::try_from(retention_days).map_err(DriverError::internal)?,
+    };
+    let mut records = Vec::with_capacity(components.len());
     for component in components {
         let string = |key| {
             component
@@ -916,79 +844,71 @@ async fn mark_recovery_ready_in_driver(
             .get("size_bytes")
             .and_then(Value::as_i64)
             .ok_or_else(|| DriverError::internal("recovery component missing size_bytes"))?;
-        sqlx::query("insert into control.workshop_recovery_components(recovery_point_id,workshop_id,component,object_key,size_bytes,digest,plaintext_digest,state,verified_at) values($1,$2,$3,$4,$5,$6,$7,'verified',now())")
-            .bind(recovery).bind(workshop).bind(string("name")?).bind(string("path")?).bind(bytes).bind(string("sha256")?).bind(component.get("plaintext_sha256").and_then(Value::as_str)).execute(&mut *tx).await.map_err(DriverError::internal)?;
+        records.push(control_persistence::driver_recovery::RecoveryComponent {
+            name: string("name")?,
+            path: string("path")?,
+            size_bytes: bytes,
+            sha256: string("sha256")?,
+            plaintext_sha256: component.get("plaintext_sha256").and_then(Value::as_str),
+        });
     }
-    tx.commit().await.map_err(DriverError::internal)
+    control_persistence::driver_recovery::mark_recovery_ready(
+        ledger.store,
+        ledger.workshop,
+        recovery,
+        &ready,
+        &records,
+    )
+    .await
+    .map_err(|error| match error {
+        control_persistence::driver_recovery::DriverRecoveryError::TargetLost => {
+            DriverError::internal("scoped recovery result target was lost")
+        }
+        other => DriverError::internal(other),
+    })
 }
 
 async fn recovery_scope(
     ledger: WorkshopRecoveryLedger<'_>,
     recovery: Uuid,
 ) -> Result<Vec<String>, DriverError> {
-    let mut tx = ledger
-        .store
-        .begin(ledger.workshop)
+    control_persistence::driver_recovery::recovery_scope(ledger.store, ledger.workshop, recovery)
         .await
-        .map_err(DriverError::internal)?;
-    let result = sqlx::query_scalar(
-        "select component_scope from control.workshop_recovery_points where id=$1 and workshop_id=$2",
-    )
-    .bind(recovery)
-    .bind(ledger.workshop)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(DriverError::internal)?;
-    tx.commit().await.map_err(DriverError::internal)?;
-    result.ok_or_else(|| DriverError(StatusCode::NOT_FOUND, "recovery point not found".into()))
+        .map_err(DriverError::internal)?
+        .ok_or_else(|| DriverError(StatusCode::NOT_FOUND, "recovery point not found".into()))
 }
 
 pub(super) async fn resolve_stored_recovery(
     ledger: WorkshopRecoveryLedger<'_>,
     recovery: Uuid,
 ) -> Result<StoredRecovery, DriverError> {
-    let mut tx = ledger
-        .store
-        .begin(ledger.workshop)
-        .await
-        .map_err(DriverError::internal)?;
-    let row = sqlx::query(
-        "select storage_ref,component_scope,format_version from control.workshop_recovery_points where id=$1 and workshop_id=$2 and state='ready' and verification_state='verified' and storage_ref is not null and (expires_at is null or expires_at > now())",
+    let stored = control_persistence::driver_recovery::stored_recovery(
+        ledger.store,
+        ledger.workshop,
+        recovery,
     )
-    .bind(recovery)
-    .bind(ledger.workshop)
-    .fetch_optional(&mut *tx)
     .await
     .map_err(DriverError::internal)?
     .ok_or_else(|| DriverError::bad("recovery point is not ready and verified"))?;
-    let stored = StoredRecovery {
-        storage_ref: row.get("storage_ref"),
-        component_scope: row.get("component_scope"),
-        format_version: row.get("format_version"),
-    };
-    tx.commit().await.map_err(DriverError::internal)?;
-    Ok(stored)
+    Ok(StoredRecovery {
+        storage_ref: stored.storage_ref,
+        component_scope: stored.component_scope,
+        format_version: stored.format_version,
+    })
 }
 
 pub(super) async fn database_ref(
     ledger: WorkshopRecoveryLedger<'_>,
     database_id: Uuid,
 ) -> Result<String, DriverError> {
-    let mut tx = ledger
-        .store
-        .begin(ledger.workshop)
-        .await
-        .map_err(DriverError::internal)?;
-    let result = sqlx::query_scalar(
-        "select database_ref from control.odoo_databases where id=$1 and workshop_id=$2 and deleted_at is null",
+    control_persistence::driver_recovery::odoo_database_ref(
+        ledger.store,
+        ledger.workshop,
+        database_id,
     )
-    .bind(database_id)
-    .bind(ledger.workshop)
-    .fetch_optional(&mut *tx)
     .await
-    .map_err(DriverError::internal)?;
-    tx.commit().await.map_err(DriverError::internal)?;
-    result.ok_or_else(|| DriverError(StatusCode::NOT_FOUND, "database not found".into()))
+    .map_err(DriverError::internal)?
+    .ok_or_else(|| DriverError(StatusCode::NOT_FOUND, "database not found".into()))
 }
 
 async fn duplicate_target_ref(
@@ -996,36 +916,19 @@ async fn duplicate_target_ref(
     source_database: Uuid,
     target_database: Uuid,
 ) -> Result<String, DriverError> {
-    let mut tx = ledger
-        .store
-        .begin(ledger.workshop)
-        .await
-        .map_err(DriverError::internal)?;
-    let result = sqlx::query_scalar(
-        "select target.database_ref
-           from control.odoo_databases source
-           join control.odoo_databases target
-             on target.source_database_id=source.id
-            and target.workshop_id=source.workshop_id
-          where source.id=$1 and source.workshop_id=$2
-            and source.kind='primary' and source.deleted_at is null
-            and target.id=$3 and target.kind='duplicate'
-            and target.state='duplicating' and target.routable=false
-            and target.deleted_at is null",
+    control_persistence::driver_recovery::duplicate_target_ref(
+        ledger.store,
+        ledger.workshop,
+        source_database,
+        target_database,
     )
-    .bind(source_database)
-    .bind(ledger.workshop)
-    .bind(target_database)
-    .fetch_optional(&mut *tx)
     .await
-    .map_err(DriverError::internal)?;
-    tx.commit().await.map_err(DriverError::internal)?;
-    result.ok_or_else(|| DriverError(StatusCode::NOT_FOUND, "duplicate target not found".into()))
+    .map_err(DriverError::internal)?
+    .ok_or_else(|| DriverError(StatusCode::NOT_FOUND, "duplicate target not found".into()))
 }
 
 pub(super) async fn active_platform_release(state: &DriverState) -> Result<String, DriverError> {
-    sqlx::query_scalar("select id from control.application_releases where status='active'")
-        .fetch_optional(FleetRecoveryLedger::new(state).store)
+    control_persistence::driver_recovery::active_release_id(FleetRecoveryLedger::new(state).store)
         .await
         .map_err(DriverError::internal)?
         .ok_or_else(|| DriverError::bad("an active immutable application release is required"))
@@ -1036,38 +939,14 @@ async fn source_workshop_release(
     workshop: Uuid,
     database_ref: &str,
 ) -> Result<String, DriverError> {
-    let mut tx = state
-        .persistence
-        .tenant_ledger
-        .begin(workshop)
-        .await
-        .map_err(DriverError::internal)?;
-    let release = sqlx::query_scalar(
-        "select coalesce(
-            (select a.source_release_id from control.tenant_release_adoptions a
-             join control.odoo_databases d on d.id=a.database_id
-             where a.workshop_id=$1 and d.database_ref=$2
-               and a.state in ('isolating','backing_up','upgrading','verifying','prepared','failed','restoring')
-               and a.source_release_id is not null order by a.created_at desc limit 1),
-            (select a.release_id from control.tenant_release_adoptions a
-             join control.odoo_databases d on d.id=a.database_id
-             where a.workshop_id=$1 and d.database_ref=$2 and a.state='active'
-             order by a.activated_at desc limit 1),
-            (select s.release_id from control.service_instances s
-             join control.application_releases r on r.id=s.release_id
-             where s.workshop_id=$1 and s.service='odoo' limit 1)
-        )",
+    control_persistence::driver_recovery::source_workshop_release(
+        &state.persistence.tenant_ledger,
+        workshop,
+        database_ref,
     )
-    .bind(workshop)
-    .bind(database_ref)
-    .fetch_optional(&mut *tx)
     .await
     .map_err(DriverError::internal)?
-    .flatten();
-    tx.commit().await.map_err(DriverError::internal)?;
-    release.ok_or_else(|| {
-        DriverError::bad("the workshop has no recorded immutable application release")
-    })
+    .ok_or_else(|| DriverError::bad("the workshop has no recorded immutable application release"))
 }
 
 pub(super) async fn create_recovery_set(
@@ -1206,54 +1085,45 @@ async fn existing_recovery_response(
     ledger: WorkshopRecoveryLedger<'_>,
     recovery: Uuid,
 ) -> Result<Option<Value>, DriverError> {
-    let mut tx = ledger
-        .store
-        .begin(ledger.workshop)
-        .await
-        .map_err(DriverError::internal)?;
-    let row = sqlx::query("select storage_ref,storage_location,size_bytes,manifest_digest,format_version,source_release,paperless_version,encryption_key_id,object_prefix,archive_object_key,archive_size_bytes,archive_digest from control.workshop_recovery_points where id=$1 and workshop_id=$2 and state='ready' and verification_state='verified' and storage_ref is not null")
-        .bind(recovery)
-        .bind(ledger.workshop)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(DriverError::internal)?;
-    let Some(row) = row else {
-        tx.commit().await.map_err(DriverError::internal)?;
+    let Some(point) = control_persistence::driver_recovery::existing_recovery(
+        ledger.store,
+        ledger.workshop,
+        recovery,
+    )
+    .await
+    .map_err(DriverError::internal)?
+    else {
         return Ok(None);
     };
-    let components = sqlx::query("select component,object_key,size_bytes,digest,plaintext_digest from control.workshop_recovery_components where recovery_point_id=$1 and workshop_id=$2 order by component")
-        .bind(recovery)
-        .bind(ledger.workshop)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(DriverError::internal)?
-        .into_iter()
-        .map(|component| json!({
-            "name": component.get::<String,_>("component"),
-            "path": component.get::<String,_>("object_key"),
-            "size_bytes": component.get::<i64,_>("size_bytes"),
-            "sha256": component.get::<String,_>("digest"),
-            "plaintext_sha256": component.get::<Option<String>,_>("plaintext_digest"),
-        }))
+    let components = point
+        .components
+        .iter()
+        .map(|component| {
+            json!({
+                "name": component.name,
+                "path": component.path,
+                "size_bytes": component.size_bytes,
+                "sha256": component.sha256,
+                "plaintext_sha256": component.plaintext_sha256,
+            })
+        })
         .collect::<Vec<_>>();
-    let response = json!({
-        "storage_ref": row.get::<String,_>("storage_ref"),
-        "storage_location": row.get::<String,_>("storage_location"),
-        "size_bytes": row.get::<Option<i64>,_>("size_bytes").ok_or_else(|| DriverError::internal("ready recovery is missing size_bytes"))?,
-        "manifest_digest": row.get::<Option<String>,_>("manifest_digest").ok_or_else(|| DriverError::internal("ready recovery is missing manifest_digest"))?,
-        "format_version": row.get::<String,_>("format_version"),
-        "source_release": row.get::<Option<String>,_>("source_release").ok_or_else(|| DriverError::internal("ready recovery is missing source_release"))?,
-        "paperless_version": row.get::<Option<String>,_>("paperless_version"),
-        "encryption_key_id": row.get::<Option<String>,_>("encryption_key_id"),
-        "object_prefix": row.get::<Option<String>,_>("object_prefix"),
-        "archive_object_key": row.get::<Option<String>,_>("archive_object_key"),
-        "archive_size_bytes": row.get::<Option<i64>,_>("archive_size_bytes"),
-        "archive_digest": row.get::<Option<String>,_>("archive_digest"),
+    Ok(Some(json!({
+        "storage_ref": point.storage_ref,
+        "storage_location": point.storage_location,
+        "size_bytes": point.size_bytes.ok_or_else(|| DriverError::internal("ready recovery is missing size_bytes"))?,
+        "manifest_digest": point.manifest_digest.ok_or_else(|| DriverError::internal("ready recovery is missing manifest_digest"))?,
+        "format_version": point.format_version,
+        "source_release": point.source_release.ok_or_else(|| DriverError::internal("ready recovery is missing source_release"))?,
+        "paperless_version": point.paperless_version,
+        "encryption_key_id": point.encryption_key_id,
+        "object_prefix": point.object_prefix,
+        "archive_object_key": point.archive_object_key,
+        "archive_size_bytes": point.archive_size_bytes,
+        "archive_digest": point.archive_digest,
         "retention_days": 35,
         "components": components,
-    });
-    tx.commit().await.map_err(DriverError::internal)?;
-    Ok(Some(response))
+    })))
 }
 
 pub(super) async fn restore_recovery_set(
@@ -1668,30 +1538,16 @@ async fn update_recovery_progress(
     phase: &str,
     message: &str,
 ) -> Result<(), DriverError> {
-    let mut tx = state
-        .persistence
-        .tenant_ledger
-        .begin(workshop)
-        .await
-        .map_err(DriverError::internal)?;
-    sqlx::query(
-        "update control.operations o set progress_percent=$3,progress_phase=$4,
-                progress_message=$5,progress_updated_at=now()
-         from control.workshop_recovery_points r
-         where r.id=$1 and r.workshop_id=$2
-           and r.operation_id=o.id and o.workshop_id=r.workshop_id
-           and o.state='in_flight'",
+    control_persistence::driver_recovery::update_recovery_progress(
+        &state.persistence.tenant_ledger,
+        workshop,
+        recovery,
+        percent,
+        phase,
+        message,
     )
-    .bind(recovery)
-    .bind(workshop)
-    .bind(percent)
-    .bind(phase)
-    .bind(message)
-    .execute(&mut *tx)
     .await
-    .map_err(DriverError::internal)?;
-    tx.commit().await.map_err(DriverError::internal)?;
-    Ok(())
+    .map_err(DriverError::internal)
 }
 
 async fn upload_and_verify_s3(
@@ -1757,70 +1613,74 @@ async fn validate_recovery_database_content(
         return Ok(());
     };
     validate_database_table(state, paperless_database, "documents_document").await?;
-    let paperless = database_pool(state, paperless_database).await?;
-    let invalid_checksums = sqlx::query_scalar::<_, i64>(
-        "select count(*)::bigint from documents_document where checksum is null or btrim(checksum)=''",
-    )
-    .fetch_one(&paperless)
-    .await
-    .map_err(DriverError::internal)?;
-    let document_ids =
-        sqlx::query_scalar::<_, i64>("select id::bigint from documents_document order by id")
-            .fetch_all(&paperless)
-            .await
-            .map_err(DriverError::internal)?
-            .into_iter()
-            .collect::<std::collections::BTreeSet<_>>();
-    paperless.close().await;
-    if invalid_checksums != 0 {
+    let documents = content_check(
+        control_persistence::driver_recovery_content::paperless_documents(
+            &state.persistence,
+            paperless_database,
+        )
+        .await,
+    )?;
+    if documents.invalid_checksums != 0 {
         return Err(DriverError::bad(
             "restored Paperless document checksum validation failed",
         ));
     }
-    let odoo = database_pool(state, odoo_database).await?;
-    let capture_table = sqlx::query_scalar::<_, bool>(
-        "select to_regclass('public.mb_invoice_capture') is not null",
-    )
-    .fetch_one(&odoo)
-    .await
-    .map_err(DriverError::internal)?;
-    if capture_table {
-        let links = sqlx::query_scalar::<_, String>(
-            "select external_document_id from mb_invoice_capture where external_document_id like 'paperless:%'",
+    let links = content_check(
+        control_persistence::driver_recovery_content::odoo_paperless_links(
+            &state.persistence,
+            odoo_database,
         )
-        .fetch_all(&odoo)
-        .await
-        .map_err(DriverError::internal)?;
-        if links.iter().any(|link| {
+        .await,
+    )?;
+    if links.is_some_and(|links| {
+        links.iter().any(|link| {
             link.strip_prefix("paperless:")
                 .and_then(|value| value.parse::<i64>().ok())
-                .is_none_or(|id| !document_ids.contains(&id))
-        }) {
-            odoo.close().await;
-            return Err(DriverError::bad(
-                "restored Odoo to Paperless document link validation failed",
-            ));
-        }
+                .is_none_or(|id| !documents.ids.contains(&id))
+        })
+    }) {
+        return Err(DriverError::bad(
+            "restored Odoo to Paperless document link validation failed",
+        ));
     }
-    odoo.close().await;
     Ok(())
 }
 
-pub(super) async fn database_pool(
+/// Opens the one-database identity reader for a tenant database.
+pub(super) async fn release_database_reader(
     state: &DriverState,
     database: &str,
-) -> Result<PgPool, DriverError> {
+) -> Result<
+    control_persistence::driver_release_database_identity::ReleaseDatabaseIdentityReader,
+    DriverError,
+> {
     use control_persistence::driver_persistence::TenantDatabaseError;
-    state
-        .persistence
-        .tenant_database_pool(database)
-        .await
-        .map_err(|error| match error {
-            TenantDatabaseError::UnsafeIdentifier => {
-                DriverError::bad("unsafe database validation target")
-            }
-            TenantDatabaseError::Connect(error) => DriverError::internal(error),
-        })
+    control_persistence::driver_release_database_identity::ReleaseDatabaseIdentityReader::connect(
+        &state.persistence,
+        database,
+    )
+    .await
+    .map_err(|error| match error {
+        TenantDatabaseError::UnsafeIdentifier => {
+            DriverError::bad("unsafe database validation target")
+        }
+        TenantDatabaseError::Connect(error) => DriverError::internal(error),
+    })
+}
+
+/// Maps a restored-database content failure to the driver's bounded errors.
+fn content_check<T>(
+    result: Result<T, control_persistence::driver_recovery_content::RecoveryContentError>,
+) -> Result<T, DriverError> {
+    use control_persistence::driver_persistence::TenantDatabaseError;
+    use control_persistence::driver_recovery_content::RecoveryContentError;
+    result.map_err(|error| match error {
+        RecoveryContentError::UnsafeIdentifier
+        | RecoveryContentError::Connect(TenantDatabaseError::UnsafeIdentifier) => {
+            DriverError::bad("unsafe database validation target")
+        }
+        other => DriverError::internal(other),
+    })
 }
 
 async fn validate_database_table(
@@ -1828,18 +1688,14 @@ async fn validate_database_table(
     database: &str,
     table: &str,
 ) -> Result<(), DriverError> {
-    if !control_persistence::driver_postgres::safe_identifier(database)
-        || !control_persistence::driver_postgres::safe_identifier(table)
-    {
-        return Err(DriverError::bad("unsafe database validation target"));
-    }
-    let pool = database_pool(state, database).await?;
-    let exists = sqlx::query_scalar::<_, bool>("select to_regclass($1) is not null")
-        .bind(format!("public.{table}"))
-        .fetch_one(&pool)
-        .await
-        .map_err(DriverError::internal)?;
-    pool.close().await;
+    let exists = content_check(
+        control_persistence::driver_recovery_content::table_exists(
+            &state.persistence,
+            database,
+            table,
+        )
+        .await,
+    )?;
     if !exists {
         return Err(DriverError::bad(
             "restored database health validation failed",
@@ -2210,20 +2066,13 @@ async fn restore_remote_recovery_inner(
         // database. pg_restore authenticates as the administrator and SET ROLEs
         // to odoo, so object ownership can be preserved without runtime CONNECT.
         replace_database_owned(state, target_database, "postgres").await?;
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "revoke connect on database \"{target_database}\" from public,odoo"
-        )))
-        .execute(&state.persistence.postgres)
-        .await
-        .map_err(DriverError::internal)?;
-        sqlx::query("select pg_terminate_backend(pid) from pg_stat_activity where datname=$1 and usename<>'postgres'")
-            .bind(target_database).execute(&state.persistence.postgres).await.map_err(DriverError::internal)?;
-        let pool = database_pool(state, target_database).await?;
-        let grant = sqlx::query("grant usage,create on schema public to odoo")
-            .execute(&pool)
-            .await;
-        pool.close().await;
-        grant.map_err(DriverError::internal)?;
+        content_check(
+            control_persistence::driver_recovery_content::fence_restore_target(
+                &state.persistence,
+                target_database,
+            )
+            .await,
+        )?;
     } else {
         replace_database(state, target_database).await?;
     }
@@ -2994,14 +2843,14 @@ mod tests {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgresql://unused:unused@127.0.0.1:1/unused")
             .unwrap();
-        let store = control_persistence::Store::from_existing_pool(pool.clone());
+        let store = control_persistence::Store::from_existing_pool(pool);
         let tenant_store = store.worker_tenant_scope();
         let workshop = Uuid::new_v4();
 
-        let fleet = FleetRecoveryLedger::from_pool(&pool);
+        let fleet = FleetRecoveryLedger::from_store(&store);
         let tenant = WorkshopRecoveryLedger::from_store(&tenant_store, workshop);
 
-        assert!(std::ptr::eq(fleet.store, &pool));
+        assert!(std::ptr::eq(fleet.store, &store));
         assert!(std::ptr::eq(tenant.store, &tenant_store));
         assert_eq!(tenant.workshop, workshop);
     }

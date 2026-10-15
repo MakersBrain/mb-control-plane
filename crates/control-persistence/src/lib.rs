@@ -57,6 +57,10 @@ pub mod driver_persistence;
 pub mod driver_postgres;
 /// Authorized privacy-export snapshot read by the deployment driver.
 pub mod driver_privacy_export;
+/// Recovery-point, lifecycle-marker and erasure-replay workflows for the driver.
+pub mod driver_recovery;
+/// Restore fencing and restored-database content checks for the driver.
+pub mod driver_recovery_content;
 /// Read-only Odoo database identity verification for release workflows.
 pub mod driver_release_database_identity;
 /// Durable shared-runtime release operation authority.

@@ -7,6 +7,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::PersistenceError;
+use crate::driver_persistence::{DriverPersistence, TenantDatabaseError};
 
 /// Exact release identity observed from one Odoo database.
 #[derive(Debug, PartialEq, Eq)]
@@ -86,6 +87,20 @@ impl ReleaseDatabaseIdentityReader {
     #[must_use]
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    /// Opens the dedicated one-database pool onto `database` through the
+    /// driver's administrative authority.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TenantDatabaseError`] for an unsafe database name or a failed
+    /// connection.
+    pub async fn connect(
+        persistence: &DriverPersistence,
+        database: &str,
+    ) -> Result<Self, TenantDatabaseError> {
+        Ok(Self::new(persistence.tenant_database_pool(database).await?))
     }
 
     /// Freezes the target versions of installed extension modules before upgrade.

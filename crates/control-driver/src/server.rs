@@ -12,7 +12,6 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Row};
 use tokio::sync::RwLock;
 use url::Url;
 use uuid::Uuid;
@@ -855,12 +854,12 @@ async fn exit_recovery_route_maintenance(
 }
 
 async fn validate_control_operation_lease(
-    ledger: &PgPool,
+    store: &control_persistence::Store,
     workshop: Uuid,
     lease: &ControlOperationLease,
 ) -> Result<(), DriverError> {
     let current = control_persistence::driver_postgres::control_operation_lease_current(
-        ledger,
+        store.pool(),
         lease.id,
         workshop,
         lease.attempt,
@@ -1706,14 +1705,14 @@ async fn finish_route_application(
     fields(driver_action = action, driver_scope = if workshop.is_some() { "tenant" } else { "fleet" })
 )]
 async fn admit_driver_operation(
-    ledger: &PgPool,
+    store: &control_persistence::Store,
     workshop: Option<Uuid>,
     action: &str,
     idempotency_key: &str,
     request_digest: &str,
 ) -> Result<DriverOperationAdmission, DriverError> {
     let record = control_persistence::driver_postgres::admit_driver_operation(
-        ledger,
+        store.pool(),
         workshop,
         action,
         idempotency_key,
@@ -1765,7 +1764,7 @@ async fn admit_driver_operation(
     fields(driver_action = action, driver_scope = if workshop.is_some() { "tenant" } else { "fleet" }, driver_outcome = state)
 )]
 async fn finish_driver_operation(
-    ledger: &PgPool,
+    store: &control_persistence::Store,
     workshop: Option<Uuid>,
     action: &str,
     idempotency_key: &str,
@@ -1774,7 +1773,7 @@ async fn finish_driver_operation(
     safe_error: Option<&str>,
 ) -> Result<(), DriverError> {
     let changed = control_persistence::driver_postgres::finish_driver_operation(
-        ledger,
+        store.pool(),
         workshop,
         action,
         idempotency_key,
@@ -1841,7 +1840,7 @@ async fn tenant(
         optional_control_operation(&headers)?
     };
     if let Some(lease) = &tenant_control_operation {
-        validate_control_operation_lease(&state.persistence.ledger, workshop, lease).await?;
+        validate_control_operation_lease(&state.persistence.store, workshop, lease).await?;
     }
     // This host-wide guard is acquired before release database admission and
     // held through the exact driver receipt transition below. Its async wait
@@ -1963,7 +1962,7 @@ async fn tenant(
         };
         if !reclaimed_provision
             && let DriverOperationAdmission::Replay(response) = admit_driver_operation(
-                &state.persistence.ledger,
+                &state.persistence.store,
                 operation_workshop,
                 &action,
                 idempotency_key,
@@ -2007,7 +2006,7 @@ async fn tenant(
         // The request may have waited behind another operation after its first
         // admission check. Fence it again immediately before runtime effects.
         if let Err(error) =
-            validate_control_operation_lease(&state.persistence.ledger, workshop, lease).await
+            validate_control_operation_lease(&state.persistence.store, workshop, lease).await
         {
             if let Some(route_lease) = &route_lease {
                 finish_route_application(
@@ -2026,7 +2025,7 @@ async fn tenant(
                     .await?;
             } else if recovery_maintenance_admission.is_none() {
                 finish_driver_operation(
-                    &state.persistence.ledger,
+                    &state.persistence.store,
                     operation_workshop,
                     &action,
                     idempotency_key,
@@ -2113,7 +2112,7 @@ async fn tenant(
                 .await?;
             } else {
                 finish_driver_operation(
-                    &state.persistence.ledger,
+                    &state.persistence.store,
                     operation_workshop,
                     &action,
                     idempotency_key,
@@ -2162,7 +2161,7 @@ async fn tenant(
                 return Err(fleet_reconciliation_inconclusive());
             } else if error.0.is_client_error() {
                 finish_driver_operation(
-                    &state.persistence.ledger,
+                    &state.persistence.store,
                     operation_workshop,
                     &action,
                     idempotency_key,
@@ -2176,7 +2175,7 @@ async fn tenant(
                 // Keep the durable operation reconcilable instead of converting
                 // an ambiguous outcome into a blind ordinary retry.
                 finish_driver_operation(
-                    &state.persistence.ledger,
+                    &state.persistence.store,
                     operation_workshop,
                     &action,
                     idempotency_key,
@@ -2251,7 +2250,7 @@ async fn provision(
     secure_directory(&odoo_runtime).map_err(DriverError::internal)?;
     let _odoo_admin =
         secret_value(&odoo_runtime.join("admin-password"), 64).map_err(DriverError::internal)?;
-    ensure_database(&state.persistence.postgres, database_ref, "odoo", None).await?;
+    ensure_database(&state.persistence, database_ref, "odoo", None).await?;
     let (odoo_client_id, paperless_oidc) =
         ensure_oidc_clients(state, &compact, odoo_hostname, paperless_hostname).await?;
     ensure_odoo_database(state, database_ref, &compact).await?;
@@ -2374,7 +2373,7 @@ async fn provision(
         )
         .map_err(DriverError::internal)?;
         ensure_database(
-            &state.persistence.postgres,
+            &state.persistence,
             &paperless_database,
             &paperless_role,
             Some(&paperless_db_password),
@@ -2985,7 +2984,7 @@ mod tests {
             attempt: 2,
             owner: "worker-current".into(),
         };
-        validate_control_operation_lease(store.pool(), workshop, &current)
+        validate_control_operation_lease(&store, workshop, &current)
             .await
             .unwrap();
         let stale = ControlOperationLease {
@@ -2993,7 +2992,7 @@ mod tests {
             ..current.clone()
         };
         assert_eq!(
-            validate_control_operation_lease(store.pool(), workshop, &stale)
+            validate_control_operation_lease(&store, workshop, &stale)
                 .await
                 .unwrap_err()
                 .0,
@@ -3007,7 +3006,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            validate_control_operation_lease(store.pool(), workshop, &current)
+            validate_control_operation_lease(&store, workshop, &current)
                 .await
                 .unwrap_err()
                 .0,
@@ -3036,9 +3035,9 @@ mod tests {
         let key = format!("driver-scope:{}", Uuid::new_v4());
         let digest = "1".repeat(64);
         let first_admission =
-            admit_driver_operation(store.pool(), Some(first), "lifecycle", &key, &digest);
+            admit_driver_operation(&store, Some(first), "lifecycle", &key, &digest);
         let concurrent_admission =
-            admit_driver_operation(store.pool(), Some(first), "lifecycle", &key, &digest);
+            admit_driver_operation(&store, Some(first), "lifecycle", &key, &digest);
         let (left, right) = tokio::join!(first_admission, concurrent_admission);
         assert_eq!(
             usize::from(matches!(left, Ok(DriverOperationAdmission::New)))
@@ -3054,31 +3053,26 @@ mod tests {
         ));
 
         assert!(matches!(
-            admit_driver_operation(store.pool(), Some(second), "lifecycle", &key, &digest)
+            admit_driver_operation(&store, Some(second), "lifecycle", &key, &digest)
                 .await
                 .unwrap(),
             DriverOperationAdmission::New
         ));
         assert!(matches!(
-            admit_driver_operation(store.pool(), Some(first), "reconcile", &key, &digest)
+            admit_driver_operation(&store, Some(first), "reconcile", &key, &digest)
                 .await
                 .unwrap(),
             DriverOperationAdmission::New
         ));
-        let mismatch = admit_driver_operation(
-            store.pool(),
-            Some(first),
-            "lifecycle",
-            &key,
-            &"2".repeat(64),
-        )
-        .await
-        .unwrap_err();
+        let mismatch =
+            admit_driver_operation(&store, Some(first), "lifecycle", &key, &"2".repeat(64))
+                .await
+                .unwrap_err();
         assert_eq!(mismatch.0, StatusCode::CONFLICT);
 
         let response = json!({"status":"done"});
         finish_driver_operation(
-            store.pool(),
+            &store,
             Some(first),
             "lifecycle",
             &key,
@@ -3089,7 +3083,7 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(
-            admit_driver_operation(store.pool(), Some(first), "lifecycle", &key, &digest)
+            admit_driver_operation(&store, Some(first), "lifecycle", &key, &digest)
                 .await
                 .unwrap(),
             DriverOperationAdmission::Replay(value) if value == response
