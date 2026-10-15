@@ -1806,26 +1806,21 @@ async fn validate_recovery_database_content(
     Ok(())
 }
 
-fn tenant_database_options(pool: &PgPool, database: &str) -> PgConnectOptions {
-    pool.connect_options().as_ref().clone().database(database)
-}
-
 pub(super) async fn database_pool(
     state: &DriverState,
     database: &str,
 ) -> Result<PgPool, DriverError> {
-    if !control_persistence::driver_postgres::safe_identifier(database) {
-        return Err(DriverError::bad("unsafe database validation target"));
-    }
-    // Derive the tenant connection from the authenticated pool. The retained
-    // configuration URL is deliberately scrubbed and cannot authenticate.
-    let options = tenant_database_options(&state.persistence.postgres, database);
-    PgPoolOptions::new()
-        .max_connections(1)
-        .acquire_timeout(Duration::from_secs(10))
-        .connect_with(options)
+    use control_persistence::driver_persistence::TenantDatabaseError;
+    state
+        .persistence
+        .tenant_database_pool(database)
         .await
-        .map_err(DriverError::internal)
+        .map_err(|error| match error {
+            TenantDatabaseError::UnsafeIdentifier => {
+                DriverError::bad("unsafe database validation target")
+            }
+            TenantDatabaseError::Connect(error) => DriverError::internal(error),
+        })
 }
 
 async fn validate_database_table(
@@ -2815,8 +2810,10 @@ mod tests {
     #[tokio::test]
     async fn tenant_validation_retains_authenticated_connection_options() {
         use sqlx::ConnectOptions;
-        let pool = PgPoolOptions::new().connect_lazy("postgresql://admin:synthetic-secret@localhost/postgres?sslmode=require&application_name=driver-test").unwrap();
-        let options = tenant_database_options(&pool, "mb_fixture").to_url_lossy();
+        let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgresql://admin:synthetic-secret@localhost/postgres?sslmode=require&application_name=driver-test").unwrap();
+        let options =
+            control_persistence::driver_persistence::tenant_connect_options(&pool, "mb_fixture")
+                .to_url_lossy();
         assert_eq!(options.password(), Some("synthetic%2Dsecret"));
         assert_eq!(options.path(), "/mb_fixture");
         assert!(
@@ -2825,7 +2822,8 @@ mod tests {
                 .any(|(key, value)| key == "sslmode" && value == "require")
         );
         assert_eq!(
-            tenant_database_options(&pool, "mb_fixture").get_application_name(),
+            control_persistence::driver_persistence::tenant_connect_options(&pool, "mb_fixture")
+                .get_application_name(),
             Some("driver-test")
         );
         pool.close().await;

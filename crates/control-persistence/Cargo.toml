@@ -19,12 +19,12 @@ serde_jcs = "0.2"
 sha2 = "0.10"
 sqlx.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 time = { version = "0.3", features = ["serde-human-readable", "serde-well-known", "macros"] }
 uuid.workspace = true
 url.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
 
 [lints]
 workspace = true

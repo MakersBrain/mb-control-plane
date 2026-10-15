@@ -6,7 +6,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::time::Duration;
 
 use crate::executor_quiescence::{
     ExecutorObservationError, ExecutorRuntimeObservationPort, ReleaseExecutorFleetState,
@@ -17,7 +16,8 @@ use crate::fleet_reconciliation::{
 };
 use async_trait::async_trait;
 use control_persistence::driver_release_runtime_observation::{
-    ObservedTenant, TenantRequest, connected_identity, database_acl_matches, retained_slot, tenants,
+    ObservedTenant, TenantRequest, database_acl_matches, retained_slot, runtime_role_identity,
+    tenants,
 };
 
 use super::*;
@@ -763,28 +763,24 @@ async fn database_access_matches(
     if !acl_matches {
         return Ok(false);
     }
-    let options = state
-        .config
-        .postgres_admin_url
-        .parse::<PgConnectOptions>()
-        .map_err(DriverError::internal)?
-        .username(target_role)
-        .password(target_password)
-        .database(database)
-        .application_name("mb-release-runtime-observation-v1");
-    let pool = tokio::time::timeout(
-        Duration::from_secs(10),
-        PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with(options),
+    use control_persistence::driver_release_runtime_observation::RuntimeObservationError;
+    let identity = runtime_role_identity(
+        &state.config.postgres_admin_url,
+        target_role,
+        target_password,
+        database,
+        "mb-release-runtime-observation-v1",
     )
     .await
-    .map_err(|_| DriverError::internal("target runtime database connection timed out"))?
-    .map_err(DriverError::internal)?;
-    let identity = connected_identity(&pool).await;
-    pool.close().await;
-    let identity =
-        identity.map_err(|_| DriverError::internal("database identity observation failed"))?;
+    .map_err(|error| match error {
+        RuntimeObservationError::ConnectTimedOut => {
+            DriverError::internal("target runtime database connection timed out")
+        }
+        RuntimeObservationError::ConnectFailed | RuntimeObservationError::InvalidConnection => {
+            DriverError::internal("target runtime database connection failed")
+        }
+        _ => DriverError::internal("database identity observation failed"),
+    })?;
     Ok(identity.current_user == target_role && identity.current_database == database)
 }
 

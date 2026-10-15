@@ -1,7 +1,9 @@
 //! Read-only database observations for fleet-release runtime verification.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{FromRow, PgPool};
 use thiserror::Error;
 use uuid::Uuid;
@@ -67,6 +69,15 @@ pub enum RuntimeObservationError {
     /// Returned database state violates the closed contract.
     #[error("release runtime observation outcome is invalid")]
     InvalidOutcome,
+    /// The administrative connection URL could not be parsed.
+    #[error("release runtime observation connection configuration is invalid")]
+    InvalidConnection,
+    /// The target runtime-role connection did not complete in time.
+    #[error("target runtime database connection timed out")]
+    ConnectTimedOut,
+    /// The target runtime-role connection was refused.
+    #[error("target runtime database connection failed")]
+    ConnectFailed,
     /// Database observation failed.
     #[error(transparent)]
     Persistence(#[from] PersistenceError),
@@ -177,6 +188,44 @@ pub async fn connected_identity(
     } else {
         Err(RuntimeObservationError::InvalidOutcome)
     }
+}
+
+/// Connects as the target runtime role and reads the authenticated identity.
+///
+/// The scrubbed administrative URL supplies only host and port; the role,
+/// password and database are overridden. The pool is bounded to one connection
+/// and a ten-second connect, and is always closed before returning.
+///
+/// # Errors
+///
+/// Returns a bounded [`RuntimeObservationError`] for an unparsable URL, a
+/// connect timeout or refusal, or an identity outside the closed contract.
+pub async fn runtime_role_identity(
+    admin_url: &str,
+    role: &str,
+    password: &str,
+    database: &str,
+    application_name: &str,
+) -> Result<ConnectedIdentity, RuntimeObservationError> {
+    let options = admin_url
+        .parse::<PgConnectOptions>()
+        .map_err(|_| RuntimeObservationError::InvalidConnection)?
+        .username(role)
+        .password(password)
+        .database(database)
+        .application_name(application_name);
+    let pool = tokio::time::timeout(
+        Duration::from_secs(10),
+        PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options),
+    )
+    .await
+    .map_err(|_| RuntimeObservationError::ConnectTimedOut)?
+    .map_err(|_| RuntimeObservationError::ConnectFailed)?;
+    let identity = connected_identity(&pool).await;
+    pool.close().await;
+    identity
 }
 
 fn invalid_tenant(row: &ObservedTenant) -> bool {

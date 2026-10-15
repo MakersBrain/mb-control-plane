@@ -2,6 +2,7 @@
 
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use std::time::Duration;
 use thiserror::Error;
 
 use crate::{Store, TenantStore};
@@ -15,6 +16,26 @@ pub enum DriverPersistenceConnectError {
     /// The administrative PostgreSQL pool could not be connected.
     #[error("driver administrative PostgreSQL connection failed")]
     Postgres(#[source] sqlx::Error),
+}
+
+/// Failure while opening a bounded connection to one managed tenant database.
+#[derive(Debug, Error)]
+pub enum TenantDatabaseError {
+    /// The requested database name is not a closed managed identifier.
+    #[error("tenant database identifier is unsafe")]
+    UnsafeIdentifier,
+    /// The database could not be reached with the driver's administrative authority.
+    #[error("tenant database connection failed")]
+    Connect(#[source] sqlx::Error),
+}
+
+/// Derives tenant-database connection options from an authenticated pool.
+///
+/// The retained configuration URL is deliberately scrubbed and cannot
+/// authenticate, so the options are cloned from the live pool instead.
+#[must_use]
+pub fn tenant_connect_options(pool: &PgPool, database: &str) -> PgConnectOptions {
+    pool.connect_options().as_ref().clone().database(database)
 }
 
 /// Persistence capabilities required by the deployment driver.
@@ -50,6 +71,29 @@ impl DriverPersistence {
             .await
             .map_err(DriverPersistenceConnectError::Postgres)?;
         Ok(Self::new(store, postgres))
+    }
+
+    /// Opens a single-connection pool onto one managed tenant database.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TenantDatabaseError::UnsafeIdentifier`] for a database name
+    /// outside the closed managed-identifier policy, and
+    /// [`TenantDatabaseError::Connect`] when the 10-second acquire bound or the
+    /// connection itself fails.
+    pub async fn tenant_database_pool(
+        &self,
+        database: &str,
+    ) -> Result<PgPool, TenantDatabaseError> {
+        if !crate::driver_postgres::safe_identifier(database) {
+            return Err(TenantDatabaseError::UnsafeIdentifier);
+        }
+        PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(10))
+            .connect_with(tenant_connect_options(&self.postgres, database))
+            .await
+            .map_err(TenantDatabaseError::Connect)
     }
 
     /// Composes the control-plane store and administrative PostgreSQL pool.

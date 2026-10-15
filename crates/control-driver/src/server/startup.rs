@@ -1,9 +1,6 @@
-
-
 use super::*;
 
 use crate::outbound_http::TraceRequestBuilderExt as _;
-
 
 static ODOO_READINESS_HTTP: std::sync::OnceLock<Result<reqwest::Client, String>> =
     std::sync::OnceLock::new();
