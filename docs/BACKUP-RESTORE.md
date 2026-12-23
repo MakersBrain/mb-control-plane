@@ -38,8 +38,9 @@ The manifest records component checksums, source release, and exact Paperless
 image. A Paperless restore is rejected until the recorded image version is
 configured, so schema migration happens as a separate upgrade after recovery.
 
-Control-plane and Rauthy data belong to platform PostgreSQL PITR, not a
-selective workshop restore. Azure Business is an external integration and has
+Control-plane and Rauthy data are not part of a workshop's recovery set: the
+`platform-backup` service stores both databases once a day (see "Control and
+Rauthy databases"). Azure Business is an external integration and has
 no local dataset in the recovery set. Secret values are never backed up;
 infrastructure restores secret references from the approved secret manager.
 
@@ -101,6 +102,17 @@ capture, encryption, packaging, S3 upload and verification remain visible after
 a page reload. Percentages are phase-based because the helper intentionally does
 not expose S3 transfer internals or credentials to application workers.
 
+## Control and Rauthy databases
+
+`platform-backup` runs `deploy/platform-backup.sh` from the backup helper image.
+Once a day, and whenever a deploy recreates it, it dumps `mb_control` and
+`rauthy` as their owners, encrypts them for the same age recipient, uploads them
+to `platform/<time>/`, reads them back, and writes `complete.json` last. It
+retries every 15 minutes after a failure, and its container turns unhealthy when
+the newest good backup is over 26 hours old; nothing sends an alert yet. Up to a
+day of changes can be lost. Restoring is
+[runbooks/restore-platform-databases.md](runbooks/restore-platform-databases.md).
+
 ## Restore
 
 Every restore first creates and remotely verifies a complete S3 safety backup.
@@ -128,13 +140,13 @@ Alert on failed recovery rows and on backups older than 24 hours. Scheduler and
 driver failures are emitted as structured error logs;
 `workshop_recovery_points.verification_state` is the durable monitoring source. Prefixes
 without `complete.json` are incomplete and can be investigated but never
-restored. Quarterly disaster-recovery exercises must also test the separate
-platform PostgreSQL PITR procedure; its proposed 15-minute RPO and four-hour RTO
-remain subject to business-owner approval.
+restored. The quarterly drill also reads back a platform backup.
 
-Run `tests/backup-s3-smoke.sh` after changing the helper image or S3 client. It
-uses an isolated MinIO network to exercise encrypted upload/download and proves
-that a wrong age key and modified ciphertext are rejected.
+`tests/backup-s3-smoke.sh` runs in CI on main; run it after changing the helper
+image, the S3 client or `deploy/platform-backup.sh`. Against a throwaway S3
+server it exercises encrypted upload and download, proves that a wrong age key
+and modified ciphertext are rejected, and restores a platform backup onto a
+fresh PostgreSQL.
 
 A restore is successful only when:
 

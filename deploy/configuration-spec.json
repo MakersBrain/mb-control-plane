@@ -511,6 +511,13 @@
       "control_privacy_export_key",
       "privacy_driver_token"
     ],
+    "platform-backup": [
+      "control_postgres_password",
+      "rauthy_postgres_password",
+      "backup_s3_access_key_id",
+      "backup_s3_secret_access_key",
+      "backup_age_recipient"
+    ],
     "cloudflared": [
       "cloudflare_tunnel_token"
     ]

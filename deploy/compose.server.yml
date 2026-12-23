@@ -76,6 +76,8 @@ services:
     image: ${PAPERLESS_IMAGE:?PAPERLESS_IMAGE is required on a server}
   backup-image:
     image: ${BACKUP_IMAGE:?BACKUP_IMAGE is required on a server}
+  platform-backup:
+    image: ${BACKUP_IMAGE:?BACKUP_IMAGE is required on a server}
 
 volumes:
   mail-journal:

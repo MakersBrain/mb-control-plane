@@ -330,6 +330,8 @@ jobs:
         env:
           CHROME: /usr/bin/google-chrome
         run: make dev-e2e SLUG=ci-e2e
+      - name: Back up and restore against a throwaway S3 server
+        run: ./tests/backup-s3-smoke.sh
       # The control, paperless and backup images are rebuilt from the same
       # inputs, so every layer comes from the cache of the images just tested
       # and only the labels are added. The web image bakes its URLs at build

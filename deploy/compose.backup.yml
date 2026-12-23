@@ -1,4 +1,5 @@
-# Nightly encrypted S3 backups of every workshop. Servers always use this
+# Nightly encrypted S3 backups: of every workshop, by the worker, and of the
+# control and Rauthy databases, by platform-backup. Servers always use this
 # overlay; in development `make dev BACKUP=1` adds it. Set the BACKUP_S3_*,
 # RESTORE_S3_*, BACKUP_AGE_RECIPIENT and BACKUP_ENCRYPTION_KEY_ID settings in
 # deploy/.env, and point WORKSPACE_RECOVERY_SECRET_SOURCE at a 0700 directory
@@ -13,3 +14,34 @@ services:
   worker:
     environment:
       CONTROL_BACKUP_SCHEDULER_ENABLED: "true"
+
+  platform-backup:
+    image: ${BACKUP_IMAGE:-mb-control-backup:local}
+    build:
+      context: .
+      dockerfile: Backup.Dockerfile
+    command: ["platform-backup.sh"]
+    init: true
+    environment:
+      CONTROL_RELEASE_ID: ${CONTROL_RELEASE_ID:?CONTROL_RELEASE_ID is required}
+      S3_ENDPOINT: ${BACKUP_S3_ENDPOINT:-}
+      S3_BUCKET: ${BACKUP_S3_BUCKET:-}
+      AWS_DEFAULT_REGION: ${BACKUP_S3_REGION:-}
+      BACKUP_ENCRYPTION_KEY_ID: ${BACKUP_ENCRYPTION_KEY_ID:-}
+    secrets:
+      - control_postgres_password
+      - rauthy_postgres_password
+      - backup_s3_access_key_id
+      - backup_s3_secret_access_key
+      - backup_age_recipient
+    depends_on:
+      postgres: {condition: service_healthy}
+      control-migrate: {condition: service_completed_successfully}
+      rauthy: {condition: service_started}
+    # Unhealthy when the newest good backup is over 26 hours old.
+    healthcheck:
+      test: ["CMD-SHELL", "find /tmp/platform-backup-ok -mmin -1560 | grep -q ."]
+      interval: 5m
+      start_period: 10m
+      start_interval: 10s
+    restart: unless-stopped

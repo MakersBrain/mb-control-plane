@@ -50,6 +50,9 @@ dropdb "$drill"
 For a workshop with Documents, repeat the dump and archive checks for the
 `paperless/` components.
 
+Then read back the newest platform backup: steps 2 and 3 of
+[restore-platform-databases.md](restore-platform-databases.md).
+
 ## Pass and record
 
 The drill passes when the commit marker exists, the manifest decrypts, the
