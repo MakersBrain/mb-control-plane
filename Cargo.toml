@@ -95,10 +95,6 @@ name = "control-driver"
 path = "src/bin/control-driver.rs"
 
 [[bin]]
-name = "control-backup-scheduler"
-path = "src/bin/control-backup-scheduler.rs"
-
-[[bin]]
 name = "document-extraction-broker"
 path = "src/bin/document-extraction-broker.rs"
 

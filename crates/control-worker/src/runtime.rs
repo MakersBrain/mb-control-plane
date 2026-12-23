@@ -19,12 +19,18 @@ use control_privacy_crypto::{ErasureSubjectDecryptor, PrivacyArtifacts};
 use control_process_runtime::shutdown_signal;
 use thiserror::Error;
 
+/// Stable service name of the worker process.
+pub const SERVICE_NAME: &str = "mb-control-worker";
+
+/// Database connections shared by every queue loop and the backup scheduler.
+const WORKER_POOL_SIZE: u32 = 32;
+
 /// Opens the worker's durable store from the startup-owned database URL.
 ///
 /// The URL is consumed at this boundary and is never retained by the caller;
 /// connection failures remain the package's bounded database adapter error.
 pub async fn connect_store(database_url: Box<str>) -> Result<Store, WorkerConfigError> {
-    Store::connect(&database_url)
+    Store::connect_with_pool_size(&database_url, WORKER_POOL_SIZE)
         .await
         .map_err(|_| WorkerConfigError::DatabaseAdapter)
 }
@@ -37,14 +43,8 @@ pub async fn connect_store(database_url: Box<str>) -> Result<Store, WorkerConfig
 pub async fn from_startup_inputs(
     inputs: WorkerStartupInputs,
     trace: WorkerTraceHooks,
-) -> Result<
-    (
-        WorkerRuntime<control_privacy_crypto::PrivacyCrypto>,
-        Box<str>,
-    ),
-    WorkerConfigError,
-> {
-    let (database_url, release_id, runtime, queue) = inputs.into_parts();
+) -> Result<WorkerRuntime<control_privacy_crypto::PrivacyCrypto>, WorkerConfigError> {
+    let (database_url, release_id, runtime) = inputs.into_parts();
     let trace_context = Arc::clone(&trace.current);
     let (config, privacy_inputs) = crate::runtime_config::WorkerRuntimeConfig::from_startup_inputs(
         runtime,
@@ -53,85 +53,43 @@ pub async fn from_startup_inputs(
     )?;
     let privacy_crypto = prepare_privacy_crypto(privacy_inputs)?;
     let store = connect_store(database_url).await?;
-    Ok((
-        WorkerRuntime::new(store, config, privacy_crypto, trace),
-        queue,
-    ))
+    Ok(WorkerRuntime::new(store, config, privacy_crypto, trace))
 }
 
 /// Bounded process-level worker startup or runtime failure.
 ///
 /// The process binary uses this value only to select its exit status and
-/// stable, non-sensitive diagnostic class.  Configuration and runtime
-/// details never cross the package boundary.
+/// stable, non-sensitive diagnostic class. Configuration and runtime details
+/// never cross the package boundary.
 #[derive(Debug, Error)]
 pub enum WorkerProcessError {
-    /// The worker queue argument was omitted.
-    #[error("worker queue argument is missing")]
-    QueueArgumentMissing,
-    /// The worker queue is outside the closed dispatch set.
-    #[error("worker queue argument is invalid")]
-    QueueArgumentInvalid,
-    /// The queue's process identity violates the startup contract.
+    /// The process environment violates the startup contract.
     #[error("worker startup contract is invalid")]
-    StartupContractInvalid {
-        /// Service name selected from the validated queue.
-        service_name: &'static str,
-    },
+    StartupContractInvalid,
     /// Startup configuration could not be resolved or validated.
     #[error("worker configuration is invalid")]
-    Configuration {
-        /// Service name selected from the validated queue.
-        service_name: &'static str,
-    },
+    Configuration,
     /// Worker telemetry could not be initialized.
     #[error("worker telemetry initialization failed")]
-    Telemetry {
-        /// Service name selected from the validated queue.
-        service_name: &'static str,
-    },
+    Telemetry,
     /// The worker database adapter could not connect.
     #[error("worker database connection failed")]
-    Database {
-        /// Service name selected from the validated queue.
-        service_name: &'static str,
-    },
-    /// The supervised worker stopped with a bounded runtime failure.
+    Database,
+    /// A queue loop or the scheduler stopped with a bounded runtime failure.
     #[error("worker runtime failed")]
-    Runtime {
-        /// Service name selected from the validated queue.
-        service_name: &'static str,
-        #[source]
-        /// Underlying bounded runtime failure.
-        error: crate::runner::WorkerRunError,
-    },
+    Runtime(#[source] crate::runner::WorkerRunError),
 }
 
 impl WorkerProcessError {
-    /// Returns the stable service name for process-boundary diagnostics.
-    #[must_use]
-    pub fn service_name(&self) -> &'static str {
-        match self {
-            Self::QueueArgumentMissing | Self::QueueArgumentInvalid => "mb-control-worker",
-            Self::StartupContractInvalid { service_name }
-            | Self::Configuration { service_name }
-            | Self::Telemetry { service_name }
-            | Self::Database { service_name }
-            | Self::Runtime { service_name, .. } => service_name,
-        }
-    }
-
     /// Returns the stable diagnostic class for this failure.
     #[must_use]
     pub fn error_class(&self) -> &'static str {
         match self {
-            Self::QueueArgumentMissing => "queue_argument_missing",
-            Self::QueueArgumentInvalid => "queue_argument_invalid",
-            Self::StartupContractInvalid { .. } => "startup_contract_invalid",
-            Self::Configuration { .. } => "configuration_invalid",
-            Self::Telemetry { .. } => "telemetry_initialization_failed",
-            Self::Database { .. } => "database",
-            Self::Runtime { error, .. } => match error {
+            Self::StartupContractInvalid => "startup_contract_invalid",
+            Self::Configuration => "configuration_invalid",
+            Self::Telemetry => "telemetry_initialization_failed",
+            Self::Database => "database",
+            Self::Runtime(error) => match error {
                 crate::runner::WorkerRunError::Persistence => "database",
                 crate::runner::WorkerRunError::RegistrationLost => "worker_registration_lost",
                 crate::runner::WorkerRunError::ShutdownSignal => "shutdown_signal_failed",
@@ -140,68 +98,99 @@ impl WorkerProcessError {
     }
 }
 
-/// Runs the complete worker application from its process argument.
+fn startup_error(error: WorkerConfigError) -> WorkerProcessError {
+    match error {
+        WorkerConfigError::DatabaseAdapter => WorkerProcessError::Database,
+        WorkerConfigError::Telemetry => WorkerProcessError::Telemetry,
+        _ => WorkerProcessError::Configuration,
+    }
+}
+
+/// Runs the worker: every durable queue and the backup scheduler, in one
+/// process, until a shutdown signal.
 ///
-/// Queue validation precedes all I/O.  Configuration is then resolved,
-/// telemetry initialized, and the package-owned runtime constructed before
-/// the supervised loop begins.  The telemetry guard is held for the entire
-/// runtime by this function, while the process binary supplies only the
-/// initializer and tracing capabilities.
+/// Configuration is resolved and telemetry initialized before the database
+/// connection opens. The telemetry guard is held for the whole run.
 pub async fn run_process<T, E, F>(
-    queue: Option<String>,
     trace: WorkerTraceHooks,
+    scheduler_trace_context: fn() -> control_persistence::W3cTraceContext,
     initialize_telemetry: F,
 ) -> Result<(), WorkerProcessError>
 where
     F: FnOnce(&'static str) -> Result<T, E>,
 {
-    let Some(queue) = queue else {
-        return Err(WorkerProcessError::QueueArgumentMissing);
-    };
-    let process = crate::config::process_for_queue(&queue)
-        .map_err(|_| WorkerProcessError::QueueArgumentInvalid)?;
-    if control_process_runtime::startup_config::validate_process(process.process_name).is_err() {
-        return Err(WorkerProcessError::StartupContractInvalid {
-            service_name: process.service_name,
-        });
+    if control_process_runtime::startup_config::validate_process("worker").is_err() {
+        return Err(WorkerProcessError::StartupContractInvalid);
     }
-    let startup_inputs = crate::config::WorkerStartupInputs::from_environment(&queue).map_err(
-        |error| match error {
-            crate::config::WorkerConfigError::DatabaseAdapter => WorkerProcessError::Database {
-                service_name: process.service_name,
-            },
-            crate::config::WorkerConfigError::Telemetry => WorkerProcessError::Telemetry {
-                service_name: process.service_name,
-            },
-            _ => WorkerProcessError::Configuration {
-                service_name: process.service_name,
-            },
-        },
-    )?;
+    let startup_inputs = WorkerStartupInputs::from_environment().map_err(startup_error)?;
+    let backup_config = crate::backup_scheduler::BackupSchedulerConfig::from_environment()
+        .map_err(|_| WorkerProcessError::Configuration)?;
     let _telemetry =
-        initialize_telemetry(process.service_name).map_err(|_| WorkerProcessError::Telemetry {
-            service_name: process.service_name,
-        })?;
-    let (runtime, validated_queue) =
-        from_startup_inputs(startup_inputs, trace)
-            .await
-            .map_err(|error| match error {
-                WorkerConfigError::DatabaseAdapter => WorkerProcessError::Database {
-                    service_name: process.service_name,
-                },
-                WorkerConfigError::Telemetry => WorkerProcessError::Telemetry {
-                    service_name: process.service_name,
-                },
-                _ => WorkerProcessError::Configuration {
-                    service_name: process.service_name,
-                },
-            })?;
-    run_and_report(&runtime, &validated_queue)
+        initialize_telemetry(SERVICE_NAME).map_err(|_| WorkerProcessError::Telemetry)?;
+    let runtime = from_startup_inputs(startup_inputs, trace)
         .await
-        .map_err(|error| WorkerProcessError::Runtime {
-            service_name: process.service_name,
-            error,
-        })
+        .map_err(startup_error)?;
+    let scheduler = crate::backup_scheduler::BackupScheduler::new(
+        runtime.store.clone(),
+        scheduler_trace_context,
+    );
+    run_all(&runtime, &scheduler, backup_config, async {
+        shutdown_signal().await.map(|_| ()).map_err(|_| ())
+    })
+    .await
+    .map_err(WorkerProcessError::Runtime)
+}
+
+/// Runs every queue loop and the backup scheduler concurrently in this task.
+///
+/// The shutdown future is broadcast to every loop; each one finishes or drops
+/// its in-flight operation and returns. The first loop failure stops the
+/// process, and the remaining loops are dropped with it: their leases expire
+/// and another worker picks the operations up.
+pub async fn run_all<P, S>(
+    runtime: &WorkerRuntime<P>,
+    scheduler: &crate::backup_scheduler::BackupScheduler,
+    backup_config: crate::backup_scheduler::BackupSchedulerConfig,
+    shutdown: S,
+) -> Result<(), crate::runner::WorkerRunError>
+where
+    P: PrivacyArtifacts + ErasureSubjectDecryptor,
+    S: std::future::Future<Output = Result<(), ()>>,
+{
+    use crate::runner::WorkerRunError;
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let wait = |mut stopped: tokio::sync::watch::Receiver<bool>| async move {
+        stopped
+            .wait_for(|stop| *stop)
+            .await
+            .map(|_| ())
+            .map_err(|_| ())
+    };
+    let queues = futures_util::future::try_join_all(
+        crate::queue_policy::WORKER_QUEUES
+            .iter()
+            .map(|queue| crate::runner::run(runtime, queue, wait(stopped.clone()))),
+    );
+    let backups = async {
+        crate::backup_scheduler::run(scheduler, backup_config, wait(stopped.clone()))
+            .await
+            .map_err(|_| WorkerRunError::ShutdownSignal)
+    };
+    let signal = async {
+        let result = shutdown.await;
+        let _ = stop.send(true);
+        result.map_err(|()| WorkerRunError::ShutdownSignal)
+    };
+    let result = tokio::try_join!(queues, backups, signal).map(|_| ());
+    if let Err(error) = &result {
+        let error_class = match error {
+            WorkerRunError::Persistence => "database",
+            WorkerRunError::RegistrationLost => "worker_registration_lost",
+            WorkerRunError::ShutdownSignal => "shutdown_signal_failed",
+        };
+        tracing::error!(error_class, "worker stopped unexpectedly");
+    }
+    result
 }
 
 /// Root-supplied tracing operations needed by the package runtime.
@@ -947,45 +936,6 @@ impl<P> WorkerRuntime<P> {
     }
 }
 
-/// Runs one concrete worker until shutdown or a bounded runtime failure.
-pub async fn run<P>(
-    runtime: &WorkerRuntime<P>,
-    queue: &str,
-) -> Result<(), crate::runner::WorkerRunError>
-where
-    P: PrivacyArtifacts + ErasureSubjectDecryptor,
-{
-    crate::runner::run(runtime, queue, async {
-        shutdown_signal().await.map(|_| ()).map_err(|_| ())
-    })
-    .await
-}
-
-/// Runs one worker and emits only the bounded failure class at the process
-/// boundary.
-///
-/// The executable still decides its exit code, but the application package
-/// owns the runtime failure policy and never needs an `anyhow` error chain to
-/// report a worker failure.
-pub async fn run_and_report<P>(
-    runtime: &WorkerRuntime<P>,
-    queue: &str,
-) -> Result<(), crate::runner::WorkerRunError>
-where
-    P: PrivacyArtifacts + ErasureSubjectDecryptor,
-{
-    let result = run(runtime, queue).await;
-    if let Err(error) = &result {
-        let error_class = match error {
-            crate::runner::WorkerRunError::Persistence => "database",
-            crate::runner::WorkerRunError::RegistrationLost => "worker_registration_lost",
-            crate::runner::WorkerRunError::ShutdownSignal => "shutdown_signal_failed",
-        };
-        tracing::error!(error_class, "worker stopped unexpectedly");
-    }
-    result
-}
-
 fn tenant_domain(config: &WorkerRuntimeConfig) -> Result<&str, IntegrationError> {
     config
         .tenant_domain()
@@ -1014,31 +964,15 @@ mod process_tests {
     use crate::runner::WorkerRunError;
 
     #[test]
-    fn process_boundary_errors_keep_service_and_class_stable() {
-        let cases = [
+    fn process_boundary_errors_keep_their_class() {
+        for (error, class) in [
+            (WorkerProcessError::Configuration, "configuration_invalid"),
             (
-                WorkerProcessError::QueueArgumentMissing,
-                "mb-control-worker",
-                "queue_argument_missing",
-            ),
-            (
-                WorkerProcessError::Configuration {
-                    service_name: "mb-worker-invoice",
-                },
-                "mb-worker-invoice",
-                "configuration_invalid",
-            ),
-            (
-                WorkerProcessError::Runtime {
-                    service_name: "mb-worker-release",
-                    error: WorkerRunError::RegistrationLost,
-                },
-                "mb-worker-release",
+                WorkerProcessError::Runtime(WorkerRunError::RegistrationLost),
                 "worker_registration_lost",
             ),
-        ];
-        for (error, service, class) in cases {
-            assert_eq!(error.service_name(), service);
+            (WorkerProcessError::Database, "database"),
+        ] {
             assert_eq!(error.error_class(), class);
         }
     }

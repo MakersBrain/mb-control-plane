@@ -7,16 +7,6 @@ use control_privacy_crypto::PrivacyCryptoInputs;
 use control_runtime_secrets::{SecretResolutionError, SecretString};
 use thiserror::Error;
 
-use crate::queue_policy::{self, UnsupportedQueue};
-
-/// Resolves the stable process identity for a worker queue at the package
-/// boundary, keeping queue policy out of process binaries.
-pub fn process_for_queue(
-    queue: &str,
-) -> Result<crate::queue_policy::WorkerProcess, UnsupportedQueue> {
-    crate::queue_policy::WorkerProcess::from_queue(queue)
-}
-
 /// Constructs the optional privacy capability from validated startup inputs.
 ///
 /// This conversion is kept in the worker package so process binaries only
@@ -35,9 +25,6 @@ pub fn prepare_privacy_crypto(
 /// A bounded worker startup/configuration failure that never includes values.
 #[derive(Debug, Error)]
 pub enum WorkerConfigError {
-    /// The queue is not part of the closed worker dispatch set.
-    #[error(transparent)]
-    UnsupportedQueue(#[from] UnsupportedQueue),
     /// A named startup setting was absent.
     #[error("worker startup setting {0} is required")]
     Missing(&'static str),
@@ -50,7 +37,7 @@ pub enum WorkerConfigError {
     /// A composition-owned database adapter could not connect.
     #[error("worker database connection failed")]
     DatabaseAdapter,
-    /// Composition could not construct queue-specific authenticated clients.
+    /// Composition could not construct the authenticated clients.
     #[error("worker runtime configuration is invalid")]
     RuntimeAdapter,
     /// Composition could not initialize telemetry.
@@ -64,34 +51,33 @@ pub enum WorkerConfigError {
 /// implementation. Resolved secrets are consumed only by
 /// [`WorkerStartupInputs::into_parts`].
 pub struct WorkerStartupInputs {
-    queue: Box<str>,
     release_id: Box<str>,
     database_url: Box<str>,
     runtime: WorkerRuntimeInputs,
 }
 
-/// Queue-specific validated settings consumed by the root composition adapter.
+/// Validated settings of every worker queue, consumed by runtime composition.
 ///
 /// Sensitive fields are private or available only by-value, and this type
 /// intentionally has no `Debug` implementation.
 pub struct WorkerRuntimeInputs {
-    /// Validated tenant routing suffix, when owned by this queue.
+    /// Validated tenant routing suffix.
     tenant_domain: Option<String>,
-    /// Invoice extraction limits, when owned by this queue.
+    /// Invoice extraction limits.
     invoice_extraction: Option<InvoiceExtractionInputs>,
-    /// Inventory extraction limits, when owned by this queue.
+    /// Inventory extraction limits.
     inventory_extraction: Option<InventoryExtractionInputs>,
-    /// Extraction broker endpoint and bearer, when owned by this queue.
+    /// Extraction broker endpoint and bearer.
     extraction_broker: Option<AuthenticatedEndpointInputs>,
-    /// Mail gateway and invitation settings, when owned by this queue.
+    /// Mail gateway and invitation settings.
     email_delivery: Option<EmailDeliveryInputs>,
-    /// Deployment driver settings, when owned by this queue.
+    /// Deployment driver settings.
     deployment_driver: Option<AuthenticatedEndpointInputs>,
-    /// Privacy driver settings, when owned by this queue.
+    /// Privacy driver settings.
     privacy_driver: Option<AuthenticatedEndpointInputs>,
-    /// Custom-hostname provider credentials, when owned by this queue.
+    /// Custom-hostname provider credentials, when that provider is configured.
     custom_hostname_provider: Option<CustomHostnameInputs>,
-    /// Rauthy administration endpoint and API key, when owned by this queue.
+    /// Rauthy administration endpoint and API key.
     rauthy: Option<RauthyInputs>,
     privacy_crypto: Option<PrivacyCryptoInputs>,
     email_domain_provider: Option<EmailDomainProviderInputs>,
@@ -113,7 +99,7 @@ pub type WorkerRuntimeComponents = (
 );
 
 impl WorkerRuntimeInputs {
-    /// Consumes validated runtime inputs into their queue-owned components.
+    /// Consumes validated runtime inputs into their components.
     #[must_use]
     pub fn into_components(self) -> WorkerRuntimeComponents {
         (
@@ -211,16 +197,15 @@ pub struct EmailDomainProviderInputs {
 }
 
 impl WorkerStartupInputs {
-    /// Resolves the minimum queue-owned settings and secrets from process
-    /// composition. Queue validation always precedes every environment read.
+    /// Resolves the settings and secrets of every worker queue from the
+    /// process environment.
     ///
     /// # Errors
     ///
-    /// Returns [`WorkerConfigError`] for an unsupported queue, absent or
-    /// malformed settings, or bounded secret-resolution failure.
-    pub fn from_environment(queue: &str) -> Result<Self, WorkerConfigError> {
+    /// Returns [`WorkerConfigError`] for absent or malformed settings, or a
+    /// bounded secret-resolution failure.
+    pub fn from_environment() -> Result<Self, WorkerConfigError> {
         Self::from_lookups(
-            queue,
             &|name| control_runtime_secrets::configuration(name).map_err(WorkerConfigError::Secret),
             &|name| {
                 control_runtime_secrets::environment(name)
@@ -231,11 +216,9 @@ impl WorkerStartupInputs {
     }
 
     fn from_lookups(
-        queue: &str,
         configuration: &dyn Fn(&'static str) -> Result<Option<String>, WorkerConfigError>,
         secret: &dyn Fn(&'static str) -> Result<Option<SecretString>, WorkerConfigError>,
     ) -> Result<Self, WorkerConfigError> {
-        queue_policy::validate_queue(queue)?;
         let database_url = required_secret(secret, "CONTROL_DATABASE_URL")?
             .expose_for_construction()
             .into_boxed_str();
@@ -246,9 +229,8 @@ impl WorkerStartupInputs {
         {
             return Err(WorkerConfigError::Invalid("CONTROL_RELEASE_ID"));
         }
-        let runtime = load_runtime(queue, configuration, secret)?;
+        let runtime = load_runtime(configuration, secret)?;
         Ok(Self {
-            queue: queue.into(),
             release_id: release_id.into(),
             database_url,
             runtime,
@@ -257,15 +239,14 @@ impl WorkerStartupInputs {
 
     /// Consumes the validated startup capabilities for process composition.
     #[must_use]
-    pub fn into_parts(self) -> (Box<str>, Box<str>, WorkerRuntimeInputs, Box<str>) {
+    pub fn into_parts(self) -> (Box<str>, Box<str>, WorkerRuntimeInputs) {
         let WorkerStartupInputs {
             database_url,
-            queue,
             release_id,
             runtime,
         } = self;
-        tracing::debug!(queue = queue.as_ref(), "worker startup inputs validated");
-        (database_url, release_id, runtime, queue)
+        tracing::debug!("worker startup inputs validated");
+        (database_url, release_id, runtime)
     }
 }
 
@@ -301,152 +282,147 @@ fn validate_database_url(value: &str) -> Result<(), WorkerConfigError> {
 }
 
 fn load_runtime(
-    queue: &str,
     configuration: &dyn Fn(&'static str) -> Result<Option<String>, WorkerConfigError>,
     secret: &dyn Fn(&'static str) -> Result<Option<SecretString>, WorkerConfigError>,
 ) -> Result<WorkerRuntimeInputs, WorkerConfigError> {
-    let tenant_domain = queue_policy::requires_tenant_domain(queue)
-        .then(|| {
-            parse_tenant_domain(required_configuration(
-                configuration,
-                "CONTROL_TENANT_DOMAIN",
-            )?)
+    let tenant_domain = parse_tenant_domain(required_configuration(
+        configuration,
+        "CONTROL_TENANT_DOMAIN",
+    )?)?;
+    let invoice_extraction = load_invoice(configuration)?;
+    let inventory_extraction = load_inventory(configuration)?;
+    let extraction_broker = authenticated_endpoint(
+        configuration,
+        secret,
+        "CONTROL_EXTRACTION_BROKER_URL",
+        "CONTROL_EXTRACTION_BROKER_TOKEN",
+        None,
+    )?;
+    let email_delivery = load_email(configuration, secret)?;
+    let deployment_driver = authenticated_endpoint(
+        configuration,
+        secret,
+        "CONTROL_DEPLOYMENT_DRIVER_URL",
+        "CONTROL_DEPLOYMENT_DRIVER_TOKEN",
+        Some("CONTROL_DEPLOYMENT_DRIVER_SOCKET"),
+    )?;
+    let privacy_driver = authenticated_endpoint(
+        configuration,
+        secret,
+        "CONTROL_PRIVACY_DRIVER_URL",
+        "CONTROL_PRIVACY_DRIVER_TOKEN",
+        Some("CONTROL_DEPLOYMENT_DRIVER_SOCKET"),
+    )?;
+    // Custom shop domains and branded email domains are optional providers:
+    // when none of a provider's settings is present, its reconciliation is off.
+    let custom_hostname_provider = optional_provider(
+        configuration,
+        secret,
+        &["CONTROL_CLOUDFLARE_ZONE_ID"],
+        &["CONTROL_CLOUDFLARE_API_TOKEN"],
+    )?
+    .then(|| {
+        let token = required_secret(secret, "CONTROL_CLOUDFLARE_API_TOKEN")?;
+        let token_value = token.expose_for_construction();
+        validate_provider_component("CONTROL_CLOUDFLARE_API_TOKEN", &token_value, 512)?;
+        let zone_id = required_configuration(configuration, "CONTROL_CLOUDFLARE_ZONE_ID")?;
+        validate_provider_component("CONTROL_CLOUDFLARE_ZONE_ID", &zone_id, 64)?;
+        Ok::<_, WorkerConfigError>(CustomHostnameInputs {
+            token: token_value.into_boxed_str(),
+            zone_id,
         })
-        .transpose()?;
-    let invoice_extraction = queue_policy::requires_invoice_extraction(queue)
-        .then(|| load_invoice(configuration))
-        .transpose()?;
-    let inventory_extraction = queue_policy::requires_inventory_extraction(queue)
-        .then(|| load_inventory(configuration))
-        .transpose()?;
-    let extraction_broker = queue_policy::requires_extraction_broker(queue)
-        .then(|| {
-            authenticated_endpoint(
-                configuration,
-                secret,
-                "CONTROL_EXTRACTION_BROKER_URL",
-                "CONTROL_EXTRACTION_BROKER_TOKEN",
-                None,
-            )
+    })
+    .transpose()?;
+    let rauthy = {
+        let url = absolute_http_url(
+            "CONTROL_RAUTHY_ADMIN_URL",
+            &required_configuration(configuration, "CONTROL_RAUTHY_ADMIN_URL")?,
+        )?;
+        let key = required_secret(secret, "CONTROL_RAUTHY_ADMIN_KEY")?;
+        validate_header_with_prefix("CONTROL_RAUTHY_ADMIN_KEY", "API-Key ", key).map(|key| {
+            RauthyInputs {
+                url,
+                key: key.expose_for_construction().into_boxed_str(),
+            }
+        })?
+    };
+    let privacy_crypto = load_privacy_crypto(configuration, secret)?;
+    let email_domain_provider = optional_provider(
+        configuration,
+        secret,
+        &["CONTROL_MAIL_SCW_PROJECT_ID", "CONTROL_MAIL_SNS_TOPIC_ARN"],
+        &["CONTROL_MAIL_SCW_SECRET_KEY"],
+    )?
+    .then(|| {
+        let token = required_secret(secret, "CONTROL_MAIL_SCW_SECRET_KEY")?;
+        let project_id = required_configuration(configuration, "CONTROL_MAIL_SCW_PROJECT_ID")?
+            .parse()
+            .map_err(|_| WorkerConfigError::Invalid("CONTROL_MAIL_SCW_PROJECT_ID"))?;
+        let topic_arn = required_configuration(configuration, "CONTROL_MAIL_SNS_TOPIC_ARN")?;
+        Ok::<_, WorkerConfigError>(EmailDomainProviderInputs {
+            token: token.expose_for_construction().into_boxed_str(),
+            project_id,
+            topic_arn,
         })
-        .transpose()?;
-    let email_delivery = queue_policy::requires_email_delivery(queue)
-        .then(|| load_email(configuration, secret))
-        .transpose()?;
-    let deployment_driver = queue_policy::requires_deployment_driver(queue)
-        .then(|| {
-            authenticated_endpoint(
-                configuration,
-                secret,
-                "CONTROL_DEPLOYMENT_DRIVER_URL",
-                "CONTROL_DEPLOYMENT_DRIVER_TOKEN",
-                Some("CONTROL_DEPLOYMENT_DRIVER_SOCKET"),
-            )
-        })
-        .transpose()?;
-    let privacy_driver = queue_policy::requires_privacy_driver(queue)
-        .then(|| {
-            authenticated_endpoint(
-                configuration,
-                secret,
-                "CONTROL_PRIVACY_DRIVER_URL",
-                "CONTROL_PRIVACY_DRIVER_TOKEN",
-                Some("CONTROL_DEPLOYMENT_DRIVER_SOCKET"),
-            )
-        })
-        .transpose()?;
-    let custom_hostname_provider = queue_policy::requires_custom_hostname_provider(queue)
-        .then(|| {
-            let token = required_secret(secret, "CONTROL_CLOUDFLARE_API_TOKEN")?;
-            let token_value = token.expose_for_construction();
-            validate_provider_component("CONTROL_CLOUDFLARE_API_TOKEN", &token_value, 512)?;
-            let zone_id = required_configuration(configuration, "CONTROL_CLOUDFLARE_ZONE_ID")?;
-            validate_provider_component("CONTROL_CLOUDFLARE_ZONE_ID", &zone_id, 64)?;
-            Ok::<_, WorkerConfigError>(CustomHostnameInputs {
-                token: token_value.into_boxed_str(),
-                zone_id,
-            })
-        })
-        .transpose()?;
-    let rauthy = queue_policy::requires_rauthy(queue)
-        .then(|| {
-            let url = absolute_http_url(
-                "CONTROL_RAUTHY_ADMIN_URL",
-                &required_configuration(configuration, "CONTROL_RAUTHY_ADMIN_URL")?,
-            )?;
-            let key = required_secret(secret, "CONTROL_RAUTHY_ADMIN_KEY")?;
-            validate_header_with_prefix("CONTROL_RAUTHY_ADMIN_KEY", "API-Key ", key).map(|key| {
-                RauthyInputs {
-                    url,
-                    key: key.expose_for_construction().into_boxed_str(),
-                }
-            })
-        })
-        .transpose()?;
-    let privacy_crypto = queue_policy::requires_privacy_lookup_crypto(queue)
-        .then(|| load_privacy_crypto(queue, configuration, secret))
-        .transpose()?;
-    let email_domain_provider = queue_policy::requires_email_domain_provider(queue)
-        .then(|| {
-            let token = required_secret(secret, "CONTROL_MAIL_SCW_SECRET_KEY")?;
-            let project_id = required_configuration(configuration, "CONTROL_MAIL_SCW_PROJECT_ID")?
-                .parse()
-                .map_err(|_| WorkerConfigError::Invalid("CONTROL_MAIL_SCW_PROJECT_ID"))?;
-            let topic_arn = required_configuration(configuration, "CONTROL_MAIL_SNS_TOPIC_ARN")?;
-            Ok::<_, WorkerConfigError>(EmailDomainProviderInputs {
-                token: token.expose_for_construction().into_boxed_str(),
-                project_id,
-                topic_arn,
-            })
-        })
-        .transpose()?;
+    })
+    .transpose()?;
     Ok(WorkerRuntimeInputs {
-        tenant_domain,
-        invoice_extraction,
-        inventory_extraction,
-        extraction_broker,
-        email_delivery,
-        deployment_driver,
-        privacy_driver,
+        tenant_domain: Some(tenant_domain),
+        invoice_extraction: Some(invoice_extraction),
+        inventory_extraction: Some(inventory_extraction),
+        extraction_broker: Some(extraction_broker),
+        email_delivery: Some(email_delivery),
+        deployment_driver: Some(deployment_driver),
+        privacy_driver: Some(privacy_driver),
         custom_hostname_provider,
-        rauthy,
-        privacy_crypto,
+        rauthy: Some(rauthy),
+        privacy_crypto: Some(privacy_crypto),
         email_domain_provider,
     })
 }
 
+/// Whether an optional provider is configured: any of its settings or
+/// secrets is non-empty. A partly configured provider then fails on the
+/// first missing value instead of being silently disabled.
+fn optional_provider(
+    configuration: &dyn Fn(&'static str) -> Result<Option<String>, WorkerConfigError>,
+    secret: &dyn Fn(&'static str) -> Result<Option<SecretString>, WorkerConfigError>,
+    settings: &[&'static str],
+    secrets: &[&'static str],
+) -> Result<bool, WorkerConfigError> {
+    for name in settings {
+        if optional_configuration(configuration, name)?.is_some() {
+            return Ok(true);
+        }
+    }
+    for name in secrets {
+        if secret(name)?.is_some_and(|value| !value.expose_for_construction().trim().is_empty()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn load_privacy_crypto(
-    queue: &str,
     configuration: &dyn Fn(&'static str) -> Result<Option<String>, WorkerConfigError>,
     secret: &dyn Fn(&'static str) -> Result<Option<SecretString>, WorkerConfigError>,
 ) -> Result<PrivacyCryptoInputs, WorkerConfigError> {
     let lookup_key_id = required_configuration(configuration, "CONTROL_PRIVACY_LOOKUP_KEY_ID")?;
     validate_key_id(&lookup_key_id)?;
     let lookup_key = required_secret(secret, "CONTROL_PRIVACY_LOOKUP_KEY")?;
-    let export = queue_policy::requires_privacy_export_crypto(queue);
-    let export_key_id = export
-        .then(|| required_configuration(configuration, "CONTROL_PRIVACY_EXPORT_KEY_ID"))
-        .transpose()?;
-    if let Some(value) = &export_key_id {
-        validate_key_id(value)?;
-    }
-    let export_key = export
-        .then(|| required_secret(secret, "CONTROL_PRIVACY_EXPORT_KEY"))
-        .transpose()?;
-    let export_root = export
-        .then(|| {
-            required_configuration(configuration, "CONTROL_PRIVACY_EXPORT_ROOT").map(PathBuf::from)
-        })
-        .transpose()?;
-    if export_root.as_ref().is_some_and(|path| !path.is_absolute()) {
+    let export_key_id = required_configuration(configuration, "CONTROL_PRIVACY_EXPORT_KEY_ID")?;
+    validate_key_id(&export_key_id)?;
+    let export_key = required_secret(secret, "CONTROL_PRIVACY_EXPORT_KEY")?;
+    let export_root = PathBuf::from(required_configuration(
+        configuration,
+        "CONTROL_PRIVACY_EXPORT_ROOT",
+    )?);
+    if !export_root.is_absolute() {
         return Err(WorkerConfigError::Invalid("CONTROL_PRIVACY_EXPORT_ROOT"));
     }
-    let retained_export_keys_file = if export {
+    let retained_export_keys_file =
         optional_configuration(configuration, "CONTROL_PRIVACY_EXPORT_DECRYPTION_KEYS_FILE")?
-            .map(PathBuf::from)
-    } else {
-        None
-    };
+            .map(PathBuf::from);
     if retained_export_keys_file
         .as_ref()
         .is_some_and(|path| !path.is_absolute())
@@ -458,9 +434,9 @@ fn load_privacy_crypto(
     Ok(PrivacyCryptoInputs {
         lookup_key_id,
         lookup_key: lookup_key.expose_for_construction().into_boxed_str(),
-        export_key_id,
-        export_key: export_key.map(|key| key.expose_for_construction().into_boxed_str()),
-        export_root,
+        export_key_id: Some(export_key_id),
+        export_key: Some(export_key.expose_for_construction().into_boxed_str()),
+        export_root: Some(export_root),
         retained_export_keys_file,
     })
 }
@@ -837,29 +813,8 @@ mod tests {
         fn exit(&self, _: &Id) {}
     }
 
-    #[test]
-    fn unsupported_queue_precedes_every_lookup() {
-        let reads = std::cell::Cell::new(0);
-        let result = WorkerStartupInputs::from_lookups(
-            "unsupported",
-            &|_| {
-                reads.set(reads.get() + 1);
-                Ok(None)
-            },
-            &|_| {
-                reads.set(reads.get() + 1);
-                Ok(Some(SecretString::from("unused")))
-            },
-        );
-        assert!(matches!(
-            result,
-            Err(WorkerConfigError::UnsupportedQueue(_))
-        ));
-        assert_eq!(reads.get(), 0);
-    }
-
     fn consume_then_reject(inputs: WorkerStartupInputs) -> WorkerConfigError {
-        let (database_url, _, runtime, _) = inputs.into_parts();
+        let (database_url, _, runtime) = inputs.into_parts();
         drop(database_url);
         let (
             _,
@@ -898,10 +853,8 @@ mod tests {
         WorkerConfigError::DatabaseAdapter
     }
 
-    #[test]
-    fn production_startup_seam_never_formats_or_traces_any_queue_secret_class() {
-        const SENTINEL: &str = "W7-SENTINEL-SECRET-DO-NOT-LOG";
-        let configuration = HashMap::from([
+    fn full_configuration() -> HashMap<&'static str, String> {
+        HashMap::from([
             ("CONTROL_RELEASE_ID", "release-1".to_owned()),
             ("CONTROL_TENANT_DOMAIN", "example.test".to_owned()),
             (
@@ -945,26 +898,51 @@ mod tests {
                 "00000000-0000-0000-0000-000000000001".to_owned(),
             ),
             ("CONTROL_MAIL_SNS_TOPIC_ARN", "topic:test".to_owned()),
-        ]);
+        ])
+    }
+
+    fn full_secret(name: &str) -> String {
+        if name == "CONTROL_DATABASE_URL" {
+            "postgres://worker:secret@db/control".to_owned()
+        } else {
+            "private_token_value_1234".to_owned()
+        }
+    }
+
+    fn load_with(
+        configuration: &HashMap<&'static str, String>,
+        secrets: &HashMap<&'static str, String>,
+    ) -> Result<WorkerStartupInputs, WorkerConfigError> {
+        WorkerStartupInputs::from_lookups(&|name| Ok(configuration.get(name).cloned()), &|name| {
+            Ok(Some(SecretString::new(
+                secrets
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| full_secret(name)),
+            )))
+        })
+    }
+
+    #[test]
+    fn production_startup_seam_never_formats_or_traces_any_secret() {
+        const SENTINEL: &str = "W7-SENTINEL-SECRET-DO-NOT-LOG";
+        let configuration = full_configuration();
         let capture = Captured::default();
         let guard = tracing::subscriber::set_default(capture.clone());
-        for queue in queue_policy::WORKER_QUEUES {
-            let inputs = WorkerStartupInputs::from_lookups(
-                queue,
-                &|name| Ok(configuration.get(name).cloned()),
-                &|name| {
-                    let value = if name == "CONTROL_DATABASE_URL" {
-                        format!("postgres://worker:{SENTINEL}@db/control")
-                    } else {
-                        SENTINEL.to_owned()
-                    };
-                    Ok(Some(SecretString::new(value)))
-                },
-            )
-            .expect("valid startup inputs");
-            let error = consume_then_reject(inputs);
-            assert!(!format!("{error:?} {error}").contains(SENTINEL));
-        }
+        let inputs = WorkerStartupInputs::from_lookups(
+            &|name| Ok(configuration.get(name).cloned()),
+            &|name| {
+                let value = if name == "CONTROL_DATABASE_URL" {
+                    format!("postgres://worker:{SENTINEL}@db/control")
+                } else {
+                    SENTINEL.to_owned()
+                };
+                Ok(Some(SecretString::new(value)))
+            },
+        )
+        .expect("valid startup inputs");
+        let error = consume_then_reject(inputs);
+        assert!(!format!("{error:?} {error}").contains(SENTINEL));
         drop(guard);
         let traced = capture.0.lock().expect("capture lock").clone();
         assert!(!traced.contains(SENTINEL));
@@ -972,10 +950,60 @@ mod tests {
     }
 
     #[test]
-    fn database_validation_precedes_release_and_queue_specific_reads() {
+    fn optional_providers_are_off_when_unset_and_fail_when_partial() {
+        let mut configuration = full_configuration();
+        let mut secrets = HashMap::new();
+        let runtime = load_with(&configuration, &secrets).unwrap().runtime;
+        let parts = runtime.into_components();
+        assert!(parts.7.is_some() && parts.10.is_some());
+
+        for name in [
+            "CONTROL_CLOUDFLARE_ZONE_ID",
+            "CONTROL_MAIL_SCW_PROJECT_ID",
+            "CONTROL_MAIL_SNS_TOPIC_ARN",
+        ] {
+            configuration.remove(name);
+        }
+        secrets.insert("CONTROL_CLOUDFLARE_API_TOKEN", String::new());
+        secrets.insert("CONTROL_MAIL_SCW_SECRET_KEY", " ".to_owned());
+        let runtime = load_with(&configuration, &secrets).unwrap().runtime;
+        let parts = runtime.into_components();
+        assert!(parts.7.is_none() && parts.10.is_none());
+
+        secrets.remove("CONTROL_CLOUDFLARE_API_TOKEN");
+        assert!(matches!(
+            load_with(&configuration, &secrets),
+            Err(WorkerConfigError::Missing("CONTROL_CLOUDFLARE_ZONE_ID"))
+        ));
+    }
+
+    #[test]
+    fn tenant_domain_and_captured_tags_are_validated() {
+        let mut configuration = full_configuration();
+        for bad in ["-", ".example.test", "Exa mple.test", "single"] {
+            configuration.insert("CONTROL_TENANT_DOMAIN", bad.to_owned());
+            assert!(
+                matches!(
+                    load_with(&configuration, &HashMap::new()),
+                    Err(WorkerConfigError::Invalid("CONTROL_TENANT_DOMAIN"))
+                ),
+                "{bad}"
+            );
+        }
+        configuration.insert("CONTROL_TENANT_DOMAIN", "localhost".to_owned());
+        assert!(load_with(&configuration, &HashMap::new()).is_ok());
+        assert_eq!(
+            parse_captured_tag_ids("3, 1,3".to_owned()).unwrap(),
+            vec![1, 3]
+        );
+        assert!(parse_captured_tag_ids("0".to_owned()).is_err());
+        assert!(parse_captured_tag_ids("a".to_owned()).is_err());
+    }
+
+    #[test]
+    fn database_validation_precedes_every_other_read() {
         let reads = std::cell::RefCell::new(Vec::new());
         let result = WorkerStartupInputs::from_lookups(
-            "tenant-provisioning",
             &|name| {
                 reads.borrow_mut().push(name);
                 Ok(Some("release-1".to_owned()))
@@ -994,82 +1022,24 @@ mod tests {
 
     #[test]
     fn required_database_and_bearer_secrets_reject_empty_mounted_values() {
+        let configuration = full_configuration();
         for empty in ["", " \t "] {
-            let database = WorkerStartupInputs::from_lookups(
-                "membership-provisioning",
-                &|name| {
-                    (name == "CONTROL_RELEASE_ID")
-                        .then(|| "release-1".to_owned())
-                        .ok_or(WorkerConfigError::Missing(name))
-                        .map(Some)
-                },
-                &|name| {
-                    (name == "CONTROL_DATABASE_URL")
-                        .then(|| SecretString::from(empty))
-                        .ok_or(WorkerConfigError::Missing(name))
-                        .map(Some)
-                },
-            );
-            assert!(matches!(
-                database,
-                Err(WorkerConfigError::Missing("CONTROL_DATABASE_URL"))
-            ));
-
-            let email = WorkerStartupInputs::from_lookups(
-                "email-delivery",
-                &|name| {
-                    let value = match name {
-                        "CONTROL_RELEASE_ID" => "release-1",
-                        "CONTROL_MAIL_WEBHOOK_URL" => "http://mail:8080/v1/mail",
-                        "CONTROL_PUBLIC_ORIGIN" => "https://control.example.test/",
-                        "CONTROL_INVITATION_SIGNING_KEY_ID" => "current-1",
-                        "CONTROL_INVITATION_SIGNING_KEYS_FILE" => "/run/secrets/invitation.json",
-                        _ => return Ok(None),
-                    };
-                    Ok(Some(value.to_owned()))
-                },
-                &|name| {
-                    let value = match name {
-                        "CONTROL_DATABASE_URL" => "postgres://worker:secret@db/control",
-                        "CONTROL_MAIL_WEBHOOK_TOKEN" => empty,
-                        _ => return Ok(None),
-                    };
-                    Ok(Some(SecretString::from(value)))
-                },
-            );
-            assert!(matches!(
-                email,
-                Err(WorkerConfigError::Missing("CONTROL_MAIL_WEBHOOK_TOKEN"))
-            ));
+            for name in ["CONTROL_DATABASE_URL", "CONTROL_MAIL_WEBHOOK_TOKEN"] {
+                let secrets = HashMap::from([(name, empty.to_owned())]);
+                let result = load_with(&configuration, &secrets);
+                assert!(
+                    matches!(result, Err(WorkerConfigError::Missing(missing)) if missing == name),
+                    "{name}"
+                );
+            }
         }
     }
 
     fn email_inputs(
         overrides: &[(&'static str, &str)],
     ) -> Result<EmailDeliveryInputs, WorkerConfigError> {
-        let mut configuration = HashMap::from([
-            ("CONTROL_RELEASE_ID", "release-1".to_owned()),
-            (
-                "CONTROL_MAIL_WEBHOOK_URL",
-                "http://mail:8080/v1/mail".to_owned(),
-            ),
-            (
-                "CONTROL_PUBLIC_ORIGIN",
-                "https://control.example.test/".to_owned(),
-            ),
-            ("CONTROL_INVITATION_SIGNING_KEY_ID", "current-1".to_owned()),
-            (
-                "CONTROL_INVITATION_SIGNING_KEYS_FILE",
-                "/run/secrets/invitation.json".to_owned(),
-            ),
-        ]);
-        let mut secrets = HashMap::from([
-            (
-                "CONTROL_DATABASE_URL",
-                "postgres://worker:secret@db/control".to_owned(),
-            ),
-            ("CONTROL_MAIL_WEBHOOK_TOKEN", "private-token".to_owned()),
-        ]);
+        let mut configuration = full_configuration();
+        let mut secrets = HashMap::new();
         for (name, value) in overrides {
             if *name == "CONTROL_MAIL_WEBHOOK_TOKEN" {
                 secrets.insert(*name, (*value).to_owned());
@@ -1077,16 +1047,12 @@ mod tests {
                 configuration.insert(*name, (*value).to_owned());
             }
         }
-        let inputs = WorkerStartupInputs::from_lookups(
-            "email-delivery",
-            &|name| Ok(configuration.get(name).cloned()),
-            &|name| Ok(secrets.get(name).cloned().map(SecretString::new)),
-        )?;
+        let inputs = load_with(&configuration, &secrets)?;
         Ok(inputs
             .runtime
             .into_components()
             .4
-            .expect("email queue owns email inputs"))
+            .expect("the worker always loads email inputs"))
     }
 
     #[test]

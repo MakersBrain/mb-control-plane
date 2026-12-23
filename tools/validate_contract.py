@@ -61,11 +61,6 @@ def worker_queues() -> set[str]:
     return set(re.findall(r'"([a-z][a-z-]+)"', match.group(1)))
 
 
-def compose_worker_queues() -> set[str]:
-    text = (DEPLOY / "compose.yml").read_text()
-    return set(re.findall(r'"/usr/local/bin/control-worker", "([a-z-]+)"', text))
-
-
 def compose_service_block(name: str) -> str:
     text = (DEPLOY / "compose.yml").read_text()
     match = re.search(
@@ -269,12 +264,9 @@ def validate_secret_boundaries() -> list[str]:
     errors: list[str] = []
     forbidden = {
         "control-api": ["CONTROL_RAUTHY_ADMIN_KEY", "CONTROL_INVITATION_SIGNING_KEYS_FILE", "BACKUP_AGE_IDENTITY_FILE"],
-        "worker-email": ["CONTROL_SECRET_ROOT", "CONTROL_DEPLOYMENT_DRIVER_TOKEN", "CONTROL_EXTRACTION_BROKER_TOKEN", "CONTROL_RAUTHY_ADMIN_KEY"],
-        "worker-invoice": ["CONTROL_DEPLOYMENT_DRIVER_TOKEN", "CONTROL_RAUTHY_ADMIN_KEY", "MAIL_WEBHOOK_TOKEN"],
-        "worker-inventory": ["CONTROL_DEPLOYMENT_DRIVER_TOKEN", "CONTROL_RAUTHY_ADMIN_KEY", "MAIL_WEBHOOK_TOKEN"],
-        "worker-lifecycle": ["CONTROL_SECRET_ROOT", "CONTROL_RAUTHY_ADMIN_KEY", "CONTROL_EXTRACTION_BROKER_TOKEN", "BACKUP_AGE_IDENTITY_FILE"],
-        "worker-privacy": ["CONTROL_SECRET_ROOT", "CONTROL_DEPLOYMENT_DRIVER_TOKEN", "CONTROL_RAUTHY_ADMIN_KEY", "CONTROL_EXTRACTION_BROKER_TOKEN", "MAIL_WEBHOOK_TOKEN"],
-        "backup-scheduler": ["BACKUP_AGE_IDENTITY_FILE", "RESTORE_S3_SECRET_ACCESS_KEY", "CONTROL_SECRET_ROOT"],
+        # One worker runs every queue, so it holds every queue capability,
+        # but never the backup identity or the restore credentials.
+        "worker": ["BACKUP_AGE_IDENTITY_FILE", "RESTORE_S3_SECRET_ACCESS_KEY", "CONTROL_RAUTHY_DEPLOYMENT_KEY"],
     }
     for service, names in forbidden.items():
         try:
@@ -300,7 +292,7 @@ def validate_secret_boundaries() -> list[str]:
             continue
         if "CONTROL_PRIVACY_LOOKUP_KEY" in block:
             privacy_key_services.append(service)
-    if privacy_key_services != ["worker-lifecycle", "worker-privacy"]:
+    if privacy_key_services != ["worker"]:
         errors.append(
             "privacy lookup key boundary is unsafe: "
             f"{privacy_key_services}"
@@ -313,7 +305,7 @@ def validate_secret_boundaries() -> list[str]:
             continue
         if "CONTROL_PRIVACY_EXPORT_KEY" in block:
             export_key_services.append(service)
-    if export_key_services != ["control-api", "worker-privacy"]:
+    if export_key_services != ["control-api", "worker"]:
         errors.append(
             "privacy export key boundary is unsafe: "
             f"{export_key_services}"
@@ -560,14 +552,9 @@ def validate() -> list[str]:
         "src/bin/control-api.rs": ["api"],
         "src/bin/control-migrate.rs": ["migration"],
         "src/bin/control-driver.rs": ["docker_driver"],
-        "src/bin/control-backup-scheduler.rs": ["backup_scheduler"],
         "src/bin/document-extraction-broker.rs": ["document_extraction_broker"],
         "src/bin/control-mail-gateway.rs": ["mail_gateway"],
-        "crates/control-worker/src/runtime.rs": [
-            "membership_worker", "provisioning_worker", "invoice_worker",
-            "inventory_worker", "email_worker", "reconciliation_worker",
-            "lifecycle_worker", "release_worker", "privacy_worker",
-        ],
+        "crates/control-worker/src/runtime.rs": ["worker"],
     }
     for source_path, processes in startup_entrypoints.items():
         source_text = (CONTROL / source_path).read_text()
@@ -617,14 +604,13 @@ def validate() -> list[str]:
         errors.append(f"bootstrap does not generate declared settings: {missing_generated}")
 
     contract_queues = set(contract["processes"]["workers"]["queues"])
-    source_queues = worker_queues()
-    compose_queues = compose_worker_queues()
-    if not (contract_queues == source_queues == compose_queues):
+    if contract_queues != worker_queues():
         errors.append(
             "worker queue drift: "
-            f"contract={sorted(contract_queues)} source={sorted(source_queues)} "
-            f"compose={sorted(compose_queues)}"
+            f"contract={sorted(contract_queues)} source={sorted(worker_queues())}"
         )
+    if '"/usr/local/bin/control-worker"]' not in compose_service_block("worker"):
+        errors.append("compose worker does not run the all-queue control-worker")
 
     schema_ref = contract.get("application_release_schema")
     if not isinstance(schema_ref, str) or not (DEPLOY / schema_ref).is_file():

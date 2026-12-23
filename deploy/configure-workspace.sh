@@ -45,7 +45,7 @@ if ! jq -e --arg workspace "$WORKSPACE" --arg project "$project_id" '
 fi
 
 for required in \
-  compose/control_api_database_url \
+  compose/control_app_database_url \
   compose/control_tenant_api_database_url \
   compose/invoice_cli_broker_token \
   compose/document_openai_key \

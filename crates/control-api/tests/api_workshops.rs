@@ -101,6 +101,19 @@ async fn fixture() -> Fixture {
         .connect(&admin_url)
         .await
         .expect("connect admin database");
+    // Runtime roles are cluster-wide; grants in the schema need them to exist.
+    sqlx::raw_sql(
+        "do $$ declare role_name text; begin
+           foreach role_name in array array['control_app','control_tenant_api','control_driver'] loop
+             if not exists(select 1 from pg_roles where rolname=role_name) then
+               execute format('create role %I nologin nosuperuser nobypassrls', role_name);
+             end if;
+           end loop;
+         end $$;",
+    )
+    .execute(&admin)
+    .await
+    .expect("ensure runtime roles");
     let database_name = format!("api_workshops_{}", Uuid::new_v4().simple());
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "create database \"{database_name}\""
@@ -1406,7 +1419,7 @@ async fn production_create_replays_exact_response_without_duplicate_tenant_or_op
 }
 
 #[tokio::test]
-#[ignore = "requires CONTROL_TEST_ADMIN_URL with control_api role and creates a disposable database"]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
 async fn workshop_creation_waits_for_a_release_upgrade_and_rolls_back_command() {
     use axum::response::IntoResponse;
 
@@ -1418,7 +1431,7 @@ async fn workshop_creation_waits_for_a_release_upgrade_and_rolls_back_command() 
     let admin_url = std::env::var("CONTROL_TEST_ADMIN_URL").expect("admin URL");
     let slash = admin_url.rfind('/').expect("database path");
     let role_url = format!(
-        "{}{}?options=-c%20role%3Dcontrol_api",
+        "{}{}?options=-c%20role%3Dcontrol_app",
         &admin_url[..=slash],
         fixture.database_name,
     );
@@ -1427,7 +1440,7 @@ async fn workshop_creation_waits_for_a_release_upgrade_and_rolls_back_command() 
         .fetch_one(api_store.pool())
         .await
         .expect("check API role");
-    assert_eq!(role, "control_api");
+    assert_eq!(role, "control_app");
     let state = WorkshopState::new(
         WorkshopPersistence::new(api_store.clone(), api_store.worker_tenant_scope()),
         "example.test".into(),
@@ -1939,17 +1952,8 @@ async fn ownership_transfer_is_bound_replayable_and_atomic() {
 }
 
 #[tokio::test]
-#[ignore = "requires CONTROL_TEST_ADMIN_URL with control_api role and creates a disposable database"]
+#[ignore = "requires CONTROL_TEST_ADMIN_URL and creates a disposable database"]
 async fn members_read_pending_and_reconciled_projections_under_api_role() {
-    let admin_url = std::env::var("CONTROL_TEST_ADMIN_URL").expect("admin URL");
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&admin_url)
-        .await
-        .expect("connect role setup");
-    sqlx::raw_sql("do $$ begin if not exists(select 1 from pg_roles where rolname='control_tenant_api') then create role control_tenant_api nologin nosuperuser nobypassrls; end if; end $$;")
-        .execute(&admin).await.expect("ensure tenant API test role before migrations");
-    admin.close().await;
     let fixture = fixture().await;
     let actor = user(&fixture.store, "members-owner").await;
     let outsider = user(&fixture.store, "members-outsider").await;
@@ -1961,7 +1965,7 @@ async fn members_read_pending_and_reconciled_projections_under_api_role() {
     let admin_url = std::env::var("CONTROL_TEST_ADMIN_URL").expect("admin URL");
     let slash = admin_url.rfind('/').expect("database path");
     let role_url = format!(
-        "{}{}?options=-c%20role%3Dcontrol_api",
+        "{}{}?options=-c%20role%3Dcontrol_app",
         &admin_url[..=slash],
         fixture.database_name,
     );
@@ -1970,8 +1974,8 @@ async fn members_read_pending_and_reconciled_projections_under_api_role() {
         .fetch_one(api_store.pool())
         .await
         .expect("read API role");
-    assert_eq!(role, "control_api");
-    let tenant_url = role_url.replace("role%3Dcontrol_api", "role%3Dcontrol_tenant_api");
+    assert_eq!(role, "control_app");
+    let tenant_url = role_url.replace("role%3Dcontrol_app", "role%3Dcontrol_tenant_api");
     let tenant_store = control_persistence::TenantStore::connect(&tenant_url)
         .await
         .expect("connect tenant API role");

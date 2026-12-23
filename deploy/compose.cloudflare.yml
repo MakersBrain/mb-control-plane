@@ -44,19 +44,9 @@ services:
       DRIVER_PUBLIC_SCHEME: https
       DRIVER_PUBLIC_PORT: ""
 
-  worker-membership:
-    environment: &public-rauthy-worker
+  worker:
+    environment:
       CONTROL_RAUTHY_ADMIN_URL: https://auth.${PUBLIC_DOMAIN}/auth/v1/
-  worker-invoice:
-    environment: *public-rauthy-worker
-  worker-provisioning:
-    environment: *public-rauthy-worker
-  worker-email:
-    environment: *public-rauthy-worker
-  worker-reconciliation:
-    environment: *public-rauthy-worker
-  worker-lifecycle:
-    environment: *public-rauthy-worker
 
   cloudflared:
     image: cloudflare/cloudflared:2026.7.2

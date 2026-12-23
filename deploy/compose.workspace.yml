@@ -51,7 +51,7 @@ services:
     depends_on:
       minio-init: {condition: service_completed_successfully}
 
-  backup-scheduler:
+  worker:
     environment:
       CONTROL_BACKUP_SCHEDULER_ENABLED: "true"
     depends_on:

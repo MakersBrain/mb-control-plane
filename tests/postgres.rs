@@ -19,20 +19,10 @@ async fn store() -> Store {
         "do $roles$
          declare role_name text;
          begin
-           if not exists(select 1 from pg_roles where rolname='control_runtime_read') then
-             create role control_runtime_read nologin;
-           end if;
-           foreach role_name in array array[
-             'control_api','control_tenant_api','control_membership_worker',
-             'control_provisioning_worker','control_invoice_worker','control_inventory_worker',
-             'control_email_worker','control_reconciliation_worker','control_lifecycle_worker',
-             'control_backup_scheduler','control_driver_ledger','control_release_worker',
-             'control_privacy_worker'
-           ] loop
+           foreach role_name in array array['control_app','control_tenant_api','control_driver'] loop
              if not exists(select 1 from pg_roles where rolname=role_name) then
                execute format('create role %I nologin',role_name);
              end if;
-             execute format('grant control_runtime_read to %I',role_name);
            end loop;
          end $roles$",
     )

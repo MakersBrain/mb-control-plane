@@ -47,7 +47,6 @@ RUN --mount=type=secret,id=aws_access_key_id,env=AWS_ACCESS_KEY_ID \
        target/release/control-worker \
        target/release/control-fixture \
        target/release/control-driver \
-       target/release/control-backup-scheduler \
        target/release/document-extraction-broker \
        target/release/mb-invoice-extract \
        target/release/control-mail-gateway /out/
@@ -64,7 +63,6 @@ COPY --from=builder /out/control-migrate /usr/local/bin/control-migrate
 COPY --from=builder /out/control-worker /usr/local/bin/control-worker
 COPY --from=builder /out/control-fixture /usr/local/bin/control-fixture
 COPY --from=builder /out/control-driver /usr/local/bin/control-driver
-COPY --from=builder /out/control-backup-scheduler /usr/local/bin/control-backup-scheduler
 COPY --from=builder /out/document-extraction-broker /usr/local/bin/document-extraction-broker
 COPY --from=builder /out/control-mail-gateway /usr/local/bin/control-mail-gateway
 COPY --from=builder /out/mb-invoice-extract /usr/local/bin/mb-invoice-extract

@@ -130,7 +130,7 @@ pub struct W3cTraceContext {
 }
 
 /// Identifier of the newest migration embedded in this crate.
-pub const EMBEDDED_SCHEMA_RELEASE: &str = "0083_simple_routes_and_releases";
+pub const EMBEDDED_SCHEMA_RELEASE: &str = "0001_control_plane_base";
 
 #[derive(Clone)]
 /// Unscoped control-plane database capability.
@@ -505,8 +505,17 @@ impl Store {
 
     /// Connects an unscoped control-plane pool to PostgreSQL.
     pub async fn connect(database_url: &str) -> Result<Self, PersistenceError> {
+        Self::connect_with_pool_size(database_url, 12).await
+    }
+
+    /// Connects an unscoped pool with room for `max_connections` concurrent
+    /// queries. The worker runs every queue in one process and needs more.
+    pub async fn connect_with_pool_size(
+        database_url: &str,
+        max_connections: u32,
+    ) -> Result<Self, PersistenceError> {
         let pool = PgPoolOptions::new()
-            .max_connections(12)
+            .max_connections(max_connections)
             .acquire_timeout(std::time::Duration::from_secs(5))
             .connect(database_url)
             .await

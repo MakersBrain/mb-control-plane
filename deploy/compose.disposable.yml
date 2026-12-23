@@ -12,16 +12,7 @@ services:
     environment:
       DRIVER_PAPERLESS_IMAGE: "${DISPOSABLE_PAPERLESS_IMAGE:?DISPOSABLE_PAPERLESS_IMAGE is required}"
       DRIVER_BACKUP_AGENT_IMAGE: "${DISPOSABLE_BACKUP_IMAGE:?DISPOSABLE_BACKUP_IMAGE is required}"
-  worker-membership: {image: "${DISPOSABLE_CONTROL_IMAGE:?DISPOSABLE_CONTROL_IMAGE is required}"}
-  worker-invoice: {image: "${DISPOSABLE_CONTROL_IMAGE:?DISPOSABLE_CONTROL_IMAGE is required}"}
-  worker-inventory: {image: "${DISPOSABLE_CONTROL_IMAGE:?DISPOSABLE_CONTROL_IMAGE is required}"}
-  worker-provisioning: {image: "${DISPOSABLE_CONTROL_IMAGE:?DISPOSABLE_CONTROL_IMAGE is required}"}
-  worker-email: {image: "${DISPOSABLE_CONTROL_IMAGE:?DISPOSABLE_CONTROL_IMAGE is required}"}
-  worker-reconciliation: {image: "${DISPOSABLE_CONTROL_IMAGE:?DISPOSABLE_CONTROL_IMAGE is required}"}
-  worker-lifecycle: {image: "${DISPOSABLE_CONTROL_IMAGE:?DISPOSABLE_CONTROL_IMAGE is required}"}
-  worker-release: {image: "${DISPOSABLE_CONTROL_IMAGE:?DISPOSABLE_CONTROL_IMAGE is required}"}
-  worker-privacy: {image: "${DISPOSABLE_CONTROL_IMAGE:?DISPOSABLE_CONTROL_IMAGE is required}"}
-  backup-scheduler: {image: "${DISPOSABLE_CONTROL_IMAGE:?DISPOSABLE_CONTROL_IMAGE is required}"}
+  worker: {image: "${DISPOSABLE_CONTROL_IMAGE:?DISPOSABLE_CONTROL_IMAGE is required}"}
   control-web: {image: "${DISPOSABLE_WEB_IMAGE:?DISPOSABLE_WEB_IMAGE is required}"}
   paperless-image: {image: "${DISPOSABLE_PAPERLESS_IMAGE:?DISPOSABLE_PAPERLESS_IMAGE is required}"}
   backup-image: {image: "${DISPOSABLE_BACKUP_IMAGE:?DISPOSABLE_BACKUP_IMAGE is required}"}

@@ -44,19 +44,9 @@ write_named_secret() {
 }
 
 control_password=$(random_hex)
-control_api_password=$(random_hex)
+control_app_password=$(random_hex)
 control_tenant_api_password=$(random_hex)
-control_membership_password=$(random_hex)
-control_provisioning_password=$(random_hex)
-control_invoice_password=$(random_hex)
-control_inventory_password=$(random_hex)
-control_email_password=$(random_hex)
-control_reconciliation_password=$(random_hex)
-control_lifecycle_password=$(random_hex)
-control_backup_password=$(random_hex)
 control_driver_password=$(random_hex)
-control_release_password=$(random_hex)
-control_privacy_password=$(random_hex)
 postgres_superuser_password=$(random_hex)
 rauthy_password=$(random_hex)
 odoo_password=$(random_hex)
@@ -70,19 +60,9 @@ privacy_export_key=$(openssl rand -base64 32 | tr -d '\n')
 source_commit=$(git rev-parse --verify HEAD 2>/dev/null || printf 'unreleased')
 
 write_secret CONTROL_POSTGRES_PASSWORD "$control_password"
-write_secret CONTROL_API_POSTGRES_PASSWORD "$control_api_password"
+write_secret CONTROL_APP_POSTGRES_PASSWORD "$control_app_password"
 write_secret CONTROL_TENANT_API_POSTGRES_PASSWORD "$control_tenant_api_password"
-write_secret CONTROL_MEMBERSHIP_POSTGRES_PASSWORD "$control_membership_password"
-write_secret CONTROL_PROVISIONING_POSTGRES_PASSWORD "$control_provisioning_password"
-write_secret CONTROL_INVOICE_POSTGRES_PASSWORD "$control_invoice_password"
-write_secret CONTROL_INVENTORY_POSTGRES_PASSWORD "$control_inventory_password"
-write_secret CONTROL_EMAIL_POSTGRES_PASSWORD "$control_email_password"
-write_secret CONTROL_RECONCILIATION_POSTGRES_PASSWORD "$control_reconciliation_password"
-write_secret CONTROL_LIFECYCLE_POSTGRES_PASSWORD "$control_lifecycle_password"
-write_secret CONTROL_BACKUP_POSTGRES_PASSWORD "$control_backup_password"
 write_secret CONTROL_DRIVER_POSTGRES_PASSWORD "$control_driver_password"
-write_secret CONTROL_RELEASE_POSTGRES_PASSWORD "$control_release_password"
-write_secret CONTROL_PRIVACY_POSTGRES_PASSWORD "$control_privacy_password"
 write_secret POSTGRES_SUPERUSER_PASSWORD "$postgres_superuser_password"
 write_secret RAUTHY_POSTGRES_PASSWORD "$rauthy_password"
 write_secret ODOO_POSTGRES_PASSWORD "$odoo_password"
@@ -121,19 +101,9 @@ do
 done
 
 write_named_secret control_database_url "postgresql://control:$control_password@postgres:5432/mb_control"
-write_named_secret control_api_database_url "postgresql://control_api:$control_api_password@postgres:5432/mb_control"
+write_named_secret control_app_database_url "postgresql://control_app:$control_app_password@postgres:5432/mb_control"
 write_named_secret control_tenant_api_database_url "postgresql://control_tenant_api:$control_tenant_api_password@postgres:5432/mb_control"
-write_named_secret control_membership_database_url "postgresql://control_membership_worker:$control_membership_password@postgres:5432/mb_control"
-write_named_secret control_provisioning_database_url "postgresql://control_provisioning_worker:$control_provisioning_password@postgres:5432/mb_control"
-write_named_secret control_invoice_database_url "postgresql://control_invoice_worker:$control_invoice_password@postgres:5432/mb_control"
-write_named_secret control_inventory_database_url "postgresql://control_inventory_worker:$control_inventory_password@postgres:5432/mb_control"
-write_named_secret control_email_database_url "postgresql://control_email_worker:$control_email_password@postgres:5432/mb_control"
-write_named_secret control_reconciliation_database_url "postgresql://control_reconciliation_worker:$control_reconciliation_password@postgres:5432/mb_control"
-write_named_secret control_lifecycle_database_url "postgresql://control_lifecycle_worker:$control_lifecycle_password@postgres:5432/mb_control"
-write_named_secret control_backup_database_url "postgresql://control_backup_scheduler:$control_backup_password@postgres:5432/mb_control"
-write_named_secret control_driver_database_url "postgresql://control_driver_ledger:$control_driver_password@postgres:5432/mb_control"
-write_named_secret control_release_database_url "postgresql://control_release_worker:$control_release_password@postgres:5432/mb_control"
-write_named_secret control_privacy_database_url "postgresql://control_privacy_worker:$control_privacy_password@postgres:5432/mb_control"
+write_named_secret control_driver_database_url "postgresql://control_driver:$control_driver_password@postgres:5432/mb_control"
 write_named_secret postgres_admin_database_url "postgresql://postgres:$postgres_superuser_password@postgres:5432/postgres"
 rauthy_config=$(printf '%s\n' \
   '[cluster]' \
@@ -167,19 +137,9 @@ chmod 0644 "$invitation_public"
 {
   printf '%s\n' \
     "CONTROL_POSTGRES_PASSWORD=$(secret_ref CONTROL_POSTGRES_PASSWORD)" \
-    "CONTROL_API_POSTGRES_PASSWORD=$(secret_ref CONTROL_API_POSTGRES_PASSWORD)" \
+    "CONTROL_APP_POSTGRES_PASSWORD=$(secret_ref CONTROL_APP_POSTGRES_PASSWORD)" \
     "CONTROL_TENANT_API_POSTGRES_PASSWORD=$(secret_ref CONTROL_TENANT_API_POSTGRES_PASSWORD)" \
-    "CONTROL_MEMBERSHIP_POSTGRES_PASSWORD=$(secret_ref CONTROL_MEMBERSHIP_POSTGRES_PASSWORD)" \
-    "CONTROL_PROVISIONING_POSTGRES_PASSWORD=$(secret_ref CONTROL_PROVISIONING_POSTGRES_PASSWORD)" \
-    "CONTROL_INVOICE_POSTGRES_PASSWORD=$(secret_ref CONTROL_INVOICE_POSTGRES_PASSWORD)" \
-    "CONTROL_INVENTORY_POSTGRES_PASSWORD=$(secret_ref CONTROL_INVENTORY_POSTGRES_PASSWORD)" \
-    "CONTROL_EMAIL_POSTGRES_PASSWORD=$(secret_ref CONTROL_EMAIL_POSTGRES_PASSWORD)" \
-    "CONTROL_RECONCILIATION_POSTGRES_PASSWORD=$(secret_ref CONTROL_RECONCILIATION_POSTGRES_PASSWORD)" \
-    "CONTROL_LIFECYCLE_POSTGRES_PASSWORD=$(secret_ref CONTROL_LIFECYCLE_POSTGRES_PASSWORD)" \
-    "CONTROL_BACKUP_POSTGRES_PASSWORD=$(secret_ref CONTROL_BACKUP_POSTGRES_PASSWORD)" \
     "CONTROL_DRIVER_POSTGRES_PASSWORD=$(secret_ref CONTROL_DRIVER_POSTGRES_PASSWORD)" \
-    "CONTROL_RELEASE_POSTGRES_PASSWORD=$(secret_ref CONTROL_RELEASE_POSTGRES_PASSWORD)" \
-    "CONTROL_PRIVACY_POSTGRES_PASSWORD=$(secret_ref CONTROL_PRIVACY_POSTGRES_PASSWORD)" \
     "CONTROL_PRIVACY_LOOKUP_KEY_ID=local-privacy-$enc_active" \
     "CONTROL_PRIVACY_LOOKUP_KEY=$(secret_ref CONTROL_PRIVACY_LOOKUP_KEY)" \
     "CONTROL_PRIVACY_EXPORT_KEY_ID=local-export-$enc_active" \

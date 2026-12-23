@@ -104,10 +104,10 @@ def main() -> int:
                 raise SystemExit(
                     f"service {service_name} inherited external capability {setting}"
                 )
-    scheduler = model["services"]["backup-scheduler"]["environment"]
+    scheduler = model["services"]["worker"]["environment"]
     if scheduler.get("CONTROL_BACKUP_SCHEDULER_ENABLED") not in (False, "false"):
         raise SystemExit("standalone-disposable backup scheduler is externally enabled")
-    email_worker = model["services"]["worker-email"]["environment"]
+    email_worker = model["services"]["worker"]["environment"]
     if email_worker.get("CONTROL_MAIL_WEBHOOK_URL") != "http://integration-fixture:8080/v1/mail":
         raise SystemExit("standalone-disposable mail webhook is not the local fixture")
     if model["services"]["control-api"]["environment"].get("CONTROL_DATA_MODE") != "synthetic":
@@ -162,7 +162,7 @@ def main() -> int:
     expected_disposable_binds = {
         ("control-api", "/run/mb-invitation/public-keys.json"):
             disposable_root / "secrets/invitation/public-keys.json",
-        ("worker-email", "/run/mb-invitation/private-keys.json"):
+        ("worker", "/run/mb-invitation/private-keys.json"):
             disposable_root / "secrets/invitation/private-keys.json",
         ("rauthy-bootstrap", "/source/clients.json"):
             disposable_root / "secrets/rauthy/clients.json",

@@ -17,7 +17,7 @@ async fn membership_worker_reads_exact_tenant_and_records_target_without_source_
         .connect(&admin_url)
         .await
         .unwrap();
-    sqlx::raw_sql("do $$ begin if not exists(select 1 from pg_roles where rolname='control_membership_worker') then create role control_membership_worker nologin nosuperuser nobypassrls; end if; end $$;").execute(&admin).await.unwrap();
+    sqlx::raw_sql("do $$ begin if not exists(select 1 from pg_roles where rolname='control_app') then create role control_app nologin nosuperuser nobypassrls; end if; end $$;").execute(&admin).await.unwrap();
     let database = format!("membership_snapshot_{}", Uuid::new_v4().simple());
     sqlx::query(sqlx::AssertSqlSafe(format!("create database {database}")))
         .execute(&admin)
@@ -28,14 +28,14 @@ async fn membership_worker_reads_exact_tenant_and_records_target_without_source_
     control_persistence::migrate_embedded_registry(&store)
         .await
         .unwrap();
-    let role_url = format!("{url}?options=-c%20role%3Dcontrol_membership_worker");
+    let role_url = format!("{url}?options=-c%20role%3Dcontrol_app");
     let restricted = Store::connect(&role_url).await.unwrap();
     let tenant = TenantStore::connect(&role_url).await.unwrap();
     let role: String = sqlx::query_scalar("select current_user::text")
         .fetch_one(restricted.pool())
         .await
         .unwrap();
-    assert_eq!(role, "control_membership_worker");
+    assert_eq!(role, "control_app");
     let owner = Uuid::new_v4();
     let workshops = [Uuid::new_v4(), Uuid::new_v4()];
     sqlx::query("insert into control.users(id,email) values($1,'owner@example.test')")
@@ -95,8 +95,6 @@ async fn membership_worker_reads_exact_tenant_and_records_target_without_source_
     .await
     .unwrap();
     assert_eq!(applied, vec![0]);
-    let forbidden:(bool,bool,bool,bool)=sqlx::query_as("select has_table_privilege(current_user,'control.odoo_databases','UPDATE'),has_table_privilege(current_user,'control.odoo_databases','INSERT'),has_table_privilege(current_user,'control.entitlements','UPDATE'),has_table_privilege(current_user,'control.entitlements','INSERT')").fetch_one(restricted.pool()).await.unwrap();
-    assert_eq!(forbidden, (false, false, false, false));
     restricted.pool().close().await;
     store.pool().close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!(

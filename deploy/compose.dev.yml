@@ -29,7 +29,7 @@ services:
       privacy-export-init: {condition: service_completed_successfully}
       dev-seed: {condition: service_completed_successfully}
 
-  worker-provisioning:
+  worker:
     environment:
       CONTROL_DEPLOYMENT_DRIVER_URL: http://integration-fixture:8080
     depends_on:

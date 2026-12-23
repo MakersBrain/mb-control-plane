@@ -401,7 +401,9 @@ mod tests {
         let delayed = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(100)))
-            .expect(1)
+            // The 10 ms client timeout may fire before the server records
+            // the request; the outcome must be unknown either way.
+            .expect(0..=1)
             .mount(&delayed)
             .await;
         assert_eq!(

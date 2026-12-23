@@ -33,29 +33,30 @@
       "CONTROL_PRIVACY_EXPORT_ROOT",
       "CONTROL_SECRET_ROOT"
     ],
-    "membership_worker": [
+    "worker": [
       "CONTROL_DATABASE_URL",
       "CONTROL_RELEASE_ID",
       "CONTROL_RAUTHY_ADMIN_URL",
       "CONTROL_RAUTHY_ADMIN_KEY",
       "CONTROL_SECRET_ROOT",
-      "CONTROL_PAPERLESS_SECRET_ROOT"
-    ],
-    "invoice_worker": [
-      "CONTROL_DATABASE_URL",
-      "CONTROL_RELEASE_ID",
-      "CONTROL_TENANT_DOMAIN",
-      "CONTROL_SECRET_ROOT",
       "CONTROL_PAPERLESS_SECRET_ROOT",
+      "CONTROL_TENANT_DOMAIN",
       "CONTROL_EXTRACTION_BROKER_URL",
-      "CONTROL_EXTRACTION_BROKER_TOKEN"
-    ],
-    "inventory_worker": [
-      "CONTROL_DATABASE_URL",
-      "CONTROL_RELEASE_ID",
-      "CONTROL_SECRET_ROOT",
-      "CONTROL_EXTRACTION_BROKER_URL",
-      "CONTROL_EXTRACTION_BROKER_TOKEN"
+      "CONTROL_EXTRACTION_BROKER_TOKEN",
+      "CONTROL_DEPLOYMENT_DRIVER_URL",
+      "CONTROL_DEPLOYMENT_DRIVER_TOKEN",
+      "CONTROL_MAIL_WEBHOOK_URL",
+      "CONTROL_MAIL_WEBHOOK_TOKEN",
+      "CONTROL_PUBLIC_ORIGIN",
+      "CONTROL_INVITATION_SIGNING_KEY_ID",
+      "CONTROL_INVITATION_SIGNING_KEYS_FILE",
+      "CONTROL_PRIVACY_LOOKUP_KEY_ID",
+      "CONTROL_PRIVACY_LOOKUP_KEY",
+      "CONTROL_PRIVACY_EXPORT_KEY_ID",
+      "CONTROL_PRIVACY_EXPORT_KEY",
+      "CONTROL_PRIVACY_EXPORT_ROOT",
+      "CONTROL_PRIVACY_DRIVER_URL",
+      "CONTROL_PRIVACY_DRIVER_TOKEN"
     ],
     "document_extraction_broker": [
       "BROKER_LISTEN",
@@ -95,13 +96,6 @@
       "MB_CONTROL_BRIDGE_TOKEN",
       "MB_CONTROL_API_URL"
     ],
-    "provisioning_worker": [
-      "CONTROL_DATABASE_URL",
-      "CONTROL_RELEASE_ID",
-      "CONTROL_TENANT_DOMAIN",
-      "CONTROL_DEPLOYMENT_DRIVER_URL",
-      "CONTROL_DEPLOYMENT_DRIVER_TOKEN"
-    ],
     "docker_driver": [
       "DRIVER_ENVIRONMENT",
       "DRIVER_WORKSPACE_NAMESPACE",
@@ -139,21 +133,6 @@
       "DRIVER_TENANT_DOMAIN",
       "DRIVER_PUBLIC_SCHEME"
     ],
-    "backup_scheduler": [
-      "CONTROL_DATABASE_URL",
-      "CONTROL_RELEASE_ID",
-      "CONTROL_DEPLOYMENT_DRIVER_URL",
-      "CONTROL_DEPLOYMENT_DRIVER_TOKEN"
-    ],
-    "email_worker": [
-      "CONTROL_DATABASE_URL",
-      "CONTROL_RELEASE_ID",
-      "CONTROL_MAIL_WEBHOOK_URL",
-      "CONTROL_MAIL_WEBHOOK_TOKEN",
-      "CONTROL_PUBLIC_ORIGIN",
-      "CONTROL_INVITATION_SIGNING_KEY_ID",
-      "CONTROL_INVITATION_SIGNING_KEYS_FILE"
-    ],
     "rauthy_runtime": [
       "HIQLITE",
       "PG_HOST",
@@ -174,54 +153,9 @@
     ],
     "database_identities": [
       "POSTGRES_SUPERUSER_PASSWORD",
-      "CONTROL_API_POSTGRES_PASSWORD",
+      "CONTROL_APP_POSTGRES_PASSWORD",
       "CONTROL_TENANT_API_POSTGRES_PASSWORD",
-      "CONTROL_MEMBERSHIP_POSTGRES_PASSWORD",
-      "CONTROL_PROVISIONING_POSTGRES_PASSWORD",
-      "CONTROL_INVOICE_POSTGRES_PASSWORD",
-      "CONTROL_INVENTORY_POSTGRES_PASSWORD",
-      "CONTROL_EMAIL_POSTGRES_PASSWORD",
-      "CONTROL_RECONCILIATION_POSTGRES_PASSWORD",
-      "CONTROL_LIFECYCLE_POSTGRES_PASSWORD",
-      "CONTROL_BACKUP_POSTGRES_PASSWORD",
-      "CONTROL_DRIVER_POSTGRES_PASSWORD",
-      "CONTROL_RELEASE_POSTGRES_PASSWORD",
-      "CONTROL_PRIVACY_POSTGRES_PASSWORD"
-    ],
-    "reconciliation_worker": [
-      "CONTROL_DATABASE_URL",
-      "CONTROL_RELEASE_ID",
-      "CONTROL_TENANT_DOMAIN",
-      "CONTROL_DEPLOYMENT_DRIVER_URL",
-      "CONTROL_DEPLOYMENT_DRIVER_TOKEN",
-      "CONTROL_SECRET_ROOT",
-      "CONTROL_EXTRACTION_BROKER_URL",
-      "CONTROL_EXTRACTION_BROKER_TOKEN"
-    ],
-    "lifecycle_worker": [
-      "CONTROL_DATABASE_URL",
-      "CONTROL_RELEASE_ID",
-      "CONTROL_DEPLOYMENT_DRIVER_URL",
-      "CONTROL_DEPLOYMENT_DRIVER_TOKEN",
-      "CONTROL_PRIVACY_LOOKUP_KEY_ID",
-      "CONTROL_PRIVACY_LOOKUP_KEY"
-    ],
-    "release_worker": [
-      "CONTROL_DATABASE_URL",
-      "CONTROL_RELEASE_ID",
-      "CONTROL_DEPLOYMENT_DRIVER_URL",
-      "CONTROL_DEPLOYMENT_DRIVER_TOKEN"
-    ],
-    "privacy_worker": [
-      "CONTROL_DATABASE_URL",
-      "CONTROL_RELEASE_ID",
-      "CONTROL_PRIVACY_LOOKUP_KEY_ID",
-      "CONTROL_PRIVACY_LOOKUP_KEY",
-      "CONTROL_PRIVACY_EXPORT_KEY_ID",
-      "CONTROL_PRIVACY_EXPORT_KEY",
-      "CONTROL_PRIVACY_EXPORT_ROOT",
-      "CONTROL_PRIVACY_DRIVER_URL",
-      "CONTROL_PRIVACY_DRIVER_TOKEN"
+      "CONTROL_DRIVER_POSTGRES_PASSWORD"
     ]
   },
   "runtime_environment": {
@@ -394,8 +328,8 @@
         "OTEL_TRACES_SAMPLER_ARG"
       ]
     },
-    "worker-membership": {
-      "process": "membership_worker",
+    "worker": {
+      "process": "worker",
       "variables": [
         "CONTROL_DATABASE_URL",
         "CONTROL_RELEASE_ID",
@@ -405,123 +339,27 @@
         "CONTROL_PAPERLESS_SECRET_ROOT",
         "OTEL_EXPORTER_OTLP_ENDPOINT",
         "OTEL_TRACES_SAMPLER",
-        "OTEL_TRACES_SAMPLER_ARG"
-      ]
-    },
-    "worker-provisioning": {
-      "process": "provisioning_worker",
-      "variables": [
-        "CONTROL_DATABASE_URL",
-        "CONTROL_RELEASE_ID",
+        "OTEL_TRACES_SAMPLER_ARG",
         "CONTROL_TENANT_DOMAIN",
         "CONTROL_DEPLOYMENT_DRIVER_URL",
         "CONTROL_DEPLOYMENT_DRIVER_TOKEN",
-        "OTEL_EXPORTER_OTLP_ENDPOINT",
-        "OTEL_TRACES_SAMPLER",
-        "OTEL_TRACES_SAMPLER_ARG"
-      ]
-    },
-    "worker-invoice": {
-      "process": "invoice_worker",
-      "variables": [
-        "CONTROL_DATABASE_URL",
-        "CONTROL_RELEASE_ID",
-        "CONTROL_TENANT_DOMAIN",
-        "CONTROL_SECRET_ROOT",
-        "CONTROL_PAPERLESS_SECRET_ROOT",
         "CONTROL_EXTRACTION_BROKER_URL",
         "CONTROL_EXTRACTION_BROKER_TOKEN",
         "CONTROL_PAPERLESS_CAPTURED_TAG_IDS",
         "CONTROL_AZURE_MONTHLY_PAGE_LIMIT",
         "CONTROL_AZURE_ANALYZE_MIN_INTERVAL_MS",
-        "OTEL_EXPORTER_OTLP_ENDPOINT",
-        "OTEL_TRACES_SAMPLER",
-        "OTEL_TRACES_SAMPLER_ARG"
-      ]
-    },
-    "worker-inventory": {
-      "process": "inventory_worker",
-      "variables": [
-        "CONTROL_DATABASE_URL",
-        "CONTROL_RELEASE_ID",
-        "CONTROL_SECRET_ROOT",
-        "CONTROL_EXTRACTION_BROKER_URL",
-        "CONTROL_EXTRACTION_BROKER_TOKEN",
         "CONTROL_AZURE_MONTHLY_IMAGE_LIMIT",
         "CONTROL_INVENTORY_AI_MONTHLY_IMAGE_LIMIT",
-        "CONTROL_AZURE_ANALYZE_MIN_INTERVAL_MS",
-        "OTEL_EXPORTER_OTLP_ENDPOINT",
-        "OTEL_TRACES_SAMPLER",
-        "OTEL_TRACES_SAMPLER_ARG"
-      ]
-    },
-    "worker-email": {
-      "process": "email_worker",
-      "variables": [
-        "CONTROL_DATABASE_URL",
-        "CONTROL_RELEASE_ID",
         "CONTROL_PUBLIC_ORIGIN",
         "CONTROL_MAIL_WEBHOOK_URL",
         "CONTROL_MAIL_WEBHOOK_TOKEN",
         "CONTROL_INVITATION_SIGNING_KEY_ID",
         "CONTROL_INVITATION_SIGNING_KEYS_FILE",
-        "OTEL_EXPORTER_OTLP_ENDPOINT",
-        "OTEL_TRACES_SAMPLER",
-        "OTEL_TRACES_SAMPLER_ARG"
-      ]
-    },
-    "worker-reconciliation": {
-      "process": "reconciliation_worker",
-      "variables": [
-        "CONTROL_DATABASE_URL",
-        "CONTROL_RELEASE_ID",
-        "CONTROL_TENANT_DOMAIN",
-        "CONTROL_DEPLOYMENT_DRIVER_URL",
-        "CONTROL_DEPLOYMENT_DRIVER_TOKEN",
-        "CONTROL_SECRET_ROOT",
         "CONTROL_CLOUDFLARE_API_TOKEN",
         "CONTROL_CLOUDFLARE_ZONE_ID",
         "CONTROL_MAIL_SCW_PROJECT_ID",
         "CONTROL_MAIL_SCW_SECRET_KEY",
         "CONTROL_MAIL_SNS_TOPIC_ARN",
-        "CONTROL_EXTRACTION_BROKER_URL",
-        "CONTROL_EXTRACTION_BROKER_TOKEN",
-        "OTEL_EXPORTER_OTLP_ENDPOINT",
-        "OTEL_TRACES_SAMPLER",
-        "OTEL_TRACES_SAMPLER_ARG"
-      ]
-    },
-    "worker-lifecycle": {
-      "process": "lifecycle_worker",
-      "variables": [
-        "CONTROL_DATABASE_URL",
-        "CONTROL_RELEASE_ID",
-        "CONTROL_DEPLOYMENT_DRIVER_URL",
-        "CONTROL_DEPLOYMENT_DRIVER_TOKEN",
-        "CONTROL_PRIVACY_LOOKUP_KEY_ID",
-        "CONTROL_PRIVACY_LOOKUP_KEY",
-        "OTEL_EXPORTER_OTLP_ENDPOINT",
-        "OTEL_TRACES_SAMPLER",
-        "OTEL_TRACES_SAMPLER_ARG"
-      ]
-    },
-    "worker-release": {
-      "process": "release_worker",
-      "variables": [
-        "CONTROL_DATABASE_URL",
-        "CONTROL_RELEASE_ID",
-        "CONTROL_DEPLOYMENT_DRIVER_URL",
-        "CONTROL_DEPLOYMENT_DRIVER_TOKEN",
-        "OTEL_EXPORTER_OTLP_ENDPOINT",
-        "OTEL_TRACES_SAMPLER",
-        "OTEL_TRACES_SAMPLER_ARG"
-      ]
-    },
-    "worker-privacy": {
-      "process": "privacy_worker",
-      "variables": [
-        "CONTROL_DATABASE_URL",
-        "CONTROL_RELEASE_ID",
         "CONTROL_PRIVACY_LOOKUP_KEY_ID",
         "CONTROL_PRIVACY_LOOKUP_KEY",
         "CONTROL_PRIVACY_EXPORT_KEY_ID",
@@ -529,23 +367,8 @@
         "CONTROL_PRIVACY_EXPORT_ROOT",
         "CONTROL_PRIVACY_DRIVER_URL",
         "CONTROL_PRIVACY_DRIVER_TOKEN",
-        "OTEL_EXPORTER_OTLP_ENDPOINT",
-        "OTEL_TRACES_SAMPLER",
-        "OTEL_TRACES_SAMPLER_ARG"
-      ]
-    },
-    "backup-scheduler": {
-      "process": "backup_scheduler",
-      "variables": [
-        "CONTROL_DATABASE_URL",
-        "CONTROL_RELEASE_ID",
-        "CONTROL_DEPLOYMENT_DRIVER_URL",
-        "CONTROL_DEPLOYMENT_DRIVER_TOKEN",
         "CONTROL_BACKUP_INTERVAL_SECONDS",
-        "CONTROL_BACKUP_SCHEDULER_ENABLED",
-        "OTEL_EXPORTER_OTLP_ENDPOINT",
-        "OTEL_TRACES_SAMPLER",
-        "OTEL_TRACES_SAMPLER_ARG"
+        "CONTROL_BACKUP_SCHEDULER_ENABLED"
       ]
     }
   },
@@ -606,19 +429,9 @@
       "process": "database_identities",
       "variables": [
         "POSTGRES_SUPERUSER_PASSWORD",
-        "CONTROL_API_POSTGRES_PASSWORD",
+        "CONTROL_APP_POSTGRES_PASSWORD",
         "CONTROL_TENANT_API_POSTGRES_PASSWORD",
-        "CONTROL_MEMBERSHIP_POSTGRES_PASSWORD",
-        "CONTROL_PROVISIONING_POSTGRES_PASSWORD",
-        "CONTROL_INVOICE_POSTGRES_PASSWORD",
-        "CONTROL_INVENTORY_POSTGRES_PASSWORD",
-        "CONTROL_EMAIL_POSTGRES_PASSWORD",
-        "CONTROL_RECONCILIATION_POSTGRES_PASSWORD",
-        "CONTROL_LIFECYCLE_POSTGRES_PASSWORD",
-        "CONTROL_BACKUP_POSTGRES_PASSWORD",
-        "CONTROL_DRIVER_POSTGRES_PASSWORD",
-        "CONTROL_RELEASE_POSTGRES_PASSWORD",
-        "CONTROL_PRIVACY_POSTGRES_PASSWORD"
+        "CONTROL_DRIVER_POSTGRES_PASSWORD"
       ]
     }
   },
@@ -640,19 +453,9 @@
     "postgres": [
       "postgres_superuser_password",
       "control_postgres_password",
-      "control_api_postgres_password",
+      "control_app_postgres_password",
       "control_tenant_api_postgres_password",
-      "control_membership_postgres_password",
-      "control_provisioning_postgres_password",
-      "control_invoice_postgres_password",
-      "control_inventory_postgres_password",
-      "control_email_postgres_password",
-      "control_reconciliation_postgres_password",
-      "control_lifecycle_postgres_password",
-      "control_backup_postgres_password",
       "control_driver_postgres_password",
-      "control_release_postgres_password",
-      "control_privacy_postgres_password",
       "rauthy_postgres_password",
       "odoo_postgres_password"
     ],
@@ -664,22 +467,12 @@
     ],
     "control-database-identities": [
       "postgres_superuser_password",
-      "control_api_postgres_password",
+      "control_app_postgres_password",
       "control_tenant_api_postgres_password",
-      "control_membership_postgres_password",
-      "control_provisioning_postgres_password",
-      "control_invoice_postgres_password",
-      "control_inventory_postgres_password",
-      "control_email_postgres_password",
-      "control_reconciliation_postgres_password",
-      "control_lifecycle_postgres_password",
-      "control_backup_postgres_password",
-      "control_driver_postgres_password",
-      "control_release_postgres_password",
-      "control_privacy_postgres_password"
+      "control_driver_postgres_password"
     ],
     "control-api": [
-      "control_api_database_url",
+      "control_app_database_url",
       "control_internal_token",
       "control_mail_event_token",
       "control_metrics_token",
@@ -721,51 +514,17 @@
       "restore_s3_access_key_id",
       "restore_s3_secret_access_key"
     ],
-    "worker-membership": [
-      "control_membership_database_url",
-      "control_rauthy_admin_key"
-    ],
-    "worker-provisioning": [
-      "control_provisioning_database_url",
-      "deployment_driver_token"
-    ],
-    "worker-invoice": [
-      "control_invoice_database_url",
-      "document_extraction_token"
-    ],
-    "worker-inventory": [
-      "control_inventory_database_url",
-      "document_extraction_token"
-    ],
-    "worker-email": [
-      "control_email_database_url",
-      "mail_webhook_token"
-    ],
-    "worker-reconciliation": [
-      "control_reconciliation_database_url",
+    "worker": [
+      "control_app_database_url",
+      "control_rauthy_admin_key",
       "deployment_driver_token",
+      "document_extraction_token",
+      "mail_webhook_token",
       "control_cloudflare_api_token",
       "control_mail_scw_secret_key",
-      "document_extraction_token"
-    ],
-    "worker-lifecycle": [
-      "control_lifecycle_database_url",
-      "deployment_driver_token",
-      "control_privacy_lookup_key"
-    ],
-    "worker-release": [
-      "control_release_database_url",
-      "deployment_driver_token"
-    ],
-    "worker-privacy": [
-      "control_privacy_database_url",
       "control_privacy_lookup_key",
       "control_privacy_export_key",
       "privacy_driver_token"
-    ],
-    "backup-scheduler": [
-      "control_backup_database_url",
-      "deployment_driver_token"
     ],
     "cloudflared": [
       "cloudflare_tunnel_token"
@@ -868,19 +627,9 @@
   },
   "source_environment": [
     "CONTROL_POSTGRES_PASSWORD",
-    "CONTROL_API_POSTGRES_PASSWORD",
+    "CONTROL_APP_POSTGRES_PASSWORD",
     "CONTROL_TENANT_API_POSTGRES_PASSWORD",
-    "CONTROL_MEMBERSHIP_POSTGRES_PASSWORD",
-    "CONTROL_PROVISIONING_POSTGRES_PASSWORD",
-    "CONTROL_INVOICE_POSTGRES_PASSWORD",
-    "CONTROL_INVENTORY_POSTGRES_PASSWORD",
-    "CONTROL_EMAIL_POSTGRES_PASSWORD",
-    "CONTROL_RECONCILIATION_POSTGRES_PASSWORD",
-    "CONTROL_LIFECYCLE_POSTGRES_PASSWORD",
-    "CONTROL_BACKUP_POSTGRES_PASSWORD",
     "CONTROL_DRIVER_POSTGRES_PASSWORD",
-    "CONTROL_RELEASE_POSTGRES_PASSWORD",
-    "CONTROL_PRIVACY_POSTGRES_PASSWORD",
     "CONTROL_PRIVACY_LOOKUP_KEY_ID",
     "CONTROL_PRIVACY_LOOKUP_KEY",
     "CONTROL_PRIVACY_EXPORT_KEY_ID",
@@ -1015,19 +764,9 @@
     "CONTROL_CLOUDFLARE_API_TOKEN",
     "CONTROL_MAIL_SCW_SECRET_KEY",
     "CONTROL_POSTGRES_PASSWORD",
-    "CONTROL_API_POSTGRES_PASSWORD",
+    "CONTROL_APP_POSTGRES_PASSWORD",
     "CONTROL_TENANT_API_POSTGRES_PASSWORD",
-    "CONTROL_MEMBERSHIP_POSTGRES_PASSWORD",
-    "CONTROL_PROVISIONING_POSTGRES_PASSWORD",
-    "CONTROL_INVOICE_POSTGRES_PASSWORD",
-    "CONTROL_INVENTORY_POSTGRES_PASSWORD",
-    "CONTROL_EMAIL_POSTGRES_PASSWORD",
-    "CONTROL_RECONCILIATION_POSTGRES_PASSWORD",
-    "CONTROL_LIFECYCLE_POSTGRES_PASSWORD",
-    "CONTROL_BACKUP_POSTGRES_PASSWORD",
     "CONTROL_DRIVER_POSTGRES_PASSWORD",
-    "CONTROL_RELEASE_POSTGRES_PASSWORD",
-    "CONTROL_PRIVACY_POSTGRES_PASSWORD",
     "RAUTHY_POSTGRES_PASSWORD",
     "ODOO_POSTGRES_PASSWORD",
     "RAUTHY_ENC_KEYS",
@@ -1071,19 +810,9 @@
   ],
   "bootstrap_generated": [
     "CONTROL_POSTGRES_PASSWORD",
-    "CONTROL_API_POSTGRES_PASSWORD",
+    "CONTROL_APP_POSTGRES_PASSWORD",
     "CONTROL_TENANT_API_POSTGRES_PASSWORD",
-    "CONTROL_MEMBERSHIP_POSTGRES_PASSWORD",
-    "CONTROL_PROVISIONING_POSTGRES_PASSWORD",
-    "CONTROL_INVOICE_POSTGRES_PASSWORD",
-    "CONTROL_INVENTORY_POSTGRES_PASSWORD",
-    "CONTROL_EMAIL_POSTGRES_PASSWORD",
-    "CONTROL_RECONCILIATION_POSTGRES_PASSWORD",
-    "CONTROL_LIFECYCLE_POSTGRES_PASSWORD",
-    "CONTROL_BACKUP_POSTGRES_PASSWORD",
     "CONTROL_DRIVER_POSTGRES_PASSWORD",
-    "CONTROL_RELEASE_POSTGRES_PASSWORD",
-    "CONTROL_PRIVACY_POSTGRES_PASSWORD",
     "CONTROL_PRIVACY_LOOKUP_KEY_ID",
     "CONTROL_PRIVACY_LOOKUP_KEY",
     "CONTROL_PRIVACY_EXPORT_KEY_ID",

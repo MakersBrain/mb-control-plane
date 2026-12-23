@@ -92,8 +92,6 @@ jobs:
       - run: python3 tools/test_topology_odoo_isolation.py --self-test
       - name: PostgreSQL tests
         run: ./tools/verify-postgres-suites.sh
-      - name: Runtime database role matrix
-        run: sh tools/test-role-matrix.sh
       - name: Generated browser API client is current
         run: |
           npm run generate:api

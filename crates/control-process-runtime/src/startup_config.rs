@@ -105,17 +105,8 @@ mod tests {
         for process in [
             "migration",
             "api",
-            "membership_worker",
-            "provisioning_worker",
-            "invoice_worker",
-            "inventory_worker",
-            "email_worker",
-            "reconciliation_worker",
-            "lifecycle_worker",
-            "release_worker",
-            "privacy_worker",
+            "worker",
             "docker_driver",
-            "backup_scheduler",
             "document_extraction_broker",
             "mail_gateway",
         ] {

@@ -1,7 +1,7 @@
 .PHONY: dev dev-down dev-reset dev-logs dev-e2e check test test-postgres build topology-secret-check topology-odoo-isolation-check configure configure-tunnel compose-config compose-tunnel-config up up-tunnel down down-tunnel workspace-config up-workspace down-workspace workspace-status purge-workspace workspace-recovery-prepare workspace-recovery-test docker-recovery
 export CARGO_TARGET_DIR ?= /tmp/mb-control-target
 DEV_COMPOSE = docker compose --project-name mb-dev --env-file deploy/.env -f deploy/compose.yml -f deploy/compose.dev.yml
-DEV_SERVICES = postgres rauthy control-api control-web integration-fixture worker-provisioning dev-seed
+DEV_SERVICES = postgres rauthy control-api control-web integration-fixture worker dev-seed
 
 check:
 	cargo fmt --all -- --check

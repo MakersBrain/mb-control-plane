@@ -46,8 +46,8 @@ pub async fn fixture(prefix: &str) -> Fixture {
         .expect("connect PostgreSQL administrator");
     sqlx::query(
         "do $$ begin
-           if not exists(select 1 from pg_roles where rolname='control_driver_ledger') then
-             create role control_driver_ledger nologin nosuperuser nobypassrls;
+           if not exists(select 1 from pg_roles where rolname='control_driver') then
+             create role control_driver nologin nosuperuser nobypassrls;
            end if;
            if not exists(select 1 from pg_roles where rolname='odoo') then
              create role odoo nologin;
