@@ -653,7 +653,15 @@ async fn check_and_handle_sns_event(
             Ok(StatusCode::NO_CONTENT)
         }
         "Notification" => {
-            let record = parse_tem_event(&envelope.message, message_id, &state)?;
+            let Some(record) = parse_tem_event(&envelope.message, message_id, &state)? else {
+                tracing::debug!(
+                    provider = "scaleway-sns",
+                    operation = "receive-event",
+                    outcome = "ignored",
+                    "delivery event for mail this gateway did not send"
+                );
+                return Ok(StatusCode::NO_CONTENT);
+            };
             state
                 .event_journal
                 .lock()
@@ -1064,11 +1072,14 @@ fn canonical_sns_message(envelope: &SnsEnvelope) -> Result<String, StatusCode> {
     Ok(canonical)
 }
 
+/// Returns `None` for a valid event without our delivery header: Scaleway's
+/// webhook covers the whole domain, and Rauthy sends its account mail from it
+/// over SMTP. Rejecting those would only make SNS retry them.
 fn parse_tem_event(
     message: &str,
     sns_message_id: Uuid,
     state: &MailGatewayState,
-) -> Result<JournalRecord, StatusCode> {
+) -> Result<Option<JournalRecord>, StatusCode> {
     let event: TemEvent = serde_json::from_str(message).map_err(|_| StatusCode::BAD_REQUEST)?;
     if event.project_id != state.project_id
         || !matches!(
@@ -1099,16 +1110,16 @@ fn parse_tem_event(
             delivery_id = Some(Uuid::parse_str(&item.value).map_err(|_| StatusCode::BAD_REQUEST)?);
         }
     }
-    Ok(JournalRecord {
+    Ok(delivery_id.map(|delivery_id| JournalRecord {
         schema_version: 1,
         event_id: event.id,
         sns_message_id,
         email_id,
-        delivery_id: delivery_id.ok_or(StatusCode::BAD_REQUEST)?,
+        delivery_id,
         domain_id: event.domain_id,
         event_type: event.event_type,
         created_at: event.created_at,
-    })
+    }))
 }
 
 /// Scaleway names the project as `project-<uuid>` in topic ARNs
@@ -1823,11 +1834,15 @@ mod tests {
             ]
         })
         .to_string();
-        let record = parse_tem_event(&message, Uuid::new_v4(), &state).unwrap();
+        let record = parse_tem_event(&message, Uuid::new_v4(), &state)
+            .unwrap()
+            .unwrap();
         let path = state.event_journal.lock().await.path.clone();
         let mut journal = state.event_journal.lock().await;
         journal.append(record).await.unwrap();
-        let duplicate = parse_tem_event(&message, Uuid::new_v4(), &state).unwrap();
+        let duplicate = parse_tem_event(&message, Uuid::new_v4(), &state)
+            .unwrap()
+            .unwrap();
         journal.append(duplicate).await.unwrap();
         drop(journal);
 
@@ -1843,8 +1858,50 @@ mod tests {
         assert_ne!(
             parse_tem_event(&wrong_domain, Uuid::new_v4(), &state)
                 .unwrap()
+                .unwrap()
                 .domain_id,
             state.domain_id
+        );
+    }
+
+    #[tokio::test]
+    async fn tem_events_for_mail_sent_outside_the_gateway_are_ignored_not_rejected() {
+        let state = test_state(
+            Url::parse("http://127.0.0.1/emails").unwrap(),
+            reqwest::Client::new(),
+        );
+        let event = |project_id: Uuid, headers: Value| {
+            json!({
+                "id": Uuid::new_v4(),
+                "type": "email_delivered",
+                "project_id": project_id,
+                "domain_id": state.domain_id,
+                "created_at": "2026-08-15T12:00:00Z",
+                "email_id": Uuid::new_v4(),
+                "email_headers": headers
+            })
+            .to_string()
+        };
+        let smtp_headers = json!([{"key":"Subject", "value":"MakersBrain - Password Reset"}]);
+
+        let from_rauthy = event(state.project_id, smtp_headers.clone());
+        assert!(
+            parse_tem_event(&from_rauthy, Uuid::new_v4(), &state)
+                .unwrap()
+                .is_none()
+        );
+        let other_project = event(Uuid::new_v4(), smtp_headers);
+        assert_eq!(
+            parse_tem_event(&other_project, Uuid::new_v4(), &state).unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
+        let malformed = event(
+            state.project_id,
+            json!([{"key":"X-MakersBrain-Delivery-ID", "value":"not-a-uuid"}]),
+        );
+        assert_eq!(
+            parse_tem_event(&malformed, Uuid::new_v4(), &state).unwrap_err(),
+            StatusCode::BAD_REQUEST
         );
     }
 

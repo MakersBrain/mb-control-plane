@@ -3,7 +3,8 @@
 #
 # Images come from the registry, pinned by digest (CONTROL_IMAGE,
 # CONTROL_WEB_IMAGE, PAPERLESS_IMAGE, BACKUP_IMAGE), and mail leaves through
-# the Scaleway TEM gateway that control-api runs on its own listener.
+# the Scaleway TEM gateway that control-api runs on its own listener. Rauthy
+# sends its own account mail (first password, resets) over Scaleway's SMTP.
 x-control-image: &control-image
   image: ${CONTROL_IMAGE:?CONTROL_IMAGE is required on a server}
 
@@ -49,6 +50,20 @@ services:
     <<: *control-image
     environment:
       CONTROL_MAIL_WEBHOOK_URL: http://control-api:8090/v1/mail
+
+  # Rauthy reads no @/run/secrets references, so the SMTP password is not here:
+  # mb-infra adds it to rauthy_config.toml as [email] smtp_password.
+  rauthy:
+    environment:
+      SMTP_URL: smtp.tem.scaleway.com
+      SMTP_PORT: "587"
+      SMTP_STARTTLS_ONLY: "true"
+      SMTP_USERNAME: ${CONTROL_MAIL_SCW_PROJECT_ID:?CONTROL_MAIL_SCW_PROJECT_ID is required on a server}
+      SMTP_FROM: ${MAIL_FROM_NAME:-MakersBrain} <${MAIL_FROM_EMAIL:?MAIL_FROM_EMAIL is required on a server}>
+      EMAIL_SUB_PREFIX: ${MAIL_FROM_NAME:-MakersBrain}
+      # Rauthy aborts once these run out, 5 seconds apart. Sign-in must outlive
+      # a mail outage, so keep it retrying for days; it serves meanwhile.
+      SMTP_CONNECT_RETRIES: "65535"
 
   docker-driver:
     <<: *control-image
