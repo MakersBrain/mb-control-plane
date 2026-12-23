@@ -258,4 +258,4 @@ jobs:
         run: |
           docker compose --project-name mb-dev --env-file deploy/.env \
             -f deploy/compose.yml -f deploy/compose.dev.yml logs --no-color --tail 300
-          docker logs --tail 300 mb-dev-odoo 2>&1 || true
+          docker logs --tail 300 mb-control-odoo 2>&1 || true
