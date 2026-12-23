@@ -4,4 +4,10 @@ web/.svelte-kit
 web/build
 deploy/.env
 deploy/secrets
+deploy/workspaces
+.agents
+.claude
+.codex
+.env
+.env.*
 .git

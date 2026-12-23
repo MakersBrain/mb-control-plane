@@ -13,7 +13,7 @@ x-migration-env: &migration-env
   OTEL_TRACES_SAMPLER: ${OTEL_TRACES_SAMPLER:-parentbased_traceidratio}
   OTEL_TRACES_SAMPLER_ARG: ${OTEL_TRACES_SAMPLER_ARG:-0.1}
 x-worker: &worker
-  image: mb-control:local
+  image: ${CONTROL_IMAGE:-mb-control:local}
   build: {context: ..}
   # The driver writes root-owned 0640 tenant secrets; workers join only the
   # container root group so they can read the shared volume without being root.
@@ -30,7 +30,7 @@ x-worker-env: &worker-env
 
 services:
   document-extraction:
-    image: mb-control:local
+    image: ${CONTROL_IMAGE:-mb-control:local}
     build: {context: ..}
     command: ["/usr/local/bin/document-extraction-broker"]
     environment:
@@ -39,10 +39,23 @@ services:
       OTEL_TRACES_SAMPLER: ${OTEL_TRACES_SAMPLER:-parentbased_traceidratio}
       OTEL_TRACES_SAMPLER_ARG: ${OTEL_TRACES_SAMPLER_ARG:-0.1}
       BROKER_TOKEN: "@/run/secrets/document_extraction_token"
+      BROKER_INVOICE_CLI_TOKEN: "@/run/secrets/invoice_cli_broker_token"
+      BROKER_INVOICE_PROVIDER_PRIMARY: ${DOCUMENT_EXTRACTION_PRIMARY:-azure-document-intelligence}
+      BROKER_INVOICE_PROVIDER_FALLBACKS: ${DOCUMENT_EXTRACTION_FALLBACKS:-}
+      BROKER_INVOICE_JOB_MAX_COUNT: "128"
+      BROKER_INVOICE_JOB_TTL_SECONDS: "3600"
+      BROKER_INVOICE_MAX_CONCURRENCY: "1"
+      BROKER_INVOICE_MIN_SUBMISSION_INTERVAL_MS: "1100"
+      BROKER_INVOICE_PAGE_BUDGET: "1000"
+      BROKER_INVOICE_PAGE_BUDGET_WINDOW_SECONDS: "3600"
       BROKER_AZURE_ENDPOINT: ${AZURE_DOCUMENT_ENDPOINT:-}
       BROKER_AZURE_KEY: "@/run/secrets/azure_document_key"
       BROKER_AZURE_API_VERSION: ${AZURE_DOCUMENT_API_VERSION:-2024-11-30}
       BROKER_AZURE_POLL_INTERVAL_MS: "2000"
+      BROKER_DOCUMENT_OPENAI_ENDPOINT: ${DOCUMENT_OPENAI_ENDPOINT:-}
+      BROKER_DOCUMENT_OPENAI_KEY: "@/run/secrets/document_openai_key"
+      BROKER_DOCUMENT_OPENAI_MODEL: ${DOCUMENT_OPENAI_MODEL:-}
+      BROKER_DOCUMENT_OPENAI_PROJECT_ID: ${DOCUMENT_OPENAI_PROJECT_ID:-}
       BROKER_VISION_PRIMARY: ${INVENTORY_VISION_PRIMARY:-}
       BROKER_VISION_SECONDARY: ${INVENTORY_VISION_SECONDARY:-}
       BROKER_OPENAI_ENDPOINT: ${INVENTORY_OPENAI_ENDPOINT:-}
@@ -61,7 +74,9 @@ services:
       BROKER_UPCITEMDB_KEY: "@/run/secrets/inventory_upcitemdb_key"
     secrets:
       - document_extraction_token
+      - invoice_cli_broker_token
       - azure_document_key
+      - document_openai_key
       - inventory_openai_key
       - inventory_azure_multimodal_key
       - inventory_gemini_key
@@ -72,43 +87,41 @@ services:
     healthcheck: {test: ["CMD", "curl", "--fail", "--silent", "http://localhost:8080/health/live"], interval: 10s, timeout: 3s, retries: 10}
     restart: unless-stopped
 
+  mb-invoice-extract:
+    image: ${CONTROL_IMAGE:-mb-control:local}
+    build: {context: ..}
+    profiles: ["tools"]
+    entrypoint: ["/usr/local/bin/mb-invoice-extract"]
+    command: ["--help"]
+    environment:
+      CONTROL_EXTRACTION_BROKER_URL: http://document-extraction:8080
+      CONTROL_INVOICE_CLI_BROKER_TOKEN: "@/run/secrets/invoice_cli_broker_token"
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_TRACES_SAMPLER: ${OTEL_TRACES_SAMPLER:-parentbased_traceidratio}
+      OTEL_TRACES_SAMPLER_ARG: ${OTEL_TRACES_SAMPLER_ARG:-0.1}
+    secrets:
+      - invoice_cli_broker_token
+    depends_on:
+      document-extraction: {condition: service_healthy}
+    restart: "no"
+
   postgres:
     image: postgres:17-alpine@sha256:742f40ea20b9ff2ff31db5458d127452988a2164df9e17441e191f3b72252193
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD_FILE: /run/secrets/postgres_superuser_password
       CONTROL_POSTGRES_PASSWORD: "@/run/secrets/control_postgres_password"
-      CONTROL_API_POSTGRES_PASSWORD: "@/run/secrets/control_api_postgres_password"
+      CONTROL_APP_POSTGRES_PASSWORD: "@/run/secrets/control_app_postgres_password"
       CONTROL_TENANT_API_POSTGRES_PASSWORD: "@/run/secrets/control_tenant_api_postgres_password"
-      CONTROL_MEMBERSHIP_POSTGRES_PASSWORD: "@/run/secrets/control_membership_postgres_password"
-      CONTROL_PROVISIONING_POSTGRES_PASSWORD: "@/run/secrets/control_provisioning_postgres_password"
-      CONTROL_INVOICE_POSTGRES_PASSWORD: "@/run/secrets/control_invoice_postgres_password"
-      CONTROL_INVENTORY_POSTGRES_PASSWORD: "@/run/secrets/control_inventory_postgres_password"
-      CONTROL_EMAIL_POSTGRES_PASSWORD: "@/run/secrets/control_email_postgres_password"
-      CONTROL_RECONCILIATION_POSTGRES_PASSWORD: "@/run/secrets/control_reconciliation_postgres_password"
-      CONTROL_LIFECYCLE_POSTGRES_PASSWORD: "@/run/secrets/control_lifecycle_postgres_password"
-      CONTROL_BACKUP_POSTGRES_PASSWORD: "@/run/secrets/control_backup_postgres_password"
       CONTROL_DRIVER_POSTGRES_PASSWORD: "@/run/secrets/control_driver_postgres_password"
-      CONTROL_RELEASE_POSTGRES_PASSWORD: "@/run/secrets/control_release_postgres_password"
-      CONTROL_PRIVACY_POSTGRES_PASSWORD: "@/run/secrets/control_privacy_postgres_password"
       RAUTHY_POSTGRES_PASSWORD: "@/run/secrets/rauthy_postgres_password"
       ODOO_POSTGRES_PASSWORD: "@/run/secrets/odoo_postgres_password"
     secrets:
       - postgres_superuser_password
       - control_postgres_password
-      - control_api_postgres_password
+      - control_app_postgres_password
       - control_tenant_api_postgres_password
-      - control_membership_postgres_password
-      - control_provisioning_postgres_password
-      - control_invoice_postgres_password
-      - control_inventory_postgres_password
-      - control_email_postgres_password
-      - control_reconciliation_postgres_password
-      - control_lifecycle_postgres_password
-      - control_backup_postgres_password
       - control_driver_postgres_password
-      - control_release_postgres_password
-      - control_privacy_postgres_password
       - rauthy_postgres_password
       - odoo_postgres_password
     volumes:
@@ -179,7 +192,7 @@ services:
     restart: unless-stopped
 
   control-migrate:
-    image: mb-control:local
+    image: ${CONTROL_IMAGE:-mb-control:local}
     build: {context: ..}
     command: ["/usr/local/bin/control-migrate"]
     environment:
@@ -196,36 +209,16 @@ services:
     environment:
       PGHOST: postgres
       POSTGRES_SUPERUSER_PASSWORD: "@/run/secrets/postgres_superuser_password"
-      CONTROL_API_POSTGRES_PASSWORD: "@/run/secrets/control_api_postgres_password"
+      CONTROL_APP_POSTGRES_PASSWORD: "@/run/secrets/control_app_postgres_password"
       CONTROL_TENANT_API_POSTGRES_PASSWORD: "@/run/secrets/control_tenant_api_postgres_password"
-      CONTROL_MEMBERSHIP_POSTGRES_PASSWORD: "@/run/secrets/control_membership_postgres_password"
-      CONTROL_PROVISIONING_POSTGRES_PASSWORD: "@/run/secrets/control_provisioning_postgres_password"
-      CONTROL_INVOICE_POSTGRES_PASSWORD: "@/run/secrets/control_invoice_postgres_password"
-      CONTROL_INVENTORY_POSTGRES_PASSWORD: "@/run/secrets/control_inventory_postgres_password"
-      CONTROL_EMAIL_POSTGRES_PASSWORD: "@/run/secrets/control_email_postgres_password"
-      CONTROL_RECONCILIATION_POSTGRES_PASSWORD: "@/run/secrets/control_reconciliation_postgres_password"
-      CONTROL_LIFECYCLE_POSTGRES_PASSWORD: "@/run/secrets/control_lifecycle_postgres_password"
-      CONTROL_BACKUP_POSTGRES_PASSWORD: "@/run/secrets/control_backup_postgres_password"
       CONTROL_DRIVER_POSTGRES_PASSWORD: "@/run/secrets/control_driver_postgres_password"
-      CONTROL_RELEASE_POSTGRES_PASSWORD: "@/run/secrets/control_release_postgres_password"
-      CONTROL_PRIVACY_POSTGRES_PASSWORD: "@/run/secrets/control_privacy_postgres_password"
     volumes:
       - ./reconcile-database-identities.sh:/run/mb/reconcile-database-identities.sh:ro
     secrets:
       - postgres_superuser_password
-      - control_api_postgres_password
+      - control_app_postgres_password
       - control_tenant_api_postgres_password
-      - control_membership_postgres_password
-      - control_provisioning_postgres_password
-      - control_invoice_postgres_password
-      - control_inventory_postgres_password
-      - control_email_postgres_password
-      - control_reconciliation_postgres_password
-      - control_lifecycle_postgres_password
-      - control_backup_postgres_password
       - control_driver_postgres_password
-      - control_release_postgres_password
-      - control_privacy_postgres_password
     depends_on: {postgres: {condition: service_healthy}}
     restart: "no"
 
@@ -238,10 +231,10 @@ services:
     restart: "no"
 
   control-api:
-    image: mb-control:local
+    image: ${CONTROL_IMAGE:-mb-control:local}
     build: {context: ..}
     environment:
-      CONTROL_DATABASE_URL: "@/run/secrets/control_api_database_url"
+      CONTROL_DATABASE_URL: "@/run/secrets/control_app_database_url"
       CONTROL_TENANT_DATABASE_URL: "@/run/secrets/control_tenant_api_database_url"
       CONTROL_DATA_MODE: ${CONTROL_DATA_MODE:?CONTROL_DATA_MODE is required}
       CONTROL_PRIVACY_CONTROLLER_REF: ${CONTROL_PRIVACY_CONTROLLER_REF:-}
@@ -283,7 +276,7 @@ services:
       - privacy-exports:/var/lib/mb/privacy-exports
       - tenant-secrets:/run/mb-secrets:ro
     secrets:
-      - control_api_database_url
+      - control_app_database_url
       - control_tenant_api_database_url
       - control_internal_token
       - control_metrics_token
@@ -301,8 +294,10 @@ services:
     restart: unless-stopped
 
   control-web:
+    image: ${CONTROL_WEB_IMAGE:-mb-control-web:local}
     build:
       context: ../web
+      secrets: [npmrc]
       args:
         VITE_CONTROL_API_URL: http://localhost:${CONTROL_API_PORT:-8080}
         VITE_OIDC_ISSUER: http://rauthy.localhost:${RAUTHY_HTTP_PORT:-8092}/auth/v1
@@ -312,20 +307,8 @@ services:
     ports: ["127.0.0.1:${CONTROL_WEB_PORT:-4175}:8080"]
     restart: unless-stopped
 
-  integration-fixture:
-    image: mb-control:local
-    build: {context: ..}
-    command: ["/usr/local/bin/control-fixture"]
-    environment:
-      FIXTURE_TOKEN: "@/run/secrets/deployment_driver_token"
-      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
-      OTEL_TRACES_SAMPLER: ${OTEL_TRACES_SAMPLER:-parentbased_traceidratio}
-      OTEL_TRACES_SAMPLER_ARG: ${OTEL_TRACES_SAMPLER_ARG:-0.1}
-    secrets: [deployment_driver_token]
-    restart: unless-stopped
-
   paperless-image:
-    image: mb-control-paperless:local
+    image: ${PAPERLESS_IMAGE:-mb-control-paperless:local}
     build:
       context: .
       dockerfile: Paperless.Dockerfile
@@ -333,7 +316,7 @@ services:
     restart: "no"
 
   backup-image:
-    image: mb-control-backup:local
+    image: ${BACKUP_IMAGE:-mb-control-backup:local}
     build:
       context: .
       dockerfile: Backup.Dockerfile
@@ -341,10 +324,10 @@ services:
     restart: "no"
 
   docker-driver:
-    image: mb-control:local
+    image: ${CONTROL_IMAGE:-mb-control:local}
     build: {context: ..}
     user: "0:0"
-    command: ["/usr/local/bin/control-container-driver"]
+    command: ["/usr/local/bin/control-driver"]
     environment:
       DRIVER_LISTEN: 0.0.0.0:8080
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
@@ -352,7 +335,6 @@ services:
       OTEL_TRACES_SAMPLER_ARG: ${OTEL_TRACES_SAMPLER_ARG:-0.1}
       DRIVER_TOKEN: "@/run/secrets/deployment_driver_token"
       DRIVER_PRIVACY_TOKEN: "@/run/secrets/privacy_driver_token"
-      DRIVER_BACKEND: docker
       DRIVER_RUNTIME_SOCKET: /var/run/docker.sock
       DRIVER_DATABASE_URL: "@/run/secrets/control_driver_database_url"
       DRIVER_POSTGRES_ADMIN_URL: "@/run/secrets/postgres_admin_database_url"
@@ -361,9 +343,8 @@ services:
       DRIVER_POSTGRES_CA_SOURCE: ${DRIVER_POSTGRES_CA_SOURCE:-}
       DRIVER_ODOO_POSTGRES_PASSWORD: "@/run/secrets/odoo_postgres_password"
       DRIVER_ODOO_BRIDGE_TOKEN: "@/run/secrets/odoo_bridge_token"
-      DRIVER_EXTENSION_HELPER_IMAGE: mb-control:local
       DRIVER_POSTGRES_IMAGE: postgres:17-alpine@sha256:742f40ea20b9ff2ff31db5458d127452988a2164df9e17441e191f3b72252193
-      DRIVER_PAPERLESS_IMAGE: mb-control-paperless:local
+      DRIVER_PAPERLESS_IMAGE: ${PAPERLESS_IMAGE:-mb-control-paperless:local}
       DRIVER_WORKSPACE_NAMESPACE: ${WORKSPACE_DOCKER_NAMESPACE:-mb-control}
       DRIVER_RUNTIME_NETWORK: ${WORKSPACE_DOCKER_NAMESPACE:-mb-control}-runtime
       DRIVER_ODOO_VOLUME: ${WORKSPACE_DOCKER_NAMESPACE:-mb-control}-odoo-data
@@ -372,7 +353,7 @@ services:
       DRIVER_BACKUP_VOLUME: ${WORKSPACE_DOCKER_NAMESPACE:-mb-control}-backups
       DRIVER_ODOO_DATA_ROOT: /odoo-data
       DRIVER_BACKUP_ROOT: /backups
-      DRIVER_BACKUP_AGENT_IMAGE: mb-control-backup:local
+      DRIVER_BACKUP_AGENT_IMAGE: ${BACKUP_IMAGE:-mb-control-backup:local}
       BACKUP_S3_BUCKET: ${BACKUP_S3_BUCKET:-}
       BACKUP_S3_ENDPOINT: ${BACKUP_S3_ENDPOINT:-}
       BACKUP_S3_REGION: ${BACKUP_S3_REGION:-}
@@ -384,8 +365,8 @@ services:
       BACKUP_AGE_IDENTITY_FILE: ${BACKUP_AGE_IDENTITY_FILE:-}
       BACKUP_ENCRYPTION_KEY_ID: ${BACKUP_ENCRYPTION_KEY_ID:-}
       BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-}
-      DRIVER_REDIS_ADDRESS: redis:6379
-      DRIVER_REDIS_ADMIN_ADDRESS: redis:6379
+      # Each workshop with Paperless gets its own Redis container from this image.
+      DRIVER_REDIS_IMAGE: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
       DRIVER_SECRET_ROOT: /run/mb-secrets
       DRIVER_ODOO_CLIENT_SECRET_ROOT: /run/mb-odoo-client-secrets
       DRIVER_PAPERLESS_CLIENT_SECRET_ROOT: /run/mb-paperless-client-secrets
@@ -404,7 +385,7 @@ services:
       DRIVER_OIDC_ISSUER: http://rauthy.localhost:${RAUTHY_HTTP_PORT:-8092}/auth/v1
       DRIVER_TENANT_DOMAIN: ${PUBLIC_DOMAIN:-localhost}
       DRIVER_PUBLIC_SCHEME: http
-      DRIVER_ENVIRONMENT: development
+      DRIVER_ENVIRONMENT: ${DRIVER_ENVIRONMENT:-development}
       DRIVER_PUBLIC_PORT: ${ODOO_HTTP_PORT:-8169}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
@@ -431,142 +412,43 @@ services:
     depends_on:
       postgres: {condition: service_healthy}
       control-migrate: {condition: service_completed_successfully}
-      odoo: {condition: service_started}
-      redis: {condition: service_healthy}
       tenant-gateway: {condition: service_started}
       rauthy: {condition: service_started}
       backup-image: {condition: service_completed_successfully}
     healthcheck: {test: ["CMD", "curl", "--fail", "--silent", "http://localhost:8080/health/live"], interval: 10s, timeout: 3s, retries: 10}
     restart: unless-stopped
 
-  worker-membership:
+  # One process runs every durable queue and the nightly backup scheduler.
+  worker:
     <<: *worker
-    command: ["/usr/local/bin/control-worker", "membership-provisioning"]
+    command: ["/usr/local/bin/control-worker"]
     environment:
       <<: *worker-env
-      CONTROL_DATABASE_URL: "@/run/secrets/control_membership_database_url"
+      CONTROL_DATABASE_URL: "@/run/secrets/control_app_database_url"
+      CONTROL_TENANT_DOMAIN: ${PUBLIC_DOMAIN:-localhost}
+      CONTROL_PUBLIC_ORIGIN: http://localhost:${CONTROL_WEB_PORT:-4175}/
+      CONTROL_SECRET_ROOT: /run/mb-secrets
+      CONTROL_PAPERLESS_SECRET_ROOT: /run/mb-paperless-client-secrets
       CONTROL_RAUTHY_ADMIN_URL: http://rauthy:8092/auth/v1/
       CONTROL_RAUTHY_ADMIN_KEY: "@/run/secrets/control_rauthy_admin_key"
-      CONTROL_SECRET_ROOT: /run/mb-secrets
-      CONTROL_PAPERLESS_SECRET_ROOT: /run/mb-paperless-client-secrets
-    volumes:
-      - tenant-secrets:/run/mb-secrets:ro
-      - paperless-client-secrets:/run/mb-paperless-client-secrets:ro
-    secrets: [control_membership_database_url, control_rauthy_admin_key]
-  worker-invoice:
-    <<: *worker
-    command: ["/usr/local/bin/control-worker", "invoice-capture"]
-    environment:
-      <<: *worker-env
-      CONTROL_DATABASE_URL: "@/run/secrets/control_invoice_database_url"
-      CONTROL_TENANT_DOMAIN: ${PUBLIC_DOMAIN:-localhost}
-      CONTROL_SECRET_ROOT: /run/mb-secrets
-      CONTROL_PAPERLESS_SECRET_ROOT: /run/mb-paperless-client-secrets
+      CONTROL_DEPLOYMENT_DRIVER_URL: ${DEPLOYMENT_DRIVER_URL}
+      CONTROL_DEPLOYMENT_DRIVER_TOKEN: "@/run/secrets/deployment_driver_token"
       CONTROL_EXTRACTION_BROKER_URL: http://document-extraction:8080
       CONTROL_EXTRACTION_BROKER_TOKEN: "@/run/secrets/document_extraction_token"
       CONTROL_PAPERLESS_CAPTURED_TAG_IDS: ${CONTROL_PAPERLESS_CAPTURED_TAG_IDS:-}
       CONTROL_AZURE_MONTHLY_PAGE_LIMIT: "1000"
-      CONTROL_AZURE_ANALYZE_MIN_INTERVAL_MS: "1100"
-    volumes:
-      - tenant-secrets:/run/mb-secrets:ro
-      - paperless-client-secrets:/run/mb-paperless-client-secrets:ro
-    secrets: [control_invoice_database_url, document_extraction_token]
-    depends_on:
-      postgres: {condition: service_healthy}
-      control-migrate: {condition: service_completed_successfully}
-      document-extraction: {condition: service_healthy}
-  worker-inventory:
-    <<: *worker
-    command: ["/usr/local/bin/control-worker", "inventory-capture"]
-    environment:
-      <<: *worker-env
-      CONTROL_DATABASE_URL: "@/run/secrets/control_inventory_database_url"
-      CONTROL_SECRET_ROOT: /run/mb-secrets
-      CONTROL_EXTRACTION_BROKER_URL: http://document-extraction:8080
-      CONTROL_EXTRACTION_BROKER_TOKEN: "@/run/secrets/document_extraction_token"
       CONTROL_AZURE_MONTHLY_IMAGE_LIMIT: "500"
       CONTROL_INVENTORY_AI_MONTHLY_IMAGE_LIMIT: "100"
       CONTROL_AZURE_ANALYZE_MIN_INTERVAL_MS: "1100"
-    volumes: ["tenant-secrets:/run/mb-secrets:ro"]
-    secrets: [control_inventory_database_url, document_extraction_token]
-    depends_on:
-      postgres: {condition: service_healthy}
-      control-migrate: {condition: service_completed_successfully}
-      document-extraction: {condition: service_healthy}
-  worker-provisioning:
-    <<: *worker
-    command: ["/usr/local/bin/control-worker", "tenant-provisioning"]
-    environment:
-      <<: *worker-env
-      CONTROL_DATABASE_URL: "@/run/secrets/control_provisioning_database_url"
-      CONTROL_TENANT_DOMAIN: ${PUBLIC_DOMAIN:-localhost}
-      CONTROL_DEPLOYMENT_DRIVER_URL: ${DEPLOYMENT_DRIVER_URL}
-      CONTROL_DEPLOYMENT_DRIVER_TOKEN: "@/run/secrets/deployment_driver_token"
-    secrets: [control_provisioning_database_url, deployment_driver_token]
-  worker-email:
-    <<: *worker
-    command: ["/usr/local/bin/control-worker", "email-delivery"]
-    environment:
-      <<: *worker-env
-      CONTROL_DATABASE_URL: "@/run/secrets/control_email_database_url"
-      CONTROL_PUBLIC_ORIGIN: http://localhost:${CONTROL_WEB_PORT:-4175}/
-      CONTROL_MAIL_WEBHOOK_URL: ${MAIL_WEBHOOK_URL}
+      CONTROL_MAIL_WEBHOOK_URL: ${MAIL_WEBHOOK_URL:-}
       CONTROL_MAIL_WEBHOOK_TOKEN: "@/run/secrets/mail_webhook_token"
       CONTROL_INVITATION_SIGNING_KEY_ID: ${INVITATION_SIGNING_KEY_ID}
       CONTROL_INVITATION_SIGNING_KEYS_FILE: /run/mb-invitation/private-keys.json
-    volumes:
-      - ./secrets/invitation/private-keys.json:/run/mb-invitation/private-keys.json:ro
-    secrets: [control_email_database_url, mail_webhook_token]
-  worker-reconciliation:
-    <<: *worker
-    command: ["/usr/local/bin/control-worker", "tenant-reconciliation"]
-    environment:
-      <<: *worker-env
-      CONTROL_DATABASE_URL: "@/run/secrets/control_reconciliation_database_url"
-      CONTROL_TENANT_DOMAIN: ${PUBLIC_DOMAIN:-localhost}
-      CONTROL_DEPLOYMENT_DRIVER_URL: ${DEPLOYMENT_DRIVER_URL}
-      CONTROL_DEPLOYMENT_DRIVER_TOKEN: "@/run/secrets/deployment_driver_token"
-      CONTROL_SECRET_ROOT: /run/mb-secrets
       CONTROL_CLOUDFLARE_API_TOKEN: "@/run/secrets/control_cloudflare_api_token"
       CONTROL_CLOUDFLARE_ZONE_ID: ${CONTROL_CLOUDFLARE_ZONE_ID:-}
       CONTROL_MAIL_SCW_PROJECT_ID: ${CONTROL_MAIL_SCW_PROJECT_ID:-}
       CONTROL_MAIL_SCW_SECRET_KEY: "@/run/secrets/control_mail_scw_secret_key"
       CONTROL_MAIL_SNS_TOPIC_ARN: ${CONTROL_MAIL_SNS_TOPIC_ARN:-}
-    volumes: ["tenant-secrets:/run/mb-secrets:ro"]
-    secrets: [control_reconciliation_database_url, deployment_driver_token, control_cloudflare_api_token, control_mail_scw_secret_key]
-  worker-lifecycle:
-    <<: *worker
-    command: ["/usr/local/bin/control-worker", "tenant-lifecycle"]
-    environment:
-      <<: *worker-env
-      CONTROL_DATABASE_URL: "@/run/secrets/control_lifecycle_database_url"
-      CONTROL_DEPLOYMENT_DRIVER_URL: ${DEPLOYMENT_DRIVER_URL}
-      CONTROL_DEPLOYMENT_DRIVER_TOKEN: "@/run/secrets/deployment_driver_token"
-      CONTROL_PRIVACY_LOOKUP_KEY_ID: ${CONTROL_PRIVACY_LOOKUP_KEY_ID:?CONTROL_PRIVACY_LOOKUP_KEY_ID is required}
-      CONTROL_PRIVACY_LOOKUP_KEY: "@/run/secrets/control_privacy_lookup_key"
-    secrets: [control_lifecycle_database_url, deployment_driver_token, control_privacy_lookup_key]
-
-  worker-release:
-    <<: *worker
-    command: ["/usr/local/bin/control-worker", "release-adoption"]
-    environment:
-      <<: *worker-env
-      CONTROL_DATABASE_URL: "@/run/secrets/control_release_database_url"
-      CONTROL_DEPLOYMENT_DRIVER_URL: ${DEPLOYMENT_DRIVER_URL}
-      CONTROL_DEPLOYMENT_DRIVER_TOKEN: "@/run/secrets/deployment_driver_token"
-      CONTROL_RELEASE_COSIGN_EXECUTABLE: /usr/local/bin/cosign
-      CONTROL_RELEASE_ORAS_EXECUTABLE: /usr/local/bin/oras
-      CONTROL_RELEASE_COSIGN_OIDC_ISSUER: https://token.actions.githubusercontent.com
-      CONTROL_RELEASE_COSIGN_IDENTITY: https://github.com/MakersBrain/mb-infra/.github/workflows/release.yml@refs/heads/main
-      CONTROL_RELEASE_COSIGN_REPOSITORY: MakersBrain/mb-infra
-    secrets: [control_release_database_url, deployment_driver_token]
-
-  worker-privacy:
-    <<: *worker
-    command: ["/usr/local/bin/control-worker", "privacy-operations"]
-    environment:
-      <<: *worker-env
-      CONTROL_DATABASE_URL: "@/run/secrets/control_privacy_database_url"
       CONTROL_PRIVACY_LOOKUP_KEY_ID: ${CONTROL_PRIVACY_LOOKUP_KEY_ID:?CONTROL_PRIVACY_LOOKUP_KEY_ID is required}
       CONTROL_PRIVACY_LOOKUP_KEY: "@/run/secrets/control_privacy_lookup_key"
       CONTROL_PRIVACY_EXPORT_KEY_ID: ${CONTROL_PRIVACY_EXPORT_KEY_ID:?CONTROL_PRIVACY_EXPORT_KEY_ID is required}
@@ -574,63 +456,29 @@ services:
       CONTROL_PRIVACY_EXPORT_ROOT: /var/lib/mb/privacy-exports
       CONTROL_PRIVACY_DRIVER_URL: http://docker-driver:8080
       CONTROL_PRIVACY_DRIVER_TOKEN: "@/run/secrets/privacy_driver_token"
-    volumes:
-      - privacy-exports:/var/lib/mb/privacy-exports
-    secrets: [control_privacy_database_url, control_privacy_lookup_key, control_privacy_export_key, privacy_driver_token]
-    depends_on:
-      postgres: {condition: service_healthy}
-      control-migrate: {condition: service_completed_successfully}
-      privacy-export-init: {condition: service_completed_successfully}
-
-  backup-scheduler:
-    <<: *worker
-    command: ["/usr/local/bin/control-backup-scheduler"]
-    environment:
-      <<: *worker-env
-      CONTROL_DATABASE_URL: "@/run/secrets/control_backup_database_url"
-      CONTROL_DEPLOYMENT_DRIVER_URL: ${DEPLOYMENT_DRIVER_URL}
-      CONTROL_DEPLOYMENT_DRIVER_TOKEN: "@/run/secrets/deployment_driver_token"
       CONTROL_BACKUP_INTERVAL_SECONDS: ${CONTROL_BACKUP_INTERVAL_SECONDS:-3600}
       CONTROL_BACKUP_SCHEDULER_ENABLED: ${CONTROL_BACKUP_SCHEDULER_ENABLED:-false}
-    secrets: [control_backup_database_url, deployment_driver_token]
-
-  odoo:
-    # Development-only raw-addon fixture. PASSWORD_FILE is accepted here even
-    # though the official entrypoint expands it into argv; release runtimes use
-    # the driver's protected complete ODOO_RC instead.
-    image: odoo:19@sha256:94a4f480b8039dc9ca2bca9e77e59f97d3311f66e2aad663cf2670be9c66d4ea
-    container_name: ${WORKSPACE_DOCKER_NAMESPACE:-mb-control}-shared-odoo
-    read_only: true
-    environment:
-      HOST: postgres
-      PORT: "5432"
-      USER: odoo
-      PASSWORD_FILE: /run/secrets/odoo_postgres_password
-      MB_CONTROL_BRIDGE_TOKEN_FILE: /run/secrets/odoo_bridge_token
-      MB_CONTROL_API_URL: http://control-api:8080
-      MB_ODOO_CLIENT_TOKEN_ROOT: /run/mb-odoo-client-secrets
-      MB_CARRIER_CONTROL_TOKEN_ROOT: /run/mb-odoo-client-secrets
-      PYTHONPATH: /opt/mb-extension/python
-    command: ["odoo", "--no-database-list", "--addons-path=/opt/mb-extension/addons,/usr/lib/python3/dist-packages/odoo/addons", "--load=base,web,mb_dbfilter_gateway", "--proxy-mode"]
     volumes:
-      - odoo-data:/var/lib/odoo
-      - odoo-client-secrets:/run/mb-odoo-client-secrets:ro
-      - ../../mb-odoo-addons/addons:/opt/mb-extension/addons:ro
-    tmpfs:
-      - /tmp:rw,noexec,nosuid,size=64m
-      - /var/run/odoo:rw,noexec,nosuid,size=16m
-    secrets: [odoo_postgres_password, odoo_bridge_token]
+      - tenant-secrets:/run/mb-secrets:ro
+      - paperless-client-secrets:/run/mb-paperless-client-secrets:ro
+      - privacy-exports:/var/lib/mb/privacy-exports
+      - ${WORKSPACE_INVITATION_PRIVATE_KEYS_FILE:-./secrets/invitation/private-keys.json}:/run/mb-invitation/private-keys.json:ro
+    secrets:
+      - control_app_database_url
+      - control_rauthy_admin_key
+      - deployment_driver_token
+      - document_extraction_token
+      - mail_webhook_token
+      - control_cloudflare_api_token
+      - control_mail_scw_secret_key
+      - control_privacy_lookup_key
+      - control_privacy_export_key
+      - privacy_driver_token
     depends_on:
       postgres: {condition: service_healthy}
       control-migrate: {condition: service_completed_successfully}
-    restart: unless-stopped
-
-  redis:
-    image: redis:7-alpine
-    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory-policy", "noeviction"]
-    volumes: ["shared-redis:/data"]
-    healthcheck: {test: ["CMD", "redis-cli", "ping"], interval: 5s, timeout: 3s, retries: 20}
-    restart: unless-stopped
+      document-extraction: {condition: service_healthy}
+      privacy-export-init: {condition: service_completed_successfully}
 
   gateway-route-reset:
     image: nginx:1.29-alpine
@@ -649,29 +497,21 @@ services:
     ports: ["127.0.0.1:${ODOO_HTTP_PORT:-8169}:8080"]
     depends_on:
       gateway-route-reset: {condition: service_completed_successfully}
-      odoo: {condition: service_started}
       control-migrate: {condition: service_completed_successfully}
     restart: unless-stopped
 
 secrets:
+  # Build-only GitHub Packages credential for control-web. The Dockerfile
+  # mounts it only for npm ci, so its contents never enter an image layer.
+  npmrc: {file: "${NPMRC:-~/.npmrc}"}
   cloudflare_tunnel_token: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/cloudflare_tunnel_token"}
   control_cloudflare_api_token: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_cloudflare_api_token"}
   control_mail_scw_secret_key: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_mail_scw_secret_key"}
   postgres_superuser_password: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/postgres_superuser_password"}
   control_postgres_password: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_postgres_password"}
-  control_api_postgres_password: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_api_postgres_password"}
+  control_app_postgres_password: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_app_postgres_password"}
   control_tenant_api_postgres_password: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_tenant_api_postgres_password"}
-  control_membership_postgres_password: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_membership_postgres_password"}
-  control_provisioning_postgres_password: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_provisioning_postgres_password"}
-  control_invoice_postgres_password: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_invoice_postgres_password"}
-  control_inventory_postgres_password: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_inventory_postgres_password"}
-  control_email_postgres_password: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_email_postgres_password"}
-  control_reconciliation_postgres_password: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_reconciliation_postgres_password"}
-  control_lifecycle_postgres_password: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_lifecycle_postgres_password"}
-  control_backup_postgres_password: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_backup_postgres_password"}
   control_driver_postgres_password: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_driver_postgres_password"}
-  control_release_postgres_password: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_release_postgres_password"}
-  control_privacy_postgres_password: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_privacy_postgres_password"}
   rauthy_postgres_password: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/rauthy_postgres_password"}
   odoo_postgres_password: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/odoo_postgres_password"}
   rauthy_enc_keys: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/rauthy_enc_keys"}
@@ -685,9 +525,11 @@ secrets:
   control_release_publish_token: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_release_publish_token"}
   odoo_bridge_token: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/odoo_bridge_token"}
   document_extraction_token: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/document_extraction_token"}
+  invoice_cli_broker_token: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/invoice_cli_broker_token"}
   control_rauthy_admin_key: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_rauthy_admin_key"}
   control_rauthy_deployment_key: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_rauthy_deployment_key"}
   azure_document_key: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/azure_document_key"}
+  document_openai_key: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/document_openai_key"}
   inventory_openai_key: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/inventory_openai_key"}
   inventory_azure_multimodal_key: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/inventory_azure_multimodal_key"}
   inventory_gemini_key: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/inventory_gemini_key"}
@@ -704,19 +546,9 @@ secrets:
   restore_s3_secret_access_key: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/restore_s3_secret_access_key"}
   backup_age_recipient: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/backup_age_recipient"}
   control_database_url: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_database_url"}
-  control_api_database_url: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_api_database_url"}
+  control_app_database_url: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_app_database_url"}
   control_tenant_api_database_url: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_tenant_api_database_url"}
-  control_membership_database_url: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_membership_database_url"}
-  control_provisioning_database_url: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_provisioning_database_url"}
-  control_invoice_database_url: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_invoice_database_url"}
-  control_inventory_database_url: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_inventory_database_url"}
-  control_email_database_url: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_email_database_url"}
-  control_reconciliation_database_url: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_reconciliation_database_url"}
-  control_lifecycle_database_url: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_lifecycle_database_url"}
-  control_backup_database_url: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_backup_database_url"}
   control_driver_database_url: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_driver_database_url"}
-  control_release_database_url: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_release_database_url"}
-  control_privacy_database_url: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/control_privacy_database_url"}
   postgres_admin_database_url: {file: "${WORKSPACE_SECRET_ROOT:-./secrets/runtime}/postgres_admin_database_url"}
 
 networks:
@@ -730,8 +562,6 @@ volumes:
     name: ${WORKSPACE_DOCKER_NAMESPACE:-mb-control}-rauthy-bootstrap
   odoo-data:
     name: ${WORKSPACE_DOCKER_NAMESPACE:-mb-control}-odoo-data
-  shared-redis:
-    name: ${WORKSPACE_DOCKER_NAMESPACE:-mb-control}-redis-data
   tenant-routes:
     name: ${WORKSPACE_DOCKER_NAMESPACE:-mb-control}-tenant-routes
   tenant-secrets:

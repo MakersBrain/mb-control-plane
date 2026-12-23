@@ -6,6 +6,65 @@ rust-version = "1.98"
 license = "AGPL-3.0-only"
 publish = false
 
+[lints]
+workspace = true
+
+[workspace]
+resolver = "3"
+members = [
+    "crates/control-api",
+    "crates/control-driver",
+    "crates/control-domain",
+    "crates/control-persistence",
+    "crates/control-worker",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "AGPL-3.0-only"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["http2", "macros"] }
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+libc = "0.2"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "webpki-roots", "json", "http2", "charset", "stream"] }
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_jcs = "0.2"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "postgres", "migrate", "macros", "uuid", "time", "json"] }
+thiserror = "2"
+time = { version = "0.3", features = ["serde-human-readable", "serde-well-known", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "sync", "net", "io-util", "process"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "time"] }
+url = { version = "2", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+wiremock = "0.6"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+
+[workspace.lints.clippy]
+clone_on_copy = "deny"
+dbg_macro = "deny"
+needless_collect = "deny"
+redundant_clone = "deny"
+todo = "deny"
+unimplemented = "deny"
+
 [lib]
 name = "mb_control_plane"
 path = "src/lib.rs"
@@ -13,57 +72,51 @@ path = "src/lib.rs"
 [[bin]]
 name = "control-api"
 path = "src/bin/control-api.rs"
+doc = false
 
 [[bin]]
 name = "control-worker"
 path = "src/bin/control-worker.rs"
+doc = false
 
 [[bin]]
-name = "control-fixture"
-path = "src/bin/control-fixture.rs"
-
-[[bin]]
-name = "control-docker-driver"
-path = "src/bin/control-docker-driver.rs"
-
-[[bin]]
-name = "control-container-driver"
-path = "src/bin/control-container-driver.rs"
-
-[[bin]]
-name = "control-backup-scheduler"
-path = "src/bin/control-backup-scheduler.rs"
+name = "control-driver"
+path = "src/bin/control-driver.rs"
 
 [[bin]]
 name = "document-extraction-broker"
 path = "src/bin/document-extraction-broker.rs"
 
 [[bin]]
-name = "control-mail-gateway"
-path = "src/bin/control-mail-gateway.rs"
-
-[[bin]]
-name = "control-extension-helper"
-path = "src/bin/control-extension-helper.rs"
+name = "mb-invoice-extract"
+path = "src/bin/mb-invoice-extract.rs"
 
 [dependencies]
 anyhow = "1"
 aws-lc-rs = "1"
 async-trait = "0.1"
-axum = { version = "0.8", features = ["http2", "macros"] }
-base64 = "0.22"
+axum.workspace = true
+base64.workspace = true
 bytes = "1"
+control-domain = { path = "crates/control-domain" }
+control-api = { path = "crates/control-api" }
+control-driver = { path = "crates/control-driver" }
+control-persistence = { path = "crates/control-persistence" }
+control-worker = { path = "crates/control-worker" }
+clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_rs", "use_pem"] }
-libc = "0.2"
+libc.workspace = true
 lopdf = "0.44"
+mailparse = "0.16.1"
 opentelemetry = "0.32"
 opentelemetry-otlp = "0.32"
 opentelemetry_sdk = "0.32"
 pem = "4.0.0"
 psl = "2.1"
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "webpki-roots", "json", "http2", "charset", "stream"] }
-rand = "0.9"
+reqwest.workspace = true
+rand.workspace = true
 regex = "1"
 rust_decimal = { version = "1", features = ["serde-with-str"] }
 rustls-pki-types = { version = "1.15.1", features = ["std"] }
@@ -81,13 +134,14 @@ tower-http = { version = "0.7", features = ["trace", "cors", "limit", "timeout",
 tracing = "0.1"
 tracing-opentelemetry = "0.33"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "time"] }
-url = { version = "2", features = ["serde"] }
+url.workspace = true
 utoipa = { version = "5", features = ["axum_extras", "uuid", "time", "preserve_order"] }
 utoipa-axum = "0.2"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
-wiremock = "0.6"
+control-domain = { path = "crates/control-domain", features = ["test-secret-root"] }
+wiremock.workspace = true
 
 [profile.release]
 panic = "unwind"

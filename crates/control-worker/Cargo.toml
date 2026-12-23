@@ -1,0 +1,46 @@
+[package]
+name = "control-worker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+control-domain = { path = "../control-domain" }
+control-persistence = { path = "../control-persistence" }
+futures-util = "0.3"
+jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_rs", "use_pem"] }
+lopdf = "0.44"
+opentelemetry = "0.32"
+reqwest.workspace = true
+rust_decimal = { version = "1", features = ["serde-with-str"] }
+serde.workspace = true
+serde_json.workspace = true
+serde_jcs.workspace = true
+sha2 = "0.10"
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-opentelemetry = "0.33"
+url.workspace = true
+uuid.workspace = true
+anyhow.workspace = true
+axum = { version = "0.8", features = ["http2", "macros"] }
+clap.workspace = true
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+tracing-subscriber.workspace = true
+mailparse = "0.16"
+regex = "1"
+tower-http = { version = "0.6", features = ["limit", "sensitive-headers", "trace"] }
+
+[dev-dependencies]
+sqlx.workspace = true
+wiremock.workspace = true
+tower = { version = "0.5", features = ["util"] }
+
+[lints]
+workspace = true

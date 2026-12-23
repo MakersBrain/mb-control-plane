@@ -20,7 +20,7 @@
 	let invite = $state<{ email: string; role: Exclude<WorkshopRole, 'owner'>; locale: string }>({ email: '', role: 'artisan', locale: 'en' });
 	const canManage = $derived(workshop?.role === 'owner' || workshop?.role === 'studio_manager');
 	const canTransfer = $derived(workshop?.role === 'owner');
-	const needsPolling = $derived(members.some((member) => isPending(member.operation_state) || Object.values(member.targets).some((target) => target.state === 'pending')) || integrations.some((item) => item.health === 'provisioning'));
+	const needsPolling = $derived(workshop?.status === 'provisioning' || members.some((member) => isPending(member.operation_state) || Object.values(member.targets).some((target) => target.state === 'pending')) || integrations.some((item) => item.health === 'provisioning'));
 
 	$effect(() => {
 		id;
@@ -63,7 +63,17 @@
 	async function remove(member: Member) { if (confirm('Remove this person? Control-plane access is revoked immediately and connected services will converge in the background.')) await act(`member-${member.id}`, () => request(`/v1/workshops/${id}/members/${member.id}`, { method: 'DELETE', headers: { 'idempotency-key': key(), 'if-match': member.etag } }), 'Member removed; downstream access revocation is in progress.'); }
 	async function transfer(user: string) { if (confirm('Ask this person to become the owner? You will become a studio manager only after they accept.') && workshop) await act(`member-${user}`, () => request(`/v1/workshops/${id}/ownership-transfers`, { method: 'POST', headers: { 'idempotency-key': key(), 'if-match': `"workshop-${id}-v${workshop?.version}"` }, body: JSON.stringify({ to_user_id: user }) }), 'Ownership transfer requested.'); }
 	const acceptTransfer = (transfer: OwnershipTransfer) => act(`transfer-${transfer.id}`, () => request(`/v1/ownership-transfers/${transfer.id}/accept`, { method: 'POST', headers: { 'idempotency-key': key(), 'if-match': transfer.etag } }), 'Ownership transferred. Both accounts are being reconciled.');
-	const integrationReady = (integration: Integration) => integration.health === 'ready' && integration.applied_epoch >= integration.desired_epoch;
+	const currentMember = $derived(members.find((member) => member.id === session.me?.id));
+	function integrationState(integration: Integration): string {
+		if (workshop?.status === 'provisioning') return 'provisioning';
+		if (integration.health !== 'ready') return integration.health;
+		if (integration.applied_epoch < integration.desired_epoch) return 'pending';
+		if (!currentMember || currentMember.status !== 'active') return 'pending';
+		const targets = [currentMember.targets.rauthy, currentMember.targets[integration.service]];
+		if (targets.some((target) => target?.state === 'degraded')) return 'degraded';
+		return targets.every((target) => target?.state === 'ready' && target.applied_epoch >= target.desired_epoch && target.applied_epoch >= currentMember.authority_epoch) ? 'ready' : 'pending';
+	}
+	const integrationReady = (integration: Integration) => integrationState(integration) === 'ready';
 	function lastReconciliation(member: Member): string {
 		const observed = Object.values(member.targets).map((target) => target.observed_at).filter((value): value is string => !!value).sort();
 		return observed.length ? formatInstant(observed.at(-1)) : 'Not observed yet';
@@ -77,6 +87,7 @@
 	{#if workshop}<div class="actions"><StatusBadge state={workshop.status} /><span class="badge">{workshop.plan}</span></div>{/if}
 </header>
 <WorkshopNav {id} />
+{#if workshop?.status === 'provisioning'}<p class="notice" role="status">Workshop setup has not finished. The website remains unavailable until provisioning completes.</p>{/if}
 {#if error}<p class="error" role="alert">{error}</p>{/if}
 {#if notice}<p class="notice" role="status">{notice}</p>{/if}
 
@@ -94,7 +105,7 @@
 				<div><div class="actions"><strong>{member.display_name || member.email}</strong>{#if member.id === session.me?.id}<span class="badge">You</span>{/if}<StatusBadge state={member.status} /></div><div class="muted">{member.email}</div><div class="muted reconciliation">Last reconciliation: {lastReconciliation(member)}</div>
 					<div class="target-grid" aria-label="Connected access targets">
 						{#each Object.entries(member.targets || {}) as [target, value]}
-							<span class:degraded={value.state === 'degraded'} class="target" title={value.error ? sentence(value.error) : `${value.applied_epoch}/${value.desired_epoch} applied`}>{sentence(target)}: {value.state === 'ready' && value.applied_epoch >= value.desired_epoch ? 'ready' : sentence(value.state)}{value.error ? ` · ${sentence(value.error)}` : ''}</span>
+							<span class:degraded={value.state === 'degraded'} class="target" title={value.error ? sentence(value.error) : `${value.applied_epoch}/${value.desired_epoch} applied`}>{sentence(target)}: {value.state === 'ready' && value.applied_epoch >= value.desired_epoch ? 'synced' : sentence(value.state)}{value.error ? ` · ${sentence(value.error)}` : ''}</span>
 						{/each}
 					</div>
 				</div>
@@ -126,11 +137,11 @@
 {/if}
 
 <section class="section" aria-labelledby="services-title">
-	<div class="section-header"><div><h2 id="services-title">Connected services</h2><p class="muted">Links become available only after the current access configuration is fully applied.</p></div></div>
+	<div class="section-header"><div><h2 id="services-title">Connected services</h2><p class="muted">Access synced means your permissions have been applied. It does not verify application availability or a successful sign-in; a release deployment may still need attention.</p></div></div>
 	<div class="grid services">
 		{#if integrations.length === 0}<div class="card empty">Services are still being provisioned.</div>{/if}
 		{#each integrations as integration (integration.service)}
-			<article class="card stack"><div class="row"><strong>{sentence(integration.service)}</strong><StatusBadge state={integration.health} /></div><p class="muted">Access version {integration.applied_epoch} of {integration.desired_epoch}{integration.error ? ` · ${sentence(integration.error)}` : ''}</p>{#if integrationReady(integration) && integration.external_url}<a class="button" href={integration.external_url} target="_blank" rel="noreferrer">Open {sentence(integration.service)} ↗</a>{:else}<button disabled>Available after reconciliation</button>{/if}</article>
+			<article class="card stack"><div class="row"><strong>{sentence(integration.service)}</strong><StatusBadge state={integrationState(integration)} label={integrationReady(integration) ? 'Access synced' : undefined} /></div><p class="muted">Access version {integration.applied_epoch} of {integration.desired_epoch}{integration.error ? ` · ${sentence(integration.error)}` : ''}</p>{#if integrationReady(integration) && integration.external_url}<a class="button" href={integration.external_url} target="_blank" rel="noreferrer">Open {sentence(integration.service)} ↗</a>{:else}<p class="muted">Your account permissions must finish syncing before this link is available.</p><button disabled>Available after reconciliation</button>{/if}</article>
 		{/each}
 	</div>
 </section>

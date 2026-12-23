@@ -1,6 +1,6 @@
 # ADR 0002: Explicit tenant release adoption
 
-Status: accepted
+Status: superseded by [ADR 0011](0011-one-developer-operations.md)
 
 An immutable signed application-release manifest identifies the Odoo image by
 digest, source commit, addon versions, required control-schema range and

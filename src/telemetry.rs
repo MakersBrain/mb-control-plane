@@ -13,14 +13,41 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 /// Keeps the optional OTLP provider alive and flushes it on orderly shutdown.
 pub struct TelemetryGuard(Option<SdkTracerProvider>);
 
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct W3cTraceContext {
-    pub trace_parent: Option<String>,
-    pub trace_state: Option<String>,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExporterActivation {
+    Disabled,
+    ExplicitlyConfigured,
 }
 
+impl ExporterActivation {
+    fn from_endpoints(traces_endpoint: Option<&str>, shared_endpoint: Option<&str>) -> Self {
+        if [traces_endpoint, shared_endpoint]
+            .into_iter()
+            .flatten()
+            .any(|endpoint| !endpoint.trim().is_empty())
+        {
+            Self::ExplicitlyConfigured
+        } else {
+            Self::Disabled
+        }
+    }
+
+    fn from_environment() -> Self {
+        let traces_endpoint = std::env::var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT").ok();
+        let shared_endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok();
+        Self::from_endpoints(traces_endpoint.as_deref(), shared_endpoint.as_deref())
+    }
+
+    fn is_enabled(self) -> bool {
+        self == Self::ExplicitlyConfigured
+    }
+}
+
+pub(crate) use control_persistence::W3cTraceContext;
+
 /// Serializes the current span into a W3C carrier for durable storage or HTTP propagation.
-pub(crate) fn current_trace_context() -> W3cTraceContext {
+/// Captures the current validated W3C carrier for binary composition adapters.
+pub fn current_trace_context() -> W3cTraceContext {
     let mut carrier = HashMap::new();
     opentelemetry::global::get_text_map_propagator(|propagator| {
         propagator.inject_context(&tracing::Span::current().context(), &mut carrier);
@@ -56,6 +83,19 @@ pub(crate) fn attach_durable_trace_parent(
     Ok(true)
 }
 
+/// Attaches a valid durable parent and reports whether the supplied carrier is acceptable.
+///
+/// An absent parent is acceptable and leaves the span's current parent unchanged. Malformed
+/// persisted context is rejected without exposing the carrier.
+#[must_use]
+pub fn attach_validated_durable_trace_parent(
+    span: &tracing::Span,
+    trace_parent: Option<&str>,
+    trace_state: Option<&str>,
+) -> bool {
+    attach_durable_trace_parent(span, trace_parent, trace_state).is_ok()
+}
+
 impl Drop for TelemetryGuard {
     fn drop(&mut self) {
         if let Some(provider) = self.0.take()
@@ -72,13 +112,7 @@ pub fn init(service_name: &'static str) -> anyhow::Result<TelemetryGuard> {
     opentelemetry::global::set_text_map_propagator(
         opentelemetry_sdk::propagation::TraceContextPropagator::new(),
     );
-    let endpoint_configured = [
-        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
-        "OTEL_EXPORTER_OTLP_ENDPOINT",
-    ]
-    .iter()
-    .any(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()));
-    let provider = if endpoint_configured {
+    let provider = if ExporterActivation::from_environment().is_enabled() {
         let exporter = opentelemetry_otlp::SpanExporter::builder()
             .with_http()
             .build()?;
@@ -106,6 +140,63 @@ pub fn init(service_name: &'static str) -> anyhow::Result<TelemetryGuard> {
     Ok(TelemetryGuard(provider))
 }
 
+/// CLI telemetry always writes diagnostics to stderr so stdout can remain a
+/// stable machine-readable data channel.
+pub fn init_cli(service_name: &'static str, json: bool) -> anyhow::Result<TelemetryGuard> {
+    opentelemetry::global::set_text_map_propagator(
+        opentelemetry_sdk::propagation::TraceContextPropagator::new(),
+    );
+    let provider = if ExporterActivation::from_environment().is_enabled() {
+        let exporter = opentelemetry_otlp::SpanExporter::builder()
+            .with_http()
+            .build()?;
+        Some(
+            SdkTracerProvider::builder()
+                .with_resource(Resource::builder().with_service_name(service_name).build())
+                .with_batch_exporter(exporter)
+                .build(),
+        )
+    } else {
+        None
+    };
+    if json {
+        let otel_layer = provider.as_ref().map(|provider| {
+            tracing_opentelemetry::layer()
+                .with_tracer(provider.tracer(service_name))
+                .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
+                    metadata.is_span()
+                }))
+        });
+        tracing_subscriber::registry()
+            .with(tracing_subscriber::EnvFilter::from_default_env())
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .json()
+                    .with_writer(std::io::stderr),
+            )
+            .with(otel_layer)
+            .try_init()?;
+    } else {
+        let otel_layer = provider.as_ref().map(|provider| {
+            tracing_opentelemetry::layer()
+                .with_tracer(provider.tracer(service_name))
+                .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
+                    metadata.is_span()
+                }))
+        });
+        tracing_subscriber::registry()
+            .with(tracing_subscriber::EnvFilter::from_default_env())
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .compact()
+                    .with_writer(std::io::stderr),
+            )
+            .with(otel_layer)
+            .try_init()?;
+    }
+    Ok(TelemetryGuard(provider))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -115,18 +206,36 @@ mod tests {
     use tracing_opentelemetry::OpenTelemetrySpanExt as _;
     use tracing_subscriber::layer::SubscriberExt as _;
 
-    use super::{attach_durable_trace_parent, current_trace_context};
+    use super::{ExporterActivation, attach_durable_trace_parent, current_trace_context};
 
     #[test]
-    fn exporter_is_opt_in_and_never_defaults_to_localhost() {
-        let source = include_str!("telemetry.rs");
-        assert!(source.contains("endpoint_configured"));
-        assert!(source.contains("if endpoint_configured"));
-        assert!(source.contains("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"));
+    fn exporter_activation_requires_a_nonempty_explicit_endpoint() {
+        assert_eq!(
+            ExporterActivation::from_endpoints(None, None),
+            ExporterActivation::Disabled
+        );
+        assert_eq!(
+            ExporterActivation::from_endpoints(Some(" \t"), Some("")),
+            ExporterActivation::Disabled
+        );
+        assert_eq!(
+            ExporterActivation::from_endpoints(Some("https://traces.example.test"), None),
+            ExporterActivation::ExplicitlyConfigured
+        );
+        assert_eq!(
+            ExporterActivation::from_endpoints(None, Some("https://otlp.example.test")),
+            ExporterActivation::ExplicitlyConfigured
+        );
+    }
+
+    #[test]
+    fn missing_endpoint_has_no_exporter_default() {
+        assert!(!ExporterActivation::from_endpoints(None, None).is_enabled());
     }
 
     #[test]
     fn durable_trace_context_round_trips_from_request_span_to_worker_parent() {
+        let _subscriber_guard = crate::test_tracing::subscriber_guard();
         opentelemetry::global::set_text_map_propagator(
             opentelemetry_sdk::propagation::TraceContextPropagator::new(),
         );
@@ -136,6 +245,7 @@ mod tests {
         );
 
         tracing::subscriber::with_default(subscriber, || {
+            crate::test_tracing::refresh_interest_cache();
             let inbound = HashMap::from([
                 (
                     "traceparent".to_owned(),

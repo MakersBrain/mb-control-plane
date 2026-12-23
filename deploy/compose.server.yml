@@ -1,0 +1,67 @@
+# Staging and production hosts, through deploy/server.sh, on top of
+# compose.yml, compose.cloudflare.yml and compose.backup.yml.
+#
+# Images come from the registry, pinned by digest (CONTROL_IMAGE,
+# CONTROL_WEB_IMAGE, PAPERLESS_IMAGE, BACKUP_IMAGE), and mail leaves through
+# the Scaleway TEM gateway that control-api runs on its own listener.
+x-control-image: &control-image
+  image: ${CONTROL_IMAGE:?CONTROL_IMAGE is required on a server}
+
+services:
+  control-migrate: *control-image
+  document-extraction: *control-image
+
+  control-api:
+    <<: *control-image
+    environment:
+      MAIL_GATEWAY_LISTEN: 0.0.0.0:8090
+      MAIL_GATEWAY_ENVIRONMENT: ${DRIVER_ENVIRONMENT:?DRIVER_ENVIRONMENT is required on a server}
+      MAIL_GATEWAY_SCW_ENDPOINT: https://api.scaleway.com/transactional-email/v1alpha1/regions/fr-par/emails
+      MAIL_GATEWAY_SCW_PROJECT_ID: ${CONTROL_MAIL_SCW_PROJECT_ID:?CONTROL_MAIL_SCW_PROJECT_ID is required on a server}
+      MAIL_GATEWAY_SCW_DOMAIN_ID: ${MAIL_SCW_DOMAIN_ID:?MAIL_SCW_DOMAIN_ID is required on a server}
+      MAIL_GATEWAY_SCW_SECRET_KEY: "@/run/secrets/control_mail_scw_secret_key"
+      MAIL_GATEWAY_FROM_EMAIL: ${MAIL_FROM_EMAIL:?MAIL_FROM_EMAIL is required on a server}
+      MAIL_GATEWAY_FROM_NAME: ${MAIL_FROM_NAME:-MakersBrain}
+      MAIL_GATEWAY_ALLOWED_RECIPIENTS_FILE: /run/mb-mail/allowed-recipients.txt
+      MAIL_GATEWAY_INTERNAL_TOKEN: "@/run/secrets/mail_webhook_token"
+      MAIL_GATEWAY_SNS_TOPIC_ARN: ${CONTROL_MAIL_SNS_TOPIC_ARN:?CONTROL_MAIL_SNS_TOPIC_ARN is required on a server}
+      MAIL_GATEWAY_SNS_TRUST_CHAIN_FILE: /run/mb-mail/scaleway-sns-fr-par-trust-chain.pem
+      MAIL_GATEWAY_EVENT_JOURNAL_FILE: /var/lib/mb/mail/events.journal
+      MAIL_GATEWAY_CONTROL_EVENT_URL: http://localhost:8080/internal/v1/mail-events
+      MAIL_GATEWAY_CONTROL_EVENT_TOKEN: "@/run/secrets/control_mail_event_token"
+    ports: ["127.0.0.1:${MAIL_GATEWAY_PORT:-8090}:8090"]
+    volumes:
+      - mail-journal:/var/lib/mb/mail
+      - ./mail/scaleway-sns-fr-par-trust-chain.pem:/run/mb-mail/scaleway-sns-fr-par-trust-chain.pem:ro
+      - ./secrets/mail/allowed-recipients.txt:/run/mb-mail/allowed-recipients.txt:ro
+    secrets: [control_mail_scw_secret_key, mail_webhook_token]
+    depends_on:
+      mail-journal-init: {condition: service_completed_successfully}
+
+  mail-journal-init:
+    image: alpine:3.22
+    user: "0:0"
+    command: ["/bin/sh", "-ec", "chown 10001:10001 /journal && chmod 0700 /journal"]
+    volumes: [mail-journal:/journal]
+    restart: "no"
+
+  worker:
+    <<: *control-image
+    environment:
+      CONTROL_MAIL_WEBHOOK_URL: http://control-api:8090/v1/mail
+
+  docker-driver:
+    <<: *control-image
+    environment:
+      DRIVER_ENVIRONMENT: ${DRIVER_ENVIRONMENT:?DRIVER_ENVIRONMENT is required on a server}
+
+  control-web:
+    image: ${CONTROL_WEB_IMAGE:?CONTROL_WEB_IMAGE is required on a server}
+  paperless-image:
+    image: ${PAPERLESS_IMAGE:?PAPERLESS_IMAGE is required on a server}
+  backup-image:
+    image: ${BACKUP_IMAGE:?BACKUP_IMAGE is required on a server}
+
+volumes:
+  mail-journal:
+    name: ${WORKSPACE_DOCKER_NAMESPACE:-mb-control}-mail-journal

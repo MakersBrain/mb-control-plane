@@ -1,29 +1,11 @@
 name: Control plane release
 
-# Publishes this repository's own signed, digest-addressed images and the
-# component release record describing them. It does not compose a platform
-# release and touches no environment: MakersBrain/mb-infra consumes these
-# digests, adds the Odoo image published by MakersBrain/mb-odoo-addons, and
-# owns staging qualification and production promotion.
-#
-# Five images, exactly the ones deploy/release-contract.json declares with
-# source_repository MakersBrain/mb-control-plane. The Odoo image and the
-# mirrored operational-support images are somebody else's to sign; deployment
-# verifies each against its own repository, using the provenance the composed
-# release record carries.
-#
-# No SBOM or vulnerability scan, by decision rather than omission -- migration
-# plan section 4.4. The composed release record binds digests and provenance and
-# claims nothing about vulnerability posture.
+# Builds this repository's images for one commit and pushes them tagged with
+# the git SHA. Deployment pins them by digest (printed in the job summary).
+# Run it from main after CI has passed for the same commit.
 
 on:
   workflow_dispatch:
-    inputs:
-      dry_run:
-        description: Build and describe without publishing or signing
-        required: false
-        default: false
-        type: boolean
 
 permissions:
   contents: read
@@ -37,18 +19,10 @@ env:
   REPOSITORY_PREFIX: ${{ vars.OCI_REPOSITORY_PREFIX }}
 
 jobs:
-  # Verify the suite that already ran for this commit rather than running it
-  # again. CI is a required status check on main, so a commit cannot be there
-  # without a green run, and re-running would spend a second full suite proving
-  # what main has already proven.
   verify-ci:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      # Listing workflow runs needs this explicitly on a private repository.
-      # The same job in mb-odoo-addons works without it only because that
-      # repository is public, which makes its runs readable anyway -- so this is
-      # latent breakage there too, not a difference in what the job needs.
       actions: read
     steps:
       - name: The CI suite passed for this exact commit
@@ -60,253 +34,48 @@ jobs:
             "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$GITHUB_SHA&status=completed" \
             --jq '[.workflow_runs[] | select(.name == "CI")] | first | .conclusion // "none"')
           echo "CI conclusion for $GITHUB_SHA: $conclusion"
-          if [ "$conclusion" != "success" ]; then
-            echo "::error::No successful CI run for $GITHUB_SHA (found: $conclusion). Refusing to publish." >&2
-            exit 1
-          fi
+          test "$conclusion" = "success"
 
   build:
     needs: verify-ci
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    environment: release
     permissions:
       contents: read
-      id-token: write   # keyless cosign signing
-      packages: write   # publish images, and read @makersbrain/brand for the web build
+      packages: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
-      - uses: oras-project/setup-oras@22ce207df3b08e061f537244349aac6ae1d214f6 # v1
-
-      - name: Validate release inputs
-        run: |
-          set -eu
-          test -n "$REGISTRY"
-          test -n "$REPOSITORY_PREFIX"
-          python3 tools/validate_contract.py
-
-      - name: Authenticate to the controlled registry
+      - name: Log in to the registry
         run: printf '%s' "$GITHUB_TOKEN" | docker login "$REGISTRY" --username "$GITHUB_ACTOR" --password-stdin
         env:
           GITHUB_TOKEN: ${{ github.token }}
-
-      - name: Build and sign every image this repository owns
-        id: build
+      - name: Build and push
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          mkdir -p release
-          printf '{}\n' > release/images.json
-
-          # The browser image installs @makersbrain/brand from GitHub Packages.
-          # It is passed as a BuildKit secret rather than an ARG or a COPY, so it
-          # is mounted only for the RUN that needs it and never reaches a layer
-          # or the published image.
+          # The web image installs @makersbrain/brand from GitHub Packages; the
+          # token reaches only that RUN step as a BuildKit secret.
           npmrc=$(mktemp)
           printf '//npm.pkg.github.com/:_authToken=%s\n' "$GITHUB_TOKEN" > "$npmrc"
-
-          if [ "${{ inputs.dry_run }}" = "true" ]; then
-            output="type=docker"
-          else
-            output="type=image,push=true"
-          fi
-
+          echo '### Control plane images' >> "$GITHUB_STEP_SUMMARY"
           build_image() {
             name=$1; context=$2; dockerfile=$3
             image="$REGISTRY/$REPOSITORY_PREFIX/mb-$name"
-            echo "::group::$name"
-            docker buildx build \
-              --platform linux/amd64 \
+            docker buildx build --platform linux/amd64 \
               --file "$context/$dockerfile" \
               --secret "id=npmrc,src=$npmrc" \
               --build-arg "SOURCE_COMMIT=$GITHUB_SHA" \
               --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
               --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-              --label "org.opencontainers.image.title=mb-$name" \
               --tag "$image:$GITHUB_SHA" \
               --metadata-file "metadata-$name.json" \
-              --output "$output" \
-              "$context"
-
-            # buildx reports the digest it actually produced; do not re-derive it.
+              --push "$context"
             digest=$(jq -r '."containerimage.digest"' "metadata-$name.json")
-            test -n "$digest" && test "$digest" != "null"
-
-            if [ "${{ inputs.dry_run }}" != "true" ]; then
-              cosign sign --yes "$image@$digest"
-            fi
-
-            jq --arg name "$name" --arg image "$image@$digest" \
-              '. + {($name): $image}' release/images.json > release/images.next.json
-            mv release/images.next.json release/images.json
-            echo "::endgroup::"
+            echo "- \`$image@$digest\`" >> "$GITHUB_STEP_SUMMARY"
           }
-
-          # Exactly the contract's source_repository == this repository set.
           build_image control   .      Dockerfile
           build_image web       web    Dockerfile
           build_image paperless deploy Paperless.Dockerfile
           build_image backup    deploy Backup.Dockerfile
-          build_image postgres  deploy Postgres.Dockerfile
-
-          echo "--- images ---"
-          cat release/images.json
-
-      - name: Publish native deployment-driver artifact
-        run: |
-          set -euo pipefail
-          mkdir -p release/driver
-          docker buildx build --target driver-artifact --output type=local,dest=release/driver .
-          test -x release/driver/control-container-driver
-          mkdir -p target/release
-          cp release/driver/control-container-driver target/release/control-container-driver
-          artifact="$REGISTRY/$REPOSITORY_PREFIX/control-container-driver:$GITHUB_SHA"
-          if [ "${{ inputs.dry_run }}" = "true" ]; then
-            digest="sha256:$(sha256sum target/release/control-container-driver | cut -d' ' -f1)"
-          else
-            oras push "$artifact" \
-              --artifact-type application/vnd.makersbrain.control-driver.v1 \
-              target/release/control-container-driver:application/vnd.makersbrain.control-driver.v1
-            digest=$(oras resolve "$artifact")
-            cosign sign --yes "$artifact@$digest"
-          fi
-          printf '%s@%s\n' "$artifact" "$digest" > release/control-container-driver-reference.txt
-
-      - name: Component release record
-        id: record
-        run: |
-          set -euo pipefail
-          # Cross-check against the contract rather than trusting the loop above:
-          # an image silently dropped from the build is a release that quietly
-          # ships less than it claims.
-          expected=$(jq -r '
-            [.images | to_entries[]
-             | select(.value.source_repository == "MakersBrain/mb-control-plane")
-             | .key] | sort | join(",")' deploy/release-contract.json)
-          actual=$(jq -r '[keys[]] | sort | join(",")' release/images.json)
-          if [ "$expected" != "$actual" ]; then
-            echo "::error::built [$actual] but the contract declares [$expected]" >&2
-            exit 1
-          fi
-
-          jq -n \
-            --arg schema "mb.control-plane.release.v1" \
-            --arg repository "$GITHUB_REPOSITORY" \
-            --arg commit "$GITHUB_SHA" \
-            --arg ref "$GITHUB_REF" \
-            --arg ci_run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
-            --arg schema_release "$(jq -r .schema_release deploy/release-contract.json)" \
-            --arg schema_compatibility "$(jq -r .schema_compatibility deploy/release-contract.json)" \
-            --arg contract_release "$(jq -r .release deploy/release-contract.json)" \
-            --arg driver_ref "$(cat release/control-container-driver-reference.txt)" \
-            --arg driver_sha256 "$(sha256sum target/release/control-container-driver | cut -d' ' -f1)" \
-            --slurpfile images release/images.json \
-            '{schema: $schema,
-              source: {repository: $repository, commit: $commit, ref: $ref, ci_run: $ci_run},
-              contract_release: $contract_release,
-              schema_release: $schema_release,
-              schema_compatibility: $schema_compatibility,
-              image_count: ($images[0] | length),
-              artifacts: {control_driver: {reference: $driver_ref, sha256: $driver_sha256, media_type: "application/vnd.makersbrain.control-driver.v1"}},
-              images: $images[0]}' > release/release-metadata.json
-          # Application-owned configuration that deployment needs but does not
-          # own. configuration-spec.json is include_str!'d into the control
-          # binary, so it cannot live anywhere but here -- yet the deployment
-          # renderer in mb-infra validates what it generates against it. Rather
-          # than have infra reach into this repository, or keep a copy that
-          # drifts, it is published with the release and consumed by digest.
-          # Migration plan section 3.3.
-          mkdir -p release/config/rauthy
-          cp deploy/configuration-spec.json release/config/
-          cp deploy/rauthy/*.json release/config/rauthy/
-          # Deployment scripts the production Quadlets mount and the local
-          # compose stack runs. Authored here because local development needs
-          # them; published so mb-infra does not keep a copy that drifts.
-          cp deploy/odoo-secret-entrypoint.sh deploy/init-databases.sh \
-             deploy/reconcile-database-identities.sh release/config/
-          cp deploy/release-contract.json release/
-
-          # A digest per file, so a consumer can prove it read what this release
-          # published rather than something edited afterwards. Same reason the
-          # bridge contract travels with its sha256.
-          config_digests=$(cd release/config && find . -type f | sort \
-            | while read -r f; do
-                printf '%s\t%s\n' "${f#./}" "$(sha256sum "$f" | cut -d" " -f1)"
-              done | jq -Rn '[inputs | split("\t") | {(.[0]): .[1]}] | add')
-
-          jq --argjson config "$config_digests" \
-            '. + {application_config: $config}' \
-            release/release-metadata.json > release/release-metadata.next.json
-          mv release/release-metadata.next.json release/release-metadata.json
-          cat release/release-metadata.json
-
-          # Assemble the publish list here, in a step the dry run also executes.
-          # The push itself is the one step a rehearsal can never exercise, so
-          # nothing is decided inside it.
-          files="release/release-metadata.json:application/json release/release-contract.json:application/json"
-          for file in $(cd release && find config -type f | sort); do
-            case "$file" in
-              *.json) type=application/json ;;
-              *.sh)   type=application/x-shellscript ;;
-              *)      type=application/octet-stream ;;
-            esac
-            files="$files release/$file:$type"
-          done
-          for entry in $files; do
-            path="${entry%%:*}"
-            test -s "$path" || { echo "::error::$path is missing or empty" >&2; exit 1; }
-          done
-
-          # Everything the metadata claims a digest for must actually ship.
-          claimed=$(jq -r '.application_config | keys | length' release/release-metadata.json)
-          shipped=$(cd release && find config -type f | wc -l)
-          if [ "$claimed" -ne "$shipped" ]; then
-            echo "::error::metadata claims $claimed config files but $shipped ship" >&2
-            exit 1
-          fi
-          echo "publishing $shipped application config files"
-          echo "files=$files" >> "$GITHUB_OUTPUT"
-
-      - name: Publish the component release record
-        if: ${{ !inputs.dry_run }}
-        run: |
-          set -euo pipefail
-          artifact="$REGISTRY/$REPOSITORY_PREFIX/mb-control-plane-release:${GITHUB_SHA}"
-          oras push "$artifact" \
-            --artifact-type application/vnd.mb.control-plane-release.v1+json \
-            ${{ steps.record.outputs.files }}
-          # Not signed separately: its digest is recorded here and bound by
-          # mb-infra's composed release record, the single provenance anchor
-          # (migration plan section 2.6).
-          printf '%s@%s\n' "$artifact" "$(oras resolve "$artifact")" | tee release/artifact-reference.txt
-
-      - name: Summary
-        run: |
-          {
-            if [ "${{ inputs.dry_run }}" = "true" ]; then
-              echo "### Control plane release rehearsal (dry run)"
-              echo
-              echo "Built and described. Nothing was signed or published."
-            else
-              echo "### Control plane release"
-            fi
-            echo
-            echo "| image | reference |"
-            echo "| --- | --- |"
-            jq -r 'to_entries[] | "| \(.key) | `\(.value)` |"' release/images.json
-            echo
-            if [ -f release/artifact-reference.txt ]; then
-              echo "Record: \`$(cat release/artifact-reference.txt)\`"
-              echo
-              echo "Consume these digests from \`mb-infra\`. Do not deploy the tags."
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: control-plane-release-${{ github.sha }}
-          path: release/
-          retention-days: 90

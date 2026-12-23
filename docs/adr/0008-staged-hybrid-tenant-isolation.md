@@ -1,6 +1,6 @@
 # ADR 0008: Stage database tenant isolation behind explicit execution scopes
 
-- Status: accepted
+- Status: accepted; amended by [ADR 0011](0011-one-developer-operations.md): the fleet worker roles became `control_app`, and recovery rehearsals were removed
 - Date: 2026-08-22
 - Decision owners: control-plane maintainers
 

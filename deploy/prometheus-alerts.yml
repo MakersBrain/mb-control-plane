@@ -57,13 +57,6 @@ groups:
         annotations:
           summary: "No sufficiently recent verified workshop backup exists"
           runbook_url: "docs/runbooks/failed-restore.md"
-      - alert: MakersBrainRestoreRehearsalStale
-        expr: mb_restore_rehearsal_age_seconds{environment="staging"} < 0 or mb_restore_rehearsal_age_seconds{environment="staging"} > 2678400
-        for: 1h
-        labels: {severity: warning, environment: staging}
-        annotations:
-          summary: "Isolated restore evidence is missing or older than 31 days"
-          runbook_url: "docs/runbooks/failed-restore.md"
       - alert: MakersBrainReleaseTenantFailed
         expr: mb_release_adoptions{environment="staging",state="failed"} > 0
         for: 2m

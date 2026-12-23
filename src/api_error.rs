@@ -1,7 +1,4 @@
-use axum::Json;
-use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use serde::Serialize;
 
 #[derive(Debug)]
 pub enum ApiError {
@@ -17,69 +14,32 @@ pub enum ApiError {
     Internal(anyhow::Error),
 }
 
-#[derive(Serialize)]
-struct ErrorBody<'a> {
-    error: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    message: Option<&'a str>,
-}
-
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let (status, code, message) = match &self {
-            Self::Unauthenticated => (StatusCode::UNAUTHORIZED, "unauthenticated", None),
-            Self::Forbidden => (StatusCode::FORBIDDEN, "forbidden", None),
-            Self::NotFound => (StatusCode::NOT_FOUND, "not_found", None),
-            Self::Conflict(message) => (StatusCode::CONFLICT, "conflict", Some(*message)),
-            Self::Validation(message) => {
-                (StatusCode::BAD_REQUEST, "validation_failed", Some(*message))
+        let kind = match self {
+            Self::Unauthenticated => control_api::error::ApiErrorKind::Unauthenticated,
+            Self::Forbidden => control_api::error::ApiErrorKind::Forbidden,
+            Self::NotFound => control_api::error::ApiErrorKind::NotFound,
+            Self::Conflict(message) => control_api::error::ApiErrorKind::Conflict(message),
+            Self::Validation(message) => control_api::error::ApiErrorKind::Validation(message),
+            Self::Precondition(message) => control_api::error::ApiErrorKind::Precondition(message),
+            Self::PreconditionFailed(message) => {
+                control_api::error::ApiErrorKind::PreconditionFailed(message)
             }
-            Self::Precondition(message) => (
-                StatusCode::PRECONDITION_REQUIRED,
-                "precondition_required",
-                Some(*message),
-            ),
-            Self::PreconditionFailed(message) => (
-                StatusCode::PRECONDITION_FAILED,
-                "precondition_failed",
-                Some(*message),
-            ),
-            Self::PrivacyGate(message) => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "privacy_production_gate",
-                Some(*message),
-            ),
-            Self::Gone(message) => (StatusCode::GONE, "gone", Some(*message)),
+            Self::PrivacyGate(message) => control_api::error::ApiErrorKind::PrivacyGate(message),
+            Self::Gone(message) => control_api::error::ApiErrorKind::Gone(message),
             Self::Internal(error) => {
                 let (error_classes, error_chain_truncated) =
-                    crate::error_reporting::safe_anyhow_chain(error);
-                tracing::error!(?error_classes, error_chain_truncated, "request failed");
-                (StatusCode::INTERNAL_SERVER_ERROR, "internal", None)
+                    crate::error_reporting::safe_anyhow_chain(&error);
+                control_api::error::ApiErrorKind::Internal(
+                    control_api::error::BoundedInternalError::new(
+                        error_classes,
+                        error_chain_truncated,
+                    ),
+                )
             }
         };
-        let mut response = (
-            status,
-            Json(ErrorBody {
-                error: code,
-                message,
-            }),
-        )
-            .into_response();
-        if status == StatusCode::UNAUTHORIZED {
-            response.headers_mut().insert(
-                header::WWW_AUTHENTICATE,
-                axum::http::HeaderValue::from_static("Bearer"),
-            );
-        }
-        response.headers_mut().insert(
-            header::CACHE_CONTROL,
-            axum::http::HeaderValue::from_static("no-store"),
-        );
-        response.headers_mut().insert(
-            header::REFERRER_POLICY,
-            axum::http::HeaderValue::from_static("no-referrer"),
-        );
-        response
+        control_api::error::into_response(kind)
     }
 }
 
@@ -92,17 +52,88 @@ impl From<sqlx::Error> for ApiError {
     }
 }
 
+impl From<control_persistence::PersistenceError> for ApiError {
+    fn from(error: control_persistence::PersistenceError) -> Self {
+        match error {
+            control_persistence::PersistenceError::NotFound => Self::NotFound,
+            error => Self::Internal(error.into()),
+        }
+    }
+}
+
+impl From<control_api::command::IdempotencyKeyError> for ApiError {
+    fn from(error: control_api::command::IdempotencyKeyError) -> Self {
+        match error {
+            control_api::command::IdempotencyKeyError::Missing => {
+                Self::Precondition("Idempotency-Key is required")
+            }
+            control_api::command::IdempotencyKeyError::Invalid => {
+                Self::Validation("Idempotency-Key contains invalid characters")
+            }
+        }
+    }
+}
+
+impl From<control_api::authentication::AuthenticationError> for ApiError {
+    fn from(error: control_api::authentication::AuthenticationError) -> Self {
+        match error {
+            control_api::authentication::AuthenticationError::Unauthenticated => {
+                Self::Unauthenticated
+            }
+            error => Self::Internal(anyhow::Error::new(error)),
+        }
+    }
+}
+
+impl From<control_api::internal::TenantBridgeAuthorizationError> for ApiError {
+    fn from(error: control_api::internal::TenantBridgeAuthorizationError) -> Self {
+        match error {
+            control_api::internal::TenantBridgeAuthorizationError::Unauthenticated => {
+                Self::Unauthenticated
+            }
+            control_api::internal::TenantBridgeAuthorizationError::Persistence(error) => {
+                error.into()
+            }
+        }
+    }
+}
+
+impl From<control_api::authentication::WorkshopMembershipError> for ApiError {
+    fn from(error: control_api::authentication::WorkshopMembershipError) -> Self {
+        match error {
+            control_api::authentication::WorkshopMembershipError::NotFound => Self::NotFound,
+            error @ (control_api::authentication::WorkshopMembershipError::ContractDrift
+            | control_api::authentication::WorkshopMembershipError::Persistence(_)) => {
+                Self::Internal(anyhow::Error::new(error))
+            }
+        }
+    }
+}
+
+impl From<control_api::platform::PrivacyProductionGateError> for ApiError {
+    fn from(error: control_api::platform::PrivacyProductionGateError) -> Self {
+        match error {
+            control_api::platform::PrivacyProductionGateError::Blocked(message) => {
+                Self::PrivacyGate(message)
+            }
+            control_api::platform::PrivacyProductionGateError::Persistence(error) => {
+                Self::Internal(anyhow::Error::new(error))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use axum::response::IntoResponse as _;
     use tracing::field::{Field, Visit};
     use tracing::{Event, Subscriber};
     use tracing_subscriber::Layer;
     use tracing_subscriber::layer::SubscriberExt as _;
 
     use super::*;
+    use axum::http::StatusCode;
 
     #[derive(Clone, Default)]
     struct RecordedEvents(Arc<Mutex<Vec<String>>>);
@@ -126,6 +157,7 @@ mod tests {
 
     #[test]
     fn internal_error_logs_use_bounded_classes_without_sensitive_messages() {
+        let _subscriber_guard = crate::test_tracing::subscriber_guard();
         const TOKEN: &str = "Bearer log-redaction-token";
         const EMAIL: &str = "subject@example.test";
         const PAYLOAD: &str = "{\"document\":\"private invoice\"}";
@@ -135,6 +167,7 @@ mod tests {
         let subscriber = tracing_subscriber::registry().with(recorded.clone());
 
         tracing::subscriber::with_default(subscriber, || {
+            crate::test_tracing::refresh_interest_cache();
             let response = ApiError::Internal(anyhow::anyhow!(canary)).into_response();
             assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         });
@@ -147,5 +180,73 @@ mod tests {
                 "captured log leaked {sensitive}"
             );
         }
+    }
+
+    #[test]
+    fn tenant_bridge_errors_preserve_unauthenticated_and_internal_taxonomy() {
+        let unauthenticated =
+            ApiError::from(control_api::internal::TenantBridgeAuthorizationError::Unauthenticated)
+                .into_response();
+        assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+        let persistence = ApiError::from(
+            control_api::internal::TenantBridgeAuthorizationError::Persistence(
+                control_persistence::PersistenceError::Unavailable,
+            ),
+        )
+        .into_response();
+        assert_eq!(persistence.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn workshop_membership_errors_preserve_concealment_and_internal_taxonomy() {
+        let missing =
+            ApiError::from(control_api::authentication::WorkshopMembershipError::NotFound)
+                .into_response();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let drift =
+            ApiError::from(control_api::authentication::WorkshopMembershipError::ContractDrift)
+                .into_response();
+        assert_eq!(drift.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let persistence = ApiError::from(
+            control_api::authentication::WorkshopMembershipError::Persistence(
+                control_persistence::PersistenceError::NotFound,
+            ),
+        )
+        .into_response();
+        assert_eq!(persistence.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn privacy_gate_errors_preserve_exact_service_unavailable_and_internal_taxonomy() {
+        let blocked = ApiError::from(
+            control_api::platform::PrivacyProductionGateError::Blocked(
+                "personal-data processing is blocked until controller, retention, processing-register and DPIA approvals are recorded",
+            ),
+        )
+        .into_response();
+        assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(blocked.into_body(), 1024)
+            .await
+            .expect("bounded privacy gate response body");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).expect("privacy gate JSON"),
+            serde_json::json!({
+                "error":"privacy_production_gate",
+                "message":"personal-data processing is blocked until controller, retention, processing-register and DPIA approvals are recorded"
+            })
+        );
+
+        let missing_singleton = ApiError::from(
+            control_api::platform::PrivacyProductionGateError::Persistence(
+                control_persistence::PersistenceError::NotFound,
+            ),
+        )
+        .into_response();
+        assert_eq!(
+            missing_singleton.status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
     }
 }

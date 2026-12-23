@@ -1,0 +1,23 @@
+{
+  "groups": [
+    {
+      "id": "invoice-001",
+      "sources": [
+        { "path": "batch.pdf", "pages": "1" }
+      ]
+    },
+    {
+      "id": "invoice-002",
+      "sources": [
+        { "path": "batch.pdf", "pages": "2-3" }
+      ]
+    },
+    {
+      "id": "invoice-003",
+      "sources": [
+        { "path": "scan-004.jpg" },
+        { "path": "scan-005.png" }
+      ]
+    }
+  ]
+}

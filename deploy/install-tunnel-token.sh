@@ -19,10 +19,10 @@ set +a
 if [ -n "$source_file" ]; then
   CLOUDFLARE_TUNNEL_TOKEN=$(cat "$source_file")
 fi
-case "${PUBLIC_DOMAIN:-}" in
-  dev[1-4].makersbrain.net) ;;
-  *) echo "PUBLIC_DOMAIN must be dev1..dev4.makersbrain.net" >&2; exit 1 ;;
-esac
+if [ -z "${PUBLIC_DOMAIN:-}" ]; then
+  echo "set PUBLIC_DOMAIN in deploy/.env, for example dev1.makersbrain.net" >&2
+  exit 1
+fi
 if [ -z "${CLOUDFLARE_TUNNEL_TOKEN:-}" ]; then
   echo "CLOUDFLARE_TUNNEL_TOKEN is required" >&2
   exit 1

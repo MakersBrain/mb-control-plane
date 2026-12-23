@@ -20,22 +20,22 @@ SPEC.loader.exec_module(validate_contract)
 class RustModuleSourceTests(unittest.TestCase):
     def test_driver_security_scan_includes_every_extracted_child_module(self) -> None:
         source = validate_contract.rust_production_module_source(
-            validate_contract.CONTROL / "src/docker_driver.rs"
+            validate_contract.CONTROL / "crates/control-driver/src/lib.rs"
         )
         for marker in (
-            "release_fleet",
+            "ensure_odoo_runtime",
             "create_remote_recovery_set",
             "docker_create_container",
             "ensure_database",
             "ensure_oidc_clients",
-            "restrict_capability",
+            "sync_routes",
             "privacy export is not authorized",
         ):
             self.assertIn(marker, source)
 
     def test_unit_test_source_is_excluded_from_security_scan(self) -> None:
         source = validate_contract.rust_production_module_source(
-            validate_contract.CONTROL / "src/docker_driver.rs"
+            validate_contract.CONTROL / "crates/control-driver/src/lib.rs"
         )
         self.assertNotIn("physical_database_names_are_strictly_opaque", source)
 

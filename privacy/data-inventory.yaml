@@ -131,7 +131,7 @@ datasets:
     transfer: EEA-only
 
   - id: recovery-and-deletion-evidence
-    fields: [control.workshop_recovery_points.workshop_id, control.workshop_recovery_rehearsals.workshop_id, control.workshop_deletions.workshop_id]
+    fields: [control.workshop_recovery_points.workshop_id, control.workshop_deletions.workshop_id]
     subjects: [workshop owners and users represented in tenant data]
     purpose: continuity, verified recovery, deletion safety and erasure replay
     lawful_basis: pending-controller-approval

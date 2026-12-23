@@ -3,8 +3,6 @@
 
 from __future__ import annotations
 
-import ast
-import hashlib
 import json
 import re
 import sys
@@ -20,15 +18,15 @@ DEPLOY = CONTROL / "deploy"
 
 def rust_module_files(root: Path) -> list[Path]:
     """Return a Rust module root and every filesystem-backed child module."""
-    module_directory = root.with_suffix("")
+    module_directory = root.parent if root.name == "lib.rs" else root.with_suffix("")
     children = sorted(module_directory.rglob("*.rs")) if module_directory.is_dir() else []
-    return [root, *children]
+    return [root, *(child for child in children if child != root)]
 
 
 def rust_production_module_source(root: Path) -> str:
     """Read a complete Rust module tree while excluding unit-test modules."""
     return "\n".join(
-        path.read_text().split("#[cfg(test)]", 1)[0]
+        re.sub(r"(?ms)^([ \t]*)#\[cfg\(test\)\]\n\1(?:mod \w+;[^\n]*\n|[^\n]*\n.*?^\1}\n)", "", path.read_text())
         for path in rust_module_files(root)
     )
 
@@ -54,16 +52,11 @@ def compose_references() -> set[str]:
 
 
 def worker_queues() -> set[str]:
-    text = (CONTROL / "src/worker.rs").read_text()
-    match = re.search(r"const QUEUES:.*?= \[(.*?)\];", text, re.DOTALL)
+    text = (CONTROL / "crates/control-worker/src/queue_policy.rs").read_text()
+    match = re.search(r"const WORKER_QUEUES:.*?= \[(.*?)\];", text, re.DOTALL)
     if match is None:
-        raise ValueError("control-plane/src/worker.rs: QUEUES constant not found")
+        raise ValueError("control-worker queue policy: WORKER_QUEUES constant not found")
     return set(re.findall(r'"([a-z][a-z-]+)"', match.group(1)))
-
-
-def compose_worker_queues() -> set[str]:
-    text = (DEPLOY / "compose.yml").read_text()
-    return set(re.findall(r'"/usr/local/bin/control-worker", "([a-z-]+)"', text))
 
 
 def compose_service_block(name: str) -> str:
@@ -179,7 +172,7 @@ def validate_secret_mounts(
 
 
 def validate_runtime_environment(
-    specification: dict[str, object], compose_text: str
+    specification: dict[str, object], compose_text: str, overlays: list[str] | None = None
 ) -> list[str]:
     errors: list[str] = []
     contracts = specification.get("runtime_environment")
@@ -204,6 +197,12 @@ def validate_runtime_environment(
             errors.append(f"runtime environment contract for {service} has duplicates")
         try:
             actual = compose_service_environment(compose_text, service)
+            for overlay in overlays or []:
+                if re.search(rf"(?m)^  {re.escape(service)}:\n", overlay):
+                    try:
+                        actual.update(compose_service_environment(overlay, service))
+                    except ValueError:
+                        pass
         except ValueError as error:
             errors.append(str(error))
             continue
@@ -263,12 +262,9 @@ def validate_secret_boundaries() -> list[str]:
     errors: list[str] = []
     forbidden = {
         "control-api": ["CONTROL_RAUTHY_ADMIN_KEY", "CONTROL_INVITATION_SIGNING_KEYS_FILE", "BACKUP_AGE_IDENTITY_FILE"],
-        "worker-email": ["CONTROL_SECRET_ROOT", "CONTROL_DEPLOYMENT_DRIVER_TOKEN", "CONTROL_EXTRACTION_BROKER_TOKEN", "CONTROL_RAUTHY_ADMIN_KEY"],
-        "worker-invoice": ["CONTROL_DEPLOYMENT_DRIVER_TOKEN", "CONTROL_RAUTHY_ADMIN_KEY", "MAIL_WEBHOOK_TOKEN"],
-        "worker-inventory": ["CONTROL_DEPLOYMENT_DRIVER_TOKEN", "CONTROL_RAUTHY_ADMIN_KEY", "MAIL_WEBHOOK_TOKEN"],
-        "worker-lifecycle": ["CONTROL_SECRET_ROOT", "CONTROL_RAUTHY_ADMIN_KEY", "CONTROL_EXTRACTION_BROKER_TOKEN", "BACKUP_AGE_IDENTITY_FILE"],
-        "worker-privacy": ["CONTROL_SECRET_ROOT", "CONTROL_DEPLOYMENT_DRIVER_TOKEN", "CONTROL_RAUTHY_ADMIN_KEY", "CONTROL_EXTRACTION_BROKER_TOKEN", "MAIL_WEBHOOK_TOKEN"],
-        "backup-scheduler": ["BACKUP_AGE_IDENTITY_FILE", "RESTORE_S3_SECRET_ACCESS_KEY", "CONTROL_SECRET_ROOT"],
+        # One worker runs every queue, so it holds every queue capability,
+        # but never the backup identity or the restore credentials.
+        "worker": ["BACKUP_AGE_IDENTITY_FILE", "RESTORE_S3_SECRET_ACCESS_KEY", "CONTROL_RAUTHY_DEPLOYMENT_KEY"],
     }
     for service, names in forbidden.items():
         try:
@@ -294,7 +290,7 @@ def validate_secret_boundaries() -> list[str]:
             continue
         if "CONTROL_PRIVACY_LOOKUP_KEY" in block:
             privacy_key_services.append(service)
-    if privacy_key_services != ["worker-lifecycle", "worker-privacy"]:
+    if privacy_key_services != ["worker"]:
         errors.append(
             "privacy lookup key boundary is unsafe: "
             f"{privacy_key_services}"
@@ -307,12 +303,12 @@ def validate_secret_boundaries() -> list[str]:
             continue
         if "CONTROL_PRIVACY_EXPORT_KEY" in block:
             export_key_services.append(service)
-    if export_key_services != ["control-api", "worker-privacy"]:
+    if export_key_services != ["control-api", "worker"]:
         errors.append(
             "privacy export key boundary is unsafe: "
             f"{export_key_services}"
         )
-    production_part = rust_production_module_source(CONTROL / "src/docker_driver.rs")
+    production_part = rust_production_module_source(CONTROL / "crates/control-driver/src/lib.rs")
     if 'env!("CARGO_PKG_VERSION")' in production_part:
         errors.append("deployment driver uses the Rust package version as artifact identity")
     try:
@@ -482,13 +478,12 @@ def validate() -> list[str]:
     errors.extend(validate_secret_boundaries())
     try:
         spec = load_json(DEPLOY / "configuration-spec.json")
-        contract = load_json(DEPLOY / "release-contract.json")
-        schema = load_json(DEPLOY / "application-release.schema.json")
     except ValueError as error:
         return [str(error)]
 
     errors.extend(
-        validate_runtime_environment(spec, (DEPLOY / "compose.yml").read_text())
+        validate_runtime_environment(spec, (DEPLOY / "compose.yml").read_text(),
+            [(DEPLOY / "compose.backup.yml").read_text()])
     )
     errors.extend(
         validate_secret_mounts(
@@ -497,109 +492,31 @@ def validate() -> list[str]:
         )
     )
 
-    if spec.get("required_environment") != contract.get("required_environment"):
-        errors.append("required_environment drift between config spec and release contract")
-    if spec.get("optional_environment") != contract.get("optional_environment"):
-        errors.append("optional_environment drift between config spec and release contract")
-
-    release_images = contract.get("images", {})
-    third_party_path = ROOT / ".github/release-third-party-images.json"
-    workflow_path = ROOT / ".github/workflows/release.yml"
-    try:
-        third_party = load_json(third_party_path)
-    except ValueError as error:
-        errors.append(str(error))
-        third_party = {}
-    workflow_text = workflow_path.read_text(encoding="utf-8")
-    built_images = set(
-        re.findall(r"(?m)^\s+build_image ([a-z0-9-]+)\s", workflow_text)
-    )
-
-    # Every image must say which repository signs it. Deployment refuses an
-    # image whose provenance the composed release record does not declare, so
-    # an undeclared entry here is a release that cannot be adopted.
-    OWN = "MakersBrain/mb-control-plane"
-    undeclared = sorted(
-        name for name, image in release_images.items()
-        if not isinstance(image, dict) or not image.get("source_repository")
-    )
-    if undeclared:
-        errors.append(f"images without a source_repository: {undeclared}")
-
-    # This repository's release workflow must build exactly the images the
-    # contract assigns to it -- no more, so it cannot claim another
-    # repository's provenance, and no fewer, so a release cannot quietly ship
-    # less than the contract promises.
-    owned = {
-        name for name, image in release_images.items()
-        if isinstance(image, dict) and image.get("source_repository") == OWN
-    }
-    if built_images != owned:
-        errors.append(
-            "release image delivery drift: "
-            f"missing={sorted(owned - built_images)} "
-            f"extra={sorted(built_images - owned)}"
-        )
-
-    # The mirrored operational-support images are still declared here as runtime
-    # requirements even though mb-infra builds them, so the set must stay whole.
-    if set(third_party) - set(release_images):
-        errors.append(
-            "third-party images not in the release contract: "
-            f"{sorted(set(third_party) - set(release_images))}"
-        )
-    for name, source in third_party.items():
-        if not isinstance(source, str) or not re.fullmatch(r"\S+@sha256:[a-f0-9]{64}", source):
-            errors.append(f"third-party image {name} is not digest pinned")
-            continue
-        contract_source = (
-            release_images.get(name, {}).get("upstream_source")
-            if isinstance(release_images, dict)
-            and isinstance(release_images.get(name), dict)
-            else None
-        )
-        if contract_source != source:
-            errors.append(f"third-party image {name} drifts from the release contract")
-
-    # The qualification builder lives in mb-infra now, so this can no longer
-    # read it. The direction inverts: this repository *declares* the mandatory
-    # checks and infra proves its implementation matches, against the contract
-    # published with the release. All that can be checked here is that the
-    # declaration is well formed -- a promise nobody can act on is worse than
-    # no promise.
-    contracted_checks = contract.get("staging_qualification", {}).get("mandatory_checks")
-    if not isinstance(contracted_checks, list) or not contracted_checks:
-        errors.append("staging_qualification.mandatory_checks must be a non-empty list")
-    elif not all(isinstance(check, str) and check for check in contracted_checks):
-        errors.append("staging_qualification.mandatory_checks must be non-empty strings")
-    elif len(set(contracted_checks)) != len(contracted_checks):
-        errors.append("staging_qualification.mandatory_checks contains duplicates")
-
     startup_entrypoints = {
-        "src/bin/control-api.rs": ["api"],
+        "src/bin/control-api.rs": ["api", "mail_gateway"],
         "src/bin/control-migrate.rs": ["migration"],
-        "src/bin/control-container-driver.rs": ["docker_driver"],
-        "src/bin/control-backup-scheduler.rs": ["backup_scheduler"],
+        "src/bin/control-driver.rs": ["docker_driver"],
         "src/bin/document-extraction-broker.rs": ["document_extraction_broker"],
-        "src/bin/control-mail-gateway.rs": ["mail_gateway"],
-        "src/bin/control-worker.rs": [
-            "membership_worker", "provisioning_worker", "invoice_worker",
-            "inventory_worker", "email_worker", "reconciliation_worker",
-            "lifecycle_worker", "release_worker", "privacy_worker",
-        ],
+        "crates/control-worker/src/runtime.rs": ["worker"],
     }
     for source_path, processes in startup_entrypoints.items():
         source_text = (CONTROL / source_path).read_text()
+        if source_path == "crates/control-worker/src/runtime.rs":
+            source_text += (CONTROL / "crates/control-worker/src/queue_policy.rs").read_text()
+            if "control_worker::runtime::run_process" not in (CONTROL / "src/bin/control-worker.rs").read_text():
+                errors.append("control-worker binary bypasses validated process composition")
         if "startup_config::validate_process" not in source_text:
             errors.append(f"{source_path} bypasses the startup configuration gate")
         for process in processes:
             if f'"{process}"' not in source_text:
                 errors.append(f"{source_path} does not bind startup process {process}")
 
-    persistence = (CONTROL / "src/persistence.rs").read_text()
+    # The schema owner moved into the extracted persistence crate; this remains
+    # a deployment-contract audit of the embedded migration identifier.
+    persistence = (CONTROL / "crates/control-persistence/src/lib.rs").read_text()
     embedded = re.search(r'EMBEDDED_SCHEMA_RELEASE:\s*&str\s*=\s*"([^"]+)"', persistence)
-    if embedded is None or contract.get("schema_release") != embedded.group(1):
-        errors.append("embedded schema release and release contract are inconsistent")
+    if embedded is None:
+        errors.append("persistence does not embed a schema release")
     elif not (CONTROL / "migrations" / f"{embedded.group(1)}.sql").is_file():
         errors.append("embedded schema release does not name a migration")
     else:
@@ -626,23 +543,10 @@ def validate() -> list[str]:
     if missing_generated:
         errors.append(f"bootstrap does not generate declared settings: {missing_generated}")
 
-    contract_queues = set(contract["processes"]["workers"]["queues"])
-    source_queues = worker_queues()
-    compose_queues = compose_worker_queues()
-    if not (contract_queues == source_queues == compose_queues):
-        errors.append(
-            "worker queue drift: "
-            f"contract={sorted(contract_queues)} source={sorted(source_queues)} "
-            f"compose={sorted(compose_queues)}"
-        )
+    if '"/usr/local/bin/control-worker"]' not in compose_service_block("worker"):
+        errors.append("compose worker does not run the all-queue control-worker")
 
-    schema_ref = contract.get("application_release_schema")
-    if not isinstance(schema_ref, str) or not (DEPLOY / schema_ref).is_file():
-        errors.append("release contract application_release_schema is missing")
-    if schema.get("$schema") != "https://json-schema.org/draft/2020-12/schema":
-        errors.append("application release schema must use JSON Schema 2020-12")
-    observability = contract.get("observability", {})
-    alert_path = DEPLOY / str(observability.get("prometheus_rules", ""))
+    alert_path = DEPLOY / "prometheus-alerts.yml"
     if not alert_path.is_file():
         errors.append("observability Prometheus alert rules are missing")
     else:
@@ -652,37 +556,26 @@ def validate() -> list[str]:
             "mb_queue_oldest_due_age_seconds",
             "mb_queue_dead_letters",
             "mb_backup_freshness_seconds",
-            "mb_restore_rehearsal_age_seconds",
             "mb_release_adoptions",
             "mb_provider_requests_total",
             "mb_integration_instances",
         ):
             if metric not in alert_text:
                 errors.append(f"Prometheus rules do not cover required metric {metric}")
-    for runbook in observability.get("runbooks", []):
-        if not (DEPLOY / str(runbook)).resolve().is_file():
-            errors.append(f"observability runbook is missing: {runbook}")
-    allowed_labels = set(observability.get("privacy_safe_labels", []))
-    forbidden_labels = set(observability.get("forbidden_labels", []))
-    if allowed_labels & forbidden_labels:
-        errors.append("observability labels are both allowed and forbidden")
-
-    registry_contract = contract.get("capability_registry", {})
-    registry_path = DEPLOY / str(registry_contract.get("path", ""))
+    registry_path = DEPLOY / "capability-registry.json"
     try:
         registry = load_json(registry_path)
-        registry_bytes = registry_path.read_bytes()
     except (ValueError, OSError) as error:
         errors.append(f"capability registry is missing or invalid: {error}")
     else:
-        digest = hashlib.sha256(registry_bytes).hexdigest()
-        if registry_contract.get("sha256") != digest:
-            errors.append("capability registry digest does not match release contract")
-        if registry_contract.get("version") != registry.get("version"):
-            errors.append("capability registry version does not match release contract")
         entries = registry.get("capabilities", [])
         keys = {entry.get("key") for entry in entries if isinstance(entry, dict)}
-        rust_keys = set(re.findall(r'\bkey:\s*"([a-z0-9-]+)"', (CONTROL / "src/modules.rs").read_text()))
+        rust_keys = set(
+            re.findall(
+                r'\bkey:\s*"([a-z0-9-]+)"',
+                (CONTROL / "crates/control-domain/src/modules.rs").read_text(),
+            )
+        )
         if keys != rust_keys:
             errors.append(
                 f"capability registry/Rust key drift: registry={sorted(keys)} rust={sorted(rust_keys)}"
@@ -709,7 +602,6 @@ def validate() -> list[str]:
 
     for document in (
         ROOT / "docs/CONTROL-PLANE-ARCHITECTURE.md",
-        ROOT / "docs/CONTROL-PLANE-ROADMAP.md",
         CONTROL / "README.md",
     ):
         for target in local_markdown_links(document):
@@ -729,7 +621,7 @@ def main() -> int:
         for error in errors:
             print(f"contract error: {error}", file=sys.stderr)
         return 1
-    print("control-plane configuration and release contracts are consistent")
+    print("control-plane configuration contract is consistent")
     return 0
 
 

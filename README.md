@@ -6,8 +6,7 @@ schema, Rauthy verification, Paperless/Azure/Odoo adapters, container builds,
 and the machine-readable deployment contract. It does not import source code
 or runtime files from sibling repositories.
 
-See the [current architecture](docs/CONTROL-PLANE-ARCHITECTURE.md), the
-[gated roadmap](docs/CONTROL-PLANE-ROADMAP.md), and the
+See the [current architecture](docs/CONTROL-PLANE-ARCHITECTURE.md) and the
 [database identity runbook](docs/database-identities.md). The reconstructed
 [hardening baseline and tenant-isolation threat model](docs/CONTROL-PLANE-HARDENING-BASELINE.md)
 links the drift-checked public/internal route inventory.
@@ -21,7 +20,7 @@ make build
 make compose-config
 ```
 
-Rust requires 1.96 and Node requires 22. Generated files and dependency trees
+Rust requires 1.98 and Node requires 22. Generated files and dependency trees
 are ignored. `Cargo.lock` and `web/package-lock.json` are committed. The SQLx
 migration ledger is explicitly fixed at `public._sqlx_migrations`; never make
 it search-path-dependent because the database role and application schema are
@@ -49,18 +48,25 @@ The gate forges the other database header on each request, proves the exact host
 wins, rejects the other workshop's credential, and rejects an unknown host. It
 never prints or passes a token as a command-line argument.
 
-## Run the complete local topology
+## Development stack
+
+`make dev` runs the whole stack locally with the real driver: Postgres, Rauthy,
+the API, the web UI, the worker, the Docker driver and the tenant gateway.
+Workshops run on `mb-odoo:dev`, which `make odoo-image` builds from
+`../mb-odoo-addons` (set `ODOO_ADDONS=/path` to use another checkout).
 
 ```sh
-./deploy/bootstrap-local-env.sh
-make configure
-make up
+./deploy/bootstrap-local-env.sh   # once; leaves PUBLIC_DOMAIN empty unless exported
+make dev                          # build mb-odoo:dev, configure, start the stack
+make dev-logs
+make dev-down                     # stop; make dev-reset also drops the volumes
 ```
 
 The bootstrap writes non-secret configuration and only `@/run/secrets/...`
 references to `deploy/.env`; credential values are read-only files inside the
-mode-0700 `deploy/secrets/runtime` directory. Rendered Compose output is covered by a recognizable
-secret-canary test. Never replace a reference with plaintext in `.env`.
+mode-0700 `deploy/secrets/runtime` directory. Rendered Compose output is covered
+by a recognizable secret-canary test. Never replace a reference with plaintext
+in `.env`.
 
 Personal mode is intentionally unavailable with the repository defaults. A
 production deployment must set all six governance settings documented beside
@@ -70,13 +76,33 @@ non-placeholder references to controller-approved records; the region must be
 gate runs before every active processor, so missing governance evidence prevents
 Rauthy, Odoo, extraction, workers, the driver, and tenant routing from starting.
 
-Open the members UI at `http://localhost:4175` and Rauthy at
-`http://rauthy.localhost:8092`. After creating a workshop with slug `atelier`,
-the Docker driver publishes Odoo at `http://atelier.localhost:8169` and its
-Paperless instance at `http://docs-atelier.localhost:8169`. The `.localhost`
-name resolves to loopback in modern browsers. The mail fixture remains local;
-tenant provisioning uses the authenticated Docker driver and the same private
-HTTP contract used by later infrastructure drivers.
+After creating a workshop with slug `atelier`, the driver publishes Odoo at
+`http://atelier.localhost:8169` and its Paperless instance at
+`http://docs-atelier.localhost:8169`. The `.localhost` name resolves to loopback
+in modern browsers.
+
+`make dev BACKUP=1` adds nightly encrypted S3 backups (`deploy/compose.backup.yml`)
+against a real bucket, such as the development Scaleway bucket: set the
+`BACKUP_S3_*`, `RESTORE_S3_*`, `BACKUP_AGE_RECIPIENT` and
+`BACKUP_ENCRYPTION_KEY_ID` settings in `deploy/.env` and point
+`WORKSPACE_RECOVERY_SECRET_SOURCE` at a 0700 directory holding the age identity
+as `BACKUP_AGE_IDENTITY`.
+
+The `dev-seed` job inserts one active application release that points at
+`mb-odoo:dev` (`deploy/dev/seed-release.sql`), so no release has to be
+published. Log in at `http://localhost:4175` as `CONTROL_OPERATOR_EMAILS`
+(default `owner@example.test`; the password is in
+`deploy/secrets/runtime/rauthy_bootstrap_admin_password`) and create a
+workshop. It reaches `trial` once its Odoo database is initialised, which takes
+a few minutes the first time.
+
+`make dev-e2e [SLUG=name]` does the same through a headless browser and fails
+unless the workshop reaches `trial`. It needs `CHROME=/path/to/chromium` on
+systems where the Playwright-managed browser cannot run (for example NixOS).
+
+No mail gateway runs locally, so the worker leaves the email-delivery queue off:
+messages wait in the outbox and the operator console lists them under email
+deliveries.
 
 The same frontend contains a permission-separated platform operator console at
 `http://localhost:4175/platform`. Only verified accounts listed, comma
@@ -101,11 +127,15 @@ PUBLIC_DOMAIN=dev1.makersbrain.net
 ```
 
 ```sh
+# from mb-infra: read the token from the developer-tunnels state and install it
+scripts/developer-tunnel-token-deliver.sh --workspace dev1 --install-into ../mb-control-plane
+# or from any protected file
 ./deploy/install-tunnel-token.sh --from-file /secure/path/to/cloudflare-token
 ```
 
-Then run `make up-tunnel`. This regenerates the Rauthy clients with exact HTTPS
-callbacks, starts Rauthy with its exact WebAuthn RP ID, and publishes:
+Then run `make dev-tunnel`. This regenerates the Rauthy clients with exact HTTPS
+callbacks, writes the web runtime configuration for the public URLs, starts
+Rauthy with its exact WebAuthn RP ID, and publishes:
 
 - `control.dev1.makersbrain.net` — members UI
 - `control-api.dev1.makersbrain.net` — Rust API
@@ -117,7 +147,7 @@ callbacks, starts Rauthy with its exact WebAuthn RP ID, and publishes:
 
 The connector token is written inside the ignored mode-0700 secret directory and passed to
 `cloudflared` with `--token-file`, not as a command argument. This workspace is
-strictly for synthetic test data. Stop it with `make down-tunnel`.
+strictly for synthetic test data. Stop it with `make dev-down`.
 
 The hostname is a routing attribute, not an Odoo database name. Every workshop
 uses an opaque physical identifier (`mb_<uuid>`). The gateway replaces any
@@ -127,12 +157,8 @@ and filestore volume are shared, while PostgreSQL databases remain isolated.
 Odoo's native database list/manager is disabled.
 
 Paperless is process-isolated per workshop: the driver creates one container,
-one PostgreSQL role/database, and dedicated data, media, and consume volumes.
-All Paperless containers share the Redis process, but each receives a distinct
-ACL user, password, key prefix, and channel prefix. Redis uses AOF persistence
-and `noeviction`; tenant containers cannot access another tenant's keys or
-channels and cannot run Redis ACL, configuration, persistence, replication, or
-other shared-service administration commands.
+its own small Redis container, one PostgreSQL role/database, and dedicated
+data, media, and consume volumes.
 
 The owner-only **Workshop recovery** page exposes snapshots, portable backups,
 restore, and non-routable duplicate requests. These are durable
@@ -150,10 +176,9 @@ when active, Paperless PostgreSQL plus the data/media/consume volumes as one
 recovery unit. The shared Odoo process remains available to other workshops
 while the selected workshop receives maintenance responses.
 
-`control-backup-scheduler` queues one full workshop backup per 24-hour window
-and performs a monthly isolated restore rehearsal of the newest verified S3
-set. Rehearsals restore dumps only into disposable databases, persist their
-result, and never cut over live workshop data.
+The worker's backup scheduler queues one full workshop backup per 24-hour
+window. Restoring a real backup by hand is a quarterly drill
+([docs/runbooks/backup-drill.md](docs/runbooks/backup-drill.md)).
 Portable backups require the complete `BACKUP_S3_*`, `RESTORE_S3_*`, and
 `BACKUP_AGE_*` configuration declared in `deploy/.env.example`; snapshots remain
 available without S3. The dedicated helper image performs streaming zstd + age
@@ -166,26 +191,45 @@ reads workshop authority from PostgreSQL on every request. Local self-signup is
 enabled only by the Compose harness; production should omit
 `CONTROL_ALLOW_SELF_SIGNUP` and pre-provision or invite users.
 
-The API publishes `/openapi.json`. Infrastructure consumes
-`deploy/release-contract.json`; it resolves secret references for the declared
-environment names and selects the deployment driver for the target runtime.
-Run `control-migrate` as a one-shot job before the API or workers; the supplied
-Compose topology enforces that dependency on every clean start.
+The API publishes `/openapi.json`. Run `control-migrate` as a one-shot job
+before the API or workers; the supplied Compose topology enforces that
+dependency on every clean start.
+
+## Servers
+
+Staging and production run the same Compose files as development, from images
+that `.github/workflows/release.yml` builds and pushes tagged with the commit
+SHA. A host keeps one directory holding `deploy/` from the commit it runs plus
+its own `deploy/.env` and `deploy/secrets/`, which mb-infra writes from
+Infisical. `deploy/server.sh` does the rest:
+
+```sh
+deploy/server.sh up SHA            # pull SHA's images by digest, migrate, restart
+deploy/server.sh publish-odoo SHA  # publish mb-odoo:SHA as an application release
+deploy/server.sh status
+```
+
+A host runs Debian 13 with Debian's own Docker Engine and Compose packages;
+the driver speaks Docker API 1.45, which Docker 26.0 and later serve.
+
+`up` layers `compose.cloudflare.yml` (public hostnames through the tunnel),
+`compose.backup.yml` (nightly S3 backups) and `compose.server.yml` (registry
+images, the Scaleway mail gateway) over `compose.yml`, and fails unless the API
+becomes ready and no service keeps restarting. A published Odoo release reaches
+workshops once an operator adopts it on Platform -> Releases, which snapshots
+every workshop, upgrades them, and restores the snapshots and the previous
+image if anything fails.
 
 ## Queues
 
-Run exactly one queue per worker process:
-
-```sh
-control-worker membership-provisioning
-control-worker invoice-capture
-```
-
-The full queue list is in the release contract. Operations use leases, fencing,
-bounded exponential retry, dead letters, and an explicit unknown-outcome state.
-Tenant credentials are referenced in PostgreSQL and resolved from the shared,
-read-only `CONTROL_SECRET_ROOT` mount. The driver is the only process with
-write access to that volume.
+One `control-worker` process runs every durable queue and the nightly backup
+scheduler. Operations use leases, fencing, bounded exponential retry, dead
+letters, and an explicit unknown-outcome state. Tenant credentials are
+referenced in PostgreSQL and resolved from the shared, read-only
+`CONTROL_SECRET_ROOT` mount. The driver is the only process with write access
+to that volume. Without a mail gateway the email-delivery queue stays off and
+the worker logs a warning; without an extraction provider, invoice capture
+reports itself unavailable.
 
 ## Azure Document Intelligence
 
@@ -219,6 +263,50 @@ to 500, as does the inventory AI-image limit when Compose does not override it.
 comma-separated list of at most 100 positive integer tag IDs. Invalid explicit
 values fail worker startup rather than silently falling back.
 
+### Operator invoice extraction CLI
+
+`mb-invoice-extract` extracts PDF, PNG, and JPEG batches into versioned JSON
+without writing to Odoo or Paperless. Provider credentials stay in the private
+document-extraction broker. Provider-backed runs require
+`CONTROL_EXTRACTION_BROKER_URL` and the scoped
+`CONTROL_INVOICE_CLI_BROKER_TOKEN`; locally structured Factur-X/UBL/CII-only
+runs do not contact the broker.
+
+Inspect the maximum provider-page usage before submitting paid work:
+
+```sh
+mb-invoice-extract extract scans/ --group auto --dry-run
+```
+
+Then explicitly authorize the metered run:
+
+```sh
+mb-invoice-extract extract scans/ --group auto --yes --output invoices.json
+```
+
+The container image exposes the same operator tool through the opt-in Compose
+profile. Mount input read-only and keep output on a separate writable mount:
+
+```sh
+docker compose --env-file deploy/.env -f deploy/compose.yml --profile tools run --rm \
+  -v "$PWD/scans:/inputs:ro" -v "$PWD/out:/output" mb-invoice-extract \
+  extract /inputs --group auto --yes --output /output/invoices.json
+```
+
+Use `--group file` when every file is already one invoice, `--group page` for
+one invoice per page/image, or `--manifest docs/examples/invoice-groups.json`
+for deterministic groups. Automatic mode probes every page and may analyze an
+accepted two-page group again. Safe provider fallback can increase the dry-run
+upper bound. A broker restart while provider acceptance is unresolved produces
+`unknown_outcome`; the CLI never creates replacement work automatically.
+`--concurrency` is bounded to 1–16 and defaults to one; broker admission and its
+instance-local page budget remain authoritative across all CLI processes.
+
+The stable aggregate contract is published at
+[`docs/invoice-extraction-output.schema.json`](docs/invoice-extraction-output.schema.json).
+Source bytes, raw OCR text, provider envelopes, credentials, and business
+identifiers are excluded from logs and tracing fields.
+
 Polling never runs faster than two seconds. Azure's successful-analyze and 429
 `Retry-After` values take precedence; a throttled POST is returned to the queue
 and its persisted `next_attempt_at` honors the provider delay (bounded to one
@@ -231,6 +319,4 @@ Paperless for manual handling and do not consume an Azure request.
 
 See [BACKUP-RESTORE.md](docs/BACKUP-RESTORE.md) for paired recovery,
 [`CONTROL-PLANE-ARCHITECTURE.md`](docs/CONTROL-PLANE-ARCHITECTURE.md) for
-verified current state and
-[`CONTROL-PLANE-ROADMAP.md`](docs/CONTROL-PLANE-ROADMAP.md) for incomplete
-capabilities and release gates.
+verified current state.

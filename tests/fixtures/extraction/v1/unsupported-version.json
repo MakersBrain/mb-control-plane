@@ -1,0 +1,10 @@
+{
+  "schema_version": 2,
+  "broker_instance_id": "future-broker",
+  "job_key": "invoice-2026-0001",
+  "state": "succeeded",
+  "retryable": false,
+  "result": {
+    "invoice_id": "inv-2026-0001"
+  }
+}

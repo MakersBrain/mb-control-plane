@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 
-use mb_control_plane::config::MigrationConfig;
-use mb_control_plane::persistence::{EMBEDDED_SCHEMA_RELEASE, Store};
+use control_domain::process_runtime::migration_config::MigrationConfig;
+use control_persistence::{EMBEDDED_SCHEMA_RELEASE, Store};
 
 fn startup_failure(error_class: &'static str) -> ExitCode {
     eprintln!(
@@ -12,7 +12,7 @@ fn startup_failure(error_class: &'static str) -> ExitCode {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    if mb_control_plane::startup_config::validate_process("migration").is_err() {
+    if control_domain::process_runtime::startup_config::validate_process("migration").is_err() {
         return startup_failure("startup_contract_invalid");
     }
     let config = match MigrationConfig::from_env() {
@@ -30,6 +30,7 @@ async fn main() -> ExitCode {
     let store = match Store::connect(config.database_url()).await {
         Ok(store) => store,
         Err(error) => {
+            let error = anyhow::Error::new(error);
             let (error_classes, error_chain_truncated) =
                 mb_control_plane::error_reporting::safe_anyhow_chain(&error);
             tracing::error!(
@@ -40,7 +41,8 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if let Err(error) = store.migrate().await {
+    if let Err(error) = control_persistence::migrate_embedded_registry(&store).await {
+        let error = anyhow::Error::new(error);
         let (error_classes, error_chain_truncated) =
             mb_control_plane::error_reporting::safe_anyhow_chain(&error);
         tracing::error!(

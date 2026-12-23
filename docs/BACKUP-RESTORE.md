@@ -69,7 +69,7 @@ after remote verification succeeds.
 For a key rotation, generate and escrow the new age identity outside the
 runtime, add both old and new identities to the isolated restore identity file,
 then deploy the new public recipient and key ID to the writer. Keep every old
-private identity until its last recovery set has expired and a rehearsal using
+private identity until its last recovery set has expired and a drill using
 the new identity has succeeded. Only then remove the old identity. Never put a
 private identity or S3 secret in control-plane PostgreSQL, an operation payload,
 an image layer, or an application-worker environment.
@@ -78,26 +78,13 @@ Production restore credentials are deliberately time-bounded. Add a temporary
 infrastructure `reader_grants` entry for the selected immutable recovery prefix,
 inject that identity into the driver for the maintenance window, perform the
 restore, then remove the grant and secret. The routine writer is
-not a substitute live-restore credential. Automated read-only rehearsals use
-the writer's existing read-back permission because they are part of backup
-verification and never cut over data.
+not a substitute live-restore credential.
 
-`control-backup-scheduler` queues one portable backup for every due workshop in
-each 24-hour window. Owners can create additional snapshots or backups before
-upgrades and destructive maintenance. The same scheduler rehearses the newest
-verified portable backup at least monthly by downloading, authenticating,
-decrypting and restoring its database dumps into disposable databases. The
-result is persisted in `workshop_recovery_rehearsals` and the live workshop is
-never modified.
-
-Fleet discovery is bounded, but each selected recovery is claimed in a short
-workshop-scoped transaction before the driver request. The transaction is
-committed before network I/O. A claim carries an opaque fencing token, a
-20-minute lease, and a durable maximum of six attempts. Expired leases can be
-reclaimed; only the current token may finalize a result. Transport failures,
-HTTP 408/429, and server failures receive bounded exponential retry delays;
-other driver rejections are terminal. Result and audit-event persistence commit
-atomically in a fresh workshop transaction.
+The worker's backup scheduler queues one portable backup for every due workshop
+in each 24-hour window. Owners can create additional snapshots or backups before
+upgrades and destructive maintenance. Once a quarter an operator restores one
+real backup by hand into a scratch database, following
+[runbooks/backup-drill.md](runbooks/backup-drill.md).
 
 The scheduler parses its complete immutable configuration before telemetry,
 PostgreSQL, or deployment-driver initialization. Scheduling is disabled by
@@ -137,10 +124,9 @@ health is also required.
 
 ## Operations
 
-Alert on failed recovery rows, backups older than 24 hours, and failed or
-missing rehearsals older than 30 days. Scheduler and driver failures are emitted
-as structured error logs; `workshop_recovery_points.verification_state` and
-`workshop_recovery_rehearsals.state` are the durable monitoring sources. Prefixes
+Alert on failed recovery rows and on backups older than 24 hours. Scheduler and
+driver failures are emitted as structured error logs;
+`workshop_recovery_points.verification_state` is the durable monitoring source. Prefixes
 without `complete.json` are incomplete and can be investigated but never
 restored. Quarterly disaster-recovery exercises must also test the separate
 platform PostgreSQL PITR procedure; its proposed 15-minute RPO and four-hour RTO
@@ -161,5 +147,5 @@ A restore is successful only when:
 5. A Rauthy subject can sign in to the control UI, Odoo, and enabled Paperless,
    while a subject from another workshop is denied.
 
-The remaining rehearsal matrix is the P2 recovery gate in
-[CONTROL-PLANE-ROADMAP.md](CONTROL-PLANE-ROADMAP.md).
+The quarterly drill ([runbooks/backup-drill.md](runbooks/backup-drill.md))
+checks the backup half of this list by hand.

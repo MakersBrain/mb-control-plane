@@ -9,7 +9,11 @@
 	const publicRoute = $derived(page.url.pathname.startsWith('/oauth/') || page.url.pathname === '/signed-out' || page.url.pathname.startsWith('/invitations/'));
 	let started = false;
 	$effect(() => {
-		if (!publicRoute && !started) {
+		if (publicRoute) {
+			started = false;
+			return;
+		}
+		if (!started) {
 			started = true;
 			void establish(page.url.pathname + page.url.search);
 		}

@@ -1,0 +1,25 @@
+# Local development: the whole stack with the real driver, running workshops
+# on the mb-odoo:dev image that `make odoo-image` builds from mb-odoo-addons.
+# Mail stays in the outbox: no mail gateway is configured. Use `make dev`.
+services:
+  dev-seed:
+    image: postgres:17-alpine@sha256:742f40ea20b9ff2ff31db5458d127452988a2164df9e17441e191f3b72252193
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - PGPASSWORD="$$(cat /run/secrets/postgres_superuser_password)" exec psql --set=ON_ERROR_STOP=1 --host=postgres --username=postgres --dbname=mb_control --file=/seed-release.sql
+    volumes:
+      - ./dev/seed-release.sql:/seed-release.sql:ro
+    secrets: [postgres_superuser_password]
+    depends_on:
+      postgres: {condition: service_healthy}
+      control-migrate: {condition: service_completed_successfully}
+    restart: "no"
+
+  control-api:
+    depends_on:
+      dev-seed: {condition: service_completed_successfully}
+
+  worker:
+    depends_on:
+      dev-seed: {condition: service_completed_successfully}

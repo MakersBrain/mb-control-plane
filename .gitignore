@@ -1,10 +1,17 @@
 /target/
 /web/node_modules/
+/tools/dev-e2e/node_modules/
 /web/.svelte-kit/
 /web/build/
 /.env
 /deploy/secrets/
 /deploy/.env
+/deploy/images.env
 /deploy/workspaces/
 __pycache__/
 *.pyc
+.agents/
+.claude/
+.direnv/
+.envrc
+skills-lock.json

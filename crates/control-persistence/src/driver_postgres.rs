@@ -1,0 +1,591 @@
+//! Administrative PostgreSQL workflows used by the deployment driver.
+//!
+//! These operations intentionally remain separate from tenant-scoped application
+//! queries: creating, replacing, and dropping tenant databases require the
+//! deployment driver's administrative database role.
+
+use sqlx::{AssertSqlSafe, PgPool, Row as _};
+use thiserror::Error;
+use uuid::Uuid;
+
+use crate::{PersistenceError, Store};
+
+/// A failure from an administrative deployment-driver database workflow.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+pub enum DriverPostgresError {
+    /// A database or role identifier was outside PostgreSQL's safe identifier subset.
+    #[error("PostgreSQL identifier is invalid")]
+    InvalidIdentifier,
+    /// A new role required a password, but none was supplied.
+    #[error("database role password is missing")]
+    MissingPassword,
+    /// A generated role password was outside the deliberately narrow safe subset.
+    #[error("generated database role password is invalid")]
+    InvalidPassword,
+    /// PostgreSQL rejected or could not complete the workflow.
+    #[error(transparent)]
+    Persistence(#[from] PersistenceError),
+    /// A conditional durable clear may have committed before its response was lost.
+    #[error("PostgreSQL lifecycle recovery outcome is unknown")]
+    OutcomeUnknown,
+}
+
+/// Opaque physical database identity authenticated by its composite durable key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PhysicalDatabaseIdentity {
+    workshop_id: Uuid,
+    database_id: Uuid,
+    database_ref: String,
+}
+
+impl PhysicalDatabaseIdentity {
+    /// Owning workshop authenticated by the lookup.
+    #[must_use]
+    pub const fn workshop_id(&self) -> Uuid {
+        self.workshop_id
+    }
+
+    /// Durable database UUID authenticated by the lookup.
+    #[must_use]
+    pub const fn database_id(&self) -> Uuid {
+        self.database_id
+    }
+
+    /// Validated physical PostgreSQL identifier read from durable state.
+    #[must_use]
+    pub fn database_ref(&self) -> &str {
+        &self.database_ref
+    }
+}
+
+/// Resolves a physical identity only from the exact workshop/database durable row.
+///
+/// # Errors
+///
+/// Returns a persistence failure or rejects an unsafe stored identifier.
+pub async fn physical_database_identity(
+    store: &Store,
+    workshop_id: Uuid,
+    database_id: Uuid,
+) -> Result<Option<PhysicalDatabaseIdentity>, DriverPostgresError> {
+    let database_ref: Option<String> = sqlx::query_scalar(
+        "select database_ref from control.odoo_databases
+          where workshop_id=$1 and id=$2 and deleted_at is null",
+    )
+    .bind(workshop_id)
+    .bind(database_id)
+    .fetch_optional(store.pool())
+    .await
+    .map_err(PersistenceError::from)?;
+    database_ref
+        .map(|database_ref| {
+            if !safe_identifier(&database_ref) {
+                return Err(DriverPostgresError::InvalidIdentifier);
+            }
+            Ok(PhysicalDatabaseIdentity {
+                workshop_id,
+                database_id,
+                database_ref,
+            })
+        })
+        .transpose()
+}
+
+/// ```compile_fail
+/// use crate::driver_postgres::PhysicalDatabaseIdentity;
+/// # use uuid::Uuid;
+/// let _forged = PhysicalDatabaseIdentity {
+///     workshop_id: Uuid::nil(), database_id: Uuid::nil(), database_ref: "forged".into()
+/// };
+/// ```
+pub struct PhysicalDatabaseIdentityCannotBeForged;
+
+/// Composite database identity left by an interrupted lifecycle operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InterruptedConnectionLimit {
+    /// Physical database identity.
+    pub database_id: Uuid,
+    /// Owning workshop identity.
+    pub workshop_id: Uuid,
+    /// Validated physical PostgreSQL name.
+    pub database_ref: String,
+    /// Exact connection limit to restore.
+    pub prior_limit: i32,
+}
+
+/// Discovers at most 100 interrupted lifecycle connection-limit restorations.
+///
+/// The query excludes every workshop with an active lifecycle driver operation
+/// and always returns composite workshop/database identity.
+///
+/// # Errors
+///
+/// Returns a classified persistence failure.
+pub async fn interrupted_connection_limits(
+    pool: &PgPool,
+) -> Result<Vec<InterruptedConnectionLimit>, DriverPostgresError> {
+    let rows = sqlx::query(
+        "select d.id,d.workshop_id,d.database_ref,d.connection_limit_before_lifecycle
+           from control.odoo_databases d
+          where d.connection_limit_before_lifecycle is not null
+            and not exists (
+              select 1 from control.deployment_driver_operations o
+               where o.workshop_id=d.workshop_id and o.action='lifecycle'
+                 and o.state='in_progress'
+            )
+          order by d.workshop_id,d.id
+          limit 100",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(PersistenceError::from)?;
+    rows.into_iter()
+        .map(|row| {
+            let database_ref: String = row.get("database_ref");
+            if !safe_identifier(&database_ref) {
+                return Err(DriverPostgresError::InvalidIdentifier);
+            }
+            Ok(InterruptedConnectionLimit {
+                database_id: row.get("id"),
+                workshop_id: row.get("workshop_id"),
+                database_ref,
+                prior_limit: row.get("connection_limit_before_lifecycle"),
+            })
+        })
+        .collect()
+}
+
+/// Clears the exact composite recovery marker after the host effect succeeds.
+///
+/// A concurrent lifecycle operation or changed prior limit makes this a safe
+/// no-op rather than clearing newer authority.
+///
+/// # Errors
+///
+/// Returns a deterministic persistence error or ambiguous mutation outcome.
+pub async fn finish_connection_limit_recovery(
+    pool: &PgPool,
+    recovery: &InterruptedConnectionLimit,
+) -> Result<bool, DriverPostgresError> {
+    let result = sqlx::query(
+        "update control.odoo_databases database
+            set connection_limit_before_lifecycle=null
+          where database.id=$1 and database.workshop_id=$2
+            and database.connection_limit_before_lifecycle=$3
+            and not exists(
+                select 1 from control.deployment_driver_operations operation
+                 where operation.workshop_id=database.workshop_id
+                   and operation.action='lifecycle' and operation.state='in_progress')",
+    )
+    .bind(recovery.database_id)
+    .bind(recovery.workshop_id)
+    .bind(recovery.prior_limit)
+    .execute(pool)
+    .await
+    .map_err(|error| match error {
+        sqlx::Error::Database(_) | sqlx::Error::RowNotFound => {
+            DriverPostgresError::Persistence(PersistenceError::from(error))
+        }
+        _ => DriverPostgresError::OutcomeUnknown,
+    })?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// Returns whether a value is in the bounded identifier subset used for
+/// deployment-managed PostgreSQL databases and roles.
+pub fn safe_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 63
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
+/// Sets a database connection limit after validating the physical identifier.
+pub async fn set_database_connection_limit(
+    pool: &PgPool,
+    database: &str,
+    limit: i32,
+) -> Result<(), DriverPostgresError> {
+    if !safe_identifier(database) || limit < -1 {
+        return Err(DriverPostgresError::InvalidIdentifier);
+    }
+    sqlx::query(AssertSqlSafe(format!(
+        "alter database \"{database}\" connection limit {limit}"
+    )))
+    .execute(pool)
+    .await
+    .map_err(PersistenceError::from)?;
+    Ok(())
+}
+
+/// Terminates sessions connected to a validated physical database.
+pub async fn terminate_database_sessions_on_pool(
+    pool: &PgPool,
+    database: &str,
+) -> Result<(), DriverPostgresError> {
+    if !safe_identifier(database) {
+        return Err(DriverPostgresError::InvalidIdentifier);
+    }
+    sqlx::query(
+        "select pg_terminate_backend(pid) from pg_stat_activity
+          where datname=$1 and pid<>pg_backend_pid()",
+    )
+    .bind(database)
+    .execute(pool)
+    .await
+    .map_err(PersistenceError::from)?;
+    Ok(())
+}
+
+/// Reads the connection limit of a managed database.
+pub async fn database_connection_limit(
+    pool: &PgPool,
+    database: &str,
+) -> Result<i32, DriverPostgresError> {
+    Ok(
+        sqlx::query_scalar("select datconnlimit from pg_database where datname=$1")
+            .bind(database)
+            .fetch_one(pool)
+            .await
+            .map_err(PersistenceError::from)?,
+    )
+}
+
+/// Reports whether `role` is a login role with no elevated attributes.
+///
+/// A release runtime role must be able to log in and must not be a superuser or
+/// hold create-database, create-role, replication or row-security-bypass rights.
+pub async fn role_is_unprivileged_login(
+    pool: &PgPool,
+    role: &str,
+) -> Result<bool, DriverPostgresError> {
+    Ok(sqlx::query_scalar(
+        "select exists(select 1 from pg_roles where rolname=$1 and rolcanlogin and not rolsuper and not rolcreatedb and not rolcreaterole and not rolreplication and not rolbypassrls)",
+    )
+    .bind(role)
+    .fetch_one(pool)
+    .await
+    .map_err(PersistenceError::from)?)
+}
+
+/// Existing idempotent driver-operation state returned by admission.
+pub struct DriverOperationRecord {
+    /// Original request digest.
+    pub request_digest: String,
+    /// Durable operation state.
+    pub state: String,
+    /// Stored response, when successful.
+    pub response: Option<serde_json::Value>,
+    /// Safe durable error class, when present.
+    pub safe_error: Option<String>,
+}
+
+/// Inserts a driver operation or loads its existing idempotent record.
+pub async fn admit_driver_operation(
+    pool: &PgPool,
+    workshop_id: Option<Uuid>,
+    action: &str,
+    idempotency_key: &str,
+    request_digest: &str,
+) -> Result<Option<DriverOperationRecord>, DriverPostgresError> {
+    let inserted = sqlx::query(
+        "insert into control.deployment_driver_operations(
+             idempotency_key,workshop_id,action,request_digest)
+         values($1,$2,$3,$4)
+         on conflict on constraint deployment_driver_operations_scope_key do nothing",
+    )
+    .bind(idempotency_key)
+    .bind(workshop_id)
+    .bind(action)
+    .bind(request_digest)
+    .execute(pool)
+    .await
+    .map_err(PersistenceError::from)?
+    .rows_affected();
+    if inserted == 1 {
+        return Ok(None);
+    }
+    let row = sqlx::query(
+        "select request_digest,state,response,safe_error
+           from control.deployment_driver_operations
+          where workshop_id is not distinct from $1
+            and action=$2 and idempotency_key=$3",
+    )
+    .bind(workshop_id)
+    .bind(action)
+    .bind(idempotency_key)
+    .fetch_one(pool)
+    .await
+    .map_err(PersistenceError::from)?;
+    Ok(Some(DriverOperationRecord {
+        request_digest: row
+            .try_get("request_digest")
+            .map_err(PersistenceError::from)?,
+        state: row.try_get("state").map_err(PersistenceError::from)?,
+        response: row.try_get("response").map_err(PersistenceError::from)?,
+        safe_error: row.try_get("safe_error").map_err(PersistenceError::from)?,
+    }))
+}
+
+/// Reopens an unfinished or failed driver operation for another attempt.
+///
+/// The driver calls this while holding the operation's in-process lock, so an
+/// `in_progress` row can only be left over from an interrupted attempt.
+pub async fn retry_driver_operation(
+    pool: &PgPool,
+    workshop_id: Option<Uuid>,
+    action: &str,
+    idempotency_key: &str,
+) -> Result<(), DriverPostgresError> {
+    sqlx::query(
+        "update control.deployment_driver_operations
+            set state='in_progress',response=null,safe_error=null,updated_at=now()
+          where workshop_id is not distinct from $1
+            and action=$2 and idempotency_key=$3 and state<>'succeeded'",
+    )
+    .bind(workshop_id)
+    .bind(action)
+    .bind(idempotency_key)
+    .execute(pool)
+    .await
+    .map_err(PersistenceError::from)?;
+    Ok(())
+}
+
+/// Finalizes an idempotent driver operation under its unique scope.
+pub async fn finish_driver_operation(
+    pool: &PgPool,
+    workshop_id: Option<Uuid>,
+    action: &str,
+    idempotency_key: &str,
+    state: &str,
+    response: Option<&serde_json::Value>,
+    safe_error: Option<&str>,
+) -> Result<bool, DriverPostgresError> {
+    Ok(sqlx::query(
+        "update control.deployment_driver_operations
+            set state=$4,response=$5,safe_error=$6,updated_at=now()
+          where workshop_id is not distinct from $1
+            and action=$2 and idempotency_key=$3 and state='in_progress'",
+    )
+    .bind(workshop_id)
+    .bind(action)
+    .bind(idempotency_key)
+    .bind(state)
+    .bind(response)
+    .bind(safe_error)
+    .execute(pool)
+    .await
+    .map_err(PersistenceError::from)?
+    .rows_affected()
+        == 1)
+}
+
+/// Ensures that a login role and its owned database exist.
+///
+/// The return value is `true` only when this call created the role. Existing
+/// roles do not require the caller to retain or resupply their password.
+pub async fn ensure_database(
+    store: &Store,
+    database: &str,
+    role: &str,
+    password: Option<&str>,
+) -> Result<bool, DriverPostgresError> {
+    ensure_database_on_pool(store.pool(), database, role, password).await
+}
+
+/// Ensures a login role and owned database through an administrative pool.
+pub async fn ensure_database_on_pool(
+    pool: &PgPool,
+    database: &str,
+    role: &str,
+    password: Option<&str>,
+) -> Result<bool, DriverPostgresError> {
+    validate_database_and_owner(database, role)?;
+    let role_exists: bool =
+        sqlx::query_scalar("select exists(select 1 from pg_roles where rolname=$1)")
+            .bind(role)
+            .fetch_one(pool)
+            .await
+            .map_err(PersistenceError::from)?;
+    let role_created = !role_exists;
+    if role_created {
+        let password = password.ok_or(DriverPostgresError::MissingPassword)?;
+        if !password.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+            return Err(DriverPostgresError::InvalidPassword);
+        }
+        sqlx::query(AssertSqlSafe(format!(
+            "create role \"{role}\" login password '{password}'"
+        )))
+        .execute(pool)
+        .await
+        .map_err(PersistenceError::from)?;
+    }
+
+    let database_exists: bool =
+        sqlx::query_scalar("select exists(select 1 from pg_database where datname=$1)")
+            .bind(database)
+            .fetch_one(pool)
+            .await
+            .map_err(PersistenceError::from)?;
+    if !database_exists {
+        sqlx::query(AssertSqlSafe(format!(
+            "create database \"{database}\" owner \"{role}\""
+        )))
+        .execute(pool)
+        .await
+        .map_err(PersistenceError::from)?;
+    }
+    Ok(role_created)
+}
+
+/// Replaces a database and assigns it to the supplied owner.
+pub async fn replace_database(
+    store: &Store,
+    database: &str,
+    owner: &str,
+) -> Result<(), DriverPostgresError> {
+    replace_database_on_pool(store.pool(), database, owner).await
+}
+
+/// Replaces a database through an administrative pool.
+pub async fn replace_database_on_pool(
+    pool: &PgPool,
+    database: &str,
+    owner: &str,
+) -> Result<(), DriverPostgresError> {
+    validate_database_and_owner(database, owner)?;
+    terminate_database_sessions_on_pool(pool, database).await?;
+    let exists: bool =
+        sqlx::query_scalar("select exists(select 1 from pg_database where datname=$1)")
+            .bind(database)
+            .fetch_one(pool)
+            .await
+            .map_err(PersistenceError::from)?;
+    if exists {
+        sqlx::query(AssertSqlSafe(format!("drop database \"{database}\"")))
+            .execute(pool)
+            .await
+            .map_err(PersistenceError::from)?;
+    }
+    sqlx::query(AssertSqlSafe(format!(
+        "create database \"{database}\" owner \"{owner}\""
+    )))
+    .execute(pool)
+    .await
+    .map_err(PersistenceError::from)?;
+    Ok(())
+}
+
+/// Drops a database if it exists after terminating its other sessions.
+pub async fn drop_database(store: &Store, database: &str) -> Result<(), DriverPostgresError> {
+    drop_database_on_pool(store.pool(), database).await
+}
+
+/// Drops a database through an administrative pool.
+pub async fn drop_database_on_pool(
+    pool: &PgPool,
+    database: &str,
+) -> Result<(), DriverPostgresError> {
+    if !safe_identifier(database) {
+        return Err(DriverPostgresError::InvalidIdentifier);
+    }
+    terminate_database_sessions_on_pool(pool, database).await?;
+    sqlx::query(AssertSqlSafe(format!(
+        "drop database if exists \"{database}\""
+    )))
+    .execute(pool)
+    .await
+    .map_err(PersistenceError::from)?;
+    Ok(())
+}
+
+/// Reports whether a validated database exists.
+pub async fn database_exists(pool: &PgPool, database: &str) -> Result<bool, DriverPostgresError> {
+    if !safe_identifier(database) {
+        return Err(DriverPostgresError::InvalidIdentifier);
+    }
+    sqlx::query_scalar("select exists(select 1 from pg_database where datname=$1)")
+        .bind(database)
+        .fetch_one(pool)
+        .await
+        .map_err(PersistenceError::from)
+        .map_err(Into::into)
+}
+
+/// Copies `source` into a new database `snapshot` with PostgreSQL's template
+/// copy. Sessions on the source are terminated first; any older snapshot of
+/// the same name is replaced.
+pub async fn snapshot_database_on_pool(
+    pool: &PgPool,
+    source: &str,
+    snapshot: &str,
+    owner: &str,
+) -> Result<(), DriverPostgresError> {
+    validate_database_and_owner(source, owner)?;
+    validate_database_and_owner(snapshot, owner)?;
+    drop_database_on_pool(pool, snapshot).await?;
+    terminate_database_sessions_on_pool(pool, source).await?;
+    sqlx::query(AssertSqlSafe(format!(
+        "create database \"{snapshot}\" template \"{source}\" owner \"{owner}\""
+    )))
+    .execute(pool)
+    .await
+    .map_err(PersistenceError::from)?;
+    Ok(())
+}
+
+/// Replaces `target` with the database `snapshot` by renaming it.
+pub async fn restore_database_snapshot_on_pool(
+    pool: &PgPool,
+    snapshot: &str,
+    target: &str,
+) -> Result<(), DriverPostgresError> {
+    if !safe_identifier(snapshot) || !safe_identifier(target) {
+        return Err(DriverPostgresError::InvalidIdentifier);
+    }
+    if !database_exists(pool, snapshot).await? {
+        return Err(DriverPostgresError::InvalidIdentifier);
+    }
+    drop_database_on_pool(pool, target).await?;
+    terminate_database_sessions_on_pool(pool, snapshot).await?;
+    sqlx::query(AssertSqlSafe(format!(
+        "alter database \"{snapshot}\" rename to \"{target}\""
+    )))
+    .execute(pool)
+    .await
+    .map_err(PersistenceError::from)?;
+    Ok(())
+}
+
+fn validate_database_and_owner(database: &str, owner: &str) -> Result<(), DriverPostgresError> {
+    if !safe_identifier(database) || !safe_identifier(owner) {
+        return Err(DriverPostgresError::InvalidIdentifier);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DriverPostgresError, safe_identifier, validate_database_and_owner};
+
+    #[test]
+    fn administrative_identifiers_are_closed_and_postgres_bounded() {
+        assert!(safe_identifier("odoo_0123456789"));
+        assert!(safe_identifier(&"a".repeat(63)));
+        for rejected in ["", "Odoo", "odoo-db", "odoo.db", "odoo db"] {
+            assert!(!safe_identifier(rejected), "accepted {rejected:?}");
+        }
+        assert!(!safe_identifier(&"a".repeat(64)));
+    }
+
+    #[test]
+    fn database_and_owner_are_validated_before_the_workflow() {
+        assert_eq!(
+            validate_database_and_owner("valid_db", "invalid-owner"),
+            Err(DriverPostgresError::InvalidIdentifier)
+        );
+        assert_eq!(validate_database_and_owner("valid_db", "odoo"), Ok(()));
+    }
+}

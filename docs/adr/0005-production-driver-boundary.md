@@ -1,6 +1,6 @@
 # ADR 0005: Docker is a development-only deployment driver
 
-Status: accepted
+Status: superseded by [ADR 0011](0011-one-developer-operations.md)
 
 The local Docker driver is privileged and mounts the Docker daemon socket. It
 is restricted to loopback development networks and is not an acceptable

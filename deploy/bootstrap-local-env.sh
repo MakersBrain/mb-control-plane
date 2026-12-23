@@ -44,19 +44,9 @@ write_named_secret() {
 }
 
 control_password=$(random_hex)
-control_api_password=$(random_hex)
+control_app_password=$(random_hex)
 control_tenant_api_password=$(random_hex)
-control_membership_password=$(random_hex)
-control_provisioning_password=$(random_hex)
-control_invoice_password=$(random_hex)
-control_inventory_password=$(random_hex)
-control_email_password=$(random_hex)
-control_reconciliation_password=$(random_hex)
-control_lifecycle_password=$(random_hex)
-control_backup_password=$(random_hex)
 control_driver_password=$(random_hex)
-control_release_password=$(random_hex)
-control_privacy_password=$(random_hex)
 postgres_superuser_password=$(random_hex)
 rauthy_password=$(random_hex)
 odoo_password=$(random_hex)
@@ -70,19 +60,9 @@ privacy_export_key=$(openssl rand -base64 32 | tr -d '\n')
 source_commit=$(git rev-parse --verify HEAD 2>/dev/null || printf 'unreleased')
 
 write_secret CONTROL_POSTGRES_PASSWORD "$control_password"
-write_secret CONTROL_API_POSTGRES_PASSWORD "$control_api_password"
+write_secret CONTROL_APP_POSTGRES_PASSWORD "$control_app_password"
 write_secret CONTROL_TENANT_API_POSTGRES_PASSWORD "$control_tenant_api_password"
-write_secret CONTROL_MEMBERSHIP_POSTGRES_PASSWORD "$control_membership_password"
-write_secret CONTROL_PROVISIONING_POSTGRES_PASSWORD "$control_provisioning_password"
-write_secret CONTROL_INVOICE_POSTGRES_PASSWORD "$control_invoice_password"
-write_secret CONTROL_INVENTORY_POSTGRES_PASSWORD "$control_inventory_password"
-write_secret CONTROL_EMAIL_POSTGRES_PASSWORD "$control_email_password"
-write_secret CONTROL_RECONCILIATION_POSTGRES_PASSWORD "$control_reconciliation_password"
-write_secret CONTROL_LIFECYCLE_POSTGRES_PASSWORD "$control_lifecycle_password"
-write_secret CONTROL_BACKUP_POSTGRES_PASSWORD "$control_backup_password"
 write_secret CONTROL_DRIVER_POSTGRES_PASSWORD "$control_driver_password"
-write_secret CONTROL_RELEASE_POSTGRES_PASSWORD "$control_release_password"
-write_secret CONTROL_PRIVACY_POSTGRES_PASSWORD "$control_privacy_password"
 write_secret POSTGRES_SUPERUSER_PASSWORD "$postgres_superuser_password"
 write_secret RAUTHY_POSTGRES_PASSWORD "$rauthy_password"
 write_secret ODOO_POSTGRES_PASSWORD "$odoo_password"
@@ -96,6 +76,7 @@ write_secret CONTROL_MAIL_EVENT_TOKEN "$(random_hex)"
 write_secret CONTROL_RELEASE_PUBLISH_TOKEN "$(random_hex)"
 write_secret ODOO_BRIDGE_TOKEN "$(random_hex)"
 write_secret DOCUMENT_EXTRACTION_TOKEN "$(random_hex)"
+write_secret INVOICE_CLI_BROKER_TOKEN "$(random_hex)"
 write_secret CONTROL_RAUTHY_ADMIN_KEY "mb-runtime\$$(random_hex)"
 write_secret CONTROL_RAUTHY_DEPLOYMENT_KEY "mb-deployment\$$(random_hex)"
 write_secret MAIL_WEBHOOK_TOKEN "$(random_hex)"
@@ -108,7 +89,7 @@ write_secret CONTROL_PRIVACY_EXPORT_KEY "$privacy_export_key"
 # Empty files keep those capabilities disabled without putting placeholders in
 # a rendered Compose model.
 for optional_secret in \
-  AZURE_DOCUMENT_KEY INVENTORY_OPENAI_KEY INVENTORY_AZURE_MULTIMODAL_KEY \
+  AZURE_DOCUMENT_KEY DOCUMENT_OPENAI_KEY INVENTORY_OPENAI_KEY INVENTORY_AZURE_MULTIMODAL_KEY \
   INVENTORY_GEMINI_KEY INVENTORY_CLAUDE_KEY \
   INVENTORY_UPCITEMDB_KEY BACKUP_S3_ACCESS_KEY_ID \
   BACKUP_S3_SECRET_ACCESS_KEY RESTORE_S3_ACCESS_KEY_ID \
@@ -120,19 +101,9 @@ do
 done
 
 write_named_secret control_database_url "postgresql://control:$control_password@postgres:5432/mb_control"
-write_named_secret control_api_database_url "postgresql://control_api:$control_api_password@postgres:5432/mb_control"
+write_named_secret control_app_database_url "postgresql://control_app:$control_app_password@postgres:5432/mb_control"
 write_named_secret control_tenant_api_database_url "postgresql://control_tenant_api:$control_tenant_api_password@postgres:5432/mb_control"
-write_named_secret control_membership_database_url "postgresql://control_membership_worker:$control_membership_password@postgres:5432/mb_control"
-write_named_secret control_provisioning_database_url "postgresql://control_provisioning_worker:$control_provisioning_password@postgres:5432/mb_control"
-write_named_secret control_invoice_database_url "postgresql://control_invoice_worker:$control_invoice_password@postgres:5432/mb_control"
-write_named_secret control_inventory_database_url "postgresql://control_inventory_worker:$control_inventory_password@postgres:5432/mb_control"
-write_named_secret control_email_database_url "postgresql://control_email_worker:$control_email_password@postgres:5432/mb_control"
-write_named_secret control_reconciliation_database_url "postgresql://control_reconciliation_worker:$control_reconciliation_password@postgres:5432/mb_control"
-write_named_secret control_lifecycle_database_url "postgresql://control_lifecycle_worker:$control_lifecycle_password@postgres:5432/mb_control"
-write_named_secret control_backup_database_url "postgresql://control_backup_scheduler:$control_backup_password@postgres:5432/mb_control"
-write_named_secret control_driver_database_url "postgresql://control_driver_ledger:$control_driver_password@postgres:5432/mb_control"
-write_named_secret control_release_database_url "postgresql://control_release_worker:$control_release_password@postgres:5432/mb_control"
-write_named_secret control_privacy_database_url "postgresql://control_privacy_worker:$control_privacy_password@postgres:5432/mb_control"
+write_named_secret control_driver_database_url "postgresql://control_driver:$control_driver_password@postgres:5432/mb_control"
 write_named_secret postgres_admin_database_url "postgresql://postgres:$postgres_superuser_password@postgres:5432/postgres"
 rauthy_config=$(printf '%s\n' \
   '[cluster]' \
@@ -160,25 +131,17 @@ public_der=$(openssl pkey -in "$invitation_private" -pubout -outform DER | opens
 private_der=$(openssl pkey -in "$invitation_private" -outform DER | openssl base64 -A)
 printf '{"keys":{"%s":"%s"}}\n' "$invitation_key_id" "$private_der" > "$invitation_private_keys"
 printf '{"keys":{"%s":"%s"}}\n' "$invitation_key_id" "$public_der" > "$invitation_public"
-chmod 0600 "$invitation_private" "$invitation_private_keys"
+# Containers read the mounted key ring as their own user; the directory stays 0700.
+chmod 0600 "$invitation_private"
+chmod 0444 "$invitation_private_keys"
 chmod 0644 "$invitation_public"
 
 {
   printf '%s\n' \
     "CONTROL_POSTGRES_PASSWORD=$(secret_ref CONTROL_POSTGRES_PASSWORD)" \
-    "CONTROL_API_POSTGRES_PASSWORD=$(secret_ref CONTROL_API_POSTGRES_PASSWORD)" \
+    "CONTROL_APP_POSTGRES_PASSWORD=$(secret_ref CONTROL_APP_POSTGRES_PASSWORD)" \
     "CONTROL_TENANT_API_POSTGRES_PASSWORD=$(secret_ref CONTROL_TENANT_API_POSTGRES_PASSWORD)" \
-    "CONTROL_MEMBERSHIP_POSTGRES_PASSWORD=$(secret_ref CONTROL_MEMBERSHIP_POSTGRES_PASSWORD)" \
-    "CONTROL_PROVISIONING_POSTGRES_PASSWORD=$(secret_ref CONTROL_PROVISIONING_POSTGRES_PASSWORD)" \
-    "CONTROL_INVOICE_POSTGRES_PASSWORD=$(secret_ref CONTROL_INVOICE_POSTGRES_PASSWORD)" \
-    "CONTROL_INVENTORY_POSTGRES_PASSWORD=$(secret_ref CONTROL_INVENTORY_POSTGRES_PASSWORD)" \
-    "CONTROL_EMAIL_POSTGRES_PASSWORD=$(secret_ref CONTROL_EMAIL_POSTGRES_PASSWORD)" \
-    "CONTROL_RECONCILIATION_POSTGRES_PASSWORD=$(secret_ref CONTROL_RECONCILIATION_POSTGRES_PASSWORD)" \
-    "CONTROL_LIFECYCLE_POSTGRES_PASSWORD=$(secret_ref CONTROL_LIFECYCLE_POSTGRES_PASSWORD)" \
-    "CONTROL_BACKUP_POSTGRES_PASSWORD=$(secret_ref CONTROL_BACKUP_POSTGRES_PASSWORD)" \
     "CONTROL_DRIVER_POSTGRES_PASSWORD=$(secret_ref CONTROL_DRIVER_POSTGRES_PASSWORD)" \
-    "CONTROL_RELEASE_POSTGRES_PASSWORD=$(secret_ref CONTROL_RELEASE_POSTGRES_PASSWORD)" \
-    "CONTROL_PRIVACY_POSTGRES_PASSWORD=$(secret_ref CONTROL_PRIVACY_POSTGRES_PASSWORD)" \
     "CONTROL_PRIVACY_LOOKUP_KEY_ID=local-privacy-$enc_active" \
     "CONTROL_PRIVACY_LOOKUP_KEY=$(secret_ref CONTROL_PRIVACY_LOOKUP_KEY)" \
     "CONTROL_PRIVACY_EXPORT_KEY_ID=local-export-$enc_active" \
@@ -189,7 +152,7 @@ chmod 0644 "$invitation_public"
     "RAUTHY_HTTP_PORT=8093" \
     "ODOO_HTTP_PORT=8269" \
     "RAUTHY_HTTPS_PORT=18443" \
-    "PUBLIC_DOMAIN=dev1.makersbrain.net" \
+    "PUBLIC_DOMAIN=${PUBLIC_DOMAIN:-}" \
     "CLOUDFLARE_TUNNEL_TOKEN=$(secret_ref CLOUDFLARE_TUNNEL_TOKEN)" \
     "CONTROL_CLOUDFLARE_API_TOKEN=$(secret_ref CONTROL_CLOUDFLARE_API_TOKEN)" \
     "CONTROL_CLOUDFLARE_ZONE_ID=${CONTROL_CLOUDFLARE_ZONE_ID:-}" \
@@ -212,12 +175,12 @@ chmod 0644 "$invitation_public"
     "CONTROL_RELEASE_ID=control-local-$source_commit" \
     "ODOO_BRIDGE_TOKEN=$(secret_ref ODOO_BRIDGE_TOKEN)" \
     "DOCUMENT_EXTRACTION_TOKEN=$(secret_ref DOCUMENT_EXTRACTION_TOKEN)" \
+    "INVOICE_CLI_BROKER_TOKEN=$(secret_ref INVOICE_CLI_BROKER_TOKEN)" \
     "INVITATION_SIGNING_KEY_ID=$invitation_key_id" \
     "CONTROL_RAUTHY_ADMIN_KEY=$(secret_ref CONTROL_RAUTHY_ADMIN_KEY)" \
     "CONTROL_RAUTHY_DEPLOYMENT_KEY=$(secret_ref CONTROL_RAUTHY_DEPLOYMENT_KEY)" \
     "AZURE_DOCUMENT_ENDPOINT=${AZURE_DOCUMENT_ENDPOINT:-}" \
     "AZURE_DOCUMENT_KEY=$(secret_ref AZURE_DOCUMENT_KEY)" \
-    "MAIL_WEBHOOK_URL=http://integration-fixture:8080/send" \
     "MAIL_WEBHOOK_TOKEN=$(secret_ref MAIL_WEBHOOK_TOKEN)" \
     "DEPLOYMENT_DRIVER_URL=http://docker-driver:8080" \
     "DEPLOYMENT_DRIVER_TOKEN=$(secret_ref DEPLOYMENT_DRIVER_TOKEN)" \

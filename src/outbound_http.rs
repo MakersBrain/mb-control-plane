@@ -1,97 +1,19 @@
-use std::sync::OnceLock;
+#[cfg(test)]
 use std::time::Duration;
 
+#[cfg(test)]
 use reqwest::header::HeaderValue;
-
-const EXTERNAL_API_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-
-static TENANT_SERVICE_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-static PAPERLESS_SERVICE_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-
-#[cfg(test)]
-static TENANT_SERVICE_CLIENT_BUILDS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-#[cfg(test)]
-static PAPERLESS_SERVICE_CLIENT_BUILDS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-fn bounded_builder(user_agent: &'static str) -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
-        .connect_timeout(EXTERNAL_API_CONNECT_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(user_agent)
-}
-
-/// Starts a client builder for adapters that call an external HTTP API.
-///
-/// This profile deliberately rejects redirects so credentials and request
-/// bodies cannot be forwarded to a location chosen by a dependency. It uses
-/// the workspace's Rustls/WebPKI Reqwest features, keeps Reqwest's environment
-/// proxy discovery enabled, and bounds connection establishment separately
-/// from the adapter-owned total request timeout.
-///
-/// Authentication, total timeout, response limits, and retries remain with the
-/// adapter because their safety and latency requirements are provider-specific.
-pub(crate) fn external_api_builder(user_agent: &'static str) -> reqwest::ClientBuilder {
-    bounded_builder(user_agent)
-}
-
-/// Starts a client builder for credential-bearing calls to a platform-owned
-/// service. Environment proxies are disabled so internal bearer credentials
-/// cannot be routed through a process-global proxy configuration.
-pub(crate) fn internal_service_builder(user_agent: &'static str) -> reqwest::ClientBuilder {
-    bounded_builder(user_agent).no_proxy()
-}
-
-/// Returns the process-scoped transport pool used by workshop-owned Odoo
-/// bridge adapters. These are platform-owned services carrying tenant
-/// credentials, so the internal-service profile disables ambient proxies.
-///
-/// The pool deliberately has no total request timeout or authentication
-/// defaults. Those values are tenant- and operation-specific, so adapters add
-/// them to every request. Cloning `reqwest::Client` retains the same connection
-/// pool rather than constructing a new transport.
-pub(crate) fn tenant_service_client() -> anyhow::Result<reqwest::Client> {
-    let client = TENANT_SERVICE_CLIENT.get_or_init(|| {
-        #[cfg(test)]
-        TENANT_SERVICE_CLIENT_BUILDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-
-        internal_service_builder("mb-control-worker")
-            .build()
-            .map_err(|error| error.to_string())
-    });
-    client
-        .as_ref()
-        .cloned()
-        .map_err(|error| anyhow::anyhow!(error.clone()))
-}
-
-/// Returns the Paperless-specific process pool. It has the same credential-safe
-/// transport policy as the Odoo pool, but preserves Paperless's established
-/// caller identity for provider-side diagnostics and policy.
-pub(crate) fn paperless_service_client() -> anyhow::Result<reqwest::Client> {
-    let client = PAPERLESS_SERVICE_CLIENT.get_or_init(|| {
-        #[cfg(test)]
-        PAPERLESS_SERVICE_CLIENT_BUILDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-
-        internal_service_builder("mb-invoice-worker")
-            .build()
-            .map_err(|error| error.to_string())
-    });
-    client
-        .as_ref()
-        .cloned()
-        .map_err(|error| anyhow::anyhow!(error.clone()))
-}
 
 /// Adds the current W3C trace context immediately before an outbound request is sent.
 ///
 /// This belongs on the request builder rather than the client builder: clients are
 /// long-lived, while the active span changes for every request and durable operation.
+#[cfg(test)]
 pub(crate) trait TraceRequestBuilderExt: Sized {
     fn with_current_trace_context(self) -> Self;
 }
 
+#[cfg(test)]
 impl TraceRequestBuilderExt for reqwest::RequestBuilder {
     fn with_current_trace_context(self) -> Self {
         let context = crate::telemetry::current_trace_context();
@@ -148,22 +70,6 @@ mod tests {
     use wiremock::matchers::{header, header_regex, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    #[test]
-    fn tenant_service_transports_are_built_once_per_process() {
-        tenant_service_client().expect("first shared tenant-service client");
-        tenant_service_client().expect("second shared tenant-service client");
-        paperless_service_client().expect("first shared Paperless client");
-        paperless_service_client().expect("second shared Paperless client");
-        assert_eq!(
-            TENANT_SERVICE_CLIENT_BUILDS.load(std::sync::atomic::Ordering::SeqCst),
-            1
-        );
-        assert_eq!(
-            PAPERLESS_SERVICE_CLIENT_BUILDS.load(std::sync::atomic::Ordering::SeqCst),
-            1
-        );
-    }
-
     #[derive(Clone, Default)]
     struct RecordedEvents(Arc<Mutex<Vec<String>>>);
 
@@ -198,7 +104,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let response = external_api_builder("mb-policy-test")
+        let response = control_domain::http_client::external_api_builder("mb-policy-test")
             .timeout(Duration::from_secs(2))
             .build()
             .expect("external API client")
@@ -213,6 +119,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn outbound_request_propagates_trace_context_without_logging_credentials() {
+        let _subscriber_guard = crate::test_tracing::subscriber_guard();
         opentelemetry::global::set_text_map_propagator(
             opentelemetry_sdk::propagation::TraceContextPropagator::new(),
         );
@@ -222,6 +129,7 @@ mod tests {
             .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("outbound-http-test")))
             .with(recorded.clone());
         let _subscriber = tracing::subscriber::set_default(subscriber);
+        crate::test_tracing::refresh_interest_cache();
 
         let inbound = std::collections::HashMap::from([
             (
@@ -250,9 +158,21 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
+        Mock::given(method("GET"))
+            .and(path("/health/ready"))
+            .and(header("authorization", format!("Bearer {SECRET}")))
+            .and(header_regex(
+                "traceparent",
+                "^00-4bf92f3577b34da6a3ce929d0e0e4736-[0-9a-f]{16}-01$",
+            ))
+            .and(header("tracestate", "vendor=value"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
 
         async {
-            let client = external_api_builder("mb-policy-test")
+            let client = control_domain::http_client::external_api_builder("mb-policy-test")
                 .timeout(Duration::from_secs(2))
                 .build()
                 .unwrap();
@@ -267,6 +187,17 @@ mod tests {
             // and the correlation carrier.
             tracing::trace!(request = ?request, "test outbound request prepared");
             client.execute(request).await.unwrap();
+
+            let extraction =
+                control_domain::extraction_client::ExtractionBrokerClient::try_from_parts(
+                    control_domain::http_client::extraction_broker_service_client().unwrap(),
+                    &server.uri(),
+                    SECRET,
+                    Duration::from_secs(2),
+                    Arc::new(control_api::trace_context::current_extraction_trace_context),
+                )
+                .unwrap();
+            extraction.ready().await.unwrap();
         }
         .instrument(request_span)
         .await;

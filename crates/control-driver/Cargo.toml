@@ -1,0 +1,39 @@
+[package]
+name = "control-driver"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+bytes = "1"
+control-domain = { path = "../control-domain" }
+control-persistence = { path = "../control-persistence" }
+opentelemetry = "0.32"
+futures-util.workspace = true
+reqwest.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_jcs.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+thiserror.workspace = true
+tracing = "0.1"
+tracing-opentelemetry = "0.33"
+time.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+sqlx.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "time"] }
+wiremock = "0.6"
+
+[lints]
+workspace = true

@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "job_key": "invoice-2026-0001",
+  "source_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "task": "invoice",
+  "mimetype": "application/pdf",
+  "source_base64": "JVBERi0xLjQKJUVPRgo=",
+  "pages": [
+    1,
+    3
+  ],
+  "provider_policy": [
+    "azure-document-intelligence"
+  ]
+}

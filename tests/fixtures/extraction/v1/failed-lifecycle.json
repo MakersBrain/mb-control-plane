@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "broker_instance_id": "broker-a",
+  "job_key": "invoice-2026-0001",
+  "state": "failed",
+  "retryable": false,
+  "error": {
+    "stage": "lifecycle",
+    "class": "broker_shutdown",
+    "retryable": false
+  }
+}

@@ -1,59 +1,53 @@
 pub mod api;
 pub mod api_error;
-pub mod auth;
-pub mod backup_scheduler;
-pub mod backup_scheduler_config;
-pub mod command;
-pub mod config;
-pub mod deployment_driver_transport;
-pub mod docker_driver;
-pub mod domain;
 pub mod error_reporting;
-pub mod extraction_broker;
-pub mod integrations;
-pub mod inventory_label;
-pub mod invitation;
-pub mod invoice;
-pub mod mail_gateway;
-pub mod modules;
 pub mod openapi;
 pub(crate) mod outbound_http;
-pub mod persistence;
-pub(crate) mod privacy_crypto;
-pub mod release;
-pub mod runtime_secret;
-pub mod startup_config;
 pub mod telemetry;
-pub mod worker;
-pub mod worker_config;
-pub(crate) mod workers;
 
-pub use api::app;
-pub use config::Config;
+#[cfg(test)]
+pub(crate) mod test_tracing {
+    use std::sync::{Condvar, Mutex, OnceLock};
 
-pub fn validate_privacy_export_configuration() -> anyhow::Result<()> {
-    privacy_crypto::validate_export_configuration()
-        .map_err(|_| anyhow::anyhow!("privacy export encryption is not configured"))
-}
+    static SUBSCRIBER_STATE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+    static GLOBAL_SUBSCRIBER: OnceLock<()> = OnceLock::new();
 
-pub async fn shutdown_signal() {
-    let interrupt = async {
-        tokio::signal::ctrl_c()
-            .await
-            .expect("installing Ctrl-C handler");
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("installing SIGTERM handler")
-            .recv()
-            .await;
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
+    /// Serializes tests that replace the process-wide tracing dispatch interest.
+    pub(crate) struct SubscriberGuard;
 
-    tokio::select! {
-        _ = interrupt => tracing::info!("interrupt received"),
-        _ = terminate => tracing::info!("termination requested"),
+    /// Acquires exclusive tracing-subscriber test ownership for this process.
+    pub(crate) fn subscriber_guard() -> SubscriberGuard {
+        GLOBAL_SUBSCRIBER.get_or_init(|| {
+            tracing::subscriber::set_global_default(tracing_subscriber::registry())
+                .expect("test tracing global subscriber must be installed exactly once");
+            tracing::callsite::rebuild_interest_cache();
+        });
+        let (state, available) = &SUBSCRIBER_STATE;
+        let mut occupied = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *occupied {
+            occupied = available
+                .wait(occupied)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        *occupied = true;
+        SubscriberGuard
+    }
+
+    /// Re-evaluates callsites after the serialized subscriber becomes active.
+    pub(crate) fn refresh_interest_cache() {
+        tracing::callsite::rebuild_interest_cache();
+    }
+
+    impl Drop for SubscriberGuard {
+        fn drop(&mut self) {
+            let (state, available) = &SUBSCRIBER_STATE;
+            let mut occupied = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *occupied = false;
+            available.notify_one();
+        }
     }
 }

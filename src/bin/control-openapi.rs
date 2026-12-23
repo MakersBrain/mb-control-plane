@@ -34,7 +34,10 @@ fn run() -> anyhow::Result<()> {
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(target, mb_control_plane::openapi::typescript_client())?;
+            std::fs::write(
+                target,
+                control_api::openapi::typescript_client(&mb_control_plane::openapi::document()),
+            )?;
         }
         Some("--json") => {
             let path = arguments

@@ -63,7 +63,9 @@
 			</div>
 			<StatusBadge state={operation.state} />
 		</div>
-		{#if isPending(operation.state)}
+		{#if operation.state === 'awaiting_reconciliation'}
+			<p class="notice" role="status">The result could not be confirmed. Recovery must verify the current state before this operation can continue.</p>
+		{:else if isPending(operation.state)}
 			<ProgressBar value={operation.progress_percent ?? 0} />
 			<p class="muted operation-message">{operation.progress_message ?? sentence(operation.progress_phase ?? 'Waiting for a worker')} · {operation.progress_percent ?? 0}%</p>
 		{:else if operation.state === 'dead_letter'}
