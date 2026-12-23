@@ -1077,11 +1077,13 @@ fn parse_tem_event(
     })
 }
 
+/// Scaleway names the project as `project-<uuid>` in topic ARNs
+/// (`arn:scw:sns:fr-par:project-<uuid>:<topic>`); a bare UUID is accepted too.
 fn validate_topic_arn(value: &str) -> anyhow::Result<()> {
     let parts = value.split(':').collect::<Vec<_>>();
     if parts.len() != 6
         || parts[0..4] != ["arn", "scw", "sns", "fr-par"]
-        || Uuid::parse_str(parts[4]).is_err()
+        || Uuid::parse_str(parts[4].strip_prefix("project-").unwrap_or(parts[4])).is_err()
         || parts[5].is_empty()
         || value.len() > 512
         || value.chars().any(char::is_control)
@@ -1563,16 +1565,19 @@ mod tests {
 
     #[test]
     fn topic_arn_is_exactly_scoped_to_scaleway_paris() {
-        assert!(
-            validate_topic_arn(
-                "arn:scw:sns:fr-par:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa:mail-events"
-            )
-            .is_ok()
-        );
+        for valid in [
+            "arn:scw:sns:fr-par:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa:mail-events",
+            // The form Scaleway returns for a topic (scaleway_mnq_sns_topic.arn).
+            "arn:scw:sns:fr-par:project-805d96fc-5fc2-4bee-8a2c-7cfe69cf6565:makersbrain-staging-tem-events",
+        ] {
+            assert!(validate_topic_arn(valid).is_ok(), "{valid}");
+        }
         for invalid in [
             "arn:aws:sns:fr-par:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa:mail-events",
             "arn:scw:sns:nl-ams:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa:mail-events",
             "arn:scw:sns:fr-par:not-a-uuid:mail-events",
+            "arn:scw:sns:fr-par:project-not-a-uuid:mail-events",
+            "arn:scw:sns:fr-par:organization-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa:mail-events",
             "arn:scw:sns:fr-par:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa:",
         ] {
             assert!(validate_topic_arn(invalid).is_err(), "{invalid}");
