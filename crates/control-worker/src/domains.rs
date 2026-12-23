@@ -572,7 +572,7 @@ impl OdooDomainProjection for OdooProjection {
         );
         let secret =
             crate::service_secret::resolve_service_secret_value(&service.secret_reference)?;
-        let client = control_odoo_client::OdooClient::new(
+        let client = control_domain::odoo_client::OdooClient::new(
             &service.base_url,
             &secret,
             service.database_reference.as_deref(),
@@ -581,7 +581,7 @@ impl OdooDomainProjection for OdooProjection {
         drop(secret);
         let client = client.map_err(|_| IntegrationError::ContractDrift)?;
         client
-            .project_webshop_domain(&control_odoo_client::WebshopDomainCommand {
+            .project_webshop_domain(&control_domain::odoo_client::WebshopDomainCommand {
                 operation_key: format!("webshop-domain:{domain_id}:{digest}"),
                 workshop_id,
                 hostname,

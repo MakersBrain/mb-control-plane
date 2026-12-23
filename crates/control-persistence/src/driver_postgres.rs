@@ -92,7 +92,7 @@ pub async fn physical_database_identity(
 }
 
 /// ```compile_fail
-/// use control_persistence::driver_postgres::PhysicalDatabaseIdentity;
+/// use crate::driver_postgres::PhysicalDatabaseIdentity;
 /// # use uuid::Uuid;
 /// let _forged = PhysicalDatabaseIdentity {
 ///     workshop_id: Uuid::nil(), database_id: Uuid::nil(), database_ref: "forged".into()

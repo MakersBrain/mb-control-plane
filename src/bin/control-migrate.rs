@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 
+use control_domain::process_runtime::migration_config::MigrationConfig;
 use control_persistence::{EMBEDDED_SCHEMA_RELEASE, Store};
-use control_process_runtime::migration_config::MigrationConfig;
 
 fn startup_failure(error_class: &'static str) -> ExitCode {
     eprintln!(
@@ -12,7 +12,7 @@ fn startup_failure(error_class: &'static str) -> ExitCode {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    if control_process_runtime::startup_config::validate_process("migration").is_err() {
+    if control_domain::process_runtime::startup_config::validate_process("migration").is_err() {
         return startup_failure("startup_contract_invalid");
     }
     let config = match MigrationConfig::from_env() {

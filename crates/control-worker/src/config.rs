@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use control_privacy_crypto::PrivacyCryptoInputs;
-use control_runtime_secrets::{SecretResolutionError, SecretString};
+use control_domain::runtime_secrets::{SecretResolutionError, SecretString};
+use control_persistence::privacy_crypto::PrivacyCryptoInputs;
 use thiserror::Error;
 
 /// Constructs the optional privacy capability from validated startup inputs.
@@ -15,9 +15,9 @@ use thiserror::Error;
 /// capabilities.
 pub fn prepare_privacy_crypto(
     inputs: Option<PrivacyCryptoInputs>,
-) -> Result<Option<control_privacy_crypto::PrivacyCrypto>, WorkerConfigError> {
+) -> Result<Option<control_persistence::privacy_crypto::PrivacyCrypto>, WorkerConfigError> {
     inputs
-        .map(control_privacy_crypto::PrivacyCrypto::from_inputs)
+        .map(control_persistence::privacy_crypto::PrivacyCrypto::from_inputs)
         .transpose()
         .map_err(|_| WorkerConfigError::RuntimeAdapter)
 }
@@ -206,9 +206,12 @@ impl WorkerStartupInputs {
     /// bounded secret-resolution failure.
     pub fn from_environment() -> Result<Self, WorkerConfigError> {
         Self::from_lookups(
-            &|name| control_runtime_secrets::configuration(name).map_err(WorkerConfigError::Secret),
             &|name| {
-                control_runtime_secrets::environment(name)
+                control_domain::runtime_secrets::configuration(name)
+                    .map_err(WorkerConfigError::Secret)
+            },
+            &|name| {
+                control_domain::runtime_secrets::environment(name)
                     .map(|value| value.map(SecretString::new))
                     .map_err(WorkerConfigError::Secret)
             },

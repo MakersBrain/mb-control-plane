@@ -14,7 +14,8 @@ impl PrivacyExportArtifacts for FilePrivacyExportArtifacts {
         export_id: Uuid,
         storage_ref: &str,
     ) -> Result<Vec<u8>, PrivacyExportArtifactError> {
-        control_privacy_crypto::read_export_artifact(export_id, storage_ref).map_err(map_error)
+        control_persistence::privacy_crypto::read_export_artifact(export_id, storage_ref)
+            .map_err(map_error)
     }
 
     fn decrypt(
@@ -24,12 +25,15 @@ impl PrivacyExportArtifacts for FilePrivacyExportArtifacts {
         nonce: &[u8],
         ciphertext: &[u8],
     ) -> Result<Vec<u8>, PrivacyExportArtifactError> {
-        control_privacy_crypto::decrypt_export_with_key_id(export_id, key_id, nonce, ciphertext)
-            .map_err(|_| PrivacyExportArtifactError::Authentication)
+        control_persistence::privacy_crypto::decrypt_export_with_key_id(
+            export_id, key_id, nonce, ciphertext,
+        )
+        .map_err(|_| PrivacyExportArtifactError::Authentication)
     }
 
     fn delete(&self, export_id: Uuid, storage_ref: &str) -> Result<(), PrivacyExportArtifactError> {
-        control_privacy_crypto::delete_export_artifact(export_id, storage_ref).map_err(map_error)
+        control_persistence::privacy_crypto::delete_export_artifact(export_id, storage_ref)
+            .map_err(map_error)
     }
 }
 

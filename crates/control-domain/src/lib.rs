@@ -7,12 +7,28 @@ use std::str::FromStr;
 use thiserror::Error;
 use uuid::Uuid;
 
+/// Stable wire contracts shared by the control plane and extraction clients.
+pub mod contracts;
+/// Authenticated, bounded extraction-broker transport shared by control-plane applications.
+pub mod extraction_client;
+/// Shared bounded HTTP transport policy for control-plane applications.
+pub mod http_client;
 /// Provider-neutral invoice review policy.
 pub mod invoice;
 /// Immutable workshop capability catalogue.
 pub mod modules;
+/// Typed, credential-safe client for the tenant-owned Odoo control bridge.
+pub mod odoo_client;
+/// Audited operating-system capabilities used by the deployment driver.
+pub mod os;
+/// Authenticated, bounded client for workshop-owned Paperless services.
+pub mod paperless_client;
+/// Dependency-light process shutdown and service-drain supervision.
+pub mod process_runtime;
 /// Signed application-release manifest contracts and validation.
 pub mod release;
+/// Bounded runtime-secret resolution for process composition.
+pub mod runtime_secrets;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

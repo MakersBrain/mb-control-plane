@@ -257,7 +257,7 @@ impl PlatformPermission {
 /// role set.
 ///
 /// ```compile_fail
-/// use control_api::authentication::{PlatformAuthority, PlatformPermission, Principal};
+/// use crate::authentication::{PlatformAuthority, PlatformPermission, Principal};
 /// # let principal: Principal = todo!();
 /// let forged = PlatformAuthority {
 ///     principal,

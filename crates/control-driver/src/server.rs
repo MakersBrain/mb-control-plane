@@ -37,7 +37,7 @@ use crate::filesystem::{copy_directory, directory_size, write_job_secret};
 use crate::recovery_contracts::{
     RECOVERY_FORMAT_V2, RecoveryComponent, RecoveryManifest, S3BackupConfig, StoredRecovery,
 };
-use control_odoo_client::{ErasureReplayCommand, OdooClient, TenantBootstrapCommand};
+use control_domain::odoo_client::{ErasureReplayCommand, OdooClient, TenantBootstrapCommand};
 use control_persistence::driver_persistence::DriverPersistence;
 use control_persistence::{Store, TenantStore};
 

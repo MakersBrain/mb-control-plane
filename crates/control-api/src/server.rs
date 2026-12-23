@@ -40,8 +40,8 @@ pub async fn serve_all(servers: Vec<(TcpListener, Router)>) -> Result<(), Server
                 })
                 .into_future()
         }));
-    let outcome = control_process_runtime::supervise_shutdown(
-        control_process_runtime::shutdown_signal(),
+    let outcome = control_domain::process_runtime::supervise_shutdown(
+        control_domain::process_runtime::shutdown_signal(),
         servers,
         move || {
             let _ = cancel.send(true);

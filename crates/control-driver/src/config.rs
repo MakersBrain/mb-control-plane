@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use control_runtime_secrets::SecretResolutionError;
+use control_domain::runtime_secrets::SecretResolutionError;
 use thiserror::Error;
 
 use crate::application::DriverListen;
@@ -348,29 +348,29 @@ where
     parse_value(name, required(name)?)
 }
 fn required(name: &'static str) -> Result<String, DriverConfigError> {
-    control_runtime_secrets::required_configuration(name).map_err(|error| match error {
+    control_domain::runtime_secrets::required_configuration(name).map_err(|error| match error {
         SecretResolutionError::Required { .. } => DriverConfigError::Missing(name),
         error => invalid(name, error.to_string()),
     })
 }
 fn required_secret(name: &'static str) -> Result<String, DriverConfigError> {
-    control_runtime_secrets::required(name).map_err(|error| match error {
+    control_domain::runtime_secrets::required(name).map_err(|error| match error {
         SecretResolutionError::Required { .. } => DriverConfigError::Missing(name),
         error => invalid(name, error.to_string()),
     })
 }
 fn optional(name: &'static str) -> Result<Option<String>, DriverConfigError> {
-    control_runtime_secrets::configuration(name)
+    control_domain::runtime_secrets::configuration(name)
         .map(|value| value.filter(|value| !value.trim().is_empty()))
         .map_err(|error| invalid(name, error.to_string()))
 }
 fn secret_optional(name: &'static str) -> Result<Option<String>, DriverConfigError> {
-    control_runtime_secrets::environment(name)
+    control_domain::runtime_secrets::environment(name)
         .map(|value| value.filter(|value| !value.trim().is_empty()))
         .map_err(|error| invalid(name, error.to_string()))
 }
 fn absolute_http(name: &'static str) -> Result<String, DriverConfigError> {
-    control_http_client::absolute_http_url(required(name)?)
+    control_domain::http_client::absolute_http_url(required(name)?)
         .map_err(|_| invalid(name, "must be an absolute HTTP(S) URL"))
 }
 
@@ -437,7 +437,7 @@ fn parse_s3(backup_agent_image: Option<&str>) -> Result<Option<S3BackupConfig>, 
     }
     Ok(Some(S3BackupConfig {
         bucket,
-        endpoint: control_http_client::absolute_http_url(endpoint)
+        endpoint: control_domain::http_client::absolute_http_url(endpoint)
             .map_err(|_| invalid("BACKUP_S3_ENDPOINT", "must be an absolute HTTP(S) URL"))?,
         region,
         writer_access_key_id,

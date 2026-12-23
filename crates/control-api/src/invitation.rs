@@ -33,7 +33,7 @@ struct WireClaims {
 /// invitation identifier or generation after verification.
 ///
 /// ```compile_fail
-/// use control_api::invitation::VerifiedInvitation;
+/// use crate::invitation::VerifiedInvitation;
 /// use uuid::Uuid;
 /// let _forged = VerifiedInvitation {
 ///     invitation_id: Uuid::nil(), generation: 1, verifier_brand: Uuid::nil(),
@@ -63,7 +63,7 @@ impl VerifiedInvitation {
 /// Opaque invitation and bearer-identity tuple accepted by the workflow.
 ///
 /// ```compile_fail
-/// use control_api::invitation::VerifiedInvitationAcceptance;
+/// use crate::invitation::VerifiedInvitationAcceptance;
 /// let _forged = VerifiedInvitationAcceptance {
 ///     invitation: panic!("no verified invitation"),
 ///     issuer: "issuer".into(), subject: "subject".into(), email: "a@example.test".into(),

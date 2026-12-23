@@ -10,14 +10,7 @@ publish.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 control-domain = { path = "../control-domain" }
-control-extraction-client = { path = "../control-extraction-client" }
-control-invoice = { path = "../control-invoice" }
-control-odoo-client = { path = "../control-odoo-client" }
-control-paperless-client = { path = "../control-paperless-client" }
 control-persistence = { path = "../control-persistence" }
-control-privacy-crypto = { path = "../control-privacy-crypto" }
-control-process-runtime = { path = "../control-process-runtime" }
-control-runtime-secrets = { path = "../control-runtime-secrets" }
 futures-util = "0.3"
 jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 lopdf = "0.44"
@@ -35,10 +28,19 @@ tracing.workspace = true
 tracing-opentelemetry = "0.33"
 url.workspace = true
 uuid.workspace = true
+anyhow.workspace = true
+axum = { version = "0.8", features = ["http2", "macros"] }
+clap.workspace = true
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+tracing-subscriber.workspace = true
+mailparse = "0.16"
+regex = "1"
+tower-http = { version = "0.6", features = ["limit", "sensitive-headers", "trace"] }
 
 [dev-dependencies]
 sqlx.workspace = true
 wiremock.workspace = true
+tower = { version = "0.5", features = ["util"] }
 
 [lints]
 workspace = true

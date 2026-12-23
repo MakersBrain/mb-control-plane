@@ -13,20 +13,9 @@ workspace = true
 resolver = "3"
 members = [
     "crates/control-api",
-    "crates/control-contracts",
     "crates/control-driver",
-    "crates/control-driver-os",
     "crates/control-domain",
-    "crates/control-extraction-client",
-    "crates/control-http-client",
-    "crates/control-invoice",
-    "crates/control-mail-gateway",
-    "crates/control-odoo-client",
-    "crates/control-paperless-client",
     "crates/control-persistence",
-    "crates/control-privacy-crypto",
-    "crates/control-process-runtime",
-    "crates/control-runtime-secrets",
     "crates/control-worker",
 ]
 
@@ -110,19 +99,9 @@ axum.workspace = true
 base64.workspace = true
 bytes = "1"
 control-domain = { path = "crates/control-domain" }
-control-contracts = { path = "crates/control-contracts" }
 control-api = { path = "crates/control-api" }
 control-driver = { path = "crates/control-driver" }
-control-extraction-client = { path = "crates/control-extraction-client" }
-control-http-client = { path = "crates/control-http-client" }
-control-invoice = { path = "crates/control-invoice" }
-control-mail-gateway = { path = "crates/control-mail-gateway" }
-control-odoo-client = { path = "crates/control-odoo-client" }
-control-paperless-client = { path = "crates/control-paperless-client" }
 control-persistence = { path = "crates/control-persistence" }
-control-privacy-crypto = { path = "crates/control-privacy-crypto" }
-control-process-runtime = { path = "crates/control-process-runtime" }
-control-runtime-secrets = { path = "crates/control-runtime-secrets" }
 control-worker = { path = "crates/control-worker" }
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
@@ -161,7 +140,7 @@ utoipa-axum = "0.2"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
-control-runtime-secrets = { path = "crates/control-runtime-secrets", features = ["test-secret-root"] }
+control-domain = { path = "crates/control-domain", features = ["test-secret-root"] }
 wiremock.workspace = true
 
 [profile.release]

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use axum::http::HeaderValue;
-use control_runtime_secrets::{SecretResolutionError, SecretString};
+use control_domain::runtime_secrets::{SecretResolutionError, SecretString};
 use thiserror::Error;
 use url::Url;
 
@@ -165,7 +165,7 @@ impl ApiProcessConfig {
 }
 
 fn required(name: &'static str) -> Result<String, ApiConfigError> {
-    control_runtime_secrets::required_configuration(name).map_err(|error| match error {
+    control_domain::runtime_secrets::required_configuration(name).map_err(|error| match error {
         SecretResolutionError::Required { .. } => ApiConfigError::Missing(name),
         error => ApiConfigError::Invalid {
             name,
@@ -175,7 +175,7 @@ fn required(name: &'static str) -> Result<String, ApiConfigError> {
 }
 
 fn required_secret(name: &'static str) -> Result<String, ApiConfigError> {
-    control_runtime_secrets::required(name).map_err(|error| match error {
+    control_domain::runtime_secrets::required(name).map_err(|error| match error {
         SecretResolutionError::Required { .. } => ApiConfigError::Missing(name),
         error => ApiConfigError::Invalid {
             name,
@@ -341,7 +341,7 @@ fn parse_tenant_domain(value: String) -> Result<String, ApiConfigError> {
 }
 
 fn configured_socket() -> Result<Option<PathBuf>, ApiConfigError> {
-    let socket = control_runtime_secrets::configuration("CONTROL_DEPLOYMENT_DRIVER_SOCKET")
+    let socket = control_domain::runtime_secrets::configuration("CONTROL_DEPLOYMENT_DRIVER_SOCKET")
         .map_err(|error| ApiConfigError::Invalid {
             name: "CONTROL_DEPLOYMENT_DRIVER_SOCKET",
             reason: error.to_string(),

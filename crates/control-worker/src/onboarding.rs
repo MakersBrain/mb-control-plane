@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::time::Duration;
 
 use crate::service_secret::resolve_service_secret_value;
-use control_odoo_client::{OdooClient, WebshopStatusCommand, WebshopStatusObservation};
+use control_domain::odoo_client::{OdooClient, WebshopStatusCommand, WebshopStatusObservation};
 
 struct OnboardingObservation {
     launch_ready: bool,
@@ -101,7 +101,7 @@ fn map_failure_error(error: OnboardingFailureError) -> IntegrationError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use control_odoo_client::{WebshopOdooIssue, WebshopReadiness};
+    use control_domain::odoo_client::{WebshopOdooIssue, WebshopReadiness};
     use serde_json::json;
     use uuid::Uuid;
 

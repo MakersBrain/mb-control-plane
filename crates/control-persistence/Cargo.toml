@@ -19,8 +19,12 @@ tokio.workspace = true
 time = { version = "0.3", features = ["serde-human-readable", "serde-well-known", "macros"] }
 uuid.workspace = true
 url.workspace = true
+aws-lc-rs = "1"
+base64.workspace = true
+rand.workspace = true
 
 [dev-dependencies]
+control-domain = { path = "../control-domain", features = ["test-secret-root"] }
 
 [lints]
 workspace = true

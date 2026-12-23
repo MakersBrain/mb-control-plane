@@ -1,5 +1,5 @@
 use super::*;
-use control_paperless_client::PaperlessClient;
+use control_domain::paperless_client::PaperlessClient;
 
 #[derive(Clone, Copy)]
 pub(super) struct WorkshopRecoveryLedger<'a> {

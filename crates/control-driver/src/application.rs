@@ -12,7 +12,7 @@ use axum::Router;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use control_domain::IntegrationError;
-use control_runtime_secrets::SecretString;
+use control_domain::runtime_secrets::SecretString;
 use rand::distr::{Alphanumeric, SampleString};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -615,7 +615,7 @@ impl DriverListen {
     ///
     /// Returns a bounded configuration error when it is absent or malformed.
     pub fn from_environment() -> Result<Self, DriverListenConfigurationError> {
-        let value = control_runtime_secrets::required_configuration("DRIVER_LISTEN")
+        let value = control_domain::runtime_secrets::required_configuration("DRIVER_LISTEN")
             .map_err(|_| DriverListenConfigurationError::Missing)?;
         value
             .parse()
@@ -928,9 +928,10 @@ impl DriverTransport {
         runtime_socket: Option<&Path>,
         rauthy_admin_key: SecretString,
     ) -> Result<Self, DriverTransportError> {
-        let mut runtime_builder =
-            control_http_client::internal_service_builder("mb-control-container-driver/runtime")
-                .timeout(Duration::from_secs(180));
+        let mut runtime_builder = control_domain::http_client::internal_service_builder(
+            "mb-control-container-driver/runtime",
+        )
+        .timeout(Duration::from_secs(180));
         if let Some(socket) = runtime_socket {
             runtime_builder = runtime_builder.unix_socket(socket);
         }
@@ -944,12 +945,13 @@ impl DriverTransport {
         authorization.set_sensitive(true);
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(reqwest::header::AUTHORIZATION, authorization);
-        let rauthy =
-            control_http_client::internal_service_builder("mb-control-container-driver/rauthy")
-                .default_headers(headers)
-                .timeout(Duration::from_secs(30))
-                .build()
-                .map_err(DriverTransportError::Rauthy)?;
+        let rauthy = control_domain::http_client::internal_service_builder(
+            "mb-control-container-driver/rauthy",
+        )
+        .default_headers(headers)
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(DriverTransportError::Rauthy)?;
 
         Ok(Self {
             runtime: DriverRuntimeClient { client: runtime },
@@ -979,7 +981,7 @@ pub fn validate_name(value: &str) -> Result<(), DriverError> {
 pub async fn serve_driver(listener: TcpListener, router: Router) -> Result<(), std::io::Error> {
     axum::serve(listener, router)
         .with_graceful_shutdown(async {
-            let _ = control_process_runtime::shutdown_signal().await;
+            let _ = control_domain::process_runtime::shutdown_signal().await;
         })
         .await
 }

@@ -12,13 +12,7 @@ async-trait.workspace = true
 axum = { version = "0.8", features = ["http2", "macros"] }
 base64.workspace = true
 control-domain = { path = "../control-domain" }
-control-extraction-client = { path = "../control-extraction-client" }
-control-http-client = { path = "../control-http-client" }
-control-odoo-client = { path = "../control-odoo-client" }
-control-privacy-crypto = { path = "../control-privacy-crypto" }
-control-runtime-secrets = { path = "../control-runtime-secrets" }
 control-persistence = { path = "../control-persistence" }
-control-process-runtime = { path = "../control-process-runtime" }
 jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 opentelemetry = "0.32"
 psl = "2.1"
@@ -37,6 +31,13 @@ utoipa = { version = "5", features = ["axum_extras", "uuid", "time", "preserve_o
 url.workspace = true
 uuid.workspace = true
 zip = { version = "2", default-features = false, features = ["deflate"] }
+anyhow.workspace = true
+aws-lc-rs = "1"
+pem = "4.0.0"
+rustls-pki-types = { version = "1.15.1", features = ["std"] }
+rustls-webpki = { version = "0.103.14", features = ["aws-lc-rs", "alloc"] }
+tower-http = { version = "0.7", features = ["trace", "limit", "sensitive-headers"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "time"] }
 
 [dev-dependencies]
 aws-lc-rs = "1"
@@ -44,6 +45,7 @@ opentelemetry_sdk = "0.32"
 sqlx.workspace = true
 tokio.workspace = true
 tower = { version = "0.5", features = ["util"] }
+wiremock.workspace = true
 
 [lints]
 workspace = true

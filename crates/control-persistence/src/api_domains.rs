@@ -21,7 +21,7 @@ use crate::{
 /// part of this module's public API.
 ///
 /// ```compile_fail
-/// use control_persistence::api_domains::webshop_enabled;
+/// use crate::api_domains::webshop_enabled;
 /// ```
 #[derive(Clone)]
 pub struct DomainPersistence {
@@ -65,7 +65,7 @@ pub enum VerifyDomainPreparation {
 /// cannot relabel a preparation for another tenant or resource.
 ///
 /// ```compile_fail
-/// use control_persistence::api_domains::PreparedDomainChallenge;
+/// use crate::api_domains::PreparedDomainChallenge;
 /// let _ = PreparedDomainChallenge {
 ///     workshop_id: uuid::Uuid::nil(),
 ///     domain_id: uuid::Uuid::nil(),
@@ -127,7 +127,7 @@ pub trait DomainOwnershipObserver: Send + Sync {
 /// Opaque observed evidence bound to an exact persistence-issued preparation.
 ///
 /// ```compile_fail
-/// use control_persistence::api_domains::DomainObservationEvidence;
+/// use crate::api_domains::DomainObservationEvidence;
 /// let _ = DomainObservationEvidence { prepared: todo!(), present: true };
 /// ```
 pub struct DomainObservationEvidence {

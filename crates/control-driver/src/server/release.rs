@@ -196,12 +196,13 @@ async fn smoke_workshop(
     .map_err(DriverError::internal)?
     .trim()
     .to_owned();
-    let filter = control_odoo_client::trusted_database_filter(&database.database_ref)
+    let filter = control_domain::odoo_client::trusted_database_filter(&database.database_ref)
         .map_err(DriverError::internal)?;
-    let client = control_http_client::internal_service_builder("mb-control-driver/odoo-smoke")
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(DriverError::internal)?;
+    let client =
+        control_domain::http_client::internal_service_builder("mb-control-driver/odoo-smoke")
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(DriverError::internal)?;
     let url = format!("{}/mb_control/v1/health", super::odoo_runtime_url(state));
     for _ in 0..90 {
         let response = client

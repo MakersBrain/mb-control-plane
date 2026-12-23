@@ -30,7 +30,7 @@
 //! single database, which is the unit the bridge authenticates against.
 
 use control_domain::IntegrationError;
-use control_odoo_client::{
+use control_domain::odoo_client::{
     EntitlementCommand, ErasureReplayCommand, MembershipCommand, ModuleEnableCommand,
     ModuleRestrictCommand, OdooClient, PrivacyExportCommand, TenantBootstrapCommand,
 };

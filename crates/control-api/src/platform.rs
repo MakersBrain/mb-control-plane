@@ -141,7 +141,7 @@ pub struct DeleteWorkshopBody {
 /// validation. Persistence revalidates it under the mutation lock.
 ///
 /// ```compile_fail
-/// use control_api::platform::ConfirmedWorkshopDeletion;
+/// use crate::platform::ConfirmedWorkshopDeletion;
 /// use uuid::Uuid;
 /// let forged = ConfirmedWorkshopDeletion {
 ///     workshop_id: Uuid::new_v4(),

@@ -5,9 +5,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::Engine as _;
 use control_domain::IntegrationError;
-use control_extraction_client::{ExtractionBrokerClient, TraceContextProvider};
-use control_odoo_client::OdooClient;
-use control_paperless_client::PaperlessClient;
+use control_domain::extraction_client::{ExtractionBrokerClient, TraceContextProvider};
+use control_domain::odoo_client::OdooClient;
+use control_domain::paperless_client::PaperlessClient;
 use control_persistence::worker_extraction::{
     self, ExtractionModule, ExtractionPersistenceError, ExtractionUsage, InventoryAdmission,
 };
@@ -69,7 +69,7 @@ fn estimated_pages(source: &[u8], mimetype: &str) -> i64 {
     }
 }
 
-pub use control_invoice::invoice::structured_invoice;
+pub use crate::capture::invoice::structured_invoice;
 
 /// Startup-validated invoice extraction policy.
 struct InvoiceExtractionPolicy<'a> {

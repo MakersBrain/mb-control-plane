@@ -141,7 +141,7 @@ impl InternalRouteAuthorizationLookup for AppState {
                         .get(header::AUTHORIZATION)
                         .and_then(|value| value.to_str().ok()),
                     |reference| {
-                        control_runtime_secrets::SecretReferenceResolver
+                        control_domain::runtime_secrets::SecretReferenceResolver
                             .resolve(reference)
                             .ok()
                     },

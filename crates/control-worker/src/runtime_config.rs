@@ -6,12 +6,12 @@ use crate::config::{
     WorkerConfigError, WorkerRuntimeInputs,
 };
 use crate::email_delivery::{EmailDeliveryConfig, EmailDeliveryConfigError};
-use control_privacy_crypto::PrivacyCryptoInputs;
+use control_persistence::privacy_crypto::PrivacyCryptoInputs;
 
 use crate::domains::CloudflareCustomHostnameClient;
 use crate::privacy_client::PrivacyProcessorClient;
 use crate::rauthy::RauthyClient;
-use control_extraction_client::ExtractionBrokerClient;
+use control_domain::extraction_client::ExtractionBrokerClient;
 
 pub use crate::deployment_driver::DeploymentDriverConfig;
 
@@ -246,8 +246,11 @@ fn build_extraction_broker(
         Arc::new(move || {
             let trace = trace_context();
             let parent = trace.trace_parent.as_deref()?;
-            control_extraction_client::TraceContext::try_new(parent, trace.trace_state.as_deref())
-                .ok()
+            control_domain::extraction_client::TraceContext::try_new(
+                parent,
+                trace.trace_state.as_deref(),
+            )
+            .ok()
         }),
     )
     .map_err(|_| ConfigError::Invalid {

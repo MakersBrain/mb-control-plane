@@ -607,11 +607,11 @@ fn provider_error(error: control_domain::IntegrationError, message: &'static str
 fn odoo(
     endpoint: ServiceEndpoint,
     timeout: Duration,
-) -> Result<control_odoo_client::OdooClient, SmtpError> {
-    let token = control_runtime_secrets::SecretReferenceResolver
+) -> Result<control_domain::odoo_client::OdooClient, SmtpError> {
+    let token = control_domain::runtime_secrets::SecretReferenceResolver
         .resolve(&endpoint.secret_reference)
         .map_err(|_| SmtpError::ServiceUnavailable)?;
-    control_odoo_client::OdooClient::new(
+    control_domain::odoo_client::OdooClient::new(
         &endpoint.base_url,
         &token,
         endpoint.database_reference.as_deref(),
@@ -620,7 +620,7 @@ fn odoo(
     .map_err(|_| SmtpError::ContractDrift)
 }
 
-fn response(status: control_odoo_client::WebshopSmtpStatus) -> WebshopSmtpResponse {
+fn response(status: control_domain::odoo_client::WebshopSmtpStatus) -> WebshopSmtpResponse {
     WebshopSmtpResponse {
         transport: status.transport,
         configured: status.configured,
@@ -658,7 +658,7 @@ impl SmtpProvider for OdooSmtpProvider {
         command: ConfigureSmtpCommand,
     ) -> Result<WebshopSmtpResponse, SmtpError> {
         odoo(endpoint, self.0)?
-            .configure_webshop_smtp(&control_odoo_client::WebshopSmtpConfigureCommand {
+            .configure_webshop_smtp(&control_domain::odoo_client::WebshopSmtpConfigureCommand {
                 operation_key: command.operation_key,
                 workshop_id: command.workshop_id,
                 host: command.host,
@@ -679,7 +679,7 @@ impl SmtpProvider for OdooSmtpProvider {
         command: ResetSmtpCommand,
     ) -> Result<WebshopSmtpResponse, SmtpError> {
         odoo(endpoint, self.0)?
-            .reset_webshop_smtp(&control_odoo_client::WebshopSmtpResetCommand {
+            .reset_webshop_smtp(&control_domain::odoo_client::WebshopSmtpResetCommand {
                 operation_key: command.operation_key,
                 workshop_id: command.workshop_id,
             })
@@ -800,7 +800,7 @@ async fn get_handler(
 ) -> Result<(HeaderMap, Json<WebshopSmtpResponse>), SmtpError> {
     let endpoint = prepare_status(&state, scope).await?;
     let status = odoo(endpoint, state.request_timeout)?
-        .webshop_smtp_status(&control_odoo_client::WebshopSmtpStatusCommand {
+        .webshop_smtp_status(&control_domain::odoo_client::WebshopSmtpStatusCommand {
             workshop_id: scope.workshop_id,
         })
         .await

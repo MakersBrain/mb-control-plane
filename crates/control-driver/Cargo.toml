@@ -12,14 +12,7 @@ async-trait.workspace = true
 base64.workspace = true
 bytes = "1"
 control-domain = { path = "../control-domain" }
-control-http-client = { path = "../control-http-client" }
-control-extraction-client = { path = "../control-extraction-client" }
-control-odoo-client = { path = "../control-odoo-client" }
-control-paperless-client = { path = "../control-paperless-client" }
-control-privacy-crypto = { path = "../control-privacy-crypto" }
 control-persistence = { path = "../control-persistence" }
-control-process-runtime = { path = "../control-process-runtime" }
-control-runtime-secrets = { path = "../control-runtime-secrets" }
 opentelemetry = "0.32"
 futures-util.workspace = true
 reqwest.workspace = true

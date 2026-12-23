@@ -17,7 +17,7 @@ pub struct ConfirmedRouteApplication(Value);
 /// route transport.
 ///
 /// ```compile_fail
-/// use control_worker::routes::SelectedRouteRoot;
+/// use crate::routes::SelectedRouteRoot;
 /// let forged = SelectedRouteRoot(());
 /// ```
 pub struct SelectedRouteRoot<'a>(&'a CommittedRouteProjection);

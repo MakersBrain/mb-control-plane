@@ -22,10 +22,12 @@ pub fn current_trace_context() -> control_persistence::W3cTraceContext {
 
 /// Converts the active span into the validated extraction-client carrier.
 #[must_use]
-pub fn current_extraction_trace_context() -> Option<control_extraction_client::TraceContext> {
+pub fn current_extraction_trace_context() -> Option<control_domain::extraction_client::TraceContext>
+{
     let context = current_trace_context();
     let parent = context.trace_parent.as_deref()?;
-    control_extraction_client::TraceContext::try_new(parent, context.trace_state.as_deref()).ok()
+    control_domain::extraction_client::TraceContext::try_new(parent, context.trace_state.as_deref())
+        .ok()
 }
 
 struct HeaderExtractor<'a>(&'a HeaderMap);

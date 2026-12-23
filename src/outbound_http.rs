@@ -104,7 +104,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let response = control_http_client::external_api_builder("mb-policy-test")
+        let response = control_domain::http_client::external_api_builder("mb-policy-test")
             .timeout(Duration::from_secs(2))
             .build()
             .expect("external API client")
@@ -172,7 +172,7 @@ mod tests {
             .await;
 
         async {
-            let client = control_http_client::external_api_builder("mb-policy-test")
+            let client = control_domain::http_client::external_api_builder("mb-policy-test")
                 .timeout(Duration::from_secs(2))
                 .build()
                 .unwrap();
@@ -188,14 +188,15 @@ mod tests {
             tracing::trace!(request = ?request, "test outbound request prepared");
             client.execute(request).await.unwrap();
 
-            let extraction = control_extraction_client::ExtractionBrokerClient::try_from_parts(
-                control_http_client::extraction_broker_service_client().unwrap(),
-                &server.uri(),
-                SECRET,
-                Duration::from_secs(2),
-                Arc::new(control_api::trace_context::current_extraction_trace_context),
-            )
-            .unwrap();
+            let extraction =
+                control_domain::extraction_client::ExtractionBrokerClient::try_from_parts(
+                    control_domain::http_client::extraction_broker_service_client().unwrap(),
+                    &server.uri(),
+                    SECRET,
+                    Duration::from_secs(2),
+                    Arc::new(control_api::trace_context::current_extraction_trace_context),
+                )
+                .unwrap();
             extraction.ready().await.unwrap();
         }
         .instrument(request_span)

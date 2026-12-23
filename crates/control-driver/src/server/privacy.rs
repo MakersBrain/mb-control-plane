@@ -8,8 +8,8 @@ use axum::http::{HeaderMap, StatusCode};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use control_odoo_client::{OdooClient, PrivacyExportCommand};
-use control_paperless_client::PaperlessClient;
+use control_domain::odoo_client::{OdooClient, PrivacyExportCommand};
+use control_domain::paperless_client::PaperlessClient;
 
 use super::{DriverError, DriverState, payload_uuid};
 
@@ -151,7 +151,7 @@ async fn export_snapshot(
     if serde_json::to_vec(&result)
         .map_err(DriverError::internal)?
         .len()
-        > control_privacy_crypto::MAX_EXPORT_BYTES - 1024 * 1024
+        > control_persistence::privacy_crypto::MAX_EXPORT_BYTES - 1024 * 1024
     {
         return Err(DriverError(
             StatusCode::PAYLOAD_TOO_LARGE,

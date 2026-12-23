@@ -9,9 +9,9 @@ use std::future::Future;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use control_domain::runtime_secrets::SecretResolutionError;
 use control_persistence::W3cTraceContext;
 use control_persistence::backup_scheduler::{BackupPersistenceError, BackupSchedulerPersistence};
-use control_runtime_secrets::SecretResolutionError;
 use uuid::Uuid;
 
 const DEFAULT_INTERVAL: Duration = Duration::from_secs(3_600);
@@ -41,7 +41,7 @@ impl BackupSchedulerConfig {
     /// `CONTROL_BACKUP_INTERVAL_SECONDS` (default one hour).
     pub fn from_environment() -> Result<Self, BackupSchedulerConfigError> {
         Self::from_lookup(&|name| {
-            control_runtime_secrets::configuration(name)
+            control_domain::runtime_secrets::configuration(name)
                 .map_err(BackupSchedulerConfigError::Resolution)
         })
     }

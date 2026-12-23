@@ -1,7 +1,9 @@
 //! Resolution of service-secret references at worker effect boundaries.
 
 use control_domain::IntegrationError;
-use control_runtime_secrets::{SecretReferenceError, SecretReferenceResolver, SecretString};
+use control_domain::runtime_secrets::{
+    SecretReferenceError, SecretReferenceResolver, SecretString,
+};
 
 /// Startup-constructed capability for resolving durable service-secret references.
 #[derive(Clone, Copy, Debug, Default)]

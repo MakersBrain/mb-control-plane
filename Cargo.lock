@@ -559,25 +559,23 @@ checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
 name = "control-api"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "async-trait",
  "aws-lc-rs",
  "axum",
  "base64 0.22.1",
  "control-domain",
- "control-extraction-client",
- "control-http-client",
- "control-odoo-client",
  "control-persistence",
- "control-privacy-crypto",
- "control-process-runtime",
- "control-runtime-secrets",
  "futures-util",
  "jsonwebtoken",
  "opentelemetry",
  "opentelemetry_sdk",
+ "pem 4.0.0",
  "psl",
  "rand 0.9.5",
  "reqwest",
+ "rustls-pki-types",
+ "rustls-webpki",
  "serde",
  "serde_jcs",
  "serde_json",
@@ -587,33 +585,38 @@ dependencies = [
  "time",
  "tokio",
  "tower",
+ "tower-http 0.7.0",
  "tracing",
  "tracing-opentelemetry",
+ "tracing-subscriber",
  "url",
  "utoipa",
  "uuid",
+ "wiremock",
  "zip",
-]
-
-[[package]]
-name = "control-contracts"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
 ]
 
 [[package]]
 name = "control-domain"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "futures-util",
+ "libc",
+ "reqwest",
  "serde",
  "serde_jcs",
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.19",
  "time",
+ "tokio",
+ "tracing",
+ "url",
+ "utoipa",
  "uuid",
+ "wiremock",
 ]
 
 [[package]]
@@ -625,14 +628,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "control-domain",
- "control-extraction-client",
- "control-http-client",
- "control-odoo-client",
- "control-paperless-client",
  "control-persistence",
- "control-privacy-crypto",
- "control-process-runtime",
- "control-runtime-secrets",
  "futures-util",
  "opentelemetry",
  "rand 0.9.5",
@@ -648,136 +644,6 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
- "url",
- "uuid",
- "wiremock",
-]
-
-[[package]]
-name = "control-driver-os"
-version = "0.1.0"
-dependencies = [
- "libc",
-]
-
-[[package]]
-name = "control-extraction-client"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "control-contracts",
- "control-domain",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror 2.0.19",
- "tokio",
- "url",
- "wiremock",
-]
-
-[[package]]
-name = "control-http-client"
-version = "0.1.0"
-dependencies = [
- "reqwest",
- "thiserror 2.0.19",
- "url",
-]
-
-[[package]]
-name = "control-invoice"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "base64 0.22.1",
- "clap",
- "control-contracts",
- "control-domain",
- "control-extraction-client",
- "control-http-client",
- "control-runtime-secrets",
- "futures-util",
- "image",
- "lopdf",
- "mailparse",
- "opentelemetry",
- "regex",
- "reqwest",
- "rust_decimal",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.19",
- "tokio",
- "tower",
- "tower-http 0.6.11",
- "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "control-mail-gateway"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "aws-lc-rs",
- "axum",
- "base64 0.22.1",
- "control-http-client",
- "control-runtime-secrets",
- "opentelemetry",
- "pem 4.0.0",
- "reqwest",
- "rustls-pki-types",
- "rustls-webpki",
- "serde",
- "serde_json",
- "time",
- "tokio",
- "tower",
- "tower-http 0.7.0",
- "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber",
- "url",
- "uuid",
- "wiremock",
-]
-
-[[package]]
-name = "control-odoo-client"
-version = "0.1.0"
-dependencies = [
- "control-domain",
- "futures-util",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "url",
- "utoipa",
- "uuid",
- "wiremock",
-]
-
-[[package]]
-name = "control-paperless-client"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "control-domain",
- "control-extraction-client",
- "futures-util",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
  "url",
  "uuid",
  "wiremock",
@@ -788,7 +654,10 @@ name = "control-persistence"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
+ "base64 0.22.1",
  "control-domain",
+ "rand 0.9.5",
  "serde",
  "serde_jcs",
  "serde_json",
@@ -802,60 +671,23 @@ dependencies = [
 ]
 
 [[package]]
-name = "control-privacy-crypto"
-version = "0.1.0"
-dependencies = [
- "aws-lc-rs",
- "base64 0.22.1",
- "control-domain",
- "control-driver-os",
- "control-persistence",
- "control-runtime-secrets",
- "rand 0.9.5",
- "serde_json",
- "uuid",
-]
-
-[[package]]
-name = "control-process-runtime"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "control-runtime-secrets",
- "serde",
- "serde_json",
- "thiserror 2.0.19",
- "tokio",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "control-runtime-secrets"
-version = "0.1.0"
-dependencies = [
- "thiserror 2.0.19",
-]
-
-[[package]]
 name = "control-worker"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "async-trait",
+ "axum",
  "base64 0.22.1",
+ "clap",
  "control-domain",
- "control-extraction-client",
- "control-invoice",
- "control-odoo-client",
- "control-paperless-client",
  "control-persistence",
- "control-privacy-crypto",
- "control-process-runtime",
- "control-runtime-secrets",
  "futures-util",
+ "image",
  "jsonwebtoken",
  "lopdf",
+ "mailparse",
  "opentelemetry",
+ "regex",
  "reqwest",
  "rust_decimal",
  "serde",
@@ -866,8 +698,11 @@ dependencies = [
  "thiserror 2.0.19",
  "time",
  "tokio",
+ "tower",
+ "tower-http 0.6.11",
  "tracing",
  "tracing-opentelemetry",
+ "tracing-subscriber",
  "url",
  "uuid",
  "wiremock",
@@ -2047,19 +1882,9 @@ dependencies = [
  "bytes",
  "clap",
  "control-api",
- "control-contracts",
  "control-domain",
  "control-driver",
- "control-extraction-client",
- "control-http-client",
- "control-invoice",
- "control-mail-gateway",
- "control-odoo-client",
- "control-paperless-client",
  "control-persistence",
- "control-privacy-crypto",
- "control-process-runtime",
- "control-runtime-secrets",
  "control-worker",
  "futures-util",
  "image",

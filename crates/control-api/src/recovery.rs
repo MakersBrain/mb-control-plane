@@ -354,7 +354,7 @@ pub struct RecoveryReply {
 ///
 /// ```compile_fail
 /// fn assert_debug<T: std::fmt::Debug>() {}
-/// assert_debug::<control_api::recovery::BackupDownloadDriver>();
+/// assert_debug::<crate::recovery::BackupDownloadDriver>();
 /// ```
 #[derive(Clone)]
 pub struct BackupDownloadDriver {

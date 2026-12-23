@@ -142,7 +142,7 @@ pub enum MaintenanceEntry {
 /// restoring route bytes.
 ///
 /// ```compile_fail
-/// use control_worker::lifecycle::MaintenanceSession;
+/// use crate::lifecycle::MaintenanceSession;
 /// let forged = MaintenanceSession { effect_run_id: uuid::Uuid::nil() };
 /// ```
 #[derive(Debug, PartialEq, Eq)]
@@ -270,7 +270,7 @@ fn persistence_error(error: LifecyclePersistenceError) -> IntegrationError {
     }
 }
 
-use control_privacy_crypto::{ErasureSubject, ErasureSubjectDecryptor};
+use control_persistence::privacy_crypto::{ErasureSubject, ErasureSubjectDecryptor};
 
 /// Narrow external-effect capability for lifecycle orchestration.
 #[async_trait::async_trait]

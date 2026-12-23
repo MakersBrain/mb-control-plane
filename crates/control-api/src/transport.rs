@@ -1,7 +1,7 @@
 //! Validated outbound transport capabilities used by API workflows.
 
 use axum::http::HeaderValue;
-use control_extraction_client::ExtractionBrokerClient;
+use control_domain::extraction_client::ExtractionBrokerClient;
 use reqwest::Client;
 use std::path::Path;
 use std::sync::Arc;
@@ -19,7 +19,7 @@ pub enum ApiTransportError {
     Dns(#[source] reqwest::Error),
     /// The bounded deployment-driver client could not be constructed.
     #[error("deployment-driver HTTP transport could not be constructed")]
-    DeploymentDriver(#[source] control_http_client::DeploymentDriverClientError),
+    DeploymentDriver(#[source] control_domain::http_client::DeploymentDriverClientError),
     /// The process-scoped extraction-broker client could not be obtained.
     #[error("extraction-broker HTTP transport could not be constructed: {0}")]
     ExtractionBroker(String),
@@ -28,7 +28,9 @@ pub enum ApiTransportError {
     DeploymentDriverAuthorization(#[source] axum::http::header::InvalidHeaderValue),
     /// The extraction-broker endpoint or credential violated its contract.
     #[error("extraction-broker configuration is invalid")]
-    ExtractionBrokerConfiguration(#[source] control_extraction_client::ExtractionClientConfigError),
+    ExtractionBrokerConfiguration(
+        #[source] control_domain::extraction_client::ExtractionClientConfigError,
+    ),
 }
 
 /// Outbound clients and non-secret routing inputs admitted during startup.
@@ -80,12 +82,16 @@ impl ApiTransportConfig {
         extraction_broker_token: ApiSecret,
         timeout: Duration,
     ) -> Result<Self, ApiTransportError> {
-        let dns_client = control_http_client::dns_client().map_err(ApiTransportError::Dns)?;
-        let deployment_driver_client =
-            control_http_client::deployment_driver_client(timeout, deployment_driver_socket)
-                .map_err(ApiTransportError::DeploymentDriver)?;
-        let extraction_broker_http = control_http_client::extraction_broker_service_client()
-            .map_err(ApiTransportError::ExtractionBroker)?;
+        let dns_client =
+            control_domain::http_client::dns_client().map_err(ApiTransportError::Dns)?;
+        let deployment_driver_client = control_domain::http_client::deployment_driver_client(
+            timeout,
+            deployment_driver_socket,
+        )
+        .map_err(ApiTransportError::DeploymentDriver)?;
+        let extraction_broker_http =
+            control_domain::http_client::extraction_broker_service_client()
+                .map_err(ApiTransportError::ExtractionBroker)?;
         let extraction_broker_token = extraction_broker_token.expose_for_construction();
         let extraction_broker = ExtractionBrokerClient::try_from_parts(
             extraction_broker_http,

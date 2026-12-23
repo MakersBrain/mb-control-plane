@@ -1,12 +1,12 @@
 //! Lease-fenced privacy retention, export, erasure, and cleanup orchestration.
 
 use control_domain::IntegrationError;
+use control_persistence::privacy_crypto::PrivacyArtifacts;
 use control_persistence::worker_privacy::{
     self, DataSubjectRequest, DataSubjectRequestKind, DataSubjectRequestStatus, ExportCleanupLease,
     ExportReservation, PrivacyPersistenceError, RetentionOutcome,
 };
 use control_persistence::{LeasedOperation, PersistenceError, Store, TenantStore};
-use control_privacy_crypto::PrivacyArtifacts;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};

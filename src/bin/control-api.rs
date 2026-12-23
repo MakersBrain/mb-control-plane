@@ -15,23 +15,25 @@ fn startup_failure(error_class: &'static str) -> ExitCode {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    if control_process_runtime::startup_config::validate_process("api").is_err() {
+    if control_domain::process_runtime::startup_config::validate_process("api").is_err() {
         return startup_failure("startup_contract_invalid");
     }
     let bootstrap = match ApiProcessConfig::from_environment() {
         Ok(bootstrap) => bootstrap,
         Err(_) => return startup_failure("configuration_invalid"),
     };
-    if control_privacy_crypto::validate_export_configuration().is_err() {
+    if control_persistence::privacy_crypto::validate_export_configuration().is_err() {
         return startup_failure("privacy_export_configuration_invalid");
     }
     // The transactional mail gateway runs in this process when configured.
-    let mail_gateway = match control_runtime_secrets::configuration("MAIL_GATEWAY_LISTEN") {
+    let mail_gateway = match control_domain::runtime_secrets::configuration("MAIL_GATEWAY_LISTEN") {
         Ok(Some(listen)) if !listen.trim().is_empty() => {
-            if control_process_runtime::startup_config::validate_process("mail_gateway").is_err() {
+            if control_domain::process_runtime::startup_config::validate_process("mail_gateway")
+                .is_err()
+            {
                 return startup_failure("mail_gateway_startup_contract_invalid");
             }
-            match control_mail_gateway::MailGatewayState::from_env() {
+            match control_api::mail_gateway::MailGatewayState::from_env() {
                 Ok(state) => Some(state),
                 Err(_) => return startup_failure("mail_gateway_configuration_invalid"),
             }
@@ -149,7 +151,7 @@ async fn main() -> ExitCode {
         match tokio::net::TcpListener::bind(listen).await {
             Ok(listener) => {
                 tracing::info!(address = %listen, "mail gateway listening");
-                servers.push((listener, control_mail_gateway::app(mail_gateway)));
+                servers.push((listener, control_api::mail_gateway::app(mail_gateway)));
             }
             Err(error) => {
                 tracing::error!(

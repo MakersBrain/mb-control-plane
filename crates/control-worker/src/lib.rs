@@ -8,6 +8,8 @@ use uuid::Uuid;
 
 /// Supervised periodic backup-scheduler runtime.
 pub mod backup_scheduler;
+/// Provider-neutral invoice and classified-document domain models.
+pub mod capture;
 /// Secret-consuming worker startup configuration.
 pub mod config;
 /// Authenticated deployment-driver request capability.

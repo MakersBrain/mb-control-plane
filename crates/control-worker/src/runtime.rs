@@ -9,14 +9,14 @@ use crate::deployment_driver::{DriverOperationLease, TenantDriverAction, driver_
 use crate::operation_policy::OperationExecutionError;
 use crate::runtime_config::{DeploymentDriverConfig, WorkerRuntimeConfig};
 use control_domain::IntegrationError;
-use control_extraction_client::ExtractionBrokerClient;
-use control_odoo_client::{
+use control_domain::extraction_client::ExtractionBrokerClient;
+use control_domain::odoo_client::{
     EntitlementCommand, MembershipCommand, ModuleEnableCommand, ModuleRestrictCommand, OdooClient,
 };
-use control_paperless_client::PaperlessClient;
+use control_domain::paperless_client::PaperlessClient;
+use control_domain::process_runtime::shutdown_signal;
+use control_persistence::privacy_crypto::{ErasureSubjectDecryptor, PrivacyArtifacts};
 use control_persistence::{LeaseRenewal, LeasedOperation, OperationStoreError, Store, TenantStore};
-use control_privacy_crypto::{ErasureSubjectDecryptor, PrivacyArtifacts};
-use control_process_runtime::shutdown_signal;
 use thiserror::Error;
 
 /// Stable service name of the worker process.
@@ -43,7 +43,7 @@ pub async fn connect_store(database_url: Box<str>) -> Result<Store, WorkerConfig
 pub async fn from_startup_inputs(
     inputs: WorkerStartupInputs,
     trace: WorkerTraceHooks,
-) -> Result<WorkerRuntime<control_privacy_crypto::PrivacyCrypto>, WorkerConfigError> {
+) -> Result<WorkerRuntime<control_persistence::privacy_crypto::PrivacyCrypto>, WorkerConfigError> {
     let (database_url, release_id, runtime) = inputs.into_parts();
     let trace_context = Arc::clone(&trace.current);
     let (config, privacy_inputs) = crate::runtime_config::WorkerRuntimeConfig::from_startup_inputs(
@@ -119,7 +119,7 @@ pub async fn run_process<T, E, F>(
 where
     F: FnOnce(&'static str) -> Result<T, E>,
 {
-    if control_process_runtime::startup_config::validate_process("worker").is_err() {
+    if control_domain::process_runtime::startup_config::validate_process("worker").is_err() {
         return Err(WorkerProcessError::StartupContractInvalid);
     }
     let startup_inputs = WorkerStartupInputs::from_environment().map_err(startup_error)?;
@@ -215,13 +215,16 @@ impl WorkerTraceHooks {
         }
     }
 
-    fn extraction_context(&self) -> control_extraction_client::TraceContextProvider {
+    fn extraction_context(&self) -> control_domain::extraction_client::TraceContextProvider {
         let current = Arc::clone(&self.current);
         Arc::new(move || {
             let trace = current();
             let parent = trace.trace_parent.as_deref()?;
-            control_extraction_client::TraceContext::try_new(parent, trace.trace_state.as_deref())
-                .ok()
+            control_domain::extraction_client::TraceContext::try_new(
+                parent,
+                trace.trace_state.as_deref(),
+            )
+            .ok()
         })
     }
 }

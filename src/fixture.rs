@@ -26,12 +26,12 @@ impl FixtureConfig {
     ///
     /// Returns an error when the token is missing or a setting is invalid.
     pub fn from_env() -> anyhow::Result<Self> {
-        let token =
-            control_runtime_secrets::required("FIXTURE_TOKEN").map_err(anyhow::Error::msg)?;
-        let oidc_issuer = control_runtime_secrets::configuration("FIXTURE_OIDC_ISSUER")
+        let token = control_domain::runtime_secrets::required("FIXTURE_TOKEN")
+            .map_err(anyhow::Error::msg)?;
+        let oidc_issuer = control_domain::runtime_secrets::configuration("FIXTURE_OIDC_ISSUER")
             .map_err(anyhow::Error::msg)?
             .unwrap_or_else(|| "http://rauthy.localhost:8092/auth/v1".into());
-        let release_id = control_runtime_secrets::configuration("FIXTURE_RELEASE_ID")
+        let release_id = control_domain::runtime_secrets::configuration("FIXTURE_RELEASE_ID")
             .map_err(anyhow::Error::msg)?
             .unwrap_or_else(|| env!("CARGO_PKG_VERSION").into());
         Self::new(token, oidc_issuer, release_id)

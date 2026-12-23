@@ -70,6 +70,8 @@ pub mod lifecycle;
 pub mod onboarding;
 /// Bounded periodic fleet-admission queries.
 pub mod periodic_admission;
+/// Shared privacy encryption, bounded artifacts, and neutral worker ports.
+pub mod privacy_crypto;
 /// Tenant-scoped route projection queries.
 pub mod route_projection;
 /// Service-instance lookup queries.
