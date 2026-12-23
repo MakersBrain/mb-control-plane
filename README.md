@@ -127,6 +127,9 @@ PUBLIC_DOMAIN=dev1.makersbrain.net
 ```
 
 ```sh
+# from mb-infra: read the token from the developer-tunnels state and install it
+scripts/developer-tunnel-token-deliver.sh --workspace dev1 --install-into ../mb-control-plane
+# or from any protected file
 ./deploy/install-tunnel-token.sh --from-file /secure/path/to/cloudflare-token
 ```
 
