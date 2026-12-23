@@ -69,14 +69,6 @@ pub async fn verify_operation_lease(
     transaction.commit().await.map_err(database)
 }
 
-/// Opaque cleanup lease returned by the database coordinator.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExportCleanupLease {
-    owner: String,
-    token: Uuid,
-    fence: i64,
-}
-
 /// One terminal filesystem artifact eligible for deletion.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportArtifact {
@@ -84,45 +76,6 @@ pub struct ExportArtifact {
     pub id: Uuid,
     /// Exact bounded filesystem reference.
     pub storage_ref: String,
-}
-
-/// Claims the singleton export cleanup lease.
-pub async fn claim_export_cleanup(
-    store: &Store,
-    owner: &str,
-) -> Result<Option<ExportCleanupLease>, PrivacyPersistenceError> {
-    let lease =
-        sqlx::query_as::<_, (Uuid, i64)>("select * from control.claim_privacy_export_cleanup($1)")
-            .bind(owner)
-            .fetch_optional(store.pool())
-            .await
-            .map_err(database)?;
-    Ok(lease.map(|(token, fence)| ExportCleanupLease {
-        owner: owner.to_owned(),
-        token,
-        fence,
-    }))
-}
-
-/// Renews the exact cleanup lease.
-pub async fn renew_export_cleanup(
-    store: &Store,
-    lease: &ExportCleanupLease,
-) -> Result<(), PrivacyPersistenceError> {
-    let renewed = sqlx::query_scalar::<_, bool>(
-        "select control.renew_privacy_export_cleanup($1,$2,$3) is true",
-    )
-    .bind(&lease.owner)
-    .bind(lease.token)
-    .bind(lease.fence)
-    .fetch_one(store.pool())
-    .await
-    .map_err(database)?;
-    if renewed {
-        Ok(())
-    } else {
-        Err(PrivacyPersistenceError::LeaseLost)
-    }
 }
 
 /// Expires database-backed export payloads and returns the affected count.
@@ -133,6 +86,21 @@ pub async fn purge_expired_exports(store: &Store) -> Result<u64, PrivacyPersiste
             .await
             .map_err(database)?;
     u64::try_from(changed).map_err(|_| PrivacyPersistenceError::ContractDrift)
+}
+
+/// Records that a terminal artifact's file was deleted. Idempotent: a row
+/// another worker already marked is left alone.
+pub async fn mark_export_artifact_purged(
+    store: &Store,
+    artifact: &ExportArtifact,
+) -> Result<(), PrivacyPersistenceError> {
+    sqlx::query("select control.mark_privacy_export_artifact_purged($1,$2)")
+        .bind(artifact.id)
+        .bind(&artifact.storage_ref)
+        .execute(store.pool())
+        .await
+        .map_err(database)?;
+    Ok(())
 }
 
 /// Lists a bounded page of terminal filesystem artifacts.
@@ -157,46 +125,6 @@ pub async fn terminal_export_artifacts(
             .map(|(id, storage_ref)| ExportArtifact { id, storage_ref })
             .collect()
     })
-}
-
-/// Acknowledges deletion under the exact cleanup lease.
-pub async fn mark_export_artifact_purged(
-    store: &Store,
-    lease: &ExportCleanupLease,
-    artifact: &ExportArtifact,
-) -> Result<(), PrivacyPersistenceError> {
-    let changed = sqlx::query_scalar::<_, bool>(
-        "select control.mark_privacy_export_artifact_purged($1,$2,$3,$4,$5) is true",
-    )
-    .bind(artifact.id)
-    .bind(&artifact.storage_ref)
-    .bind(&lease.owner)
-    .bind(lease.token)
-    .bind(lease.fence)
-    .fetch_optional(store.pool())
-    .await
-    .map_err(database)?
-    .unwrap_or(false);
-    if changed {
-        Ok(())
-    } else {
-        Err(PrivacyPersistenceError::LeaseLost)
-    }
-}
-
-/// Releases the exact cleanup lease.
-pub async fn release_export_cleanup(
-    store: &Store,
-    lease: &ExportCleanupLease,
-) -> Result<bool, PrivacyPersistenceError> {
-    sqlx::query_scalar::<_, bool>("select control.release_privacy_export_cleanup($1,$2,$3) is true")
-        .bind(&lease.owner)
-        .bind(lease.token)
-        .bind(lease.fence)
-        .fetch_optional(store.pool())
-        .await
-        .map(|value| value.unwrap_or(false))
-        .map_err(database)
 }
 
 /// Closed retention phase committed by one database batch.

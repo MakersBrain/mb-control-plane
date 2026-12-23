@@ -502,7 +502,6 @@ where
     async fn periodic(
         &self,
         queue: &str,
-        worker_id: &str,
         due: crate::runner::PeriodicDue,
     ) -> Result<(), crate::runner::PeriodicError> {
         if queue == "tenant-reconciliation" {
@@ -559,7 +558,6 @@ where
         if due.privacy_cleanup {
             let deleted = crate::privacy::cleanup_export_artifacts(
                 &self.store,
-                worker_id,
                 self.privacy_crypto
                     .as_ref()
                     .ok_or(crate::runner::PeriodicError)?,

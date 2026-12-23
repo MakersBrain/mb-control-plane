@@ -69,12 +69,7 @@ pub trait WorkerRuntime: OperationHandlers + TerminalHandlers + Sync {
         outcome: OperationOutcome,
     ) -> Result<(), OperationStoreError>;
     /// Runs due queue-specific admissions and bounded cleanup.
-    async fn periodic(
-        &self,
-        queue: &str,
-        worker_id: &str,
-        due: PeriodicDue,
-    ) -> Result<(), PeriodicError>;
+    async fn periodic(&self, queue: &str, due: PeriodicDue) -> Result<(), PeriodicError>;
     /// Attaches a validated durable trace parent to the operation span.
     fn attach_trace_parent(&self, span: &tracing::Span, operation: &LeasedOperation) -> bool;
     /// Unregisters a worker after cancellation or fatal failure.
@@ -510,7 +505,7 @@ where
                     email_domains: queue == "tenant-reconciliation" && due(now, &mut next_email_domains, DOMAIN_RECONCILIATION_INTERVAL),
                     privacy_cleanup: queue == "privacy-operations" && due(now, &mut next_privacy_cleanup, PRIVACY_CLEANUP_INTERVAL),
                 };
-                runtime.periodic(queue, worker_id, periodic).await.map_err(|_| WorkerRunError::Persistence)?;
+                runtime.periodic(queue, periodic).await.map_err(|_| WorkerRunError::Persistence)?;
 
                 let Some(operation) = runtime.lease(queue, worker_id).await.map_err(|_| WorkerRunError::Persistence)? else {
                     continue;
@@ -881,7 +876,7 @@ mod tests {
             Ok(())
         }
 
-        async fn periodic(&self, _: &str, _: &str, _: PeriodicDue) -> Result<(), PeriodicError> {
+        async fn periodic(&self, _: &str, _: PeriodicDue) -> Result<(), PeriodicError> {
             self.events.lock().expect("event lock").push("periodic");
             Ok(())
         }
@@ -999,7 +994,7 @@ mod tests {
             Ok(())
         }
 
-        async fn periodic(&self, _: &str, _: &str, _: PeriodicDue) -> Result<(), PeriodicError> {
+        async fn periodic(&self, _: &str, _: PeriodicDue) -> Result<(), PeriodicError> {
             self.events.lock().expect("event lock").push("periodic");
             Ok(())
         }

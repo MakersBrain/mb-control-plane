@@ -574,28 +574,6 @@ begin
     return null;
 end $$;
 
-CREATE FUNCTION control.claim_privacy_export_cleanup(p_lease_owner text) RETURNS TABLE(lease_token uuid, fence_token bigint)
-    LANGUAGE plpgsql SECURITY DEFINER
-    SET search_path TO 'pg_catalog', 'control'
-    AS $$
-begin
-    if p_lease_owner is null or btrim(p_lease_owner) = '' or length(p_lease_owner) > 255 then
-        raise exception 'invalid privacy export cleanup lease owner' using errcode = '22023';
-    end if;
-
-    return query
-    update control.privacy_export_cleanup_lease cleanup
-       set lease_owner = p_lease_owner,
-           lease_token = gen_random_uuid(),
-           lease_expires_at = now() + interval '2 minutes',
-           fence_token = cleanup.fence_token + 1,
-           updated_at = now()
-     where cleanup.singleton
-       and (cleanup.lease_expires_at is null or cleanup.lease_expires_at <= now())
-    returning cleanup.lease_token, cleanup.fence_token;
-end
-$$;
-
 CREATE FUNCTION control.claim_webshop_domain(p_domain_id uuid, p_workshop_id uuid, p_hostname text, p_verification_name text, p_verification_value text, p_routing_target text, p_created_by uuid) RETURNS TABLE(outcome text, domain_id uuid, domain_version bigint)
     LANGUAGE plpgsql SECURITY DEFINER
     SET search_path TO 'pg_catalog', 'control'
@@ -900,7 +878,7 @@ begin
  end if; return new;
 end$$;
 
-CREATE FUNCTION control.mark_privacy_export_artifact_purged(p_export_id uuid, p_storage_ref text, p_lease_owner text, p_lease_token uuid, p_fence_token bigint) RETURNS boolean
+CREATE FUNCTION control.mark_privacy_export_artifact_purged(p_export_id uuid, p_storage_ref text) RETURNS boolean
     LANGUAGE sql SECURITY DEFINER
     SET search_path TO 'pg_catalog', 'control'
     AS $$
@@ -910,15 +888,6 @@ CREATE FUNCTION control.mark_privacy_export_artifact_purged(p_export_id uuid, p_
        and export.state in ('consumed', 'expired', 'revoked')
        and export.storage_ref = p_storage_ref
        and p_storage_ref like 'file:%.aead'
-       and exists (
-           select 1
-             from control.privacy_export_cleanup_lease cleanup
-            where cleanup.singleton
-              and cleanup.lease_owner = p_lease_owner
-              and cleanup.lease_token = p_lease_token
-              and cleanup.fence_token = p_fence_token
-              and cleanup.lease_expires_at > now()
-       )
     returning true
 $$;
 
@@ -1131,38 +1100,6 @@ CREATE FUNCTION control.reject_audit_mutation() RETURNS trigger
 begin
     raise exception 'audit events are append-only' using errcode = '42501';
 end
-$$;
-
-CREATE FUNCTION control.release_privacy_export_cleanup(p_lease_owner text, p_lease_token uuid, p_fence_token bigint) RETURNS boolean
-    LANGUAGE sql SECURITY DEFINER
-    SET search_path TO 'pg_catalog', 'control'
-    AS $$
-    update control.privacy_export_cleanup_lease cleanup
-       set lease_owner = null,
-           lease_token = null,
-           lease_expires_at = null,
-           updated_at = now()
-     where cleanup.singleton
-       and cleanup.lease_owner = p_lease_owner
-       and cleanup.lease_token = p_lease_token
-       and cleanup.fence_token = p_fence_token
-       and cleanup.lease_expires_at > now()
-    returning true
-$$;
-
-CREATE FUNCTION control.renew_privacy_export_cleanup(p_lease_owner text, p_lease_token uuid, p_fence_token bigint) RETURNS boolean
-    LANGUAGE sql SECURITY DEFINER
-    SET search_path TO 'pg_catalog', 'control'
-    AS $$
-    update control.privacy_export_cleanup_lease cleanup
-       set lease_expires_at = now() + interval '2 minutes',
-           updated_at = now()
-     where cleanup.singleton
-       and cleanup.lease_owner = p_lease_owner
-       and cleanup.lease_token = p_lease_token
-       and cleanup.fence_token = p_fence_token
-       and cleanup.lease_expires_at > now()
-    returning true
 $$;
 
 CREATE FUNCTION control.require_technical_admin() RETURNS trigger
@@ -2200,18 +2137,6 @@ CREATE TABLE control.platform_role_assignments (
     CONSTRAINT platform_role_assignments_version_check CHECK ((version > 0))
 );
 
-CREATE TABLE control.privacy_export_cleanup_lease (
-    singleton boolean DEFAULT true NOT NULL,
-    lease_owner text,
-    lease_token uuid,
-    lease_expires_at timestamp with time zone,
-    fence_token bigint DEFAULT 0 NOT NULL,
-    updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT privacy_export_cleanup_lease_fence_token_check CHECK ((fence_token >= 0)),
-    CONSTRAINT privacy_export_cleanup_lease_identity_check CHECK ((((lease_owner IS NULL) AND (lease_token IS NULL) AND (lease_expires_at IS NULL)) OR ((lease_owner IS NOT NULL) AND (btrim(lease_owner) <> ''::text) AND (lease_token IS NOT NULL) AND (lease_expires_at IS NOT NULL)))),
-    CONSTRAINT privacy_export_cleanup_lease_singleton_check CHECK (singleton)
-);
-
 CREATE TABLE control.privacy_incidents (
     id uuid NOT NULL,
     discovered_at timestamp with time zone NOT NULL,
@@ -2797,9 +2722,6 @@ ALTER TABLE ONLY control.platform_authority_state
 ALTER TABLE ONLY control.platform_role_assignments
     ADD CONSTRAINT platform_role_assignments_pkey PRIMARY KEY (id);
 
-ALTER TABLE ONLY control.privacy_export_cleanup_lease
-    ADD CONSTRAINT privacy_export_cleanup_lease_pkey PRIMARY KEY (singleton);
-
 ALTER TABLE ONLY control.privacy_incidents
     ADD CONSTRAINT privacy_incidents_pkey PRIMARY KEY (id);
 
@@ -3328,7 +3250,6 @@ INSERT INTO control.periodic_admission_cursors (workflow, after_id, updated_at) 
 INSERT INTO control.periodic_admission_cursors (workflow, after_id, updated_at) VALUES ('webshop-domain', NULL, now());
 INSERT INTO control.periodic_admission_cursors (workflow, after_id, updated_at) VALUES ('webshop-email-domain', NULL, now());
 INSERT INTO control.platform_authority_state (singleton, initial_admin_bootstrapped, bootstrapped_at) VALUES (true, false, NULL);
-INSERT INTO control.privacy_export_cleanup_lease (singleton, lease_owner, lease_token, lease_expires_at, fence_token, updated_at) VALUES (true, NULL, NULL, NULL, 0, now());
 INSERT INTO control.privacy_platform_state (singleton, controller_ref, dpo_ref, production_personal_data_allowed, approved_retention_policy_version, approved_processing_register_version, dpia_approval_ref, version, updated_at) VALUES (true, NULL, NULL, false, NULL, NULL, NULL, 1, now());
 
 -- Only the grants below may execute control functions.
@@ -3410,7 +3331,6 @@ begin
         grant execute on function control.admit_due_webshop_domain_reconciliations(integer,text,text) to control_app;
         grant execute on function control.admit_due_webshop_email_domain_reconciliations(integer,text,text) to control_app;
         grant execute on function control.advance_webshop_domain_provider_deletion(uuid,integer,text,uuid,uuid,text,text,text) to control_app;
-        grant execute on function control.claim_privacy_export_cleanup(text) to control_app;
         grant execute on function control.consume_data_subject_export(uuid,uuid) to control_app;
         grant execute on function control.current_workshop_id() to control_app;
         grant execute on function control.discover_due_backup_memberships(integer) to control_app;
@@ -3420,13 +3340,11 @@ begin
         grant execute on function control.legal_hold_applies(text,uuid,uuid[]) to control_app;
         grant execute on function control.lock_active_capability_registry() to control_app;
         grant execute on function control.lock_live_invitation(uuid,integer) to control_app;
-        grant execute on function control.mark_privacy_export_artifact_purged(uuid,text,text,uuid,bigint) to control_app;
+        grant execute on function control.mark_privacy_export_artifact_purged(uuid,text) to control_app;
         grant execute on function control.purge_expired_data_subject_exports() to control_app;
         grant execute on function control.read_managed_invitation(uuid,uuid) to control_app;
         grant execute on function control.read_privacy_subject_workshops(uuid,uuid,integer,text,integer) to control_app;
         grant execute on function control.record_transactional_outbox_delivery_event(uuid,uuid,uuid,uuid,uuid,text,timestamp with time zone) to control_app;
-        grant execute on function control.release_privacy_export_cleanup(text,uuid,bigint) to control_app;
-        grant execute on function control.renew_privacy_export_cleanup(text,uuid,bigint) to control_app;
         grant execute on function control.run_privacy_retention_batch(uuid,uuid,integer,text,integer) to control_app;
         create policy email_delivery_events_app on control.email_delivery_events for all to control_app using (true) with check (true);
         create policy email_suppressions_app on control.email_suppressions for all to control_app using (true) with check (true);

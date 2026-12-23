@@ -1,28 +1,28 @@
 {
   "catalog": {
     "columns": {
-      "count": 648,
-      "digest": "6536caa2e4cd12abad21e8c95755a62c"
+      "count": 642,
+      "digest": "92f2b42361c5f0f9c1e5f2a185069d1c"
     },
     "constraints": {
-      "count": 504,
-      "digest": "0912ba006efd305fdea234b406bb3c1a"
+      "count": 500,
+      "digest": "916073bb371c1a33fc767401f60f1664"
     },
     "default_privileges": {
       "count": 3,
       "digest": "0c6219b31f278a51ab29c7f4446032a4"
     },
     "functions": {
-      "count": 37,
-      "digest": "ec1aaa3382e0565fee159c244dec22b0"
+      "count": 34,
+      "digest": "607ed6d0f62acacac180ddc4b5f79500"
     },
     "indexes": {
-      "count": 133,
-      "digest": "43520c3b509b8a98e729d8f354dca0c9"
+      "count": 132,
+      "digest": "c4baad9338e1310ea2a9ea28b95987bd"
     },
     "privileges": {
-      "count": 750,
-      "digest": "c9f5ec0b2cbb10eb2331bcb5fabf8257"
+      "count": 736,
+      "digest": "1a932d9631ee89661a8ca71288f38433"
     },
     "triggers": {
       "count": 18,
@@ -61,7 +61,6 @@
     "periodic_admission_cursors",
     "platform_authority_state",
     "platform_role_assignments",
-    "privacy_export_cleanup_lease",
     "privacy_incidents",
     "privacy_platform_state",
     "processing_holds",

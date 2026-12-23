@@ -3,8 +3,8 @@
 use control_domain::IntegrationError;
 use control_persistence::privacy_crypto::PrivacyArtifacts;
 use control_persistence::worker_privacy::{
-    self, DataSubjectRequest, DataSubjectRequestKind, DataSubjectRequestStatus, ExportCleanupLease,
-    ExportReservation, PrivacyPersistenceError, RetentionOutcome,
+    self, DataSubjectRequest, DataSubjectRequestKind, DataSubjectRequestStatus, ExportReservation,
+    PrivacyPersistenceError, RetentionOutcome,
 };
 use control_persistence::{LeasedOperation, PersistenceError, Store, TenantStore};
 use serde_json::{Value, json};
@@ -46,41 +46,13 @@ fn after_effect<T, E>(result: Result<T, E>) -> Result<T, IntegrationError> {
     result.map_err(|_| IntegrationError::UnknownOutcome)
 }
 
-/// Runs the singleton export-artifact cleanup workflow.
+/// Expires export payloads and deletes the files of terminal exports. Safe to
+/// run concurrently: deleting a missing file and re-marking a row are no-ops.
 #[tracing::instrument(name = "worker.privacy.export_cleanup", skip_all)]
 pub async fn cleanup_export_artifacts(
     store: &Store,
-    lease_owner: &str,
     artifacts: &impl PrivacyArtifacts,
 ) -> Result<u64, IntegrationError> {
-    let Some(lease) = worker_privacy::claim_export_cleanup(store, lease_owner)
-        .await
-        .map_err(persistence_error)?
-    else {
-        tracing::debug!("privacy export cleanup lease is held by another replica");
-        return Ok(0);
-    };
-    let cleanup = cleanup_with_lease(store, &lease, artifacts).await;
-    let release = worker_privacy::release_export_cleanup(store, &lease).await;
-    match (cleanup, release) {
-        (Err(error), _) => Err(error),
-        (Ok(_), Err(error)) => Err(persistence_error(error)),
-        (Ok(deleted), Ok(false)) => {
-            tracing::warn!("privacy export cleanup lease was not current at release");
-            Ok(deleted)
-        }
-        (Ok(deleted), Ok(true)) => Ok(deleted),
-    }
-}
-
-async fn cleanup_with_lease(
-    store: &Store,
-    lease: &ExportCleanupLease,
-    artifacts: &impl PrivacyArtifacts,
-) -> Result<u64, IntegrationError> {
-    worker_privacy::renew_export_cleanup(store, lease)
-        .await
-        .map_err(persistence_error)?;
     worker_privacy::purge_expired_exports(store)
         .await
         .map_err(persistence_error)?;
@@ -89,11 +61,8 @@ async fn cleanup_with_lease(
         .map_err(persistence_error)?;
     let mut deleted = 0_u64;
     for artifact in pending {
-        worker_privacy::renew_export_cleanup(store, lease)
-            .await
-            .map_err(persistence_error)?;
         artifacts.delete_export(artifact.id, &artifact.storage_ref)?;
-        worker_privacy::mark_export_artifact_purged(store, lease, &artifact)
+        worker_privacy::mark_export_artifact_purged(store, &artifact)
             .await
             .map_err(persistence_error)?;
         deleted = deleted.saturating_add(1);
@@ -646,7 +615,7 @@ pub async fn data_subject_request(
     worker_privacy::verify_operation_lease(store, operation)
         .await
         .map_err(persistence_error)?;
-    cleanup_export_artifacts(store, &operation.leased_by, artifacts).await?;
+    cleanup_export_artifacts(store, artifacts).await?;
     if request.status == DataSubjectRequestStatus::Approved {
         worker_privacy::start_data_subject_request(store, operation, request.id)
             .await
