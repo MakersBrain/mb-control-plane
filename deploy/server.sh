@@ -60,6 +60,12 @@ wait_ready() {
 up() {
   commit "${1:-}"
   [ -n "$(setting IMAGE_PREFIX)" ] || { echo "IMAGE_PREFIX is missing from deploy/.env" >&2; exit 1; }
+  # compose.server.yml turns on Rauthy's SMTP, and Rauthy aborts at startup
+  # without a password for it, which takes sign-in down.
+  grep -Eq '^smtp_password = ".+"$' deploy/secrets/runtime/rauthy_config.toml || {
+    echo "rauthy_config.toml has no [email] smtp_password; deploy with an mb-infra that writes it" >&2
+    exit 1
+  }
   {
     echo "CONTROL_RELEASE_ID=$1"
     echo "CONTROL_IMAGE=$(pinned mb-control "$1")"

@@ -552,10 +552,39 @@ async fn send(
 }
 
 async fn receive_sns_event(
+    state: State<Arc<MailGatewayState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, StatusCode> {
+    let message_type = headers
+        .get("x-amz-sns-message-type")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| value.len() <= 64 && value.bytes().all(|byte| byte.is_ascii_alphabetic()))
+        .unwrap_or("absent")
+        .to_owned();
+    let result = check_and_handle_sns_event(state, headers, body).await;
+    if let Err(status) = result {
+        // Most checks reject without a log line of their own; this one line
+        // is what makes a provider-side format change diagnosable.
+        tracing::warn!(
+            provider = "scaleway-sns",
+            operation = "receive-event",
+            outcome = "rejected",
+            sns_message_type = %message_type,
+            http_response_status = status.as_u16(),
+            "SNS callback rejected"
+        );
+    }
+    result
+}
+
+async fn check_and_handle_sns_event(
     State(state): State<Arc<MailGatewayState>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<StatusCode, StatusCode> {
+    // The envelope is JSON whatever the header says: Scaleway, like AWS SNS,
+    // sends it as text/plain. The signature below is the real check.
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -563,7 +592,7 @@ async fn receive_sns_event(
     if content_type
         .split(';')
         .next()
-        .is_none_or(|value| value.trim() != "application/json")
+        .is_none_or(|value| !matches!(value.trim(), "application/json" | "text/plain"))
     {
         return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
@@ -624,7 +653,15 @@ async fn receive_sns_event(
             Ok(StatusCode::NO_CONTENT)
         }
         "Notification" => {
-            let record = parse_tem_event(&envelope.message, message_id, &state)?;
+            let Some(record) = parse_tem_event(&envelope.message, message_id, &state)? else {
+                tracing::debug!(
+                    provider = "scaleway-sns",
+                    operation = "receive-event",
+                    outcome = "ignored",
+                    "delivery event for mail this gateway did not send"
+                );
+                return Ok(StatusCode::NO_CONTENT);
+            };
             state
                 .event_journal
                 .lock()
@@ -822,7 +859,12 @@ fn validate_signing_certificate_url(value: &str) -> Result<Url, StatusCode> {
     let filename = url
         .path()
         .strip_prefix("/fr-par/sns/sns_certificate_")
-        .and_then(|value| value.strip_suffix(".crt"));
+        // Scaleway serves .pem today; its documentation shows .crt.
+        .and_then(|value| {
+            value
+                .strip_suffix(".pem")
+                .or_else(|| value.strip_suffix(".crt"))
+        });
     if url.scheme() != "https"
         || url.host_str() != Some(SNS_SIGNING_HOST)
         || url.port().is_some()
@@ -1030,11 +1072,14 @@ fn canonical_sns_message(envelope: &SnsEnvelope) -> Result<String, StatusCode> {
     Ok(canonical)
 }
 
+/// Returns `None` for a valid event without our delivery header: Scaleway's
+/// webhook covers the whole domain, and Rauthy sends its account mail from it
+/// over SMTP. Rejecting those would only make SNS retry them.
 fn parse_tem_event(
     message: &str,
     sns_message_id: Uuid,
     state: &MailGatewayState,
-) -> Result<JournalRecord, StatusCode> {
+) -> Result<Option<JournalRecord>, StatusCode> {
     let event: TemEvent = serde_json::from_str(message).map_err(|_| StatusCode::BAD_REQUEST)?;
     if event.project_id != state.project_id
         || !matches!(
@@ -1065,16 +1110,16 @@ fn parse_tem_event(
             delivery_id = Some(Uuid::parse_str(&item.value).map_err(|_| StatusCode::BAD_REQUEST)?);
         }
     }
-    Ok(JournalRecord {
+    Ok(delivery_id.map(|delivery_id| JournalRecord {
         schema_version: 1,
         event_id: event.id,
         sns_message_id,
         email_id,
-        delivery_id: delivery_id.ok_or(StatusCode::BAD_REQUEST)?,
+        delivery_id,
         domain_id: event.domain_id,
         event_type: event.event_type,
         created_at: event.created_at,
-    })
+    }))
 }
 
 /// Scaleway names the project as `project-<uuid>` in topic ARNs
@@ -1584,14 +1629,59 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn sns_callbacks_are_read_as_json_whatever_their_text_content_type() {
+        // Scaleway sends the SNS envelope as text/plain; charset=UTF-8, as AWS
+        // does. An unsigned envelope must still fail, just not at the media type.
+        let router = app(test_state(
+            Url::parse(
+                "https://api.scaleway.com/transactional-email/v1alpha1/regions/fr-par/emails",
+            )
+            .unwrap(),
+            reqwest::Client::new(),
+        ));
+        let envelope = serde_json::to_string(&json!({
+            "Type": "SubscriptionConfirmation",
+            "MessageId": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+            "TopicArn": "arn:scw:sns:fr-par:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa:mb-staging-tem",
+        }))
+        .unwrap();
+        for (content_type, rejected_as_media_type) in [
+            ("text/plain; charset=UTF-8", false),
+            ("application/json", false),
+            ("application/xml", true),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/v1/mail/events")
+                        .header(header::CONTENT_TYPE, content_type)
+                        .body(Body::from(envelope.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status() == StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                rejected_as_media_type,
+                "{content_type}: {}",
+                response.status()
+            );
+            assert!(response.status().is_client_error(), "{content_type}");
+        }
+    }
+
     #[test]
     fn sns_urls_are_pinned_to_expected_https_origins() {
-        assert!(
-            validate_signing_certificate_url(
-                "https://messaging.s3.fr-par.scw.cloud/fr-par/sns/sns_certificate_123.crt"
-            )
-            .is_ok()
-        );
+        for valid in [
+            "https://messaging.s3.fr-par.scw.cloud/fr-par/sns/sns_certificate_123.crt",
+            // The form a real staging SubscriptionConfirmation carried.
+            "https://messaging.s3.fr-par.scw.cloud/fr-par/sns/sns_certificate_0c099e58091dfc9a2d686099b0fa5eae6ec43ef9.pem",
+        ] {
+            assert!(validate_signing_certificate_url(valid).is_ok(), "{valid}");
+        }
         assert!(
             validate_confirmation_url(
                 "https://sns.mnq.fr-par.scaleway.com/?Action=ConfirmSubscription&Token=bound"
@@ -1603,6 +1693,8 @@ mod tests {
             "https://messaging.s3.fr-par.scw.cloud.evil.test/fr-par/sns/sns_certificate_123.crt",
             "https://messaging.s3.fr-par.scw.cloud/fr-par/sns/../sns_certificate_123.crt",
             "https://messaging.s3.fr-par.scw.cloud/fr-par/sns/sns_certificate_123.crt?redirect=x",
+            "https://messaging.s3.fr-par.scw.cloud/fr-par/sns/sns_certificate_123.pem.exe",
+            "https://messaging.s3.fr-par.scw.cloud/fr-par/sns/sns_certificate_123.der",
         ] {
             assert!(
                 validate_signing_certificate_url(invalid).is_err(),
@@ -1742,11 +1834,15 @@ mod tests {
             ]
         })
         .to_string();
-        let record = parse_tem_event(&message, Uuid::new_v4(), &state).unwrap();
+        let record = parse_tem_event(&message, Uuid::new_v4(), &state)
+            .unwrap()
+            .unwrap();
         let path = state.event_journal.lock().await.path.clone();
         let mut journal = state.event_journal.lock().await;
         journal.append(record).await.unwrap();
-        let duplicate = parse_tem_event(&message, Uuid::new_v4(), &state).unwrap();
+        let duplicate = parse_tem_event(&message, Uuid::new_v4(), &state)
+            .unwrap()
+            .unwrap();
         journal.append(duplicate).await.unwrap();
         drop(journal);
 
@@ -1762,8 +1858,50 @@ mod tests {
         assert_ne!(
             parse_tem_event(&wrong_domain, Uuid::new_v4(), &state)
                 .unwrap()
+                .unwrap()
                 .domain_id,
             state.domain_id
+        );
+    }
+
+    #[tokio::test]
+    async fn tem_events_for_mail_sent_outside_the_gateway_are_ignored_not_rejected() {
+        let state = test_state(
+            Url::parse("http://127.0.0.1/emails").unwrap(),
+            reqwest::Client::new(),
+        );
+        let event = |project_id: Uuid, headers: Value| {
+            json!({
+                "id": Uuid::new_v4(),
+                "type": "email_delivered",
+                "project_id": project_id,
+                "domain_id": state.domain_id,
+                "created_at": "2026-08-15T12:00:00Z",
+                "email_id": Uuid::new_v4(),
+                "email_headers": headers
+            })
+            .to_string()
+        };
+        let smtp_headers = json!([{"key":"Subject", "value":"MakersBrain - Password Reset"}]);
+
+        let from_rauthy = event(state.project_id, smtp_headers.clone());
+        assert!(
+            parse_tem_event(&from_rauthy, Uuid::new_v4(), &state)
+                .unwrap()
+                .is_none()
+        );
+        let other_project = event(Uuid::new_v4(), smtp_headers);
+        assert_eq!(
+            parse_tem_event(&other_project, Uuid::new_v4(), &state).unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
+        let malformed = event(
+            state.project_id,
+            json!([{"key":"X-MakersBrain-Delivery-ID", "value":"not-a-uuid"}]),
+        );
+        assert_eq!(
+            parse_tem_event(&malformed, Uuid::new_v4(), &state).unwrap_err(),
+            StatusCode::BAD_REQUEST
         );
     }
 

@@ -215,11 +215,12 @@ the driver speaks Docker API 1.45, which Docker 26.0 and later serve.
 
 `up` layers `compose.cloudflare.yml` (public hostnames through the tunnel),
 `compose.backup.yml` (nightly S3 backups) and `compose.server.yml` (registry
-images, the Scaleway mail gateway) over `compose.yml`, and fails unless the API
-becomes ready and no service keeps restarting. A published Odoo release reaches
-workshops once an operator adopts it on Platform -> Releases, which snapshots
-every workshop, upgrades them, and restores the snapshots and the previous
-image if anything fails.
+images, the Scaleway mail gateway, Rauthy's SMTP) over `compose.yml`, and fails
+unless the API becomes ready and no service keeps restarting. It refuses to
+start without an SMTP password in `rauthy_config.toml`. A published Odoo
+release reaches workshops once an operator adopts it on Platform -> Releases,
+which snapshots every workshop, upgrades them, and restores the snapshots and
+the previous image if anything fails.
 
 ## Queues
 
