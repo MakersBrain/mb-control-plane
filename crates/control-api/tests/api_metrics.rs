@@ -99,7 +99,6 @@ fn rendered_fixture() -> MetricsSnapshot {
             count: 13,
         }],
         backup_age_seconds: None,
-        rehearsal_age_seconds: Some(14.5),
         abandoned_operation_leases: 15,
     }
 }
@@ -129,7 +128,6 @@ fn render_preserves_labels_order_absence_and_metadata() {
         body.contains("mb_integration_instances{integration=\"rauthy\",health=\"failed\"} 1\n")
     );
     assert!(body.contains("mb_backup_freshness_seconds -1\n"));
-    assert!(body.contains("mb_restore_rehearsal_age_seconds 14.5\n"));
     assert!(body.contains("mb_http_latency_seconds_sum{route=\"/a\",status_class=\"2xx\"} 1.5\n"));
     assert!(
         body.find("mb_http_requests_total{route=\"/a\"")
@@ -227,7 +225,6 @@ async fn snapshot_preserves_lifecycle_semantics_and_is_coherent_during_mutation(
     assert_eq!(snapshot.workers.len(), 9);
     assert_eq!(snapshot.abandoned_operation_leases, 1);
     assert_eq!(snapshot.backup_age_seconds, None);
-    assert_eq!(snapshot.rehearsal_age_seconds, None);
 
     sqlx::query("delete from control.operations where id = any($1)")
         .bind(&operation_ids)

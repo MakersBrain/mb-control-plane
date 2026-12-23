@@ -306,7 +306,6 @@ pub fn normalize_secret_permissions(root: &Path) -> std::io::Result<()> {
 
 /// Atomically writes one bounded, private, single-line secret value.
 pub fn write_secret(path: &Path, value: &str) -> std::io::Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     if value.is_empty()
         || value.len() > 65_536
         || value.bytes().any(|byte| matches!(byte, b'\r' | b'\n'))
@@ -316,9 +315,22 @@ pub fn write_secret(path: &Path, value: &str) -> std::io::Result<()> {
             "secret must be a bounded non-empty single line",
         ));
     }
+    replace_private_file(path, value)
+}
+
+/// Atomically replaces one bounded private file (mode 0640), such as runtime
+/// configuration regenerated at every start.
+pub fn replace_private_file(path: &Path, value: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    if value.is_empty() || value.len() > 65_536 || value.contains('\0') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "private file content must be bounded non-empty text",
+        ));
+    }
     let parent = path
         .parent()
-        .ok_or_else(|| std::io::Error::other("secret path has no parent"))?;
+        .ok_or_else(|| std::io::Error::other("private file path has no parent"))?;
     let temporary = parent.join(format!(".secret-{}.tmp", Uuid::new_v4()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true).mode(0o640);

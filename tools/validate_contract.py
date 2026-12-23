@@ -627,7 +627,6 @@ def validate() -> list[str]:
             "mb_queue_oldest_due_age_seconds",
             "mb_queue_dead_letters",
             "mb_backup_freshness_seconds",
-            "mb_restore_rehearsal_age_seconds",
             "mb_release_adoptions",
             "mb_provider_requests_total",
             "mb_integration_instances",

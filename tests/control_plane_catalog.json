@@ -1,12 +1,12 @@
 {
   "catalog": {
     "columns": {
-      "count": 661,
-      "digest": "ea0628c749d977030ae41d735afe11dc"
+      "count": 648,
+      "digest": "6536caa2e4cd12abad21e8c95755a62c"
     },
     "constraints": {
-      "count": 511,
-      "digest": "a51f391211b343f47f22f26bb059460a"
+      "count": 504,
+      "digest": "0912ba006efd305fdea234b406bb3c1a"
     },
     "default_privileges": {
       "count": 3,
@@ -17,12 +17,12 @@
       "digest": "ec1aaa3382e0565fee159c244dec22b0"
     },
     "indexes": {
-      "count": 137,
-      "digest": "ae11c04f0c83b3e15eacac9cb18bea9f"
+      "count": 133,
+      "digest": "43520c3b509b8a98e729d8f354dca0c9"
     },
     "privileges": {
-      "count": 760,
-      "digest": "ce897c1e3c842c04a9ce9a0268900724"
+      "count": 750,
+      "digest": "c9f5ec0b2cbb10eb2331bcb5fabf8257"
     },
     "triggers": {
       "count": 18,
@@ -86,7 +86,6 @@
     "workshop_modules",
     "workshop_recovery_components",
     "workshop_recovery_points",
-    "workshop_recovery_rehearsals",
     "workshop_routes",
     "workshops"
   ]

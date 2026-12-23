@@ -98,9 +98,10 @@ pub(super) async fn ensure_odoo_runtime(
     secure_directory(&release_secrets).map_err(DriverError::internal)?;
     secure_directory(&secrets.join("odoo-clients")).map_err(DriverError::internal)?;
     let configuration = odoo_configuration(state, ODOO_ROLE, &password)?;
-    write_protected_configuration(&release_secrets.join("odoo.conf"), &configuration)
+    // Regenerated at every start, so a changed setting replaces the old file.
+    crate::application::replace_private_file(&release_secrets.join("odoo.conf"), &configuration)
         .map_err(DriverError::internal)?;
-    write_protected_configuration(
+    write_secret(
         &release_secrets.join("bridge-token"),
         &secret_value(&state.config.odoo_bridge_token_path, 65_536)
             .map_err(DriverError::internal)?,

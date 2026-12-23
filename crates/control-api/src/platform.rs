@@ -35,7 +35,7 @@ use crate::contracts::{
     PlatformUserResponse, PlatformWorkshopDetailResponse, PlatformWorkshopResponse,
     PrivacyIncidentResponse, PrivacyOverviewResponse, PrivacyPlatformStateResponse,
     PrivacyPolicyVersionResponse, PrivacyRequestCommandResponse, PrivacyRequestResponse,
-    ProcessorApprovalResponse, ProcessorTaskResponse, QueueStatusResponse, RehearsalStatusResponse,
+    ProcessorApprovalResponse, ProcessorTaskResponse, QueueStatusResponse,
     RetentionRunCommandResponse, RetentionRunResponse, ServiceStatusResponse, UsageCounterResponse,
     WorkerStatusResponse, WorkshopDeletionResponse,
 };
@@ -3722,24 +3722,6 @@ pub async fn status(
                     ready_at: crate::timestamp::format_api_timestamp(row.ready_at)
                         .map_err(|_| PlatformError::Timestamp)?,
                     source_release: row.source_release,
-                })
-            })
-            .transpose()?,
-        latest_rehearsal: snapshot
-            .latest_rehearsal
-            .map(|row| {
-                Ok(RehearsalStatusResponse {
-                    id: row.id,
-                    workshop_id: row.workshop_id,
-                    state: row.state,
-                    safe_error: row.safe_error,
-                    started_at: crate::timestamp::format_api_timestamp(row.started_at)
-                        .map_err(|_| PlatformError::Timestamp)?,
-                    finished_at: row
-                        .finished_at
-                        .map(crate::timestamp::format_api_timestamp)
-                        .transpose()
-                        .map_err(|_| PlatformError::Timestamp)?,
                 })
             })
             .transpose()?,

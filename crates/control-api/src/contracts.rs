@@ -311,16 +311,6 @@ pub struct BackupStatusResponse {
 }
 
 #[derive(Serialize, ToSchema)]
-pub struct RehearsalStatusResponse {
-    pub id: Uuid,
-    pub workshop_id: Uuid,
-    pub state: String,
-    pub safe_error: Option<String>,
-    pub started_at: String,
-    pub finished_at: Option<String>,
-}
-
-#[derive(Serialize, ToSchema)]
 pub struct WorkerStatusResponse {
     pub worker_id: String,
     pub queue: String,
@@ -338,7 +328,6 @@ pub struct PlatformStatusResponse {
     pub queues: Vec<QueueStatusResponse>,
     pub services: Vec<ServiceStatusResponse>,
     pub newest_verified_backup: Option<BackupStatusResponse>,
-    pub latest_rehearsal: Option<RehearsalStatusResponse>,
     pub workers: Vec<WorkerStatusResponse>,
 }
 

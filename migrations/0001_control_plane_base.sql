@@ -1682,7 +1682,7 @@ CREATE TABLE control.deployment_driver_operations (
     release_executor_protocol_version smallint,
     release_route_snapshot_protocol_version smallint,
     release_effects_started_at timestamp with time zone,
-    CONSTRAINT deployment_driver_operations_action_check CHECK ((action = ANY (ARRAY['provision'::text, 'reconcile'::text, 'lifecycle'::text, 'rehearse'::text, 'release'::text, 'erasure'::text, 'resume'::text, 'restrict'::text, 'carrier-secret'::text, 'carrier-secret-delete'::text, 'route-project'::text]))),
+    CONSTRAINT deployment_driver_operations_action_check CHECK ((action = ANY (ARRAY['provision'::text, 'reconcile'::text, 'lifecycle'::text, 'release'::text, 'erasure'::text, 'resume'::text, 'restrict'::text, 'carrier-secret'::text, 'carrier-secret-delete'::text, 'route-project'::text]))),
     CONSTRAINT deployment_driver_operations_check CHECK (((state = 'succeeded'::text) = (response IS NOT NULL))),
     CONSTRAINT deployment_driver_operations_execution_attempt_check CHECK ((execution_attempt >= 0)),
     CONSTRAINT deployment_driver_operations_execution_lease_check CHECK (((execution_token IS NULL) = (lease_expires_at IS NULL))),
@@ -2626,26 +2626,6 @@ CREATE TABLE control.workshop_recovery_points (
     CONSTRAINT workshop_recovery_points_verified_check CHECK (((verification_state <> 'verified'::text) OR (verified_at IS NOT NULL)))
 );
 
-CREATE TABLE control.workshop_recovery_rehearsals (
-    id uuid NOT NULL,
-    recovery_point_id uuid NOT NULL,
-    workshop_id uuid NOT NULL,
-    state text NOT NULL,
-    started_at timestamp with time zone DEFAULT now() NOT NULL,
-    finished_at timestamp with time zone,
-    safe_error text,
-    attempt integer DEFAULT 1 NOT NULL,
-    max_attempts integer DEFAULT 6 NOT NULL,
-    next_attempt_at timestamp with time zone,
-    lease_owner uuid,
-    lease_token uuid,
-    lease_expires_at timestamp with time zone,
-    CONSTRAINT workshop_recovery_rehearsals_attempt_check CHECK (((attempt >= 1) AND ((max_attempts >= 1) AND (max_attempts <= 20)) AND (attempt <= max_attempts))),
-    CONSTRAINT workshop_recovery_rehearsals_check CHECK (((state = 'running'::text) OR (finished_at IS NOT NULL))),
-    CONSTRAINT workshop_recovery_rehearsals_lease_check CHECK ((((state = 'running'::text) AND (finished_at IS NULL) AND (next_attempt_at IS NULL) AND (lease_owner IS NOT NULL) AND (lease_token IS NOT NULL) AND (lease_expires_at IS NOT NULL)) OR ((state <> 'running'::text) AND (finished_at IS NOT NULL) AND (lease_owner IS NULL) AND (lease_token IS NULL) AND (lease_expires_at IS NULL)))),
-    CONSTRAINT workshop_recovery_rehearsals_state_check CHECK ((state = ANY (ARRAY['running'::text, 'succeeded'::text, 'failed'::text])))
-);
-
 ALTER TABLE ONLY control.application_releases
     ADD CONSTRAINT application_releases_pkey PRIMARY KEY (id);
 
@@ -2931,9 +2911,6 @@ ALTER TABLE ONLY control.workshop_recovery_components
 ALTER TABLE ONLY control.workshop_recovery_points
     ADD CONSTRAINT workshop_recovery_points_id_workshop_id_key UNIQUE (id, workshop_id);
 
-ALTER TABLE ONLY control.workshop_recovery_rehearsals
-    ADD CONSTRAINT workshop_recovery_rehearsals_pkey PRIMARY KEY (id);
-
 ALTER TABLE ONLY control.workshop_routes
     ADD CONSTRAINT workshop_routes_pkey PRIMARY KEY (workshop_id);
 
@@ -3012,12 +2989,6 @@ CREATE INDEX worker_heartbeats_freshness ON control.worker_heartbeats USING btre
 CREATE UNIQUE INDEX workshop_recovery_operation_database ON control.workshop_recovery_points USING btree (operation_id, database_id) WHERE (operation_id IS NOT NULL);
 
 CREATE INDEX workshop_recovery_points_workshop ON control.workshop_recovery_points USING btree (workshop_id, created_at DESC);
-
-CREATE INDEX workshop_recovery_rehearsals_due ON control.workshop_recovery_rehearsals USING btree (workshop_id, started_at DESC);
-
-CREATE UNIQUE INDEX workshop_recovery_rehearsals_one_running_per_workshop ON control.workshop_recovery_rehearsals USING btree (workshop_id) WHERE (state = 'running'::text);
-
-CREATE INDEX workshop_recovery_rehearsals_retry_claims ON control.workshop_recovery_rehearsals USING btree (next_attempt_at) WHERE ((state = 'failed'::text) AND (next_attempt_at IS NOT NULL));
 
 CREATE TRIGGER audit_events_append_only BEFORE DELETE OR UPDATE ON control.audit_events FOR EACH ROW EXECUTE FUNCTION control.reject_audit_mutation();
 
@@ -3349,12 +3320,6 @@ ALTER TABLE ONLY control.workshop_modules
 ALTER TABLE ONLY control.workshop_recovery_components
     ADD CONSTRAINT workshop_recovery_components_recovery_workshop_fkey FOREIGN KEY (recovery_point_id, workshop_id) REFERENCES control.workshop_recovery_points(id, workshop_id) ON DELETE CASCADE;
 
-ALTER TABLE ONLY control.workshop_recovery_rehearsals
-    ADD CONSTRAINT workshop_recovery_rehearsals_recovery_workshop_fkey FOREIGN KEY (recovery_point_id, workshop_id) REFERENCES control.workshop_recovery_points(id, workshop_id) ON DELETE CASCADE;
-
-ALTER TABLE ONLY control.workshop_recovery_rehearsals
-    ADD CONSTRAINT workshop_recovery_rehearsals_workshop_id_fkey FOREIGN KEY (workshop_id) REFERENCES control.workshops(id) ON DELETE CASCADE;
-
 ALTER TABLE ONLY control.workshop_routes
     ADD CONSTRAINT workshop_routes_workshop_id_fkey FOREIGN KEY (workshop_id) REFERENCES control.workshops(id) ON DELETE CASCADE;
 
@@ -3382,7 +3347,6 @@ alter table control.webshop_domains enable row level security;
 alter table control.webshop_email_domains enable row level security;
 alter table control.workshop_recovery_components enable row level security;
 alter table control.workshop_recovery_points enable row level security;
-alter table control.workshop_recovery_rehearsals enable row level security;
 
 do $grants$
 begin
@@ -3439,10 +3403,8 @@ begin
         grant DELETE, INSERT, SELECT, UPDATE on table control.workshop_modules to control_app;
         grant DELETE, INSERT, SELECT, UPDATE on table control.workshop_recovery_components to control_app;
         grant INSERT, SELECT, UPDATE on table control.workshop_recovery_points to control_app;
-        grant INSERT, SELECT on table control.workshop_recovery_rehearsals to control_app;
         grant INSERT, SELECT, UPDATE on table control.workshop_routes to control_app;
         grant DELETE, INSERT, SELECT, UPDATE on table control.workshops to control_app;
-        grant UPDATE (attempt, finished_at, lease_expires_at, lease_owner, lease_token, next_attempt_at, safe_error, started_at, state) on table control.workshop_recovery_rehearsals to control_app;
         grant execute on function control.accept_invitation_membership(uuid,integer,uuid,uuid) to control_app;
         grant execute on function control.admit_due_tenant_reconciliations(integer,text,text,text) to control_app;
         grant execute on function control.admit_due_webshop_domain_reconciliations(integer,text,text) to control_app;
@@ -3477,7 +3439,6 @@ begin
         create policy webshop_email_domains_app on control.webshop_email_domains for all to control_app using (true) with check (true);
         create policy workshop_recovery_components_app on control.workshop_recovery_components for all to control_app using (true) with check (true);
         create policy workshop_recovery_points_app on control.workshop_recovery_points for all to control_app using (true) with check (true);
-        create policy workshop_recovery_rehearsals_app on control.workshop_recovery_rehearsals for all to control_app using (true) with check (true);
     end if;
 end
 $grants$;

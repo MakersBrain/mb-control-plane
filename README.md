@@ -179,10 +179,9 @@ when active, Paperless PostgreSQL plus the data/media/consume volumes as one
 recovery unit. The shared Odoo process remains available to other workshops
 while the selected workshop receives maintenance responses.
 
-`control-backup-scheduler` queues one full workshop backup per 24-hour window
-and performs a monthly isolated restore rehearsal of the newest verified S3
-set. Rehearsals restore dumps only into disposable databases, persist their
-result, and never cut over live workshop data.
+The worker's backup scheduler queues one full workshop backup per 24-hour
+window. Restoring a real backup by hand is a quarterly drill
+([docs/runbooks/backup-drill.md](docs/runbooks/backup-drill.md)).
 Portable backups require the complete `BACKUP_S3_*`, `RESTORE_S3_*`, and
 `BACKUP_AGE_*` configuration declared in `deploy/.env.example`; snapshots remain
 available without S3. The dedicated helper image performs streaming zstd + age

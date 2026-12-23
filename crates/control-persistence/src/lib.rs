@@ -41,7 +41,7 @@ pub mod api_smtp;
 pub mod api_webshop;
 /// Workshop, invitation, membership, and ownership-transfer API persistence.
 pub mod api_workshops;
-/// Durable backup admission and recovery-rehearsal persistence workflows.
+/// Durable nightly backup admission.
 pub mod backup_scheduler;
 /// Webshop custom-domain reconciliation persistence workflows.
 pub mod domains;

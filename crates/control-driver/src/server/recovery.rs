@@ -78,31 +78,6 @@ pub(super) async fn download_backup(
     Ok(json!({"url":url,"expires_in":600,"filename":format!("mb-{recovery}.tar")}))
 }
 
-pub(super) async fn rehearse(
-    state: &DriverState,
-    workshop: Uuid,
-    payload: &Value,
-) -> Result<Value, DriverError> {
-    let recovery = payload_uuid(payload, "recovery_point_id")?;
-    let stored =
-        resolve_stored_recovery(WorkshopRecoveryLedger::new(state, workshop), recovery).await?;
-    if !stored.storage_ref.starts_with("s3://") || stored.format_version != RECOVERY_FORMAT_V2 {
-        return Err(DriverError::bad(
-            "only verified portable recovery sets can be rehearsed",
-        ));
-    }
-    restore_remote_recovery_set(
-        state,
-        workshop,
-        "rehearsal-does-not-cut-over",
-        &stored.storage_ref,
-        &stored.component_scope,
-        true,
-    )
-    .await?;
-    Ok(json!({"action":"rehearse","recovery_point_id":recovery,"status":"succeeded"}))
-}
-
 struct LifecycleAuthority {
     duplicate_target: Option<String>,
 }
@@ -937,7 +912,6 @@ pub(super) async fn restore_recovery_set(
             target_database,
             storage_ref,
             expected_scope,
-            false,
         )
         .await;
     }
@@ -1520,7 +1494,6 @@ async fn restore_remote_recovery_set(
     target_database: &str,
     storage_ref: &str,
     expected_scope: &[String],
-    preflight_only: bool,
 ) -> Result<(), DriverError> {
     let s3 = state
         .config
@@ -1552,7 +1525,6 @@ async fn restore_remote_recovery_set(
         expected_scope,
         image,
         s3,
-        preflight_only,
     )
     .await;
     let cleanup = std::fs::remove_dir_all(&directory).map_err(DriverError::internal);
@@ -1574,11 +1546,8 @@ async fn restore_remote_recovery_inner(
     expected_scope: &[String],
     image: &str,
     s3: &S3BackupConfig,
-    preflight_only: bool,
 ) -> Result<(), DriverError> {
-    // Rehearsals are part of routine backup verification and use the append-only
-    // writer's read permission. Live restores use the separately granted,
-    // prefix-scoped reader identity.
+    // Restores use the separately granted, prefix-scoped reader identity.
     let mut environment = s3_environment(s3, prefix);
     environment.push(format!("AGE_IDENTITY={}", s3.age_identity_file));
     let bootstrap = format!(
@@ -1600,7 +1569,7 @@ async fn restore_remote_recovery_inner(
             "Labels": {"mb.kind":"s3-restore-download-job"},
             "HostConfig": {"NetworkMode":state.config.docker_network,"Binds": [format!("{}:/backups", state.config.backup_volume), recovery_identity_bind(state, s3)?]}
         }),
-        &s3_job_secrets(s3, preflight_only),
+        &s3_job_secrets(s3, false),
     )
     .await?;
     let commit: Value = serde_json::from_slice(
@@ -1722,7 +1691,7 @@ async fn restore_remote_recovery_inner(
             "Labels": {"mb.kind":"s3-restore-verify-job"},
             "HostConfig": {"NetworkMode":state.config.docker_network,"Binds": [format!("{}:/backups", state.config.backup_volume), recovery_identity_bind(state, s3)?]}
         }),
-        &s3_job_secrets(s3, preflight_only),
+        &s3_job_secrets(s3, false),
     )
     .await?;
     for component in &manifest.components {
@@ -1739,10 +1708,6 @@ async fn restore_remote_recovery_inner(
     }
 
     validate_remote_database_dumps(state, workshop, relative, expected_scope, image, s3).await?;
-
-    if preflight_only {
-        return Ok(());
-    }
 
     let restore_scope = expected_scope;
     replace_database(state, target_database).await?;

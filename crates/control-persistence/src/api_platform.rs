@@ -538,23 +538,6 @@ pub struct BackupStatusRow {
     pub source_release: Option<String>,
 }
 
-/// Latest recovery rehearsal visible in platform status.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RehearsalStatusRow {
-    /// Rehearsal identifier.
-    pub id: Uuid,
-    /// Workshop identifier.
-    pub workshop_id: Uuid,
-    /// Durable rehearsal state.
-    pub state: String,
-    /// Safe bounded failure, when present.
-    pub safe_error: Option<String>,
-    /// Start timestamp.
-    pub started_at: OffsetDateTime,
-    /// Finish timestamp.
-    pub finished_at: Option<OffsetDateTime>,
-}
-
 /// One worker heartbeat visible in platform status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerStatusRow {
@@ -585,8 +568,6 @@ pub struct PlatformStatusSnapshot {
     pub services: Vec<ServiceStatusRow>,
     /// Newest verified backup.
     pub newest_verified_backup: Option<BackupStatusRow>,
-    /// Latest recovery rehearsal.
-    pub latest_rehearsal: Option<RehearsalStatusRow>,
     /// Known worker heartbeats.
     pub workers: Vec<WorkerStatusRow>,
 }
@@ -3309,10 +3290,6 @@ impl PlatformOverviewStore {
             "select r.id,r.workshop_id,w.display_name,r.ready_at,r.source_release from control.workshop_recovery_points r join control.workshops w on w.id=r.workshop_id where r.kind='backup' and r.state='ready' and r.verification_state='verified' order by r.ready_at desc nulls last limit 1",
         ).fetch_optional(self.store.pool()).await.map_err(PersistenceError::from)?
             .map(|r| BackupStatusRow { id:r.0, workshop_id:r.1, workshop_name:r.2, ready_at:r.3, source_release:r.4 });
-        let latest_rehearsal = sqlx::query_as::<_, (Uuid,Uuid,String,Option<String>,OffsetDateTime,Option<OffsetDateTime>)>(
-            "select h.id,h.workshop_id,h.state,h.safe_error,h.started_at,h.finished_at from control.workshop_recovery_rehearsals h order by h.started_at desc limit 1",
-        ).fetch_optional(self.store.pool()).await.map_err(PersistenceError::from)?
-            .map(|r| RehearsalStatusRow { id:r.0, workshop_id:r.1, state:r.2, safe_error:r.3, started_at:r.4, finished_at:r.5 });
         let workers = sqlx::query_as::<_,(String,String,String,OffsetDateTime,OffsetDateTime,Option<Uuid>,Option<OffsetDateTime>,bool)>(
             "select worker_id,queue,release_id,started_at,last_heartbeat_at,active_operation_id,shutdown_at,shutdown_at is null and last_heartbeat_at>now()-interval '30 seconds' from control.worker_heartbeats order by queue,last_heartbeat_at desc",
         ).fetch_all(self.store.pool()).await.map_err(PersistenceError::from)?
@@ -3321,7 +3298,6 @@ impl PlatformOverviewStore {
             queues,
             services,
             newest_verified_backup,
-            latest_rehearsal,
             workers,
         })
     }

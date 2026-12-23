@@ -970,14 +970,6 @@ async fn lifecycle_resource_relationships_reject_mixed_workshop_ownership() {
         "a recovery component cannot claim another workshop"
     );
 
-    let crossed_rehearsal = sqlx::query("insert into control.workshop_recovery_rehearsals(id,recovery_point_id,workshop_id,state,lease_owner,lease_token,lease_expires_at) values($1,$2,$3,'running',$4,$5,now()+interval '20 minutes')")
-        .bind(Uuid::new_v4()).bind(recoveries[0]).bind(second)
-        .bind(Uuid::new_v4()).bind(Uuid::new_v4()).execute(store.pool()).await;
-    assert!(
-        crossed_rehearsal.is_err(),
-        "a rehearsal must share its recovery workshop"
-    );
-
     let crossed_recovery = sqlx::query("insert into control.workshop_deletions(workshop_id,previous_status,requested_by,operation_id,final_recovery_point_id,purge_after) values($1,'restricted',$2,$3,$4,now()+interval '35 days')")
         .bind(first).bind(user).bind(operations[0]).bind(recoveries[1]).execute(store.pool()).await;
     assert!(
@@ -1133,19 +1125,6 @@ async fn database_enforces_last_owner_and_non_owner_invitations() {
     .unwrap();
     assert!(recovery_table.0, "the workshop recovery table must exist");
     assert!(!recovery_table.1, "the Odoo-only table was migrated");
-    let rehearsal_table: bool = sqlx::query_scalar(
-        "select to_regclass('control.workshop_recovery_rehearsals') is not null",
-    )
-    .fetch_one(store.pool())
-    .await
-    .unwrap();
-    assert!(rehearsal_table, "the recovery rehearsal table must exist");
-    sqlx::query("insert into control.deployment_driver_operations(idempotency_key,workshop_id,action,request_digest) values($1,$2,'rehearse',repeat('0',64))")
-        .bind(format!("rehearsal-migration-check:{workshop}"))
-        .bind(workshop)
-        .execute(store.pool())
-        .await
-        .expect("the driver ledger must accept rehearsal actions");
 
     sqlx::query("insert into control.workshop_recovery_points(id,workshop_id,database_id,kind,label,requested_by,component_scope,format_version) values($1,$2,$3,'snapshot','Full workshop',$4,array['odoo','paperless'],'mb-workshop-recovery-v2')")
         .bind(Uuid::new_v4()).bind(workshop).bind(database).bind(user).execute(store.pool()).await.unwrap();

@@ -16,7 +16,7 @@ jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_r
 lopdf = "0.44"
 opentelemetry = "0.32"
 reqwest.workspace = true
-rust_decimal = "1"
+rust_decimal = { version = "1", features = ["serde-with-str"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_jcs.workspace = true

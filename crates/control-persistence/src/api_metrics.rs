@@ -78,8 +78,6 @@ pub struct MetricsSnapshot {
     pub integrations: Vec<IntegrationMetric>,
     /// Seconds since the newest verified, ready backup, or absence.
     pub backup_age_seconds: Option<f64>,
-    /// Seconds since the newest successful recovery rehearsal, or absence.
-    pub rehearsal_age_seconds: Option<f64>,
     /// Total in-flight operations whose leases have expired.
     pub abandoned_operation_leases: i64,
 }
@@ -175,12 +173,6 @@ impl MetricsSnapshotStore {
         .fetch_one(&mut *transaction)
         .await
         .map_err(PersistenceError::from)?;
-        let rehearsal_age_seconds = sqlx::query_scalar::<_, Option<f64>>(
-            "select extract(epoch from now()-max(finished_at))::float8 from control.workshop_recovery_rehearsals where state='succeeded'",
-        )
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(PersistenceError::from)?;
         let abandoned_operation_leases = sqlx::query_scalar::<_, i64>(
             "select count(*) from control.operations where state='in_flight' and lease_expires_at<now()",
         )
@@ -196,7 +188,6 @@ impl MetricsSnapshotStore {
             adoptions,
             integrations,
             backup_age_seconds,
-            rehearsal_age_seconds,
             abandoned_operation_leases,
         })
     }

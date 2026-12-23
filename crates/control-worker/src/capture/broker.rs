@@ -304,6 +304,11 @@ impl BrokerConfig {
         if openai_document.is_some() {
             configured.push("openai-document-understanding");
         }
+        if configured.is_empty() {
+            // No document provider (local development): invoice capture is
+            // reported unavailable instead of the broker refusing to start.
+            invoice_provider_policy.clear();
+        }
         let mut unique = std::collections::BTreeSet::new();
         if invoice_provider_policy
             .iter()

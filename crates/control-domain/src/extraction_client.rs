@@ -1026,13 +1026,15 @@ mod tests {
             .and(path("/v1/products/lookup"))
             .respond_with(
                 ResponseTemplate::new(200)
-                    .set_delay(Duration::from_millis(100))
+                    .set_delay(Duration::from_secs(2))
                     .set_body_json(json!({"product":{}})),
             )
             .expect(1)
             .mount(&server)
             .await;
-        let timeout_client = live_client(&server.uri(), Duration::from_millis(10));
+        // Wide margins: the request must reach the server before the client
+        // gives up, even on a loaded test runner.
+        let timeout_client = live_client(&server.uri(), Duration::from_millis(250));
         assert_eq!(
             timeout_client.product_lookup("fixture", "123").await,
             Err(IntegrationError::UnknownOutcome)

@@ -300,10 +300,9 @@ pub fn render(
         "mb_integration_instances{{integration=\"rauthy\",health=\"{identity_health}\"}} 1\n"
     ));
     body.push_str(&format!(
-        "mb_abandoned_operation_leases {}\nmb_backup_freshness_seconds {}\nmb_restore_rehearsal_age_seconds {}\n",
+        "mb_abandoned_operation_leases {}\nmb_backup_freshness_seconds {}\n",
         snapshot.abandoned_operation_leases,
         snapshot.backup_age_seconds.unwrap_or(-1.0),
-        snapshot.rehearsal_age_seconds.unwrap_or(-1.0)
     ));
     body.push_str("# HELP mb_http_requests_total HTTP requests by templated route and status class.\n# TYPE mb_http_requests_total counter\n# HELP mb_http_latency_seconds_sum Accumulated HTTP latency by templated route and status class.\n# TYPE mb_http_latency_seconds_sum counter\n");
     let mut http_metrics = http_metrics.iter().collect::<Vec<_>>();

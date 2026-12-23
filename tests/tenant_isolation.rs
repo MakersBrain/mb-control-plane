@@ -27,7 +27,6 @@ const PROTECTED_TABLES: &[&str] = &[
     "webshop_email_domains",
     "workshop_recovery_components",
     "workshop_recovery_points",
-    "workshop_recovery_rehearsals",
 ];
 
 fn database_url(admin_url: &str, database: &str) -> String {

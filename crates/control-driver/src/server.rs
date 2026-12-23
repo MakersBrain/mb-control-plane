@@ -150,7 +150,6 @@ const ACTIONS: &[&str] = &[
     "provision",
     "reconcile",
     "lifecycle",
-    "rehearse",
     "download",
     "release",
     "erasure",
@@ -163,7 +162,7 @@ const ACTIONS: &[&str] = &[
 ];
 
 /// Actions that run Odoo or its jobs, and so wait while a release runs.
-const RUNTIME_ACTIONS: &[&str] = &["provision", "reconcile", "lifecycle", "rehearse", "erasure"];
+const RUNTIME_ACTIONS: &[&str] = &["provision", "reconcile", "lifecycle", "erasure"];
 
 async fn tenant(
     State(state): State<Arc<DriverState>>,
@@ -230,7 +229,6 @@ async fn tenant(
     let result = match action.as_str() {
         "provision" | "reconcile" => provision(&state, workshop, &payload).await,
         "lifecycle" => lifecycle(&state, workshop, &payload).await,
-        "rehearse" => rehearse(&state, workshop, &payload).await,
         "release" => release::release(&state, &payload).await,
         "erasure" => apply_restored_erasure(&state, workshop, &payload).await,
         "restrict" | "route-project" => sync_routes(&state).await.map(

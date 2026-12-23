@@ -12,7 +12,6 @@ use async_trait::async_trait;
 use control_domain::runtime_secrets::SecretResolutionError;
 use control_persistence::W3cTraceContext;
 use control_persistence::backup_scheduler::{BackupPersistenceError, BackupSchedulerPersistence};
-use uuid::Uuid;
 
 const DEFAULT_INTERVAL: Duration = Duration::from_secs(3_600);
 const MIN_INTERVAL_SECONDS: u64 = 60;
@@ -86,7 +85,7 @@ impl BackupScheduler {
     #[must_use]
     pub fn new(store: control_persistence::Store, trace_context: fn() -> W3cTraceContext) -> Self {
         Self {
-            persistence: BackupSchedulerPersistence::new(store, Uuid::new_v4()),
+            persistence: BackupSchedulerPersistence::new(store),
             trace_context,
         }
     }
