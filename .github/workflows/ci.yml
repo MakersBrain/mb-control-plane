@@ -252,6 +252,11 @@ jobs:
           ref: main
           path: odoo-addons
       - name: Start the development stack
+        # Compose builds through buildx bake, which refuses to read the npmrc
+        # build secret from outside the project unless filesystem reads are
+        # allowed.
+        env:
+          BUILDX_BAKE_ENTITLEMENTS_FS: "0"
         run: |
           set -euo pipefail
           ./deploy/bootstrap-local-env.sh
