@@ -913,10 +913,12 @@ pub struct DriverRuntimeClient {
 }
 
 impl DriverRuntimeClient {
-    /// Builds a Docker Engine endpoint for the pinned API version.
+    /// Builds a Docker Engine endpoint for the pinned API version: 1.45
+    /// (Docker 26.0) is the first with volume subpath mounts, and Debian 13
+    /// ships Docker 26.1.
     #[must_use]
     pub fn endpoint(&self, path: &str) -> String {
-        format!("http://localhost/v1.47{path}")
+        format!("http://localhost/v1.45{path}")
     }
 }
 

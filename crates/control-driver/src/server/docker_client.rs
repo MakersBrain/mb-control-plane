@@ -669,7 +669,7 @@ mod tests {
         let runtime = crate::application::DriverRuntimeClient {
             client: reqwest::Client::new(),
         };
-        assert_eq!(runtime.endpoint("/info"), "http://localhost/v1.47/info");
+        assert_eq!(runtime.endpoint("/info"), "http://localhost/v1.45/info");
     }
 
     #[test]

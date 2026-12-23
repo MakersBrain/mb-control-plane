@@ -206,6 +206,9 @@ deploy/server.sh publish-odoo SHA  # publish mb-odoo:SHA as an application relea
 deploy/server.sh status
 ```
 
+A host runs Debian 13 with Debian's own Docker Engine and Compose packages;
+the driver speaks Docker API 1.45, which Docker 26.0 and later serve.
+
 `up` layers `compose.cloudflare.yml` (public hostnames through the tunnel),
 `compose.backup.yml` (nightly S3 backups) and `compose.server.yml` (registry
 images, the Scaleway mail gateway) over `compose.yml`, and fails unless the API
