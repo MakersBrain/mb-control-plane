@@ -45,7 +45,6 @@ RUN --mount=type=secret,id=aws_access_key_id,env=AWS_ACCESS_KEY_ID \
     cp target/release/control-api \
        target/release/control-migrate \
        target/release/control-worker \
-       target/release/control-fixture \
        target/release/control-driver \
        target/release/document-extraction-broker \
        target/release/mb-invoice-extract /out/
@@ -60,7 +59,6 @@ RUN useradd --system --uid 10001 --home /nonexistent control
 COPY --from=builder /out/control-api /usr/local/bin/control-api
 COPY --from=builder /out/control-migrate /usr/local/bin/control-migrate
 COPY --from=builder /out/control-worker /usr/local/bin/control-worker
-COPY --from=builder /out/control-fixture /usr/local/bin/control-fixture
 COPY --from=builder /out/control-driver /usr/local/bin/control-driver
 COPY --from=builder /out/document-extraction-broker /usr/local/bin/document-extraction-broker
 COPY --from=builder /out/mb-invoice-extract /usr/local/bin/mb-invoice-extract

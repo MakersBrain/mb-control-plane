@@ -1,7 +1,7 @@
-.PHONY: dev dev-down dev-reset dev-logs dev-e2e check test test-postgres build topology-secret-check topology-odoo-isolation-check configure configure-tunnel compose-config compose-tunnel-config up up-tunnel down down-tunnel workspace-config up-workspace down-workspace workspace-status purge-workspace workspace-recovery-prepare workspace-recovery-test docker-recovery
+.PHONY: dev odoo-image dev-down dev-reset dev-logs dev-e2e check test test-postgres build topology-secret-check topology-odoo-isolation-check configure configure-tunnel compose-config compose-tunnel-config up up-tunnel down down-tunnel workspace-config up-workspace down-workspace workspace-status purge-workspace
 export CARGO_TARGET_DIR ?= /tmp/mb-control-target
 DEV_COMPOSE = docker compose --project-name mb-dev --env-file deploy/.env -f deploy/compose.yml -f deploy/compose.dev.yml
-DEV_SERVICES = postgres rauthy control-api control-web integration-fixture worker dev-seed
+ODOO_ADDONS ?= ../mb-odoo-addons
 
 check:
 	cargo fmt --all -- --check
@@ -55,8 +55,12 @@ down:
 down-tunnel:
 	docker compose --env-file deploy/.env -f deploy/compose.yml -f deploy/compose.cloudflare.yml down
 
-dev: configure
-	$(DEV_COMPOSE) up -d --build $(DEV_SERVICES)
+# The release image workshops run in development, built from mb-odoo-addons.
+odoo-image:
+	docker build --file $(ODOO_ADDONS)/deploy/Odoo.Dockerfile --tag mb-odoo:dev $(ODOO_ADDONS)
+
+dev: configure odoo-image
+	$(DEV_COMPOSE) up -d --build
 
 dev-down:
 	$(DEV_COMPOSE) down
@@ -92,19 +96,3 @@ purge-workspace:
 	@test -n "$(WORKSPACE)" || { echo 'WORKSPACE is required' >&2; exit 2; }
 	@test "$(CONFIRM_WORKSPACE)" = "$(WORKSPACE)" || { echo 'CONFIRM_WORKSPACE must exactly match WORKSPACE' >&2; exit 2; }
 	./deploy/purge-workspace.sh --workspace "$(WORKSPACE)" --confirm-workspace "$(CONFIRM_WORKSPACE)"
-
-workspace-recovery-prepare:
-	@test -n "$(WORKSPACE)" || { echo 'WORKSPACE is required' >&2; exit 2; }
-	./tools/workspace_recovery_acceptance.py prepare --workspace "$(WORKSPACE)"
-
-workspace-recovery-test:
-	@test -n "$(WORKSPACE)" || { echo 'WORKSPACE is required' >&2; exit 2; }
-	./tools/workspace_recovery_acceptance.py seed --workspace "$(WORKSPACE)"
-	./tools/workspace_recovery_acceptance.py backup --workspace "$(WORKSPACE)" --new
-	./tools/workspace_recovery_acceptance.py rehearse --workspace "$(WORKSPACE)"
-	./tools/workspace_recovery_acceptance.py mutate --workspace "$(WORKSPACE)"
-	./tools/workspace_recovery_acceptance.py restore --workspace "$(WORKSPACE)"
-	./tools/workspace_recovery_acceptance.py verify --workspace "$(WORKSPACE)"
-
-docker-recovery:
-	./tools/verify-docker-recovery.sh --profile "$(PROFILE)" $(if $(WORKSPACE),--workspace "$(WORKSPACE)",)

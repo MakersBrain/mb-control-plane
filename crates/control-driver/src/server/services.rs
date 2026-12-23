@@ -212,7 +212,7 @@ pub(super) async fn ensure_odoo_break_glass(
             "Cmd":[
                 "/bin/sh",
                 "-ec",
-                "odoo shell --database=\"$MB_ODOO_DATABASE\" --no-http --addons-path=/mnt/extra-addons,/usr/lib/python3/dist-packages/odoo/addons < /mnt/extra-addons/mb_control_bridge/scripts/set_break_glass_password.py"
+                "odoo shell --database=\"$MB_ODOO_DATABASE\" --no-http --addons-path=/opt/makersbrain/addons,/usr/lib/python3/dist-packages/odoo/addons < /opt/makersbrain/addons/mb_control_bridge/scripts/set_break_glass_password.py"
             ],
             "Env":[
                 format!("MB_ODOO_DATABASE={database_ref}"),

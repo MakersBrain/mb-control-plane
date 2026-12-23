@@ -306,18 +306,6 @@ services:
     ports: ["127.0.0.1:${CONTROL_WEB_PORT:-4175}:8080"]
     restart: unless-stopped
 
-  integration-fixture:
-    image: mb-control:local
-    build: {context: ..}
-    command: ["/usr/local/bin/control-fixture"]
-    environment:
-      FIXTURE_TOKEN: "@/run/secrets/deployment_driver_token"
-      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
-      OTEL_TRACES_SAMPLER: ${OTEL_TRACES_SAMPLER:-parentbased_traceidratio}
-      OTEL_TRACES_SAMPLER_ARG: ${OTEL_TRACES_SAMPLER_ARG:-0.1}
-    secrets: [deployment_driver_token]
-    restart: unless-stopped
-
   paperless-image:
     image: mb-control-paperless:local
     build:
@@ -451,7 +439,7 @@ services:
       CONTROL_AZURE_MONTHLY_IMAGE_LIMIT: "500"
       CONTROL_INVENTORY_AI_MONTHLY_IMAGE_LIMIT: "100"
       CONTROL_AZURE_ANALYZE_MIN_INTERVAL_MS: "1100"
-      CONTROL_MAIL_WEBHOOK_URL: ${MAIL_WEBHOOK_URL}
+      CONTROL_MAIL_WEBHOOK_URL: ${MAIL_WEBHOOK_URL:-}
       CONTROL_MAIL_WEBHOOK_TOKEN: "@/run/secrets/mail_webhook_token"
       CONTROL_INVITATION_SIGNING_KEY_ID: ${INVITATION_SIGNING_KEY_ID}
       CONTROL_INVITATION_SIGNING_KEYS_FILE: /run/mb-invitation/private-keys.json

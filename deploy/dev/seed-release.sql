@@ -1,5 +1,5 @@
--- Development-only: one active application release so workshops can be created
--- against the fixture driver, which cannot run a real release upgrade.
+-- Development-only: one active application release, the locally built
+-- mb-odoo:dev image, so workshops can be created without publishing one.
 -- Idempotent; does nothing once any release is active.
 insert into control.application_releases (
     id, odoo_image, capability_registry_version, status, activated_at

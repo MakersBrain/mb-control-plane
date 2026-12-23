@@ -1,8 +1,6 @@
 pub mod api;
 pub mod api_error;
 pub mod error_reporting;
-/// Development-only stand-in for the deployment driver and mail webhook.
-pub mod fixture;
 pub mod openapi;
 pub(crate) mod outbound_http;
 pub mod telemetry;

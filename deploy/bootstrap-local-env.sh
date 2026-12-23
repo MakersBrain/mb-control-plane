@@ -179,7 +179,6 @@ chmod 0644 "$invitation_public"
     "CONTROL_RAUTHY_DEPLOYMENT_KEY=$(secret_ref CONTROL_RAUTHY_DEPLOYMENT_KEY)" \
     "AZURE_DOCUMENT_ENDPOINT=${AZURE_DOCUMENT_ENDPOINT:-}" \
     "AZURE_DOCUMENT_KEY=$(secret_ref AZURE_DOCUMENT_KEY)" \
-    "MAIL_WEBHOOK_URL=http://integration-fixture:8080/v1/mail" \
     "MAIL_WEBHOOK_TOKEN=$(secret_ref MAIL_WEBHOOK_TOKEN)" \
     "DEPLOYMENT_DRIVER_URL=http://docker-driver:8080" \
     "DEPLOYMENT_DRIVER_TOKEN=$(secret_ref DEPLOYMENT_DRIVER_TOKEN)" \

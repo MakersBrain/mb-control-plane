@@ -166,9 +166,14 @@ where
             .map(|_| ())
             .map_err(|_| ())
     };
+    let email_enabled = runtime.config.email_delivery().is_some();
+    if !email_enabled {
+        tracing::warn!("no mail gateway configured: the email-delivery queue is off");
+    }
     let queues = futures_util::future::try_join_all(
         crate::queue_policy::WORKER_QUEUES
             .iter()
+            .filter(|queue| email_enabled || **queue != "email-delivery")
             .map(|queue| crate::runner::run(runtime, queue, wait(stopped.clone()))),
     );
     let backups = async {

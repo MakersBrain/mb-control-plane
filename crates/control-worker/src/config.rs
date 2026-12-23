@@ -301,7 +301,12 @@ fn load_runtime(
         "CONTROL_EXTRACTION_BROKER_TOKEN",
         None,
     )?;
-    let email_delivery = load_email(configuration, secret)?;
+    // Without a mail gateway (local development) the email-delivery queue
+    // does not run; deliveries wait in the outbox, visible to operators.
+    let email_delivery =
+        optional_provider(configuration, secret, &["CONTROL_MAIL_WEBHOOK_URL"], &[])?
+            .then(|| load_email(configuration, secret))
+            .transpose()?;
     let deployment_driver = authenticated_endpoint(
         configuration,
         secret,
@@ -374,7 +379,7 @@ fn load_runtime(
         invoice_extraction: Some(invoice_extraction),
         inventory_extraction: Some(inventory_extraction),
         extraction_broker: Some(extraction_broker),
-        email_delivery: Some(email_delivery),
+        email_delivery,
         deployment_driver: Some(deployment_driver),
         privacy_driver: Some(privacy_driver),
         custom_hostname_provider,
@@ -958,9 +963,10 @@ mod tests {
         let mut secrets = HashMap::new();
         let runtime = load_with(&configuration, &secrets).unwrap().runtime;
         let parts = runtime.into_components();
-        assert!(parts.7.is_some() && parts.10.is_some());
+        assert!(parts.4.is_some() && parts.7.is_some() && parts.10.is_some());
 
         for name in [
+            "CONTROL_MAIL_WEBHOOK_URL",
             "CONTROL_CLOUDFLARE_ZONE_ID",
             "CONTROL_MAIL_SCW_PROJECT_ID",
             "CONTROL_MAIL_SNS_TOPIC_ARN",
@@ -971,7 +977,7 @@ mod tests {
         secrets.insert("CONTROL_MAIL_SCW_SECRET_KEY", " ".to_owned());
         let runtime = load_with(&configuration, &secrets).unwrap().runtime;
         let parts = runtime.into_components();
-        assert!(parts.7.is_none() && parts.10.is_none());
+        assert!(parts.4.is_none() && parts.7.is_none() && parts.10.is_none());
 
         secrets.remove("CONTROL_CLOUDFLARE_API_TOKEN");
         assert!(matches!(

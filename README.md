@@ -73,38 +73,39 @@ Open the members UI at `http://localhost:4175` and Rauthy at
 `http://rauthy.localhost:8092`. After creating a workshop with slug `atelier`,
 the Docker driver publishes Odoo at `http://atelier.localhost:8169` and its
 Paperless instance at `http://docs-atelier.localhost:8169`. The `.localhost`
-name resolves to loopback in modern browsers. The mail fixture remains local;
+name resolves to loopback in modern browsers. Mail stays in the local outbox;
 tenant provisioning uses the authenticated Docker driver and the same private
 HTTP contract used by later infrastructure drivers.
 
-## Fast development stack
+## Development stack
 
-To exercise workshop creation without Docker tenants, run the control plane
-against the fixture driver:
+`make dev` runs the whole stack locally with the real driver: Postgres, Rauthy,
+the API, the web UI, the worker, the Docker driver and the tenant gateway.
+Workshops run on `mb-odoo:dev`, which `make odoo-image` builds from
+`../mb-odoo-addons` (set `ODOO_ADDONS=/path` to use another checkout).
 
 ```sh
 ./deploy/bootstrap-local-env.sh   # once; leaves PUBLIC_DOMAIN empty unless exported
-make dev                          # configure, then start the reduced stack
+make dev                          # build mb-odoo:dev, configure, start the stack
 make dev-logs
 make dev-down                     # stop; make dev-reset also drops the volumes
 ```
 
-`make dev` starts Postgres, Rauthy, the API, the web UI, `integration-fixture`
-and `worker-provisioning`. The `dev-seed` job inserts one active
-application release (`deploy/dev/seed-release.sql`) because the fixture cannot
-build or publish real releases. Log in at `http://localhost:4175` as
-`CONTROL_OPERATOR_EMAILS` (default `owner@example.test`; the password is in
+The `dev-seed` job inserts one active application release that points at
+`mb-odoo:dev` (`deploy/dev/seed-release.sql`), so no release has to be
+published. Log in at `http://localhost:4175` as `CONTROL_OPERATOR_EMAILS`
+(default `owner@example.test`; the password is in
 `deploy/secrets/runtime/rauthy_bootstrap_admin_password`) and create a
-workshop; it reaches `trial` within seconds.
+workshop. It reaches `trial` once its Odoo database is initialised, which takes
+a few minutes the first time.
 
 `make dev-e2e [SLUG=name]` does the same through a headless browser and fails
 unless the workshop reaches `trial`. It needs `CHROME=/path/to/chromium` on
 systems where the Playwright-managed browser cannot run (for example NixOS).
 
-The fixture answers `provision`, `reconcile` and `route-project` with synthetic
-but validator-clean replies (`tests/fixture_driver_contract.rs`). There is no
-Odoo, Paperless, gateway or Docker socket, so membership targets stay pending,
-and backup, restore and release flows are not supported in this stack.
+No mail gateway runs locally, so the worker leaves the email-delivery queue off:
+messages wait in the outbox and the operator console lists them under email
+deliveries.
 
 The same frontend contains a permission-separated platform operator console at
 `http://localhost:4175/platform`. Only verified accounts listed, comma

@@ -1,7 +1,7 @@
 //! Application release publication contract.
 //!
 //! A release is one Odoo image with the MakersBrain addons baked in at
-//! `/mnt/extra-addons`. CI builds it, pins it by digest and publishes it.
+//! `/opt/makersbrain/addons`. CI builds it, pins it by digest and publishes it.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

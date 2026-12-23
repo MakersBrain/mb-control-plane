@@ -119,9 +119,8 @@ jobs:
   # idempotency key quietly ceasing to be honoured. Only driving the real client
   # against a real bridge catches those.
   #
-  # It runs against the digest pinned in deploy/odoo-image.json. mb-infra runs
-  # the same lane against a candidate image when composing a release with a new
-  # combination, which is the case this cannot cover.
+  # It runs the release image built from the provider's main branch, exactly as
+  # a release ships it.
   bridge:
     name: Bridge compatibility
     runs-on: ubuntu-latest
@@ -152,21 +151,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable 2026-08-15
         with: {toolchain: "1.98"}
 
-      - name: Authenticate to the controlled registry
-        run: printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-
       - name: Boot the pinned Odoo bridge
         id: bridge
         run: |
           set -euo pipefail
-          runtime=$(jq -r .deployment_ref deploy/odoo-image.json)
-          case "$runtime" in
-            *@sha256:*) ;;
-            *) echo "::error::deploy/odoo-image.json is not digest-pinned" >&2; exit 1 ;;
-          esac
-          echo "Odoo runtime: $runtime"
+          runtime=mb-odoo:bridge
+          docker build --quiet --file bridge-provider/deploy/Odoo.Dockerfile \
+            --tag "$runtime" bridge-provider >/dev/null
 
           # A fresh bootstrap credential per run. The provider accepts this only
           # until a tenant credential exists, which is exactly the exchange the
@@ -175,10 +166,7 @@ jobs:
           echo "::add-mask::$token"
           echo "token=$token" >> "$GITHUB_OUTPUT"
 
-          # CI binds the provider checkout at the same read-only path populated
-          # from the qualified extension transport image in deployment.
-          extension="$GITHUB_WORKSPACE/bridge-provider/addons"
-          addons=/opt/mb-extension/addons,/usr/lib/python3/dist-packages/odoo/addons
+          addons=/opt/makersbrain/addons,/usr/lib/python3/dist-packages/odoo/addons
 
           # Install the bridge and its dependencies into a fresh database.
           # HOST/PORT/USER/PASSWORD, not --db_host: the official Odoo entrypoint
@@ -188,7 +176,6 @@ jobs:
           db_env="-e HOST=127.0.0.1 -e PORT=5432 -e USER=odoo -e PASSWORD=odoo"
 
           docker run --rm --network host $db_env \
-            -v "$extension:/opt/mb-extension/addons:ro" \
             -e MB_CONTROL_BRIDGE_TOKEN="$token" \
             "$runtime" \
             odoo -d bridge \
@@ -197,7 +184,6 @@ jobs:
                  --addons-path="$addons"
 
           docker run -d --name odoo-bridge --network host $db_env \
-            -v "$extension:/opt/mb-extension/addons:ro" \
             -e MB_CONTROL_BRIDGE_TOKEN="$token" \
             "$runtime" \
             odoo -d bridge --db-filter='^bridge$' \

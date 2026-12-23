@@ -12,7 +12,7 @@ use control_persistence::driver_routes::ReleaseDatabase;
 
 /// Addons path inside every release image.
 pub(super) const ODOO_ADDONS_PATH_ARG: &str =
-    "--addons-path=/mnt/extra-addons,/usr/lib/python3/dist-packages/odoo/addons";
+    "--addons-path=/opt/makersbrain/addons,/usr/lib/python3/dist-packages/odoo/addons";
 
 /// PostgreSQL role used by the Odoo runtime and its jobs.
 const ODOO_ROLE: &str = "odoo";
