@@ -236,8 +236,15 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
+      packages: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # The web image installs @makersbrain/brand from GitHub Packages through
+      # the npmrc build secret (deploy/compose.yml), which defaults to ~/.npmrc.
+      - name: Authenticate to GitHub Packages
+        run: npm config set --location=user //npm.pkg.github.com/:_authToken "$GITHUB_TOKEN"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Check out the Odoo addons
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
