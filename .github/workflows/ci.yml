@@ -2,7 +2,8 @@ name: CI
 
 # Two jobs, both required on main: "Control plane" (format, lint, unit and
 # PostgreSQL tests, deployment-contract checks, browser build) and "Bridge
-# compatibility" (the real Rust client against the real Odoo bridge).
+# compatibility" (the real Rust client against the real Odoo bridge). A third,
+# "Signup to trial", runs the whole stack end to end on main and on demand.
 #
 # The Odoo lanes live in MakersBrain/mb-odoo-addons, which owns every module
 # loaded into the Odoo process.
@@ -221,3 +222,40 @@ jobs:
           PY
           echo "--- bridge log ---"
           docker logs odoo-bridge 2>&1 | tail -60
+
+  # The whole stack with the real Docker driver: an operator logs in through the
+  # browser, creates a workshop, and the job fails unless its Odoo database is
+  # provisioned and the workshop reaches trial. It builds every image and
+  # initialises a real Odoo database, so it runs on main and on demand rather
+  # than on every pull request.
+  e2e:
+    name: Signup to trial
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'pull_request'
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check out the Odoo addons
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: MakersBrain/mb-odoo-addons
+          ref: main
+          path: odoo-addons
+      - name: Start the development stack
+        run: |
+          set -euo pipefail
+          ./deploy/bootstrap-local-env.sh
+          make dev ODOO_ADDONS=odoo-addons
+      - name: Create a workshop through the browser
+        env:
+          CHROME: /usr/bin/google-chrome
+        run: make dev-e2e SLUG=ci-e2e
+      - name: Stack logs
+        if: failure()
+        run: |
+          docker compose --project-name mb-dev --env-file deploy/.env \
+            -f deploy/compose.yml -f deploy/compose.dev.yml logs --no-color --tail 300
+          docker logs --tail 300 mb-dev-odoo 2>&1 || true
