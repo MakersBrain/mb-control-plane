@@ -571,6 +571,7 @@ dependencies = [
  "control-privacy-crypto",
  "control-process-runtime",
  "control-runtime-secrets",
+ "futures-util",
  "jsonwebtoken",
  "opentelemetry",
  "opentelemetry_sdk",

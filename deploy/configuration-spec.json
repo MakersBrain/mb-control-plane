@@ -373,7 +373,7 @@
     }
   },
   "host_runtime_environment": {
-    "control-mail-gateway": {
+    "control-api-mail-gateway": {
       "process": "mail_gateway",
       "variables": [
         "MAIL_GATEWAY_LISTEN",

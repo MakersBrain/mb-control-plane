@@ -48,8 +48,7 @@ RUN --mount=type=secret,id=aws_access_key_id,env=AWS_ACCESS_KEY_ID \
        target/release/control-fixture \
        target/release/control-driver \
        target/release/document-extraction-broker \
-       target/release/mb-invoice-extract \
-       target/release/control-mail-gateway /out/
+       target/release/mb-invoice-extract /out/
 
 FROM debian:bookworm-slim@sha256:abd67ffcfa541b485a3dff59865ab629aa048a6c613e639d36e7456b0b229241
 RUN --mount=type=cache,id=control-apt-lists,target=/var/lib/apt/lists,sharing=locked \
@@ -64,7 +63,6 @@ COPY --from=builder /out/control-worker /usr/local/bin/control-worker
 COPY --from=builder /out/control-fixture /usr/local/bin/control-fixture
 COPY --from=builder /out/control-driver /usr/local/bin/control-driver
 COPY --from=builder /out/document-extraction-broker /usr/local/bin/document-extraction-broker
-COPY --from=builder /out/control-mail-gateway /usr/local/bin/control-mail-gateway
 COPY --from=builder /out/mb-invoice-extract /usr/local/bin/mb-invoice-extract
 USER 10001:10001
 EXPOSE 8080

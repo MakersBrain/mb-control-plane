@@ -25,6 +25,20 @@ async fn main() -> ExitCode {
     if control_privacy_crypto::validate_export_configuration().is_err() {
         return startup_failure("privacy_export_configuration_invalid");
     }
+    // The transactional mail gateway runs in this process when configured.
+    let mail_gateway = match control_runtime_secrets::configuration("MAIL_GATEWAY_LISTEN") {
+        Ok(Some(listen)) if !listen.trim().is_empty() => {
+            if control_process_runtime::startup_config::validate_process("mail_gateway").is_err() {
+                return startup_failure("mail_gateway_startup_contract_invalid");
+            }
+            match control_mail_gateway::MailGatewayState::from_env() {
+                Ok(state) => Some(state),
+                Err(_) => return startup_failure("mail_gateway_configuration_invalid"),
+            }
+        }
+        Ok(_) => None,
+        Err(_) => return startup_failure("configuration_invalid"),
+    };
     let _telemetry = match mb_control_plane::telemetry::init("mb-control-api") {
         Ok(telemetry) => telemetry,
         Err(_) => return startup_failure("telemetry_initialization_failed"),
@@ -129,7 +143,24 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match control_api::server::serve(listener, mb_control_plane::api::app(state)).await {
+    let mut servers = vec![(listener, mb_control_plane::api::app(state))];
+    if let Some(mail_gateway) = mail_gateway {
+        let listen = mail_gateway.listen;
+        match tokio::net::TcpListener::bind(listen).await {
+            Ok(listener) => {
+                tracing::info!(address = %listen, "mail gateway listening");
+                servers.push((listener, control_mail_gateway::app(mail_gateway)));
+            }
+            Err(error) => {
+                tracing::error!(
+                    error_class = mb_control_plane::error_reporting::safe_error_class(&error),
+                    "mail gateway listener bind failed"
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    match control_api::server::serve_all(servers).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(control_api::server::ServerError::Http(_)) => {
             tracing::error!(

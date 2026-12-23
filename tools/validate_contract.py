@@ -549,11 +549,10 @@ def validate() -> list[str]:
         errors.append("staging_qualification.mandatory_checks contains duplicates")
 
     startup_entrypoints = {
-        "src/bin/control-api.rs": ["api"],
+        "src/bin/control-api.rs": ["api", "mail_gateway"],
         "src/bin/control-migrate.rs": ["migration"],
         "src/bin/control-driver.rs": ["docker_driver"],
         "src/bin/document-extraction-broker.rs": ["document_extraction_broker"],
-        "src/bin/control-mail-gateway.rs": ["mail_gateway"],
         "crates/control-worker/src/runtime.rs": ["worker"],
     }
     for source_path, processes in startup_entrypoints.items():

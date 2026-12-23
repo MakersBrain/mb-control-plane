@@ -15,22 +15,36 @@ pub enum ServerError {
     Shutdown,
 }
 
-/// Runs an API router until it terminates or receives an OS shutdown signal.
+/// Runs one API router until it terminates or receives an OS shutdown signal.
 ///
-/// The listener and router are supplied by process composition; this function
-/// owns only the API server lifecycle and graceful-drain policy. A normal
-/// server completion returns `Ok(())`; service or shutdown failures are
-/// returned as bounded, typed errors.
+/// A normal server completion returns `Ok(())`; service or shutdown failures
+/// are returned as bounded, typed errors.
 pub async fn serve(listener: TcpListener, router: Router) -> Result<(), ServerError> {
-    let (cancel, cancelled) = tokio::sync::oneshot::channel();
-    let server = axum::serve(listener, router).with_graceful_shutdown(async move {
-        let _ = cancelled.await;
-    });
+    serve_all(vec![(listener, router)]).await
+}
+
+/// Runs several routers, each on its own listener, until one terminates or
+/// the process receives a shutdown signal; then every server drains.
+///
+/// The control API uses this to serve the mail gateway, when configured, on
+/// its own port in the same process.
+pub async fn serve_all(servers: Vec<(TcpListener, Router)>) -> Result<(), ServerError> {
+    use std::future::IntoFuture as _;
+    let (cancel, cancelled) = tokio::sync::watch::channel(false);
+    let servers =
+        futures_util::future::try_join_all(servers.into_iter().map(|(listener, router)| {
+            let mut cancelled = cancelled.clone();
+            axum::serve(listener, router)
+                .with_graceful_shutdown(async move {
+                    let _ = cancelled.wait_for(|cancel| *cancel).await;
+                })
+                .into_future()
+        }));
     let outcome = control_process_runtime::supervise_shutdown(
         control_process_runtime::shutdown_signal(),
-        async move { server.await },
+        servers,
         move || {
-            let _ = cancel.send(());
+            let _ = cancel.send(true);
         },
     )
     .await;

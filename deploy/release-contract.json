@@ -272,10 +272,9 @@
       "provider_credentials_confined_to": "document_extraction_broker"
     },
     "mail_gateway": {
-      "command": [
-        "/usr/local/bin/control-mail-gateway"
-      ],
-      "port": 8080,
+      "runs_in": "api",
+      "enabled_by": "MAIL_GATEWAY_LISTEN",
+      "port": "MAIL_GATEWAY_LISTEN",
       "live": "/health/live",
       "private": true,
       "provider": "Scaleway TEM fr-par",
