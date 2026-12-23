@@ -1,6 +1,10 @@
-.PHONY: dev odoo-image dev-down dev-reset dev-logs dev-e2e check test test-postgres build topology-secret-check topology-odoo-isolation-check configure configure-tunnel compose-config compose-tunnel-config up up-tunnel down down-tunnel workspace-config up-workspace down-workspace workspace-status purge-workspace
+.PHONY: dev dev-tunnel odoo-image dev-down dev-reset dev-logs dev-e2e check test test-postgres build topology-secret-check topology-odoo-isolation-check configure compose-config
 export CARGO_TARGET_DIR ?= /tmp/mb-control-target
-DEV_COMPOSE = docker compose --project-name mb-dev --env-file deploy/.env -f deploy/compose.yml -f deploy/compose.dev.yml
+# make dev runs the local stack. TUNNEL=1 publishes it at PUBLIC_DOMAIN through
+# Cloudflare Tunnel (dev1.makersbrain.net); BACKUP=1 adds nightly S3 backups.
+DEV_FILES = -f deploy/compose.yml -f deploy/compose.dev.yml \
+  $(if $(TUNNEL),-f deploy/compose.cloudflare.yml) $(if $(BACKUP),-f deploy/compose.backup.yml)
+DEV_COMPOSE = docker compose --project-name mb-dev --env-file deploy/.env $(DEV_FILES)
 ODOO_ADDONS ?= ../mb-odoo-addons
 
 check:
@@ -34,39 +38,25 @@ build:
 compose-config:
 	docker compose --env-file deploy/.env.example -f deploy/compose.yml config --quiet
 
-compose-tunnel-config:
-	PUBLIC_DOMAIN=dev1.makersbrain.net docker compose --env-file deploy/.env.example -f deploy/compose.yml -f deploy/compose.cloudflare.yml config --quiet
-
 configure:
 	./deploy/generate-local-config.sh
-
-configure-tunnel: configure
-	./deploy/install-tunnel-token.sh
-
-up: configure
-	docker compose --env-file deploy/.env -f deploy/compose.yml up -d --build
-
-up-tunnel: configure-tunnel
-	docker compose --env-file deploy/.env -f deploy/compose.yml -f deploy/compose.cloudflare.yml up -d --build
-
-down:
-	docker compose --env-file deploy/.env -f deploy/compose.yml down
-
-down-tunnel:
-	docker compose --env-file deploy/.env -f deploy/compose.yml -f deploy/compose.cloudflare.yml down
 
 # The release image workshops run in development, built from mb-odoo-addons.
 odoo-image:
 	docker build --file $(ODOO_ADDONS)/deploy/Odoo.Dockerfile --tag mb-odoo:dev $(ODOO_ADDONS)
 
 dev: configure odoo-image
+	$(if $(TUNNEL),./deploy/install-tunnel-token.sh)
 	$(DEV_COMPOSE) up -d --build
 
+dev-tunnel:
+	$(MAKE) dev TUNNEL=1
+
 dev-down:
-	$(DEV_COMPOSE) down
+	$(DEV_COMPOSE) down --remove-orphans
 
 dev-reset:
-	$(DEV_COMPOSE) down -v
+	$(DEV_COMPOSE) down -v --remove-orphans
 
 dev-logs:
 	$(DEV_COMPOSE) logs -f
@@ -74,25 +64,3 @@ dev-logs:
 dev-e2e:
 	npm --prefix tools/dev-e2e ci --silent
 	node tools/dev-e2e/create-workshop.mjs $(SLUG)
-
-workspace-config:
-	@test -n "$(WORKSPACE)" || { echo 'WORKSPACE is required' >&2; exit 2; }
-	./deploy/configure-workspace.sh --workspace "$(WORKSPACE)" --secret-root "$$XDG_RUNTIME_DIR/makersbrain/$(WORKSPACE)/current"
-
-up-workspace: workspace-config
-	docker compose --project-name "mb-$(WORKSPACE)" --env-file "deploy/workspaces/$(WORKSPACE)/.env" -f deploy/compose.yml -f deploy/compose.cloudflare.yml -f deploy/compose.workspace.yml up -d --build
-
-down-workspace:
-	@test -n "$(WORKSPACE)" || { echo 'WORKSPACE is required' >&2; exit 2; }
-	@test -f "deploy/workspaces/$(WORKSPACE)/.env" || { echo 'workspace .env is missing; run workspace-config' >&2; exit 1; }
-	docker compose --project-name "mb-$(WORKSPACE)" --env-file "deploy/workspaces/$(WORKSPACE)/.env" -f deploy/compose.yml -f deploy/compose.cloudflare.yml -f deploy/compose.workspace.yml down
-
-workspace-status:
-	@test -n "$(WORKSPACE)" || { echo 'WORKSPACE is required' >&2; exit 2; }
-	@test -f "deploy/workspaces/$(WORKSPACE)/.env" || { echo 'workspace .env is missing; run workspace-config' >&2; exit 1; }
-	docker compose --project-name "mb-$(WORKSPACE)" --env-file "deploy/workspaces/$(WORKSPACE)/.env" -f deploy/compose.yml -f deploy/compose.cloudflare.yml -f deploy/compose.workspace.yml ps
-
-purge-workspace:
-	@test -n "$(WORKSPACE)" || { echo 'WORKSPACE is required' >&2; exit 2; }
-	@test "$(CONFIRM_WORKSPACE)" = "$(WORKSPACE)" || { echo 'CONFIRM_WORKSPACE must exactly match WORKSPACE' >&2; exit 2; }
-	./deploy/purge-workspace.sh --workspace "$(WORKSPACE)" --confirm-workspace "$(CONFIRM_WORKSPACE)"

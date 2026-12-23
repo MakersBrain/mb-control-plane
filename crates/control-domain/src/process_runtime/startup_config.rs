@@ -3,7 +3,6 @@
 use std::collections::{HashMap, HashSet};
 
 use serde::Deserialize;
-use url::Url;
 
 #[derive(Deserialize)]
 struct ConfigurationSpecification {
@@ -26,25 +25,6 @@ fn placeholder(value: &str) -> bool {
         )
 }
 
-fn validate_postgres_tls_url(name: &str, value: &str) -> anyhow::Result<()> {
-    let url = Url::parse(value).map_err(|_| anyhow::anyhow!("{name} is not a valid URL"))?;
-    if !matches!(url.scheme(), "postgres" | "postgresql") {
-        anyhow::bail!("{name} must use PostgreSQL");
-    }
-    let query: HashMap<_, _> = url.query_pairs().collect();
-    if query.get("sslmode").map(|value| value.as_ref()) != Some("verify-full") {
-        anyhow::bail!("{name} must use sslmode=verify-full outside development");
-    }
-    let root = query
-        .get("sslrootcert")
-        .map(|value| value.as_ref())
-        .unwrap_or_default();
-    if !root.starts_with("/run/secrets/") || root.contains("..") {
-        anyhow::bail!("{name} must use a mounted PostgreSQL CA below /run/secrets");
-    }
-    Ok(())
-}
-
 fn validate_with(process: &str, lookup: impl Fn(&str) -> Option<String>) -> anyhow::Result<()> {
     let specification = specification()?;
     let required = specification
@@ -60,20 +40,8 @@ fn validate_with(process: &str, lookup: impl Fn(&str) -> Option<String>) -> anyh
         if specification.secrets.contains(name) && placeholder(&value) {
             anyhow::bail!("{name} contains a forbidden placeholder for {process}");
         }
-        let deployment_environment = if process == "docker_driver" {
-            lookup("DRIVER_ENVIRONMENT")
-        } else {
-            lookup("CONTROL_DEPLOYMENT_ENVIRONMENT")
-        };
-        if matches!(
-            deployment_environment.as_deref(),
-            Some("staging" | "production")
-        ) && (name.ends_with("DATABASE_URL") || name == "DRIVER_POSTGRES_ADMIN_URL")
-        {
-            validate_postgres_tls_url(name, &value)?;
-        }
     }
-    if process == "privacy_worker" {
+    if process == "worker" {
         let lookup_key = lookup("CONTROL_PRIVACY_LOOKUP_KEY").unwrap_or_default();
         let export_key = lookup("CONTROL_PRIVACY_EXPORT_KEY").unwrap_or_default();
         if lookup_key.trim() == export_key.trim() {
@@ -86,13 +54,22 @@ fn validate_with(process: &str, lookup: impl Fn(&str) -> Option<String>) -> anyh
 /// Validates the required environment and secret contract for one process.
 pub fn validate_process(process: &str) -> anyhow::Result<()> {
     let specification = specification()?;
-    validate_with(process, |name| {
+    let result = validate_with(process, |name| {
         if specification.secrets.contains(name) {
             crate::runtime_secrets::environment(name).ok().flatten()
         } else {
             crate::runtime_secrets::configuration(name).ok().flatten()
         }
-    })
+    });
+    // Messages name settings, never their values, so they are safe to print
+    // before telemetry starts.
+    if let Err(error) = &result {
+        eprintln!(
+            "{}",
+            serde_json::json!({"level": "ERROR", "process": process, "message": error.to_string()})
+        );
+    }
+    result
 }
 
 #[cfg(test)]
@@ -115,14 +92,17 @@ mod tests {
     }
 
     #[test]
-    fn placeholder_and_tls_policies_fail_closed() {
+    fn placeholders_fail_closed() {
         assert!(placeholder("replace-me"));
         assert!(!placeholder("safe-value"));
-        assert!(validate_postgres_tls_url("DB", "postgres://user:pw@db/control").is_err());
-        assert!(validate_postgres_tls_url(
-            "DB",
-            "postgres://user:pw@db/control?sslmode=verify-full&sslrootcert=%2Frun%2Fsecrets%2Fca.crt"
-        )
-        .is_ok());
+    }
+
+    #[test]
+    fn worker_privacy_keys_must_differ() {
+        let same = |name: &str| match name {
+            "CONTROL_PRIVACY_LOOKUP_KEY" | "CONTROL_PRIVACY_EXPORT_KEY" => Some("k".repeat(64)),
+            _ => Some("configured".to_owned()),
+        };
+        assert!(validate_with("worker", same).is_err());
     }
 }

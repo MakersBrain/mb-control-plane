@@ -20,7 +20,7 @@ make build
 make compose-config
 ```
 
-Rust requires 1.96 and Node requires 22. Generated files and dependency trees
+Rust requires 1.98 and Node requires 22. Generated files and dependency trees
 are ignored. `Cargo.lock` and `web/package-lock.json` are committed. The SQLx
 migration ledger is explicitly fixed at `public._sqlx_migrations`; never make
 it search-path-dependent because the database role and application schema are
@@ -48,35 +48,6 @@ The gate forges the other database header on each request, proves the exact host
 wins, rejects the other workshop's credential, and rejects an unknown host. It
 never prints or passes a token as a command-line argument.
 
-## Run the complete local topology
-
-```sh
-./deploy/bootstrap-local-env.sh
-make configure
-make up
-```
-
-The bootstrap writes non-secret configuration and only `@/run/secrets/...`
-references to `deploy/.env`; credential values are read-only files inside the
-mode-0700 `deploy/secrets/runtime` directory. Rendered Compose output is covered by a recognizable
-secret-canary test. Never replace a reference with plaintext in `.env`.
-
-Personal mode is intentionally unavailable with the repository defaults. A
-production deployment must set all six governance settings documented beside
-`CONTROL_DATA_MODE` in `.env.example`. The five evidence values must be bounded,
-non-placeholder references to controller-approved records; the region must be
-`paris`, `azure-france-central`, or `azure-west-europe`. The mandatory migration
-gate runs before every active processor, so missing governance evidence prevents
-Rauthy, Odoo, extraction, workers, the driver, and tenant routing from starting.
-
-Open the members UI at `http://localhost:4175` and Rauthy at
-`http://rauthy.localhost:8092`. After creating a workshop with slug `atelier`,
-the Docker driver publishes Odoo at `http://atelier.localhost:8169` and its
-Paperless instance at `http://docs-atelier.localhost:8169`. The `.localhost`
-name resolves to loopback in modern browsers. Mail stays in the local outbox;
-tenant provisioning uses the authenticated Docker driver and the same private
-HTTP contract used by later infrastructure drivers.
-
 ## Development stack
 
 `make dev` runs the whole stack locally with the real driver: Postgres, Rauthy,
@@ -90,6 +61,32 @@ make dev                          # build mb-odoo:dev, configure, start the stac
 make dev-logs
 make dev-down                     # stop; make dev-reset also drops the volumes
 ```
+
+The bootstrap writes non-secret configuration and only `@/run/secrets/...`
+references to `deploy/.env`; credential values are read-only files inside the
+mode-0700 `deploy/secrets/runtime` directory. Rendered Compose output is covered
+by a recognizable secret-canary test. Never replace a reference with plaintext
+in `.env`.
+
+Personal mode is intentionally unavailable with the repository defaults. A
+production deployment must set all six governance settings documented beside
+`CONTROL_DATA_MODE` in `.env.example`. The five evidence values must be bounded,
+non-placeholder references to controller-approved records; the region must be
+`paris`, `azure-france-central`, or `azure-west-europe`. The mandatory migration
+gate runs before every active processor, so missing governance evidence prevents
+Rauthy, Odoo, extraction, workers, the driver, and tenant routing from starting.
+
+After creating a workshop with slug `atelier`, the driver publishes Odoo at
+`http://atelier.localhost:8169` and its Paperless instance at
+`http://docs-atelier.localhost:8169`. The `.localhost` name resolves to loopback
+in modern browsers.
+
+`make dev BACKUP=1` adds nightly encrypted S3 backups (`deploy/compose.backup.yml`)
+against a real bucket, such as the development Scaleway bucket: set the
+`BACKUP_S3_*`, `RESTORE_S3_*`, `BACKUP_AGE_RECIPIENT` and
+`BACKUP_ENCRYPTION_KEY_ID` settings in `deploy/.env` and point
+`WORKSPACE_RECOVERY_SECRET_SOURCE` at a 0700 directory holding the age identity
+as `BACKUP_AGE_IDENTITY`.
 
 The `dev-seed` job inserts one active application release that points at
 `mb-odoo:dev` (`deploy/dev/seed-release.sql`), so no release has to be
@@ -133,8 +130,9 @@ PUBLIC_DOMAIN=dev1.makersbrain.net
 ./deploy/install-tunnel-token.sh --from-file /secure/path/to/cloudflare-token
 ```
 
-Then run `make up-tunnel`. This regenerates the Rauthy clients with exact HTTPS
-callbacks, starts Rauthy with its exact WebAuthn RP ID, and publishes:
+Then run `make dev-tunnel`. This regenerates the Rauthy clients with exact HTTPS
+callbacks, writes the web runtime configuration for the public URLs, starts
+Rauthy with its exact WebAuthn RP ID, and publishes:
 
 - `control.dev1.makersbrain.net` — members UI
 - `control-api.dev1.makersbrain.net` — Rust API
@@ -146,7 +144,7 @@ callbacks, starts Rauthy with its exact WebAuthn RP ID, and publishes:
 
 The connector token is written inside the ignored mode-0700 secret directory and passed to
 `cloudflared` with `--token-file`, not as a command argument. This workspace is
-strictly for synthetic test data. Stop it with `make down-tunnel`.
+strictly for synthetic test data. Stop it with `make dev-down`.
 
 The hostname is a routing attribute, not an Odoo database name. Every workshop
 uses an opaque physical identifier (`mb_<uuid>`). The gateway replaces any
@@ -156,12 +154,8 @@ and filestore volume are shared, while PostgreSQL databases remain isolated.
 Odoo's native database list/manager is disabled.
 
 Paperless is process-isolated per workshop: the driver creates one container,
-one PostgreSQL role/database, and dedicated data, media, and consume volumes.
-All Paperless containers share the Redis process, but each receives a distinct
-ACL user, password, key prefix, and channel prefix. Redis uses AOF persistence
-and `noeviction`; tenant containers cannot access another tenant's keys or
-channels and cannot run Redis ACL, configuration, persistence, replication, or
-other shared-service administration commands.
+its own small Redis container, one PostgreSQL role/database, and dedicated
+data, media, and consume volumes.
 
 The owner-only **Workshop recovery** page exposes snapshots, portable backups,
 restore, and non-routable duplicate requests. These are durable
@@ -194,26 +188,42 @@ reads workshop authority from PostgreSQL on every request. Local self-signup is
 enabled only by the Compose harness; production should omit
 `CONTROL_ALLOW_SELF_SIGNUP` and pre-provision or invite users.
 
-The API publishes `/openapi.json`. Infrastructure consumes
-`deploy/release-contract.json`; it resolves secret references for the declared
-environment names and selects the deployment driver for the target runtime.
-Run `control-migrate` as a one-shot job before the API or workers; the supplied
-Compose topology enforces that dependency on every clean start.
+The API publishes `/openapi.json`. Run `control-migrate` as a one-shot job
+before the API or workers; the supplied Compose topology enforces that
+dependency on every clean start.
+
+## Servers
+
+Staging and production run the same Compose files as development, from images
+that `.github/workflows/release.yml` builds and pushes tagged with the commit
+SHA. A host keeps one directory holding `deploy/` from the commit it runs plus
+its own `deploy/.env` and `deploy/secrets/`, which mb-infra writes from
+Infisical. `deploy/server.sh` does the rest:
+
+```sh
+deploy/server.sh up SHA            # pull SHA's images by digest, migrate, restart
+deploy/server.sh publish-odoo SHA  # publish mb-odoo:SHA as an application release
+deploy/server.sh status
+```
+
+`up` layers `compose.cloudflare.yml` (public hostnames through the tunnel),
+`compose.backup.yml` (nightly S3 backups) and `compose.server.yml` (registry
+images, the Scaleway mail gateway) over `compose.yml`, and fails unless the API
+becomes ready and no service keeps restarting. A published Odoo release reaches
+workshops once an operator adopts it on Platform -> Releases, which snapshots
+every workshop, upgrades them, and restores the snapshots and the previous
+image if anything fails.
 
 ## Queues
 
-Run exactly one queue per worker process:
-
-```sh
-control-worker membership-provisioning
-control-worker invoice-capture
-```
-
-The full queue list is in the release contract. Operations use leases, fencing,
-bounded exponential retry, dead letters, and an explicit unknown-outcome state.
-Tenant credentials are referenced in PostgreSQL and resolved from the shared,
-read-only `CONTROL_SECRET_ROOT` mount. The driver is the only process with
-write access to that volume.
+One `control-worker` process runs every durable queue and the nightly backup
+scheduler. Operations use leases, fencing, bounded exponential retry, dead
+letters, and an explicit unknown-outcome state. Tenant credentials are
+referenced in PostgreSQL and resolved from the shared, read-only
+`CONTROL_SECRET_ROOT` mount. The driver is the only process with write access
+to that volume. Without a mail gateway the email-delivery queue stays off and
+the worker logs a warning; without an extraction provider, invoice capture
+reports itself unavailable.
 
 ## Azure Document Intelligence
 

@@ -45,8 +45,26 @@ fi
 
 members_origin=http://localhost:${CONTROL_WEB_PORT:-4175}
 if [ -n "${PUBLIC_DOMAIN:-}" ]; then
-  case "$PUBLIC_DOMAIN" in dev[1-4].makersbrain.net) ;; *) echo "PUBLIC_DOMAIN must be dev1..dev4.makersbrain.net" >&2; exit 1;; esac
+  if ! printf '%s' "$PUBLIC_DOMAIN" | grep -Eq '^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$'; then
+    echo "PUBLIC_DOMAIN must be a lowercase DNS name such as staging.makersbrain.net" >&2
+    exit 1
+  fi
   members_origin="https://control.$PUBLIC_DOMAIN"
+  mkdir -p "$configuration_root/secrets/web"
+  printf 'globalThis.__MAKERSBRAIN_CONFIG__=%s;\n' "$(jq -cn --arg domain "$PUBLIC_DOMAIN" '{
+    api: ("https://control-api." + $domain),
+    issuer: ("https://auth." + $domain + "/auth/v1"),
+    clientId: "mb-members",
+    redirectUri: ("https://control." + $domain + "/oauth/callback"),
+    accountUrl: ("https://auth." + $domain)
+  }')" > "$configuration_root/secrets/web/runtime-config.js.tmp"
+  chmod 644 "$configuration_root/secrets/web/runtime-config.js.tmp"
+  mv "$configuration_root/secrets/web/runtime-config.js.tmp" "$configuration_root/secrets/web/runtime-config.js"
+  # Staging mail goes only to these synthetic recipients (comma separated).
+  mkdir -p "$configuration_root/secrets/mail"
+  printf '%s' "${MAIL_ALLOWED_RECIPIENTS:-}" | tr ',' '\n' | sed 's/^ *//; s/ *$//; /^$/d' \
+    > "$configuration_root/secrets/mail/allowed-recipients.txt"
+  chmod 644 "$configuration_root/secrets/mail/allowed-recipients.txt"
 fi
 
 mkdir -p "$configuration_root/secrets/rauthy"

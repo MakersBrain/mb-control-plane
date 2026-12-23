@@ -6,6 +6,7 @@
 /.env
 /deploy/secrets/
 /deploy/.env
+/deploy/images.env
 /deploy/workspaces/
 __pycache__/
 *.pyc

@@ -1,133 +1,75 @@
 # Failed release adoption
 
-Publishing an application release automatically schedules durable readiness
-checks. Existing candidates are picked up by the release worker. The platform
-release page refreshes while checks or deployment run; closing it does not stop
-server work. When ready, choose **Deploy release** and confirm the release and
-workshop scope once. Recent strong authentication remains required. Deployment
-revalidates readiness against current fleet facts; stale readiness schedules
-fresh checks and requires a new deployment confirmation when they pass.
+An Odoo release is one image with the MakersBrain addons baked in. mb-infra
+publishes it (`deploy/server.sh publish-odoo SHA` on the host), and a release
+operator adopts it on **Platform -> Releases**. Adoption runs as one durable
+release operation. The driver:
 
-Rauthy provides `amr` and `auth_time` in the ID token. The browser sends its
-current paired ID token in `X-Control-Authentication-Proof`, alongside the access
-token bearer. The API verifies its signature, issuer, client, subject, expiry and
-`at_hash` binding before applying the recent-MFA policy. Access-token roles alone
-do not establish MFA. If deployment asks for authentication again, use that
-button and complete a fresh passkey/MFA login; token refresh does not extend the
-authentication window. Do not copy tokens into logs or support requests.
+1. puts every workshop in maintenance and writes the `fleet-maintenance` marker
+   in the routes volume, so a driver restart keeps maintenance on;
+2. stops the shared Odoo runtime;
+3. snapshots each workshop: the filestore is copied to
+   `filestore/<database>_pre_<hash>`, then the database is copied with
+   `CREATE DATABASE <database>_pre_<hash> TEMPLATE <database>`. The hash is the
+   first eight hex digits of the SHA-256 of the release id. The database copy
+   is taken last, so its existence marks a complete snapshot;
+4. runs `odoo --update=all` for each database with the new image;
+5. starts the runtime on the new image and checks every workshop's bridge
+   health;
+6. drops the snapshots and lifts maintenance.
 
-For the first release, activate the prepared runtime before creating a workshop.
-A legacy workshop rejected before provisioning can remain in place when the
-platform proves that no tenant database or route was initialized. Explicit first
-activation certifies that exact failed attempt; its normal operation Retry can
-then resume it once. This exception does not reopen general failed deployments.
+Paperless databases and media are not part of the snapshot; a release does not
+touch them.
 
-The release list and detail show the current eligible workshop count before
-deployment and the frozen deployment scope after a fleet run starts. Expand
-technical details for artifact identity, compatibility and internal states.
-**Needs attention** means the operation or fleet needs investigation. Open the
-release operation in platform operations for its bounded failure class. Recovery
-remains operator-led: the failed-tenant retry API is currently closed by recovery
-policy, so there is no one-click retry until that policy supports safe admission.
-The operation's **Retry safely** action can admit the certified whole-fleet
-recovery described below; it does not retry an individual tenant upgrade.
+## The release was rolled back
 
-For a failed readiness operation before deployment, a technical administrator or
-release operator can retry the latest operation through its normal retry action.
-The retry preserves the operation and driver idempotency keys and restores the
-release to readiness checking atomically. It does not authorize deployment.
-Initial-runtime recovery can restart an attempt that failed before any durable
-preparation began; an existing preparation record or uncertain runtime effect
-keeps the runtime quarantined for reconciliation.
+If any step from 3 to 5 fails, the driver restores every snapshot taken so far,
+restarts the previous image, checks health again, lifts maintenance, and the
+release operation ends as failed with the reason. Workshops are back on the
+previous release with their data from just before the upgrade. Read the
+reason on the operation, fix the release (usually an addon migration), and
+publish and adopt a new image. Adopting the same release id again reuses any
+snapshot its interrupted attempt left.
 
-For an empty fleet, reconciliation can also resume a candidate that Docker
-created but never started. The driver holds the exclusive host lock while it
-checks the candidate's image, configuration, secret mounts and verified
-extension, then records a forward-recovery receipt and obtains a new fence.
-This does not mark the release ready: normal runtime preparation must still
-complete. Running, previously started or mismatched candidates are excluded.
+## The rollback failed
 
-An existing fleet can automatically resume the exact first attempt when every
-tenant adoption remains at its original `pending` boundary. The driver verifies
-the unchanged active runtime, extension mount, selected gateway identity and
-applied route hashes under its host lock. A single immutable recovery record
-binds the old and new fences to the same operation and fleet. Any tenant that
-entered isolation, any backup or activation evidence, or changed runtime or
-route facts prevents this recovery. The normal worker must still complete the
-deployment; recovery does not mark it successful.
+The operation then fails with "release rollback failed; workshops stay in
+maintenance". Maintenance stays on so nobody writes to a half-restored
+database. Recover on the host:
 
-Fleet upgrades publish and observe a separate immutable maintenance generation
-before stopping the exact previous shared runtime. Disabling its restart policy
-and confirming it stopped is required even for extension-only releases that use
-the same PostgreSQL runtime role. The candidate generation is published after
-database verification and runtime smoke checks. Previously selected route files
-are retained unchanged. A failed tenant rollback cannot restart the previous
-shared runtime until compatibility has been verified for the whole fleet.
+1. Find the workshops and their snapshots:
 
-Activation also queues normal tenant reconciliation in the same transaction.
-This refreshes internal service endpoints to the new active runtime while
-preserving document-service mode and custom hostnames.
+   ```sh
+   docker compose ... exec postgres psql -U postgres -d mb_control -Atc \
+     "select datname from pg_database where datname like 'mb\_%\_pre\_%'"
+   ```
 
-The release driver records the verified backup receipt and its component hashes
-before advancing to database upgrade. A completed upload alone does not satisfy
-that barrier. Recording the same receipt again is safe while the exact release
-lease and tenant preparation remain current.
+2. Remove the runtime container. The driver treats a runtime container's image
+   as the running release, so it must not survive with the new image. Then,
+   for each snapshot, put the database back and the filestore with it:
 
-A certified recovery can restore the previous fleet when durable evidence shows
-that no upgrade was dispatched, including mixed pending and backup phases. It
-requires unchanged route ownership and the exact retained runtime. If any upgrade
-may have started, recovery instead requires every tenant's independently verified
-backup from the previous release. All backups are captured before the first
-upgrade, so a partially upgraded fleet has one complete restore boundary.
+   ```sh
+   docker rm -f mb-control-odoo
+   docker compose ... exec postgres psql -U postgres -d postgres -c \
+     "drop database if exists mb_<id> with (force)" -c \
+     "alter database mb_<id>_pre_<hash> rename to mb_<id>"
+   docker compose ... exec docker-driver sh -c \
+     'rm -rf /odoo-data/filestore/mb_<id> && mv /odoo-data/filestore/mb_<id>_pre_<hash> /odoo-data/filestore/mb_<id>'
+   ```
 
-Before restoration, the driver verifies upgrade executors are quiescent and stops
-the exact candidate runtime if it was started for smoke testing. Database and
-filestore contents are verified and restored, then every tenant is checked against
-the retained runtime. Only after the previous gateway generation is observed does
-recovery release the fence. A full workshop backup may include Paperless; release
-recovery verifies that archive but restores only Odoo, which this release changed.
-The failed release remains failed and tenant adoptions become rolled back.
+   A database without a `_pre_` copy was never snapshotted, so it was never
+   upgraded either; leave it alone.
 
-Backup restoration must not hold the control operation's SQL row lock across
-external work: the worker needs that row to renew its lease. Admission commits
-before restoration; the host guard and concurrent claim renewal retain authority,
-and recording receipts checks the current fence again. A retry refuses to overlap
-a still-running restore helper. Runtime database connections remain disabled until
-the restored database is verified.
+3. Remove the maintenance marker and restart the driver. With no runtime
+   container, it starts the runtime on the image of the active release, which
+   is still the previous one, and republishes the routes without maintenance:
 
-If the operation exhausted retries, its normal **Retry safely** action admits one
-additional certified recovery attempt and preserves the attempt counter. A changed
-runtime, unknown executor, unverified backup or changed routes keeps quarantine.
+   ```sh
+   docker compose ... exec docker-driver rm /routes/fleet-maintenance
+   docker compose ... restart docker-driver
+   ```
 
-New Docker fleet deployments first run the actual upgrade command on disposable
-PostgreSQL and filestore copies in an isolated network namespace. Optional addons
-remain disabled; verification uses target versions of the tenant's installed
-addons, frozen before any upgrade. A failed rehearsal cancels the deployment while
-the selected routes remain intact. The artifact-readiness result alone does not
-claim that a live upgrade or canary ran. Quadlet fleet deployments currently fail
-before maintenance if isolated rehearsal cannot be provided.
+4. Open a workshop and check it serves. Then investigate the release.
 
-Long jobs use short status polls with a separate six-hour executor deadline.
-Failed or unobservable containers are retained; inspect the named executor and
-`/backups/job-diagnostics/<container>.json`. Do not delete an executor whose state
-is unknown: recovery must establish quiescence before restoring its database.
-The panel distinguishes the selected release from runtime availability and
-shows **Recovery required** while the shared runtime is quarantined.
-
-1. Keep the fleet activation fence in place and inspect the release matrix.
-   Do not activate the candidate while any routed tenant is incompatible.
-2. Identify the failed tenant phase and its tenant-specific verified recovery
-   point. Never reuse the canary recovery point for another tenant.
-3. For class A, a retained runtime switch is sufficient only when no database
-   mutation occurred. For class B, require the manifest's exact directional
-   read/write compatibility and two-image verification. Class C requires
-   forward repair or verified restore.
-4. If the gateway action outcome is unknown, observe the active configuration
-   digest before issuing the same stable action ID again.
-5. Re-enable route, cron, and long-poll processing only after the database and
-   selected runtime are proven compatible.
-6. Retain the manifest, signature/provenance result, recovery evidence,
-   activation digest, operator decision, and safe failure class.
-
-Do not use shell SQL to force an adoption state or perform image-only rollback
-for a class C release.
+If a database cannot be restored from its snapshot, restore that workshop from
+its nightly backup instead ([failed-restore.md](failed-restore.md)).

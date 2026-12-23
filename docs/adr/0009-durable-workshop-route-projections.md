@@ -1,9 +1,6 @@
 # ADR 0009: Serialize workshop route projections with durable generations
 
-- Status: accepted; core logical projection/application, recovery authority,
-  and staged bounded-memory startup publication are implemented; a dormant
-  release-generation filesystem foundation exists, but copy-on-write normal
-  route publication and the active release overlay remain in progress
+- Status: superseded by [ADR 0011](0011-one-developer-operations.md)
 - Date: 2026-08-22
 - Decision owners: control-plane maintainers
 

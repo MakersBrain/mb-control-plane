@@ -79,4 +79,3 @@ jobs:
           build_image web       web    Dockerfile
           build_image paperless deploy Paperless.Dockerfile
           build_image backup    deploy Backup.Dockerfile
-          build_image postgres  deploy Postgres.Dockerfile

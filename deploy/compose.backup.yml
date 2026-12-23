@@ -1,0 +1,15 @@
+# Nightly encrypted S3 backups of every workshop. Servers always use this
+# overlay; in development `make dev BACKUP=1` adds it. Set the BACKUP_S3_*,
+# RESTORE_S3_*, BACKUP_AGE_RECIPIENT and BACKUP_ENCRYPTION_KEY_ID settings in
+# deploy/.env, and point WORKSPACE_RECOVERY_SECRET_SOURCE at a 0700 directory
+# holding the age identity as BACKUP_AGE_IDENTITY.
+services:
+  docker-driver:
+    environment:
+      BACKUP_AGE_IDENTITY_FILE: /run/mb-recovery-secrets/BACKUP_AGE_IDENTITY
+    volumes:
+      - ${WORKSPACE_RECOVERY_SECRET_SOURCE:?WORKSPACE_RECOVERY_SECRET_SOURCE is required for backups}:/run/mb-recovery-secrets:ro
+
+  worker:
+    environment:
+      CONTROL_BACKUP_SCHEDULER_ENABLED: "true"

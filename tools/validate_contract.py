@@ -3,8 +3,6 @@
 
 from __future__ import annotations
 
-import ast
-import hashlib
 import json
 import re
 import sys
@@ -480,14 +478,12 @@ def validate() -> list[str]:
     errors.extend(validate_secret_boundaries())
     try:
         spec = load_json(DEPLOY / "configuration-spec.json")
-        contract = load_json(DEPLOY / "release-contract.json")
-        schema = load_json(DEPLOY / "application-release.schema.json")
     except ValueError as error:
         return [str(error)]
 
     errors.extend(
         validate_runtime_environment(spec, (DEPLOY / "compose.yml").read_text(),
-            [(DEPLOY / "compose.workspace.yml").read_text()])
+            [(DEPLOY / "compose.backup.yml").read_text()])
     )
     errors.extend(
         validate_secret_mounts(
@@ -495,58 +491,6 @@ def validate() -> list[str]:
             [path.read_text() for path in sorted(DEPLOY.glob("compose*.yml"))],
         )
     )
-
-    if spec.get("required_environment") != contract.get("required_environment"):
-        errors.append("required_environment drift between config spec and release contract")
-    if spec.get("optional_environment") != contract.get("optional_environment"):
-        errors.append("optional_environment drift between config spec and release contract")
-
-    release_images = contract.get("images", {})
-    workflow_path = ROOT / ".github/workflows/release.yml"
-    workflow_text = workflow_path.read_text(encoding="utf-8")
-    built_images = set(
-        re.findall(r"(?m)^\s+build_image ([a-z0-9-]+)\s", workflow_text)
-    )
-
-    # Every image must say which repository signs it. Deployment refuses an
-    # image whose provenance the composed release record does not declare, so
-    # an undeclared entry here is a release that cannot be adopted.
-    OWN = "MakersBrain/mb-control-plane"
-    undeclared = sorted(
-        name for name, image in release_images.items()
-        if not isinstance(image, dict) or not image.get("source_repository")
-    )
-    if undeclared:
-        errors.append(f"images without a source_repository: {undeclared}")
-
-    # This repository's release workflow must build exactly the images the
-    # contract assigns to it -- no more, so it cannot claim another
-    # repository's provenance, and no fewer, so a release cannot quietly ship
-    # less than the contract promises.
-    owned = {
-        name for name, image in release_images.items()
-        if isinstance(image, dict) and image.get("source_repository") == OWN
-    }
-    if built_images != owned:
-        errors.append(
-            "release image delivery drift: "
-            f"missing={sorted(owned - built_images)} "
-            f"extra={sorted(built_images - owned)}"
-        )
-
-    # The qualification builder lives in mb-infra now, so this can no longer
-    # read it. The direction inverts: this repository *declares* the mandatory
-    # checks and infra proves its implementation matches, against the contract
-    # published with the release. All that can be checked here is that the
-    # declaration is well formed -- a promise nobody can act on is worse than
-    # no promise.
-    contracted_checks = contract.get("staging_qualification", {}).get("mandatory_checks")
-    if not isinstance(contracted_checks, list) or not contracted_checks:
-        errors.append("staging_qualification.mandatory_checks must be a non-empty list")
-    elif not all(isinstance(check, str) and check for check in contracted_checks):
-        errors.append("staging_qualification.mandatory_checks must be non-empty strings")
-    elif len(set(contracted_checks)) != len(contracted_checks):
-        errors.append("staging_qualification.mandatory_checks contains duplicates")
 
     startup_entrypoints = {
         "src/bin/control-api.rs": ["api", "mail_gateway"],
@@ -571,17 +515,14 @@ def validate() -> list[str]:
     # a deployment-contract audit of the embedded migration identifier.
     persistence = (CONTROL / "crates/control-persistence/src/lib.rs").read_text()
     embedded = re.search(r'EMBEDDED_SCHEMA_RELEASE:\s*&str\s*=\s*"([^"]+)"', persistence)
-    if embedded is None or contract.get("schema_release") != embedded.group(1):
-        errors.append("embedded schema release and release contract are inconsistent")
+    if embedded is None:
+        errors.append("persistence does not embed a schema release")
     elif not (CONTROL / "migrations" / f"{embedded.group(1)}.sql").is_file():
         errors.append("embedded schema release does not name a migration")
     else:
         migrations = sorted((CONTROL / "migrations").glob("[0-9][0-9][0-9][0-9]_*.sql"))
         if not migrations or migrations[-1].stem != embedded.group(1):
             errors.append("embedded schema release is not the newest forward migration")
-
-    if contract.get("schema_compatibility") != f"={contract.get('schema_release')}":
-        errors.append("schema compatibility must name the shipped schema release")
 
     source = set(spec.get("source_environment", []))
     defaults = set(spec.get("implicit_development_defaults", []))
@@ -602,22 +543,10 @@ def validate() -> list[str]:
     if missing_generated:
         errors.append(f"bootstrap does not generate declared settings: {missing_generated}")
 
-    contract_queues = set(contract["processes"]["workers"]["queues"])
-    if contract_queues != worker_queues():
-        errors.append(
-            "worker queue drift: "
-            f"contract={sorted(contract_queues)} source={sorted(worker_queues())}"
-        )
     if '"/usr/local/bin/control-worker"]' not in compose_service_block("worker"):
         errors.append("compose worker does not run the all-queue control-worker")
 
-    schema_ref = contract.get("application_release_schema")
-    if not isinstance(schema_ref, str) or not (DEPLOY / schema_ref).is_file():
-        errors.append("release contract application_release_schema is missing")
-    if schema.get("$schema") != "https://json-schema.org/draft/2020-12/schema":
-        errors.append("application release schema must use JSON Schema 2020-12")
-    observability = contract.get("observability", {})
-    alert_path = DEPLOY / str(observability.get("prometheus_rules", ""))
+    alert_path = DEPLOY / "prometheus-alerts.yml"
     if not alert_path.is_file():
         errors.append("observability Prometheus alert rules are missing")
     else:
@@ -633,27 +562,12 @@ def validate() -> list[str]:
         ):
             if metric not in alert_text:
                 errors.append(f"Prometheus rules do not cover required metric {metric}")
-    for runbook in observability.get("runbooks", []):
-        if not (DEPLOY / str(runbook)).resolve().is_file():
-            errors.append(f"observability runbook is missing: {runbook}")
-    allowed_labels = set(observability.get("privacy_safe_labels", []))
-    forbidden_labels = set(observability.get("forbidden_labels", []))
-    if allowed_labels & forbidden_labels:
-        errors.append("observability labels are both allowed and forbidden")
-
-    registry_contract = contract.get("capability_registry", {})
-    registry_path = DEPLOY / str(registry_contract.get("path", ""))
+    registry_path = DEPLOY / "capability-registry.json"
     try:
         registry = load_json(registry_path)
-        registry_bytes = registry_path.read_bytes()
     except (ValueError, OSError) as error:
         errors.append(f"capability registry is missing or invalid: {error}")
     else:
-        digest = hashlib.sha256(registry_bytes).hexdigest()
-        if registry_contract.get("sha256") != digest:
-            errors.append("capability registry digest does not match release contract")
-        if registry_contract.get("version") != registry.get("version"):
-            errors.append("capability registry version does not match release contract")
         entries = registry.get("capabilities", [])
         keys = {entry.get("key") for entry in entries if isinstance(entry, dict)}
         rust_keys = set(
@@ -707,7 +621,7 @@ def main() -> int:
         for error in errors:
             print(f"contract error: {error}", file=sys.stderr)
         return 1
-    print("control-plane configuration and release contracts are consistent")
+    print("control-plane configuration contract is consistent")
     return 0
 
 

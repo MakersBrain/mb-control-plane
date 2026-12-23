@@ -13,7 +13,7 @@ x-migration-env: &migration-env
   OTEL_TRACES_SAMPLER: ${OTEL_TRACES_SAMPLER:-parentbased_traceidratio}
   OTEL_TRACES_SAMPLER_ARG: ${OTEL_TRACES_SAMPLER_ARG:-0.1}
 x-worker: &worker
-  image: mb-control:local
+  image: ${CONTROL_IMAGE:-mb-control:local}
   build: {context: ..}
   # The driver writes root-owned 0640 tenant secrets; workers join only the
   # container root group so they can read the shared volume without being root.
@@ -30,7 +30,7 @@ x-worker-env: &worker-env
 
 services:
   document-extraction:
-    image: mb-control:local
+    image: ${CONTROL_IMAGE:-mb-control:local}
     build: {context: ..}
     command: ["/usr/local/bin/document-extraction-broker"]
     environment:
@@ -88,7 +88,7 @@ services:
     restart: unless-stopped
 
   mb-invoice-extract:
-    image: mb-control:local
+    image: ${CONTROL_IMAGE:-mb-control:local}
     build: {context: ..}
     profiles: ["tools"]
     entrypoint: ["/usr/local/bin/mb-invoice-extract"]
@@ -192,7 +192,7 @@ services:
     restart: unless-stopped
 
   control-migrate:
-    image: mb-control:local
+    image: ${CONTROL_IMAGE:-mb-control:local}
     build: {context: ..}
     command: ["/usr/local/bin/control-migrate"]
     environment:
@@ -231,7 +231,7 @@ services:
     restart: "no"
 
   control-api:
-    image: mb-control:local
+    image: ${CONTROL_IMAGE:-mb-control:local}
     build: {context: ..}
     environment:
       CONTROL_DATABASE_URL: "@/run/secrets/control_app_database_url"
@@ -294,6 +294,7 @@ services:
     restart: unless-stopped
 
   control-web:
+    image: ${CONTROL_WEB_IMAGE:-mb-control-web:local}
     build:
       context: ../web
       secrets: [npmrc]
@@ -307,7 +308,7 @@ services:
     restart: unless-stopped
 
   paperless-image:
-    image: mb-control-paperless:local
+    image: ${PAPERLESS_IMAGE:-mb-control-paperless:local}
     build:
       context: .
       dockerfile: Paperless.Dockerfile
@@ -315,7 +316,7 @@ services:
     restart: "no"
 
   backup-image:
-    image: mb-control-backup:local
+    image: ${BACKUP_IMAGE:-mb-control-backup:local}
     build:
       context: .
       dockerfile: Backup.Dockerfile
@@ -323,7 +324,7 @@ services:
     restart: "no"
 
   docker-driver:
-    image: mb-control:local
+    image: ${CONTROL_IMAGE:-mb-control:local}
     build: {context: ..}
     user: "0:0"
     command: ["/usr/local/bin/control-driver"]
@@ -343,7 +344,7 @@ services:
       DRIVER_ODOO_POSTGRES_PASSWORD: "@/run/secrets/odoo_postgres_password"
       DRIVER_ODOO_BRIDGE_TOKEN: "@/run/secrets/odoo_bridge_token"
       DRIVER_POSTGRES_IMAGE: postgres:17-alpine@sha256:742f40ea20b9ff2ff31db5458d127452988a2164df9e17441e191f3b72252193
-      DRIVER_PAPERLESS_IMAGE: mb-control-paperless:local
+      DRIVER_PAPERLESS_IMAGE: ${PAPERLESS_IMAGE:-mb-control-paperless:local}
       DRIVER_WORKSPACE_NAMESPACE: ${WORKSPACE_DOCKER_NAMESPACE:-mb-control}
       DRIVER_RUNTIME_NETWORK: ${WORKSPACE_DOCKER_NAMESPACE:-mb-control}-runtime
       DRIVER_ODOO_VOLUME: ${WORKSPACE_DOCKER_NAMESPACE:-mb-control}-odoo-data
@@ -352,7 +353,7 @@ services:
       DRIVER_BACKUP_VOLUME: ${WORKSPACE_DOCKER_NAMESPACE:-mb-control}-backups
       DRIVER_ODOO_DATA_ROOT: /odoo-data
       DRIVER_BACKUP_ROOT: /backups
-      DRIVER_BACKUP_AGENT_IMAGE: mb-control-backup:local
+      DRIVER_BACKUP_AGENT_IMAGE: ${BACKUP_IMAGE:-mb-control-backup:local}
       BACKUP_S3_BUCKET: ${BACKUP_S3_BUCKET:-}
       BACKUP_S3_ENDPOINT: ${BACKUP_S3_ENDPOINT:-}
       BACKUP_S3_REGION: ${BACKUP_S3_REGION:-}
@@ -365,7 +366,7 @@ services:
       BACKUP_ENCRYPTION_KEY_ID: ${BACKUP_ENCRYPTION_KEY_ID:-}
       BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-}
       # Each workshop with Paperless gets its own Redis container from this image.
-      DRIVER_REDIS_IMAGE: redis:7-alpine
+      DRIVER_REDIS_IMAGE: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
       DRIVER_SECRET_ROOT: /run/mb-secrets
       DRIVER_ODOO_CLIENT_SECRET_ROOT: /run/mb-odoo-client-secrets
       DRIVER_PAPERLESS_CLIENT_SECRET_ROOT: /run/mb-paperless-client-secrets
@@ -384,7 +385,7 @@ services:
       DRIVER_OIDC_ISSUER: http://rauthy.localhost:${RAUTHY_HTTP_PORT:-8092}/auth/v1
       DRIVER_TENANT_DOMAIN: ${PUBLIC_DOMAIN:-localhost}
       DRIVER_PUBLIC_SCHEME: http
-      DRIVER_ENVIRONMENT: development
+      DRIVER_ENVIRONMENT: ${DRIVER_ENVIRONMENT:-development}
       DRIVER_PUBLIC_PORT: ${ODOO_HTTP_PORT:-8169}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock

@@ -99,6 +99,15 @@ impl WorkerProcessError {
 }
 
 fn startup_error(error: WorkerConfigError) -> WorkerProcessError {
+    // Telemetry is not running yet. These messages name settings, never values.
+    let detail = match &error {
+        WorkerConfigError::Secret(source) => format!("{error}: {source}"),
+        _ => error.to_string(),
+    };
+    eprintln!(
+        "{}",
+        serde_json::json!({"level": "ERROR", "service": SERVICE_NAME, "message": detail})
+    );
     match error {
         WorkerConfigError::DatabaseAdapter => WorkerProcessError::Database,
         WorkerConfigError::Telemetry => WorkerProcessError::Telemetry,

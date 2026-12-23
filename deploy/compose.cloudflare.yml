@@ -24,14 +24,11 @@ services:
       CONTROL_OIDC_DISCOVERY_URL: http://rauthy:8092/auth/v1/.well-known/openid-configuration
       CONTROL_TENANT_DOMAIN: ${PUBLIC_DOMAIN}
 
+  # The same web image serves every domain: generate-local-config.sh writes the
+  # public URLs into runtime-config.js, which the page loads before the app.
   control-web:
-    build:
-      args:
-        VITE_CONTROL_API_URL: https://control-api.${PUBLIC_DOMAIN}
-        VITE_OIDC_ISSUER: https://auth.${PUBLIC_DOMAIN}/auth/v1
-        VITE_OIDC_CLIENT_ID: mb-members
-        VITE_OIDC_REDIRECT_URI: https://control.${PUBLIC_DOMAIN}/oauth/callback
-        VITE_ACCOUNT_URL: https://auth.${PUBLIC_DOMAIN}
+    volumes:
+      - ./secrets/web/runtime-config.js:/usr/share/nginx/html/runtime-config.js:ro
 
   docker-driver:
     environment:
@@ -42,6 +39,7 @@ services:
 
   worker:
     environment:
+      CONTROL_PUBLIC_ORIGIN: https://control.${PUBLIC_DOMAIN}/
       CONTROL_RAUTHY_ADMIN_URL: https://auth.${PUBLIC_DOMAIN}/auth/v1/
 
   cloudflared:

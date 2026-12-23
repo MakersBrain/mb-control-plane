@@ -131,7 +131,9 @@ public_der=$(openssl pkey -in "$invitation_private" -pubout -outform DER | opens
 private_der=$(openssl pkey -in "$invitation_private" -outform DER | openssl base64 -A)
 printf '{"keys":{"%s":"%s"}}\n' "$invitation_key_id" "$private_der" > "$invitation_private_keys"
 printf '{"keys":{"%s":"%s"}}\n' "$invitation_key_id" "$public_der" > "$invitation_public"
-chmod 0600 "$invitation_private" "$invitation_private_keys"
+# Containers read the mounted key ring as their own user; the directory stays 0700.
+chmod 0600 "$invitation_private"
+chmod 0444 "$invitation_private_keys"
 chmod 0644 "$invitation_public"
 
 {

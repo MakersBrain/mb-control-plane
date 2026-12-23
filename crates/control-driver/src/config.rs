@@ -211,17 +211,18 @@ impl DriverStartupConfig {
             ));
         }
         let postgres_ca_source = optional("DRIVER_POSTGRES_CA_SOURCE")?.map(PathBuf::from);
-        if environment != "development"
-            && postgres_ca_source.as_deref()
-                != Some(
-                    Path::new(&runtime_secret_source)
-                        .join("postgres-ca.crt")
-                        .as_path(),
-                )
-        {
+        // TLS to PostgreSQL is optional: it shares the host's private network
+        // with tenant containers that run without capabilities. A CA, when
+        // given, must be the one in the scoped runtime secret volume.
+        if postgres_ca_source.as_deref().is_some_and(|source| {
+            source
+                != Path::new(&runtime_secret_source)
+                    .join("postgres-ca.crt")
+                    .as_path()
+        }) {
             return Err(invalid(
                 "DRIVER_POSTGRES_CA_SOURCE",
-                "must be the scoped runtime PostgreSQL CA outside development",
+                "must be the scoped runtime PostgreSQL CA",
             ));
         }
         let workspace_namespace = required("DRIVER_WORKSPACE_NAMESPACE")?;

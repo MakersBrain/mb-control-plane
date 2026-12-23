@@ -473,12 +473,14 @@
       "control_app_database_url",
       "control_internal_token",
       "control_mail_event_token",
+      "control_mail_scw_secret_key",
       "control_metrics_token",
       "control_privacy_export_key",
       "control_release_publish_token",
       "control_tenant_api_database_url",
       "deployment_driver_token",
-      "document_extraction_token"
+      "document_extraction_token",
+      "mail_webhook_token"
     ],
     "dev-seed": [
       "postgres_superuser_password"
@@ -496,18 +498,6 @@
       "restore_s3_secret_access_key",
       "backup_age_recipient",
       "control_rauthy_deployment_key"
-    ],
-    "minio": [
-      "minio_root_user",
-      "minio_root_password"
-    ],
-    "minio-init": [
-      "minio_root_user",
-      "minio_root_password",
-      "backup_s3_access_key_id",
-      "backup_s3_secret_access_key",
-      "restore_s3_access_key_id",
-      "restore_s3_secret_access_key"
     ],
     "worker": [
       "control_app_database_url",
@@ -588,7 +578,10 @@
       "CONTROL_MAIL_SCW_SECRET_KEY",
       "CONTROL_MAIL_SNS_TOPIC_ARN"
     ],
-    "mail_delivery": ["CONTROL_MAIL_WEBHOOK_URL", "CONTROL_MAIL_WEBHOOK_TOKEN"],
+    "mail_delivery": [
+      "CONTROL_MAIL_WEBHOOK_URL",
+      "CONTROL_MAIL_WEBHOOK_TOKEN"
+    ],
     "paperless": [
       "DRIVER_PAPERLESS_IMAGE"
     ],
@@ -731,7 +724,16 @@
     "WORKSPACE_RECOVERY_SECRET_SOURCE",
     "WORKSPACE_SECRET_ROOT",
     "POSTGRES_SUPERUSER_PASSWORD",
-    "WORKSPACE"
+    "CONTROL_IMAGE",
+    "CONTROL_WEB_IMAGE",
+    "PAPERLESS_IMAGE",
+    "BACKUP_IMAGE",
+    "DRIVER_ENVIRONMENT",
+    "MAIL_SCW_DOMAIN_ID",
+    "MAIL_FROM_EMAIL",
+    "MAIL_FROM_NAME",
+    "MAIL_GATEWAY_PORT",
+    "MAIL_ALLOWED_RECIPIENTS"
   ],
   "secrets": [
     "CONTROL_DATABASE_URL",
