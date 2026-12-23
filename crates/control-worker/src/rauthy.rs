@@ -400,14 +400,15 @@ mod tests {
 
         let delayed = MockServer::start().await;
         Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(100)))
-            // The 10 ms client timeout may fire before the server records
-            // the request; the outcome must be unknown either way.
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
+            // The client timeout must fire while the response is awaited, not
+            // while connecting: a 10 ms budget could run out during the
+            // connect on a loaded runner, which is a different outcome.
             .expect(0..=1)
             .mount(&delayed)
             .await;
         assert_eq!(
-            client(&delayed, Duration::from_millis(10))
+            client(&delayed, Duration::from_millis(250))
                 .revoke_sessions("subject-1", &W3cTraceContext::default())
                 .await,
             Err(IntegrationError::UnknownOutcome)

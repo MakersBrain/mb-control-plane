@@ -198,8 +198,9 @@ dependency on every clean start.
 ## Servers
 
 Staging and production run the same Compose files as development, from images
-that `.github/workflows/release.yml` builds and pushes tagged with the commit
-SHA. A host keeps one directory holding `deploy/` from the commit it runs plus
+tagged with the commit SHA. CI publishes them on main: "Signup to trial" pushes
+the images it has just tested, and "Publish images" tags them with the SHA once
+every job passed, so a tagged commit is one whose whole CI was green. A host keeps one directory holding `deploy/` from the commit it runs plus
 its own `deploy/.env` and `deploy/secrets/`, which mb-infra writes from
 Infisical. `deploy/server.sh` does the rest:
 
