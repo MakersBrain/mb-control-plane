@@ -953,97 +953,6 @@ fn route_projection_parent_policy_is_function_only() {
     assert!(migration.contains("revoke all on table control.workshop_route_projections, control.workshop_route_projection_state"));
 }
 
-async fn assert_route_projection_parent_rls(owner_store: &Store) {
-    let identity = "control.read_workshop_route_projection_disposition(uuid,bigint,text)";
-    let metadata = sqlx::query_as::<_, (bool, bool, Vec<String>, bool)>(
-        "select procedure.prosecdef,
-                coalesce(procedure.proconfig,'{}'::text[])
-                    @> array['search_path=pg_catalog, control'],
-                coalesce(array_agg(role_name order by role_name)
-                    filter (where has_function_privilege(role_name,procedure.oid,'EXECUTE')),
-                    '{}'),
-                not exists(
-                    select 1 from aclexplode(coalesce(
-                        procedure.proacl,acldefault('f',procedure.proowner)
-                    )) privilege
-                    where privilege.grantee=0 and privilege.privilege_type='EXECUTE'
-                )
-           from pg_proc procedure
-           join pg_namespace namespace on namespace.oid=procedure.pronamespace
-          cross join unnest($2::text[]) role_name
-          where namespace.nspname='control' and procedure.oid=$1::regprocedure
-          group by procedure.oid",
-    )
-    .bind(identity)
-    .bind(RUNTIME_ROLES)
-    .fetch_one(owner_store.pool())
-    .await
-    .unwrap();
-    assert!(metadata.0 && metadata.1 && metadata.3);
-    assert_eq!(metadata.2, vec!["control_driver_ledger"]);
-
-    let relations = sqlx::query_as::<_, (String, bool, bool, Vec<String>)>(
-        "select relation.relname::text,relation.relrowsecurity,relation.relforcerowsecurity,
-                coalesce(array_agg(policy.policyname order by policy.policyname)
-                    filter (where policy.policyname is not null),'{}')
-           from pg_class relation
-           join pg_namespace namespace on namespace.oid=relation.relnamespace
-           left join pg_policies policy
-             on policy.schemaname=namespace.nspname and policy.tablename=relation.relname
-          where namespace.nspname='control'
-            and relation.relname=any($1::text[])
-          group by relation.relname,relation.relrowsecurity,relation.relforcerowsecurity
-          order by relation.relname",
-    )
-    .bind([
-        "workshop_route_projection_state",
-        "workshop_route_projections",
-    ])
-    .fetch_all(owner_store.pool())
-    .await
-    .unwrap();
-    assert_eq!(relations.len(), 2);
-    for (table, enabled, forced, policies) in relations {
-        assert!(enabled && forced, "{table} must force RLS");
-        let owner_policy = match table.as_str() {
-            "workshop_route_projections" => "workshop_route_projections_migration_owner",
-            "workshop_route_projection_state" => "workshop_route_projection_state_migration_owner",
-            _ => unreachable!(),
-        };
-        assert!(
-            policies.is_empty() || policies == vec![owner_policy],
-            "{table} must expose no runtime policy"
-        );
-    }
-
-    let privileges = sqlx::query_as::<_, (String, String, String)>(
-        "select role_name,table_name,privilege
-           from unnest($1::text[]) role_name
-          cross join unnest($2::text[]) table_name
-          cross join unnest(array['SELECT','INSERT','UPDATE','DELETE']::text[]) privilege
-          where has_table_privilege(role_name,'control.'||table_name,privilege)
-          order by role_name,table_name,privilege",
-    )
-    .bind(RUNTIME_ROLES)
-    .bind([
-        "workshop_route_projection_state",
-        "workshop_route_projections",
-    ])
-    .fetch_all(owner_store.pool())
-    .await
-    .unwrap();
-    assert!(privileges.is_empty());
-
-    let mut direct = owner_store.begin().await.unwrap();
-    set_local_role(&mut direct, "control_driver_ledger").await;
-    let denied = sqlx::query("select workshop_id from control.workshop_route_projections limit 1")
-        .execute(&mut *direct)
-        .await
-        .expect_err("the driver must use the exact projection lookup capability");
-    assert_insufficient_privilege(denied, "direct route projection read");
-    direct.rollback().await.unwrap();
-}
-
 fn database_url(admin_url: &str, database: &str) -> String {
     let mut url = url::Url::parse(admin_url).expect("CONTROL_TEST_ADMIN_URL must be a URL");
     url.set_path(database);
@@ -2188,23 +2097,6 @@ async fn assert_recovery_point_stale_worker_grants_removed(owner_store: &Store, 
     .await
     .unwrap();
     assert_eq!(privileges, (false, false, false, false));
-
-    let bounded_release_review = sqlx::query_as::<_, (bool, bool)>(
-        "select procedure.prosecdef,
-                has_function_privilege('control_release_worker',procedure.oid,'execute')
-           from pg_proc procedure
-           join pg_namespace namespace on namespace.oid=procedure.pronamespace
-          where namespace.nspname='control'
-            and procedure.oid='control.review_interrupted_immutable_release_runtime_observation(uuid,bigint,uuid,integer,text,text,text)'::regprocedure",
-    )
-    .fetch_one(owner_store.pool())
-    .await
-    .unwrap();
-    assert_eq!(
-        bounded_release_review,
-        (true, true),
-        "release review must retain only its bounded SECURITY DEFINER capability"
-    );
 
     for (role, operation) in [
         ("control_release_worker", "select"),
@@ -3660,42 +3552,9 @@ async fn assert_recovery_point_rls(
     driver_store.pool().close().await;
 }
 
-async fn seed_platform_capability_release(
-    owner_store: &Store,
-    status: &str,
-    marker: char,
-) -> String {
-    let release_id = format!("odoo-2026.08.24-{}", Uuid::new_v4().simple());
-    let digest = |value: char| format!("sha256:{}", value.to_string().repeat(64));
-    sqlx::query(
-        "insert into control.application_releases(
-           id,source_commit,odoo_version,odoo_subject_digest,extension_subject_digest,
-           odoo_runtime,extension_bundle,pair_qualifications,manifest_digest,addon_versions,
-           compatibility,bridge_contract,schema_epoch,change_class,required_postconditions,
-           manifest,signature_bundle_ref,extension_signature_ref,sbom_ref,published_at,status,
-           publication_idempotency_key,publication_request_digest
-         ) values($1,$2,'19.0',$3,$4,'{}','{}','[{}]',$5,'{}','{}','>=3.2.0,<4.0.0',1,'A','[]',
-           jsonb_build_object('capability_registry_version',1),
-           'oci://signature','oci://extension-signature','oci://sbom',now(),$6,$7,$8)",
-    )
-    .bind(&release_id)
-    .bind(marker.to_string().repeat(40))
-    .bind(digest(marker))
-    .bind(digest(char::from_u32(marker as u32 + 1).unwrap()))
-    .bind(digest(char::from_u32(marker as u32 + 2).unwrap()))
-    .bind(status)
-    .bind(format!("platform-capability:{release_id}"))
-    .bind(vec![marker as u8; 32])
-    .execute(owner_store.pool())
-    .await
-    .unwrap();
-    release_id
-}
-
 async fn assert_platform_recovery_point_capabilities(
     owner_store: &Store,
     deletion_workshop: Uuid,
-    release_workshop: Uuid,
     requested_by: Uuid,
 ) {
     let privileges = sqlx::query_as::<_, (bool, bool, bool, bool)>(
@@ -3710,10 +3569,7 @@ async fn assert_platform_recovery_point_capabilities(
     .unwrap();
     assert_eq!(privileges, (true, false, false, false));
 
-    for identity in [
-        "control.insert_platform_deletion_recovery_point(uuid,uuid,uuid,uuid)",
-        "control.insert_platform_release_recovery_point(uuid,uuid,uuid,uuid,uuid,text)",
-    ] {
+    for identity in ["control.insert_platform_deletion_recovery_point(uuid,uuid,uuid,uuid)"] {
         let metadata = sqlx::query_as::<_, (bool, bool, bool, bool, bool)>(
             "select procedure.prosecdef,
                     coalesce(procedure.proconfig,'{}'::text[])
@@ -3855,132 +3711,15 @@ async fn assert_platform_recovery_point_capabilities(
         .unwrap()
     );
 
-    let (release_database, database_ref) = sqlx::query_as::<_, (Uuid, String)>(
-        "select id,database_ref from control.odoo_databases
-          where workshop_id=$1 and kind='primary' and deleted_at is null",
-    )
-    .bind(release_workshop)
-    .fetch_one(owner_store.pool())
-    .await
-    .unwrap();
-    let source_release = seed_platform_capability_release(owner_store, "active", 'a').await;
-    let target_release = seed_platform_capability_release(owner_store, "prepared", 'd').await;
-    sqlx::query(
-        "insert into control.tenant_release_adoptions(
-           id,workshop_id,database_id,release_id,registry_version,state,target_schema_epoch
-         ) values($1,$2,$3,$4,1,'active',1)",
-    )
-    .bind(Uuid::new_v4())
-    .bind(release_workshop)
-    .bind(release_database)
-    .bind(&source_release)
-    .execute(owner_store.pool())
-    .await
-    .unwrap();
-    let release_operation = Uuid::new_v4();
-    sqlx::query(
-        "insert into control.operations(
-           id,kind,queue,payload,requested_by,correlation_id,idempotency_key
-         ) values($1,'odoo.release.adopt','release-adoption',$2,$3,$4,$5)",
-    )
-    .bind(release_operation)
-    .bind(serde_json::json!({
-        "release_id": target_release,
-        "phase": "adopt",
-        "confirmation": target_release,
-    }))
-    .bind(requested_by)
-    .bind(Uuid::new_v4())
-    .bind(format!("platform-capability-release:{release_operation}"))
-    .execute(owner_store.pool())
-    .await
-    .unwrap();
-    let fleet_run = Uuid::new_v4();
-    let generation = sqlx::query_scalar::<_, i64>(
-        "select coalesce(max(fleet_generation),0)+1 from control.release_fleet_runs",
-    )
-    .fetch_one(owner_store.pool())
-    .await
-    .unwrap();
-    sqlx::query(
-        "insert into control.release_fleet_runs(
-           id,release_id,operation_id,fleet_generation,state,tenant_snapshot,canary_workshop_id
-         ) values($1,$2,$3,$4,'preparing',$5,$6)",
-    )
-    .bind(fleet_run)
-    .bind(&target_release)
-    .bind(release_operation)
-    .bind(generation)
-    .bind(serde_json::json!([{
-        "workshop_id": release_workshop,
-        "database_id": release_database,
-        "database_ref": database_ref,
-        "paperless_enabled": false,
-    }]))
-    .bind(release_workshop)
-    .execute(owner_store.pool())
-    .await
-    .unwrap();
-    let release_recovery = Uuid::new_v4();
-    let mut release_tx = owner_store.begin().await.unwrap();
-    set_local_role(&mut release_tx, "control_api").await;
-    let returned = sqlx::query_as::<_, (Uuid, Option<String>)>(
-        "select recovery_id,source_release_id
-           from control.insert_platform_release_recovery_point($1,$2,$3,$4,$5,$6)",
-    )
-    .bind(release_recovery)
-    .bind(fleet_run)
-    .bind(release_workshop)
-    .bind(release_database)
-    .bind(release_operation)
-    .bind(&target_release)
-    .fetch_one(&mut *release_tx)
-    .await
-    .unwrap();
-    assert_eq!(returned, (release_recovery, Some(source_release.clone())));
-    let derived = sqlx::query_as::<_, (Uuid, Vec<String>, Option<String>, String)>(
-        "select requested_by,component_scope,source_release,label
-           from control.workshop_recovery_points where id=$1",
-    )
-    .bind(release_recovery)
-    .fetch_one(&mut *release_tx)
-    .await
-    .unwrap();
-    assert_eq!(
-        derived,
-        (
-            requested_by,
-            vec!["odoo".to_owned()],
-            Some(source_release),
-            format!("Pre-release recovery for {target_release}"),
-        )
-    );
-    release_tx.rollback().await.unwrap();
-    assert!(
-        !sqlx::query_scalar::<_, bool>(
-            "select exists(select 1 from control.workshop_recovery_points where id=$1)",
-        )
-        .bind(release_recovery)
-        .fetch_one(owner_store.pool())
-        .await
-        .unwrap()
-    );
-
-    for call in [
-        "select control.insert_platform_deletion_recovery_point($1,$2,$3,$4)",
-        "select * from control.insert_platform_release_recovery_point($1,$2,$3,$4,$5,$6)",
-    ] {
+    for call in ["select control.insert_platform_deletion_recovery_point($1,$2,$3,$4)"] {
         let mut tx = owner_store.begin().await.unwrap();
         set_local_role(&mut tx, "control_api").await;
         let random = Uuid::new_v4();
-        let mut query = sqlx::query(call)
+        let query = sqlx::query(call)
             .bind(random)
             .bind(Uuid::new_v4())
             .bind(Uuid::new_v4())
             .bind(Uuid::new_v4());
-        if call.contains("release_recovery") {
-            query = query.bind(Uuid::new_v4()).bind("missing-release");
-        }
         let error = query
             .execute(&mut *tx)
             .await
@@ -4065,107 +3804,7 @@ fn assert_insufficient_privilege(error: sqlx::Error, operation: &str) {
     );
 }
 
-async fn assert_fleet_recovery_read_capabilities(
-    admin_url: &str,
-    database: &str,
-    owner_store: &Store,
-) {
-    for identity in [
-        "control.read_release_driver_tenants(uuid,text,uuid,uuid,integer,text,uuid,uuid,uuid,bigint)",
-        "control.read_release_reconciliation_tenants(uuid,uuid,uuid,uuid,text,uuid,uuid,uuid,bigint)",
-    ] {
-        let metadata = sqlx::query_as::<_, (bool, bool, bool, bool, bool)>(
-            "select procedure.prosecdef,
-                    coalesce(procedure.proconfig,'{}'::text[])
-                        @> array['search_path=pg_catalog, control'],
-                    has_function_privilege('control_driver_ledger',procedure.oid,'EXECUTE'),
-                    has_function_privilege('control_api',procedure.oid,'EXECUTE'),
-                    not exists(
-                        select 1
-                          from aclexplode(coalesce(
-                              procedure.proacl,
-                              acldefault('f',procedure.proowner)
-                          )) privilege
-                         where privilege.grantee=0
-                           and privilege.privilege_type='EXECUTE'
-                    )
-               from pg_proc procedure
-               join pg_namespace namespace on namespace.oid=procedure.pronamespace
-              where namespace.nspname='control' and procedure.oid=$1::regprocedure",
-        )
-        .bind(identity)
-        .fetch_one(owner_store.pool())
-        .await
-        .unwrap();
-        assert_eq!(
-            metadata,
-            (true, true, true, false, true),
-            "{identity} must remain an exact fixed-path driver-only capability"
-        );
-    }
-
-    let driver_url = login_database_url(
-        admin_url,
-        database,
-        "control_driver_ledger",
-        "driver-ledger-isolation-password",
-    );
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&driver_url)
-        .await
-        .unwrap();
-
-    let driver_error = sqlx::query(
-        "select * from control.read_release_driver_tenants(
-            $1,$2,$3,$4,$5,$6,$7,$8,$9,$10
-         )",
-    )
-    .bind(Uuid::new_v4())
-    .bind("missing-release")
-    .bind(Uuid::new_v4())
-    .bind(Uuid::new_v4())
-    .bind(1_i32)
-    .bind("missing-lease-owner")
-    .bind(Uuid::new_v4())
-    .bind(Uuid::new_v4())
-    .bind(Uuid::new_v4())
-    .bind(1_i64)
-    .execute(&pool)
-    .await
-    .expect_err("a forged live release-driver identity must fail closed");
-    assert_insufficient_privilege(driver_error, "forged release-driver recovery read");
-
-    let reconciliation_error = sqlx::query(
-        "select * from control.read_release_reconciliation_tenants(
-            $1,$2,$3,$4,$5,$6,$7,$8,$9
-         )",
-    )
-    .bind(Uuid::new_v4())
-    .bind(Uuid::new_v4())
-    .bind(Uuid::new_v4())
-    .bind(Uuid::new_v4())
-    .bind("missing-release")
-    .bind(Uuid::new_v4())
-    .bind(Uuid::new_v4())
-    .bind(Uuid::new_v4())
-    .bind(1_i64)
-    .execute(&pool)
-    .await
-    .expect_err("a forged release-reconciliation identity must fail closed");
-    assert_insufficient_privilege(
-        reconciliation_error,
-        "forged release-reconciliation recovery read",
-    );
-    pool.close().await;
-}
-
-async fn assert_production_driver_ledger_grants(
-    admin_url: &str,
-    database: &str,
-    owner_store: &Store,
-    workshop: Uuid,
-) {
+async fn assert_production_driver_ledger_grants(admin_url: &str, database: &str, workshop: Uuid) {
     let driver_url = login_database_url(
         admin_url,
         database,
@@ -4203,190 +3842,6 @@ async fn assert_production_driver_ledger_grants(
         "initial state must come only from the database default"
     );
 
-    for (function, arguments) in [
-        (
-            "admit_release_driver_operation",
-            "uuid,integer,text,text,text,uuid,text,uuid,uuid,uuid,integer",
-        ),
-        (
-            "renew_release_driver_lease",
-            "uuid,uuid,integer,text,uuid,uuid,uuid,bigint,integer",
-        ),
-        (
-            "finish_release_driver_operation",
-            "uuid,uuid,uuid,uuid,bigint,text,jsonb,text",
-        ),
-        (
-            "admit_initial_release_reconciliation",
-            "uuid,integer,text,text,text,text,uuid,uuid,integer",
-        ),
-        (
-            "finish_initial_release_reconciliation",
-            "uuid,uuid,uuid,text,jsonb",
-        ),
-    ] {
-        let identity = format!("control.{function}({arguments})");
-        let metadata = sqlx::query_as::<_, (bool, bool, bool, bool, bool)>(
-            "select procedure.prosecdef,
-                    coalesce(procedure.proconfig,'{}'::text[])
-                        @> array['search_path=pg_catalog, control'],
-                    has_function_privilege('control_driver_ledger',procedure.oid,'EXECUTE'),
-                    not exists(
-                        select 1
-                          from aclexplode(coalesce(
-                              procedure.proacl,
-                              acldefault('f',procedure.proowner)
-                          )) privilege
-                         where privilege.grantee=0
-                           and privilege.privilege_type='EXECUTE'
-                    ),
-                    has_function_privilege('control_api',procedure.oid,'EXECUTE')
-               from pg_proc procedure
-               join pg_namespace namespace on namespace.oid=procedure.pronamespace
-              where namespace.nspname='control' and procedure.oid=$1::regprocedure",
-        )
-        .bind(&identity)
-        .fetch_one(owner_store.pool())
-        .await
-        .unwrap();
-        assert!(metadata.0, "{identity} must remain SECURITY DEFINER");
-        assert!(
-            metadata.1,
-            "{identity} must pin search_path to pg_catalog, control"
-        );
-        assert!(
-            metadata.2,
-            "the production driver identity must execute {identity}"
-        );
-        assert!(metadata.3, "PUBLIC execute must be revoked from {identity}");
-        assert!(
-            !metadata.4,
-            "an unrelated production identity must not execute {identity}"
-        );
-    }
-
-    let direct_insert = sqlx::query(
-        "insert into control.deployment_driver_resource_leases(resource_key) values('runtime/shared-odoo')",
-    )
-    .execute(&pool)
-    .await
-    .expect_err("the driver must not directly insert a shared-runtime lease");
-    assert_insufficient_privilege(direct_insert, "direct release-lease insert");
-    let direct_update = sqlx::query(
-        "update control.deployment_driver_resource_leases set updated_at=now() where resource_key='runtime/shared-odoo'",
-    )
-    .execute(&pool)
-    .await
-    .expect_err("the driver must not directly update a shared-runtime lease");
-    assert_insufficient_privilege(direct_update, "direct release-lease update");
-    let direct_delete = sqlx::query(
-        "delete from control.deployment_driver_resource_leases where resource_key='runtime/shared-odoo'",
-    )
-    .execute(&pool)
-    .await
-    .expect_err("the driver must not directly delete a shared-runtime lease");
-    assert_insufficient_privilege(direct_delete, "direct release-lease delete");
-    let direct_reconciliation_read =
-        sqlx::query("select id from control.release_driver_reconciliations limit 1")
-            .execute(&pool)
-            .await
-            .expect_err("the driver must use fenced release reconciliation functions");
-    assert_insufficient_privilege(
-        direct_reconciliation_read,
-        "direct release reconciliation read",
-    );
-
-    let control_operation = Uuid::new_v4();
-    let release_id = format!("role-test-{}", Uuid::new_v4().simple());
-    let control_lease_owner = format!("release-role-test-{}", Uuid::new_v4());
-    sqlx::query(
-        "insert into control.operations(
-             id,kind,queue,workshop_id,payload,correlation_id,idempotency_key,
-             state,attempt,leased_by,lease_expires_at
-         ) values(
-             $1,'odoo.release.adopt','release-adoption',null,$2,$3,$4,
-             'in_flight',1,$5,now()+interval '10 minutes'
-         )",
-    )
-    .bind(control_operation)
-    .bind(serde_json::json!({"phase":"preflight","release_id":&release_id}))
-    .bind(Uuid::new_v4())
-    .bind(format!("release-driver-role:{control_operation}"))
-    .bind(&control_lease_owner)
-    .execute(owner_store.pool())
-    .await
-    .unwrap();
-    let idempotency_key = format!("release-driver-role:{}", Uuid::new_v4());
-    let target_key = format!("initial/{release_id}");
-    let request_digest = "5".repeat(64);
-    let instance_owner = Uuid::new_v4();
-    let execution_token = Uuid::new_v4();
-    let resource_lease_token = Uuid::new_v4();
-    let admitted = sqlx::query_as::<
-        _,
-        (
-            String,
-            Option<Uuid>,
-            Option<i64>,
-            Option<serde_json::Value>,
-            Option<Vec<Uuid>>,
-        ),
-    >(
-        "select outcome,driver_operation_id,fence_token,stored_response,reserved_workshops
-           from control.admit_release_driver_operation($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
-    )
-    .bind(control_operation)
-    .bind(1_i32)
-    .bind(&control_lease_owner)
-    .bind(&idempotency_key)
-    .bind(&target_key)
-    .bind(Option::<Uuid>::None)
-    .bind(&request_digest)
-    .bind(instance_owner)
-    .bind(execution_token)
-    .bind(resource_lease_token)
-    .bind(120_i32)
-    .fetch_one(&pool)
-    .await
-    .expect("the production driver role must invoke the reviewed function");
-    // This characterization database already contains workshops, so the
-    // initial-release precondition must refuse effects after privilege checks.
-    assert_eq!(admitted.0, "fleet_not_empty");
-    assert!(admitted.1.is_none());
-    assert!(admitted.2.is_some());
-    assert!(admitted.3.is_none());
-    assert_eq!(admitted.4, Some(Vec::new()));
-
-    let unknown_driver_operation = Uuid::new_v4();
-    let renewed: bool =
-        sqlx::query_scalar("select control.renew_release_driver_lease($1,$2,$3,$4,$5,$6,$7,$8,$9)")
-            .bind(unknown_driver_operation)
-            .bind(control_operation)
-            .bind(1_i32)
-            .bind(&control_lease_owner)
-            .bind(instance_owner)
-            .bind(execution_token)
-            .bind(resource_lease_token)
-            .bind(1_i64)
-            .bind(120_i32)
-            .fetch_one(&pool)
-            .await
-            .expect("the production driver role must renew through the reviewed function");
-    assert!(!renewed, "an unknown driver operation must fail closed");
-
-    let finished: bool = sqlx::query_scalar(
-        "select control.finish_release_driver_operation($1,$2,$3,$4,$5,'succeeded',$6,null)",
-    )
-    .bind(unknown_driver_operation)
-    .bind(instance_owner)
-    .bind(execution_token)
-    .bind(resource_lease_token)
-    .bind(1_i64)
-    .bind(serde_json::json!({"evidence":{"driver_fence_token":1}}))
-    .fetch_one(&pool)
-    .await
-    .expect("the production driver role must finish through the reviewed function");
-    assert!(!finished, "an unknown driver operation must not finish");
     pool.close().await;
 }
 
@@ -5127,8 +4582,6 @@ async fn runtime_role_cross_tenant_surface_is_characterized() {
             ("workshop_recovery_components".to_owned(), true, true),
             ("workshop_recovery_points".to_owned(), true, true),
             ("workshop_recovery_rehearsals".to_owned(), true, true),
-            ("workshop_route_projection_state".to_owned(), true, true,),
-            ("workshop_route_projections".to_owned(), true, true),
         ],
         "the characterization must name every protected table"
     );
@@ -5186,7 +4639,6 @@ async fn runtime_role_cross_tenant_surface_is_characterized() {
         &admin_url, &database, &store, first, second, from_user,
     )
     .await;
-    assert_route_projection_parent_rls(&store).await;
     let first_transfer = Uuid::new_v4();
     let second_transfer = Uuid::new_v4();
     for (id, workshop) in [(first_transfer, first), (second_transfer, second)] {
@@ -5231,7 +4683,7 @@ async fn runtime_role_cross_tenant_surface_is_characterized() {
     )
     .await;
     assert_recovery_point_stale_worker_grants_removed(&store, first).await;
-    assert_platform_recovery_point_capabilities(&store, first, second, from_user).await;
+    assert_platform_recovery_point_capabilities(&store, first, from_user).await;
     assert_privacy_retention_batch_capability(&store).await;
     let (_, first_recovery) = seed_recovery_component(&store, first, from_user, 'a').await;
     let (_, second_recovery) = seed_recovery_component(&store, second, from_user, 'b').await;
@@ -5254,8 +4706,7 @@ async fn runtime_role_cross_tenant_surface_is_characterized() {
         second_recovery,
     )
     .await;
-    assert_fleet_recovery_read_capabilities(&admin_url, &database, &store).await;
-    assert_production_driver_ledger_grants(&admin_url, &database, &store, first).await;
+    assert_production_driver_ledger_grants(&admin_url, &database, first).await;
     let second_operation = Uuid::new_v4();
     sqlx::query(
         "insert into control.operations(id,kind,queue,workshop_id,payload,correlation_id,idempotency_key)

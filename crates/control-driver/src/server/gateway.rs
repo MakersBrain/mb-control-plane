@@ -1,545 +1,15 @@
+//! Gateway route publication.
+//!
+//! Every workshop route is rendered from `control.gateway_routes` into a fresh
+//! directory under the route root. The `current` symlink is swapped to it, the
+//! gateway configuration is tested, and nginx reloads. A rejected
+//! configuration swaps the symlink back.
+
 use super::*;
-use std::path::{Component, PathBuf};
+use control_persistence::driver_routes::GatewayRoute;
 
-pub(super) use crate::route_generation_fs::{
-    GatewayGenerationIdentity, ReleaseOverlayGenerationIdentity, ReleaseTargetSlot,
-    RouteSetGenerationIdentity, RunningRouteWorkerIdentity,
-};
-#[cfg(test)]
-use crate::route_generation_fs::{ReleaseOverlayKind, RouteSetPublicationKind};
-
-const GATEWAY_GENERATION_ENDPOINT: &str = "http://127.0.0.1:8081/_mb/generation";
-const ROUTE_WORKER_IDENTITY_ENDPOINT: &str = "http://127.0.0.1:8085/_mb/route-worker-identity";
-const RELEASE_GATEWAY_GENERATION_ENDPOINT: &str = "http://127.0.0.1:8082/_mb/release-generation";
-#[allow(dead_code)] // consumed when dormant release-overlay protocol v2 is wired
-const RELEASE_OVERLAY_GENERATION_ENDPOINT: &str =
-    "http://127.0.0.1:8083/_mb/release-overlay-generation";
-#[allow(dead_code)] // consumed when immutable normal route publication is wired
-const ROUTE_SET_GENERATION_ENDPOINT: &str = "http://127.0.0.1:8084/_mb/route-generation";
-const RELEASE_GATEWAY_IDENTITY_PROTOCOL_VERSION: u8 = 1;
-const SELECTED_ROUTE_LINK: &str = "current";
-const ROUTE_GENERATIONS_DIRECTORY: &str = "generations";
-
-/// Resolve the route generation selected by the driver-owned `current` link.
-///
-/// Route effects resolve this once before constructing their live and temporary
-/// paths. The selector is deliberately restricted to one relative child of the
-/// generations directory: an absolute link, traversal, nested target, symlinked
-/// generations directory, or non-directory target fails closed.
-pub(super) fn selected_route_root(route_root: &Path) -> Result<PathBuf, DriverError> {
-    let selector =
-        std::fs::read_link(route_root.join(SELECTED_ROUTE_LINK)).map_err(DriverError::internal)?;
-    let mut components = selector.components();
-    let generation_directory = components.next();
-    let generation_name = components.next();
-    if generation_directory != Some(Component::Normal(ROUTE_GENERATIONS_DIRECTORY.as_ref()))
-        || !matches!(generation_name, Some(Component::Normal(_)))
-        || components.next().is_some()
-    {
-        return Err(DriverError::internal(
-            "gateway route selector has an invalid target",
-        ));
-    }
-
-    let canonical_root = std::fs::canonicalize(route_root).map_err(DriverError::internal)?;
-    let generations_path = route_root.join(ROUTE_GENERATIONS_DIRECTORY);
-    if std::fs::symlink_metadata(&generations_path)
-        .map_err(DriverError::internal)?
-        .file_type()
-        .is_symlink()
-    {
-        return Err(DriverError::internal(
-            "gateway route generations directory must not be a symlink",
-        ));
-    }
-    let generations = std::fs::canonicalize(&generations_path).map_err(DriverError::internal)?;
-    if generations.parent() != Some(canonical_root.as_path()) {
-        return Err(DriverError::internal(
-            "gateway route generations directory escapes its root",
-        ));
-    }
-    let selected_path = route_root.join(&selector);
-    if std::fs::symlink_metadata(&selected_path)
-        .map_err(DriverError::internal)?
-        .file_type()
-        .is_symlink()
-    {
-        return Err(DriverError::internal(
-            "gateway route generation must not be a symlink",
-        ));
-    }
-    let selected = std::fs::canonicalize(selected_path).map_err(DriverError::internal)?;
-    if selected.parent() != Some(generations.as_path()) || !selected.is_dir() {
-        return Err(DriverError::internal(
-            "gateway route selector target is not a generation directory",
-        ));
-    }
-    Ok(selected)
-}
-
-/// Parse the exact canonical Nginx snippet stored by a startup generation.
-#[cfg(test)]
-fn parse_gateway_generation_config(bytes: &[u8]) -> Result<GatewayGenerationIdentity, DriverError> {
-    crate::route_generation_fs::parse_gateway_generation_config(bytes).map_err(DriverError::from)
-}
-
-#[cfg(test)]
-fn parse_gateway_generation(bytes: &[u8]) -> Result<GatewayGenerationIdentity, DriverError> {
-    crate::route_generation_fs::parse_gateway_generation(bytes).map_err(DriverError::from)
-}
-
-#[cfg(test)]
-fn gateway_generation_config(identity: &GatewayGenerationIdentity) -> Result<String, DriverError> {
-    crate::route_generation_fs::gateway_generation_config(identity).map_err(DriverError::from)
-}
-
-/// Observe the generation from the running Nginx worker through a loopback-only
-/// endpoint and require an exact effect-run/digest match.
-///
-/// Kept dormant until the staged selector protocol publishes generation
-/// snippets. Calling this against today's flat layout fails closed because no
-/// endpoint is installed.
-#[allow(dead_code)]
-pub(super) async fn observe_running_gateway_generation(
-    state: &DriverState,
-    expected: &GatewayGenerationIdentity,
-) -> Result<GatewayGenerationIdentity, DriverError> {
-    expected.validate()?;
-    let observed = observe_running_gateway_generation_identity(state).await?;
-    if &observed != expected {
-        tracing::warn!(
-            expected_effect_run_id = %expected.effect_run_id,
-            observed_effect_run_id = %observed.effect_run_id,
-            "running gateway generation did not match the sealed candidate"
-        );
-        return Err(DriverError::internal(
-            "running gateway generation differs from the sealed candidate",
-        ));
-    }
-    tracing::info!(
-        effect_run_id = %observed.effect_run_id,
-        "running gateway generation observed"
-    );
-    Ok(observed)
-}
-
-/// Read the bounded, canonical identity embedded in the running Nginx worker.
-///
-/// Reconciliation uses the unconstrained observation to distinguish an exact
-/// prior generation from an exact candidate generation. Callers must still
-/// bind the result to a twice-observed filesystem selector before resolving an
-/// interrupted publication.
-pub(super) async fn observe_running_gateway_generation_identity(
-    state: &DriverState,
-) -> Result<GatewayGenerationIdentity, DriverError> {
-    let bytes = match &state.backend {
-        RuntimeBackend::Docker => {
-            docker_exec_capture(
-                state,
-                &state.config.gateway_container,
-                &["wget", "-qO-", GATEWAY_GENERATION_ENDPOINT],
-                1024,
-            )
-            .await?
-        }
-        RuntimeBackend::Quadlet(backend) => {
-            backend
-                .observe_gateway_generation(
-                    &state.config.gateway_container,
-                    GATEWAY_GENERATION_ENDPOINT,
-                )
-                .await?
-        }
-    };
-    crate::route_generation_fs::parse_gateway_generation(&bytes).map_err(DriverError::from)
-}
-
-/// Observe the complete tagged identity shared by legacy startup, release
-/// overlays and canonical route-set generations. Callers compare all authority
-/// fields against the exact selector observed before and after this request.
-pub(super) async fn observe_running_route_worker_identity(
-    state: &DriverState,
-) -> Result<RunningRouteWorkerIdentity, DriverError> {
-    let bytes = match &state.backend {
-        RuntimeBackend::Docker => {
-            docker_exec_capture(
-                state,
-                &state.config.gateway_container,
-                &["wget", "-qO-", ROUTE_WORKER_IDENTITY_ENDPOINT],
-                2048,
-            )
-            .await?
-        }
-        RuntimeBackend::Quadlet(backend) => {
-            backend
-                .observe_gateway_generation(
-                    &state.config.gateway_container,
-                    ROUTE_WORKER_IDENTITY_ENDPOINT,
-                )
-                .await?
-        }
-    };
-    crate::route_generation_fs::parse_running_route_worker_identity(&bytes)
-        .map_err(DriverError::from)
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ReleaseGatewayGenerationIdentity {
-    pub protocol_version: u8,
-    pub fleet_run_id: Uuid,
-    pub driver_action_id: Uuid,
-    pub original_driver_fence_token: i64,
-    pub gateway_configuration_digest: String,
-    pub target_slot: ReleaseTargetSlot,
-}
-
-#[cfg(test)]
-pub(super) fn release_overlay_generation_config(
-    identity: &ReleaseOverlayGenerationIdentity,
-) -> Result<String, DriverError> {
-    crate::route_generation_fs::release_overlay_generation_config(identity)
-        .map_err(DriverError::from)
-}
-
-#[cfg(test)]
-fn parse_release_overlay_generation_config(
-    bytes: &[u8],
-) -> Result<ReleaseOverlayGenerationIdentity, DriverError> {
-    crate::route_generation_fs::parse_release_overlay_generation_config(bytes)
-        .map_err(DriverError::from)
-}
-
-fn parse_release_overlay_generation(
-    bytes: &[u8],
-) -> Result<ReleaseOverlayGenerationIdentity, DriverError> {
-    crate::route_generation_fs::parse_release_overlay_generation(bytes).map_err(DriverError::from)
-}
-
-fn release_overlay_observation_matches(
-    bytes: &[u8],
-    expected: &ReleaseOverlayGenerationIdentity,
-) -> bool {
-    parse_release_overlay_generation(bytes).is_ok_and(|observed| observed == *expected)
-}
-
-#[tracing::instrument(
-    name = "deployment_driver.release_overlay.observe_loaded_generation",
-    skip_all,
-    fields(
-        release.fleet_run_id = %expected.fleet_run_id,
-        release.driver_operation_id = %expected.driver_operation_id,
-        release.overlay_kind = expected.overlay_kind.as_str(),
-        release.target_slot = expected.target_slot.as_str(),
-        observation.outcome = tracing::field::Empty
-    )
-)]
-#[allow(dead_code)] // consumed when dormant release-overlay protocol v2 is wired
-pub(super) async fn observe_running_release_overlay_generation(
-    state: &DriverState,
-    expected: &ReleaseOverlayGenerationIdentity,
-) -> Result<ReleaseOverlayGenerationIdentity, DriverError> {
-    expected.validate()?;
-    for _ in 0..20 {
-        let bytes = match &state.backend {
-            RuntimeBackend::Docker => {
-                docker_exec_capture(
-                    state,
-                    &state.config.gateway_container,
-                    &["wget", "-qO-", RELEASE_OVERLAY_GENERATION_ENDPOINT],
-                    1024,
-                )
-                .await
-            }
-            RuntimeBackend::Quadlet(backend) => {
-                backend
-                    .observe_gateway_generation(
-                        &state.config.gateway_container,
-                        RELEASE_OVERLAY_GENERATION_ENDPOINT,
-                    )
-                    .await
-            }
-        };
-        if let Ok(bytes) = bytes
-            && release_overlay_observation_matches(&bytes, expected)
-        {
-            tracing::Span::current().record("observation.outcome", "matched");
-            return Ok(expected.clone());
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    tracing::Span::current().record("observation.outcome", "mismatched");
-    Err(DriverError::internal(
-        "running release overlay generation differs from its activation intent",
-    ))
-}
-
-/// Render the loopback-only literal identity embedded in a route generation.
-#[allow(dead_code)] // consumed when immutable normal route publication is wired
-pub(super) fn route_set_generation_config(
-    identity: &RouteSetGenerationIdentity,
-) -> Result<String, DriverError> {
-    crate::route_generation_fs::route_set_generation_config(identity).map_err(DriverError::from)
-}
-
-#[allow(dead_code)] // consumed when immutable normal route publication is wired
-pub(super) fn parse_route_set_generation_config(
-    bytes: &[u8],
-) -> Result<RouteSetGenerationIdentity, DriverError> {
-    crate::route_generation_fs::parse_route_set_generation_config(bytes).map_err(DriverError::from)
-}
-
-fn parse_route_set_generation(bytes: &[u8]) -> Result<RouteSetGenerationIdentity, DriverError> {
-    crate::route_generation_fs::parse_route_set_generation(bytes).map_err(DriverError::from)
-}
-
-fn route_set_observation_matches(bytes: &[u8], expected: &RouteSetGenerationIdentity) -> bool {
-    parse_route_set_generation(bytes).is_ok_and(|observed| observed == *expected)
-}
-
-#[tracing::instrument(
-    name = "deployment_driver.route_set.observe_loaded_generation",
-    skip_all,
-    fields(
-        route_set.publication_kind = expected.publication_kind.as_str(),
-        route_set.publication_id = %expected.publication_id,
-        route_set.target_workshop_id = tracing::field::debug(expected.target_workshop_id()),
-        route_set.global_fence_token = expected.global_fence_token,
-        route_set.target_route_fence_token = tracing::field::debug(expected.target_route_fence_token()),
-        route_set.digest = %expected.route_set_digest,
-        observation.outcome = tracing::field::Empty
-    )
-)]
-#[allow(dead_code)] // consumed when immutable normal route publication is wired
-pub(super) async fn observe_running_route_set_generation(
-    state: &DriverState,
-    expected: &RouteSetGenerationIdentity,
-) -> Result<RouteSetGenerationIdentity, DriverError> {
-    expected.validate()?;
-    for _ in 0..20 {
-        let bytes = match &state.backend {
-            RuntimeBackend::Docker => {
-                docker_exec_capture(
-                    state,
-                    &state.config.gateway_container,
-                    &["wget", "-qO-", ROUTE_SET_GENERATION_ENDPOINT],
-                    1024,
-                )
-                .await
-            }
-            RuntimeBackend::Quadlet(backend) => {
-                backend
-                    .observe_gateway_generation(
-                        &state.config.gateway_container,
-                        ROUTE_SET_GENERATION_ENDPOINT,
-                    )
-                    .await
-            }
-        };
-        if let Ok(bytes) = bytes
-            && route_set_observation_matches(&bytes, expected)
-        {
-            tracing::Span::current().record("observation.outcome", "matched");
-            return Ok(expected.clone());
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    tracing::Span::current().record("observation.outcome", "mismatched");
-    Err(DriverError::internal(
-        "running route-set generation differs from its publication identity",
-    ))
-}
-
-#[cfg(test)]
-fn running_route_worker_identity_config(
-    identity: &RunningRouteWorkerIdentity,
-) -> Result<String, DriverError> {
-    crate::route_generation_fs::running_route_worker_identity_config(identity)
-        .map_err(DriverError::from)
-}
-
-#[cfg(test)]
-fn parse_running_route_worker_identity(
-    bytes: &[u8],
-) -> Result<RunningRouteWorkerIdentity, DriverError> {
-    crate::route_generation_fs::parse_running_route_worker_identity(bytes)
-        .map_err(DriverError::from)
-}
-
-impl ReleaseGatewayGenerationIdentity {
-    pub(super) fn new(
-        fleet_run_id: Uuid,
-        driver_action_id: Uuid,
-        original_driver_fence_token: i64,
-        gateway_configuration_digest: String,
-        target_slot: &str,
-    ) -> Result<Self, DriverError> {
-        let identity = Self {
-            protocol_version: RELEASE_GATEWAY_IDENTITY_PROTOCOL_VERSION,
-            fleet_run_id,
-            driver_action_id,
-            original_driver_fence_token,
-            gateway_configuration_digest,
-            target_slot: ReleaseTargetSlot::parse(target_slot)?,
-        };
-        identity.validate()?;
-        Ok(identity)
-    }
-
-    fn validate(&self) -> Result<(), DriverError> {
-        if self.protocol_version != RELEASE_GATEWAY_IDENTITY_PROTOCOL_VERSION
-            || self.original_driver_fence_token <= 0
-        {
-            return Err(DriverError::internal(
-                "release gateway generation identity is invalid",
-            ));
-        }
-        validate_sha256_digest(&self.gateway_configuration_digest)
-    }
-}
-
-fn validate_sha256_digest(value: &str) -> Result<(), DriverError> {
-    if value
-        .strip_prefix("sha256:")
-        .is_none_or(|hex| !valid_sha256_hex(hex))
-    {
-        return Err(DriverError::internal(
-            "gateway generation digest is invalid",
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-pub(super) fn release_gateway_generation_config(
-    identity: &ReleaseGatewayGenerationIdentity,
-) -> Result<String, DriverError> {
-    identity.validate()?;
-    let body = serde_json::to_string(identity).map_err(DriverError::internal)?;
-    if body.len() > 1024 {
-        return Err(DriverError::internal(
-            "release gateway generation identity exceeded its bound",
-        ));
-    }
-    Ok(format!(
-        "server {{\n  listen 127.0.0.1:8082;\n  server_name _;\n  location = /_mb/release-generation {{\n    default_type application/json;\n    add_header Cache-Control 'no-store' always;\n    return 200 '{body}';\n  }}\n  location / {{ return 404; }}\n}}\n"
-    ))
-}
-
-fn parse_release_gateway_generation(
-    bytes: &[u8],
-) -> Result<ReleaseGatewayGenerationIdentity, DriverError> {
-    if bytes.len() > 1024 {
-        return Err(DriverError::internal(
-            "release gateway generation observation exceeded its bound",
-        ));
-    }
-    let identity: ReleaseGatewayGenerationIdentity = serde_json::from_slice(bytes)
-        .map_err(|_| DriverError::internal("invalid release gateway generation observation"))?;
-    identity.validate()?;
-    Ok(identity)
-}
-
-#[tracing::instrument(
-    name = "deployment_driver.release_gateway.observe_loaded_generation",
-    skip_all,
-    fields(
-        release.fleet_run_id = %expected.fleet_run_id,
-        release.driver_action_id = %expected.driver_action_id,
-        release.target_slot = expected.target_slot.as_str(),
-        observation.outcome = tracing::field::Empty
-    )
-)]
-pub(super) async fn observe_running_release_gateway_generation(
-    state: &DriverState,
-    expected: &ReleaseGatewayGenerationIdentity,
-) -> Result<ReleaseGatewayGenerationIdentity, DriverError> {
-    expected.validate()?;
-    for _ in 0..20 {
-        let bytes = match &state.backend {
-            RuntimeBackend::Docker => {
-                docker_exec_capture(
-                    state,
-                    &state.config.gateway_container,
-                    &["wget", "-qO-", RELEASE_GATEWAY_GENERATION_ENDPOINT],
-                    1024,
-                )
-                .await
-            }
-            RuntimeBackend::Quadlet(backend) => {
-                backend
-                    .observe_gateway_generation(
-                        &state.config.gateway_container,
-                        RELEASE_GATEWAY_GENERATION_ENDPOINT,
-                    )
-                    .await
-            }
-        };
-        if let Ok(bytes) = bytes
-            && let Ok(observed) = parse_release_gateway_generation(&bytes)
-            && &observed == expected
-        {
-            tracing::Span::current().record("observation.outcome", "matched");
-            return Ok(observed);
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    tracing::Span::current().record("observation.outcome", "mismatched");
-    Err(DriverError::internal(
-        "running release gateway generation differs from its activation intent",
-    ))
-}
-
-pub(super) struct RouteRenderSpec<'a> {
-    pub database_ref: &'a str,
-    pub odoo_hostname: &'a str,
-    pub paperless: Option<(&'a str, &'a str)>,
-    pub paperless_read_only: bool,
-    pub custom_hostnames: &'a [CustomHostnameRoute],
-}
-
-/// Renders one workshop's gateway configuration without publishing it.
-///
-/// The route-set protocol stages rendered bytes into a new immutable
-/// generation rather than editing the selected one, so rendering is separated
-/// from the in-place write the flat protocol performs.
-pub(super) async fn render_route_config(
-    state: &DriverState,
-    route: RouteRenderSpec<'_>,
-) -> Result<(String, String), DriverError> {
-    let odoo_container = super::active_odoo_runtime_container(state).await?;
-    let config = route_config_for_upstream(
-        route.database_ref,
-        route.odoo_hostname,
-        &odoo_container,
-        route.paperless,
-        route.paperless_read_only,
-        route.custom_hostnames,
-    );
-    let digest = format!("sha256:{:x}", Sha256::digest(config.as_bytes()));
-    Ok((config, digest))
-}
-
-/// Canonical digest of the empty route bytes that represent an absent route.
-pub(super) fn absent_route_digest() -> String {
-    format!("sha256:{:x}", Sha256::digest([]))
-}
-
-pub(super) async fn reload_gateway_runtime(
-    state: &DriverState,
-    expected_digest: &str,
-) -> Result<(), DriverError> {
-    match &state.backend {
-        RuntimeBackend::Docker => {
-            docker_exec(state, &state.config.gateway_container, &["nginx", "-t"]).await?;
-            docker_signal_container(state, &state.config.gateway_container, "HUP").await
-        }
-        RuntimeBackend::Quadlet(backend) => backend
-            .reload_gateway(&state.config.gateway_container, expected_digest)
-            .await
-            .map(|_| ()),
-    }
-}
+/// Name of the selector symlink the gateway includes (`current/*.conf`).
+const CURRENT: &str = "current";
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub(super) struct CustomHostnameRoute {
@@ -547,20 +17,193 @@ pub(super) struct CustomHostnameRoute {
     pub canonical: bool,
 }
 
-#[cfg(test)]
-pub(super) fn route_config(
-    database_ref: &str,
-    odoo_hostname: &str,
-    paperless: Option<(&str, &str)>,
-    paperless_read_only: bool,
-) -> String {
-    route_config_with_custom_hostnames(
-        database_ref,
-        odoo_hostname,
-        paperless,
-        paperless_read_only,
-        &[],
+/// Renders the maintenance page server block for one workshop's hostnames.
+fn maintenance_config(hostnames: &[&str]) -> String {
+    format!(
+        "server {{\n  listen 8080;\n  server_name {};\n  add_header Retry-After 120 always;\n  return 503;\n}}\n",
+        hostnames.join(" ")
     )
+}
+
+/// Renders one workshop's complete gateway configuration.
+pub(super) fn render_route(
+    state: &DriverState,
+    route: &GatewayRoute,
+    fleet_maintenance: bool,
+) -> Result<String, DriverError> {
+    let public_hostname = validated_route_hostname(&route.public_hostname)?;
+    let custom_hostnames = route
+        .custom_hostnames
+        .iter()
+        .map(|(hostname, canonical)| {
+            validated_route_hostname(hostname).map(|hostname| CustomHostnameRoute {
+                hostname: hostname.to_owned(),
+                canonical: *canonical,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if custom_hostnames
+        .iter()
+        .filter(|route| route.canonical)
+        .count()
+        > 1
+    {
+        return Err(DriverError::internal(
+            "workshop has several canonical hostnames",
+        ));
+    }
+    let paperless_hostname = match route.paperless_mode.as_str() {
+        "absent" => None,
+        "read_write" | "read_only" => Some(format!(
+            "docs-{}.{}",
+            route.slug, state.config.tenant_domain
+        )),
+        _ => return Err(DriverError::internal("workshop Paperless route is invalid")),
+    };
+    if let Some(hostname) = &paperless_hostname {
+        validated_route_hostname(hostname)?;
+    }
+    if route.maintenance || fleet_maintenance {
+        let mut hostnames = vec![public_hostname];
+        hostnames.extend(custom_hostnames.iter().map(|route| route.hostname.as_str()));
+        hostnames.extend(paperless_hostname.as_deref());
+        return Ok(maintenance_config(&hostnames));
+    }
+    if !crate::application::valid_runtime_name(&route.database_ref) {
+        return Err(DriverError::internal(
+            "workshop database reference is invalid",
+        ));
+    }
+    let paperless_container = state
+        .config
+        .docker_resource(format!("paperless-{}", tenant_key(route.workshop_id)));
+    Ok(route_config_for_upstream(
+        &route.database_ref,
+        public_hostname,
+        &super::odoo_runtime_container(state),
+        paperless_hostname
+            .as_deref()
+            .map(|hostname| (hostname, paperless_container.as_str())),
+        route.paperless_mode == "read_only",
+        &custom_hostnames,
+    ))
+}
+
+fn validated_route_hostname(value: &str) -> Result<&str, DriverError> {
+    if crate::application::validate_hostname(value) {
+        Ok(value)
+    } else {
+        Err(DriverError::internal("stored route hostname is invalid"))
+    }
+}
+
+/// Renders every route from the database and makes nginx serve them.
+///
+/// Callers hold the `gateway` resource lock, so publications never race.
+pub(super) async fn sync_routes(state: &DriverState) -> Result<Value, DriverError> {
+    let lock = state
+        .resource_locks
+        .lock("gateway".into())
+        .map_err(|_| DriverError::internal("resource lock registry is poisoned"))?;
+    let _guard = lock.lock().await;
+    let routes = control_persistence::driver_routes::gateway_routes(&state.persistence.ledger)
+        .await
+        .map_err(DriverError::internal)?;
+    let fleet_maintenance = state
+        .fleet_maintenance
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let mut files = Vec::with_capacity(routes.len());
+    for route in &routes {
+        files.push((
+            format!("{}.conf", route.workshop_id),
+            render_route(state, route, fleet_maintenance)?,
+        ));
+    }
+    let digest = publish_files(&state.config.route_root, &files)?;
+    let previous = replace_current(&state.config.route_root, &digest)?;
+    let reloaded = async {
+        docker_exec(state, &state.config.gateway_container, &["nginx", "-t"]).await?;
+        docker_signal_container(state, &state.config.gateway_container, "HUP").await
+    }
+    .await;
+    match reloaded {
+        Ok(()) => {
+            prune_generations(&state.config.route_root, &digest, previous.as_deref());
+            Ok(json!({"outcome":"applied","routes":routes.len(),"rendered_digest":digest}))
+        }
+        Err(error) => {
+            if let Some(previous) = previous {
+                let _ = replace_current(&state.config.route_root, &previous);
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Writes the rendered files into a content-addressed generation directory.
+fn publish_files(root: &Path, files: &[(String, String)]) -> Result<String, DriverError> {
+    let mut hasher = Sha256::new();
+    for (name, body) in files {
+        hasher.update(name.as_bytes());
+        hasher.update([0]);
+        hasher.update(body.as_bytes());
+        hasher.update([0]);
+    }
+    let digest = format!("{:x}", hasher.finalize());
+    let generation = format!("gen-{}", &digest[..16]);
+    let directory = root.join(&generation);
+    if directory.is_dir() {
+        return Ok(generation);
+    }
+    let staging = root.join(format!(".staging-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&staging).map_err(DriverError::internal)?;
+    for (name, body) in files {
+        std::fs::write(staging.join(name), body).map_err(DriverError::internal)?;
+    }
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))
+            .map_err(DriverError::internal)?;
+    }
+    std::fs::rename(&staging, &directory).map_err(DriverError::internal)?;
+    Ok(generation)
+}
+
+/// Points `current` at `generation` atomically and returns the previous target.
+fn replace_current(root: &Path, generation: &str) -> Result<Option<String>, DriverError> {
+    let current = root.join(CURRENT);
+    let previous = std::fs::read_link(&current)
+        .ok()
+        .and_then(|target| target.to_str().map(str::to_owned));
+    let temporary = root.join(format!(".current-{}", Uuid::new_v4().simple()));
+    std::os::unix::fs::symlink(generation, &temporary).map_err(DriverError::internal)?;
+    if let Err(error) = std::fs::rename(&temporary, &current) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(DriverError::internal(error));
+    }
+    Ok(previous.filter(|previous| previous != generation))
+}
+
+/// Removes every generation except the current and previous ones.
+fn prune_generations(root: &Path, current: &str, previous: Option<&str>) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let stale = (name.starts_with("gen-") && name != current && Some(name) != previous)
+            || name.starts_with(".staging-")
+            || name.starts_with(".current-");
+        if stale {
+            let path = entry.path();
+            let _ = if path.is_dir() && !path.is_symlink() {
+                std::fs::remove_dir_all(path)
+            } else {
+                std::fs::remove_file(path)
+            };
+        }
+    }
 }
 
 #[cfg(test)]
@@ -638,652 +281,43 @@ pub(super) fn route_config_for_upstream(
     config
 }
 
-pub(super) async fn restrict_capability(
-    _state: &DriverState,
-    _workshop: Uuid,
-    payload: &Value,
-) -> Result<Value, DriverError> {
-    if payload.get("capability").and_then(Value::as_str) != Some("documents") {
-        return Err(DriverError::bad("unsupported gateway restriction"));
-    }
-    Err(DriverError(
-        StatusCode::CONFLICT,
-        "document restriction must be applied through a fenced route projection".into(),
-    ))
-}
-
 #[cfg(test)]
 mod tests {
-    use crate::route_generation_fs::ROUTE_SET_GENERATION_FILE;
-
     use super::*;
 
-    fn generation(marker: char) -> GatewayGenerationIdentity {
-        GatewayGenerationIdentity {
-            effect_run_id: Uuid::new_v4(),
-            sealed_digest: format!("sha256:{}", marker.to_string().repeat(64)),
-        }
-    }
-
-    fn release_generation(marker: char) -> ReleaseGatewayGenerationIdentity {
-        ReleaseGatewayGenerationIdentity::new(
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-            42,
-            format!("sha256:{}", marker.to_string().repeat(64)),
-            "green",
-        )
-        .unwrap()
-    }
-
-    fn route_set_generation(marker: char) -> RouteSetGenerationIdentity {
-        RouteSetGenerationIdentity::new(
-            Uuid::new_v4(),
-            RouteSetPublicationKind::Projection,
-            43,
-            Uuid::new_v4(),
-            44,
-            format!("sha256:{}", marker.to_string().repeat(64)),
-        )
-        .unwrap()
-    }
-
     #[test]
-    fn route_set_identity_has_closed_exact_fleet_and_workshop_wire_shapes() {
-        let workshop = route_set_generation('a');
-        let workshop_value = serde_json::to_value(&workshop).unwrap();
-        assert_eq!(workshop_value.as_object().unwrap().len(), 7);
-        assert!(workshop_value.get("startup_effect_run_id").is_none());
-        assert_eq!(
-            serde_json::from_value::<RouteSetGenerationIdentity>(workshop_value).unwrap(),
-            workshop
-        );
-
-        let startup = RouteSetGenerationIdentity::new_startup(
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-            19,
-            format!("sha256:{}", "b".repeat(64)),
-        )
-        .unwrap();
-        let mut startup_value = serde_json::to_value(&startup).unwrap();
-        assert_eq!(startup_value.as_object().unwrap().len(), 6);
-        assert!(startup_value.get("target_workshop_id").is_none());
-        assert!(startup_value.get("target_route_fence_token").is_none());
-        assert_eq!(
-            serde_json::from_value::<RouteSetGenerationIdentity>(startup_value.clone()).unwrap(),
-            startup
-        );
-        startup_value["target_workshop_id"] = serde_json::json!(Uuid::new_v4());
-        assert!(serde_json::from_value::<RouteSetGenerationIdentity>(startup_value).is_err());
-    }
-
-    fn release_overlay_generation(marker: char) -> ReleaseOverlayGenerationIdentity {
-        ReleaseOverlayGenerationIdentity::new(
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-            42,
-            ReleaseOverlayKind::Candidate,
-            format!("sha256:{}", marker.to_string().repeat(64)),
-            "green",
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn universal_route_worker_identity_is_strict_tagged_and_canonical() {
-        let identities = [
-            RunningRouteWorkerIdentity::Startup(generation('a')),
-            RunningRouteWorkerIdentity::ReleaseOverlay(release_overlay_generation('b')),
-            RunningRouteWorkerIdentity::RouteSet(route_set_generation('c')),
-        ];
-        for identity in identities {
-            let bytes = serde_json::to_vec(&identity).unwrap();
-            assert_eq!(
-                parse_running_route_worker_identity(&bytes).unwrap(),
-                identity
-            );
-            let config = running_route_worker_identity_config(&identity).unwrap();
-            assert!(config.contains("listen 127.0.0.1:8085;"));
-            assert!(config.contains("location = /_mb/route-worker-identity"));
-        }
-
-        let startup = generation('e');
-        let overlay = release_overlay_generation('f');
-        let route_set = route_set_generation('a');
-        assert_eq!(
-            gateway_generation_config(&startup).unwrap(),
-            crate::route_generation_fs::gateway_generation_config(&startup).unwrap()
-        );
-        assert_eq!(
-            release_overlay_generation_config(&overlay).unwrap(),
-            crate::route_generation_fs::release_overlay_generation_config(&overlay).unwrap()
-        );
-        assert_eq!(
-            route_set_generation_config(&route_set).unwrap(),
-            crate::route_generation_fs::route_set_generation_config(&route_set).unwrap()
-        );
-        for config in [
-            gateway_generation_config(&startup).unwrap(),
-            release_overlay_generation_config(&overlay).unwrap(),
-            route_set_generation_config(&route_set).unwrap(),
-        ] {
-            assert!(config.contains("listen 127.0.0.1:8085;"));
-            assert!(config.contains("location = /_mb/route-worker-identity"));
-        }
-
-        let valid =
-            serde_json::to_value(RunningRouteWorkerIdentity::Startup(generation('d'))).unwrap();
-        let mut extra = valid.as_object().unwrap().clone();
-        extra.insert("extra".into(), serde_json::json!(true));
-        assert!(parse_running_route_worker_identity(&serde_json::to_vec(&extra).unwrap()).is_err());
-        assert!(
-            parse_running_route_worker_identity(br#"{"kind":"unknown","identity":{}}"#).is_err()
-        );
-        assert!(parse_running_route_worker_identity(br#"{"kind":"startup"}"#).is_err());
-        assert!(parse_running_route_worker_identity(b"not-json").is_err());
-    }
-
-    #[test]
-    fn package_identity_failures_preserve_the_legacy_opaque_driver_classification() {
-        for error in [
-            parse_gateway_generation(b"not-json").unwrap_err(),
-            parse_gateway_generation_config(b"not-config").unwrap_err(),
-            parse_release_overlay_generation(b"not-json").unwrap_err(),
-            parse_release_overlay_generation_config(b"not-config").unwrap_err(),
-            parse_route_set_generation(b"not-json").unwrap_err(),
-            parse_route_set_generation_config(b"not-config").unwrap_err(),
-            parse_running_route_worker_identity(b"not-json").unwrap_err(),
-        ] {
-            assert_eq!(error.0, StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(error.1, "deployment backend unavailable");
-        }
-    }
-
-    struct RouteRootGuard(PathBuf);
-
-    impl Drop for RouteRootGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn route_root() -> RouteRootGuard {
-        let root = std::env::temp_dir().join(format!("mb-route-selector-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(root.join("generations/boot-live")).unwrap();
-        std::os::unix::fs::symlink("generations/boot-live", root.join("current")).unwrap();
-        RouteRootGuard(root)
-    }
-
-    #[test]
-    fn selected_route_root_accepts_only_one_local_generation_directory() {
-        let root = route_root();
-        assert_eq!(
-            selected_route_root(&root.0).unwrap(),
-            std::fs::canonicalize(root.0.join("generations/boot-live")).unwrap()
-        );
-
-        std::fs::remove_file(root.0.join("current")).unwrap();
-        std::os::unix::fs::symlink("../escape", root.0.join("current")).unwrap();
-        assert!(selected_route_root(&root.0).is_err());
-
-        std::fs::remove_file(root.0.join("current")).unwrap();
-        std::os::unix::fs::symlink("generations/boot-live/nested", root.0.join("current")).unwrap();
-        assert!(selected_route_root(&root.0).is_err());
-
-        std::fs::remove_file(root.0.join("current")).unwrap();
-        std::fs::write(root.0.join("generations/not-a-directory"), b"route").unwrap();
-        std::os::unix::fs::symlink("generations/not-a-directory", root.0.join("current")).unwrap();
-        assert!(selected_route_root(&root.0).is_err());
-
-        std::fs::remove_file(root.0.join("current")).unwrap();
-        std::os::unix::fs::symlink("boot-live", root.0.join("generations/alias")).unwrap();
-        std::os::unix::fs::symlink("generations/alias", root.0.join("current")).unwrap();
-        assert!(selected_route_root(&root.0).is_err());
-    }
-
-    #[test]
-    fn selected_route_root_rejects_a_symlinked_generations_directory() {
-        let root = std::env::temp_dir().join(format!("mb-route-selector-{}", Uuid::new_v4()));
-        let outside = std::env::temp_dir().join(format!("mb-route-outside-{}", Uuid::new_v4()));
-        let _root_guard = RouteRootGuard(root.clone());
-        let _outside_guard = RouteRootGuard(outside.clone());
-        std::fs::create_dir_all(outside.join("candidate")).unwrap();
+    fn generations_are_content_addressed_and_the_selector_swaps_atomically() {
+        let root = std::env::temp_dir().join(format!("mb-routes-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("generations")).unwrap();
-        std::os::unix::fs::symlink("generations/candidate", root.join("current")).unwrap();
-        assert!(selected_route_root(&root).is_err());
-    }
-
-    #[test]
-    fn generation_endpoint_is_loopback_literal_and_strictly_parsed() {
-        let identity = generation('a');
-        let config = gateway_generation_config(&identity).unwrap();
-        let body = serde_json::to_string(&identity).unwrap();
-        assert!(config.contains("listen 127.0.0.1:8081;"));
-        assert!(config.contains("location = /_mb/generation"));
-        assert!(config.contains(&format!("return 200 '{body}';")));
-        assert!(!config.contains("root "));
-        assert!(!config.contains("alias "));
-        assert_eq!(parse_gateway_generation(body.as_bytes()).unwrap(), identity);
-
-        let extra = format!(
-            "{{\"effect_run_id\":\"{}\",\"sealed_digest\":\"{}\",\"extra\":true}}",
-            identity.effect_run_id, identity.sealed_digest
-        );
-        assert!(parse_gateway_generation(extra.as_bytes()).is_err());
-        assert!(parse_gateway_generation(&vec![b'x'; 1025]).is_err());
-        assert!(
-            gateway_generation_config(&GatewayGenerationIdentity {
-                effect_run_id: identity.effect_run_id,
-                sealed_digest: "sha256:ABC".into(),
-            })
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn release_generation_endpoint_is_closed_bounded_and_exact() {
-        let identity = release_generation('c');
-        let body = serde_json::to_string(&identity).unwrap();
-        let config = release_gateway_generation_config(&identity).unwrap();
-        assert!(body.len() <= 1024);
-        assert!(config.contains("listen 127.0.0.1:8082;"));
-        assert!(config.contains("location = /_mb/release-generation"));
-        assert!(config.contains(&format!("return 200 '{body}';")));
+        let first = publish_files(&root, &[("a.conf".into(), "one".into())]).unwrap();
         assert_eq!(
-            parse_release_gateway_generation(body.as_bytes()).unwrap(),
-            identity
+            publish_files(&root, &[("a.conf".into(), "one".into())]).unwrap(),
+            first
         );
-
-        let mut extra = serde_json::to_value(&identity).unwrap();
-        extra["unknown"] = json!(true);
-        assert!(
-            parse_release_gateway_generation(serde_json::to_vec(&extra).unwrap().as_slice())
-                .is_err()
-        );
-        assert!(parse_release_gateway_generation(&vec![b'x'; 1025]).is_err());
-
-        for invalid in [
-            json!({
-                "protocol_version":2,
-                "fleet_run_id":identity.fleet_run_id,
-                "driver_action_id":identity.driver_action_id,
-                "original_driver_fence_token":42,
-                "gateway_configuration_digest":identity.gateway_configuration_digest,
-                "target_slot":"green"
-            }),
-            json!({
-                "protocol_version":1,
-                "fleet_run_id":identity.fleet_run_id,
-                "driver_action_id":identity.driver_action_id,
-                "original_driver_fence_token":0,
-                "gateway_configuration_digest":identity.gateway_configuration_digest,
-                "target_slot":"green"
-            }),
-            json!({
-                "protocol_version":1,
-                "fleet_run_id":identity.fleet_run_id,
-                "driver_action_id":identity.driver_action_id,
-                "original_driver_fence_token":42,
-                "gateway_configuration_digest":"sha256:ABC",
-                "target_slot":"green"
-            }),
-            json!({
-                "protocol_version":1,
-                "fleet_run_id":identity.fleet_run_id,
-                "driver_action_id":identity.driver_action_id,
-                "original_driver_fence_token":42,
-                "gateway_configuration_digest":identity.gateway_configuration_digest,
-                "target_slot":"red"
-            }),
-        ] {
-            assert!(
-                parse_release_gateway_generation(serde_json::to_vec(&invalid).unwrap().as_slice())
-                    .is_err()
-            );
-        }
-    }
-
-    #[test]
-    fn universal_route_set_endpoint_is_loopback_canonical_and_closed() {
-        let identity = route_set_generation('e');
-        let config = route_set_generation_config(&identity).unwrap();
-        let body = serde_json::to_vec(&identity).unwrap();
-
-        assert_eq!(ROUTE_SET_GENERATION_FILE, "mb-route-generation.conf");
-        assert!(config.contains("listen 127.0.0.1:8084;"));
-        assert!(config.contains("location = /_mb/route-generation"));
-        assert!(!config.contains("0.0.0.0"));
-        assert_eq!(parse_route_set_generation(&body).unwrap(), identity);
+        assert_eq!(replace_current(&root, &first).unwrap(), None);
+        let second = publish_files(&root, &[("a.conf".into(), "two".into())]).unwrap();
+        assert_ne!(first, second);
         assert_eq!(
-            parse_route_set_generation_config(config.as_bytes()).unwrap(),
-            identity
+            replace_current(&root, &second).unwrap(),
+            Some(first.clone())
         );
-
-        for (kind, expected) in [
-            (RouteSetPublicationKind::Projection, "projection"),
-            (
-                RouteSetPublicationKind::RecoveryMaintenance,
-                "recovery_maintenance",
-            ),
-            (RouteSetPublicationKind::RecoveryRestore, "recovery_restore"),
-        ] {
-            assert_eq!(kind.as_str(), expected);
-            assert_eq!(
-                serde_json::to_string(&kind).unwrap(),
-                format!("\"{expected}\"")
-            );
-        }
-    }
-
-    #[test]
-    fn universal_route_set_identity_rejects_malformed_or_noncanonical_evidence() {
-        let identity = route_set_generation('a');
-        let mut value = serde_json::to_value(&identity).unwrap();
-        value["unexpected"] = serde_json::json!(true);
-        assert!(parse_route_set_generation(&serde_json::to_vec(&value).unwrap()).is_err());
-        let mut missing = serde_json::to_value(&identity).unwrap();
-        missing.as_object_mut().unwrap().remove("publication_id");
-        assert!(parse_route_set_generation(&serde_json::to_vec(&missing).unwrap()).is_err());
-
-        for (field, value) in [
-            ("protocol_version", serde_json::json!(2)),
-            ("publication_id", serde_json::json!(Uuid::nil())),
-            ("global_fence_token", serde_json::json!(0)),
-            ("target_workshop_id", serde_json::json!(Uuid::nil())),
-            ("target_route_fence_token", serde_json::json!(0)),
-            ("route_set_digest", serde_json::json!("sha256:ABC")),
-            ("publication_kind", serde_json::json!("recovery")),
-        ] {
-            let mut malformed = serde_json::to_value(&identity).unwrap();
-            malformed[field] = value;
-            assert!(
-                parse_route_set_generation(&serde_json::to_vec(&malformed).unwrap()).is_err(),
-                "accepted malformed {field}"
-            );
-        }
-
-        assert!(parse_route_set_generation(&vec![b'x'; 1025]).is_err());
-        assert!(parse_route_set_generation_config(&vec![b'x'; 65_537]).is_err());
-        let noncanonical = route_set_generation_config(&identity)
-            .unwrap()
-            .replace("server {\n", "server { \n");
-        assert!(parse_route_set_generation_config(noncanonical.as_bytes()).is_err());
-    }
-
-    #[test]
-    fn universal_route_set_matcher_requires_every_identity_field() {
-        let identity = route_set_generation('b');
-        let bytes = serde_json::to_vec(&identity).unwrap();
-        assert!(route_set_observation_matches(&bytes, &identity));
-
-        let mut mismatches = Vec::new();
-        let mut changed = identity.clone();
-        changed.publication_id = Uuid::new_v4();
-        mismatches.push(changed);
-        let mut changed = identity.clone();
-        changed.publication_kind = RouteSetPublicationKind::RecoveryMaintenance;
-        mismatches.push(changed);
-        let mut changed = identity.clone();
-        changed.global_fence_token += 1;
-        mismatches.push(changed);
-        let changed = RouteSetGenerationIdentity::new(
-            identity.publication_id,
-            identity.publication_kind,
-            identity.global_fence_token,
-            Uuid::new_v4(),
-            identity.target_route_fence_token().unwrap(),
-            identity.route_set_digest.clone(),
-        )
-        .unwrap();
-        mismatches.push(changed);
-        let changed = RouteSetGenerationIdentity::new(
-            identity.publication_id,
-            identity.publication_kind,
-            identity.global_fence_token,
-            identity.target_workshop_id().unwrap(),
-            identity.target_route_fence_token().unwrap() + 1,
-            identity.route_set_digest.clone(),
-        )
-        .unwrap();
-        mismatches.push(changed);
-        let mut changed = identity;
-        changed.route_set_digest = format!("sha256:{}", "c".repeat(64));
-        mismatches.push(changed);
-
-        for mismatch in mismatches {
-            assert!(!route_set_observation_matches(&bytes, &mismatch));
-        }
-    }
-
-    #[test]
-    fn release_overlay_identity_is_distinct_canonical_bounded_and_strict() {
-        let identity = ReleaseOverlayGenerationIdentity::new(
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-            91,
-            ReleaseOverlayKind::Maintenance,
-            format!("sha256:{}", "a".repeat(64)),
-            "blue",
-        )
-        .unwrap();
-        assert!(
-            ReleaseOverlayGenerationIdentity::new(
-                Uuid::nil(),
-                Uuid::new_v4(),
-                91,
-                ReleaseOverlayKind::Candidate,
-                format!("sha256:{}", "a".repeat(64)),
-                "blue",
-            )
-            .is_err()
-        );
-        let config = release_overlay_generation_config(&identity).unwrap();
-        let body = serde_json::to_vec(&identity).unwrap();
-        assert!(config.contains("listen 127.0.0.1:8083"));
-        assert!(config.contains("location = /_mb/release-overlay-generation"));
-        assert!(!config.contains("/_mb/release-generation "));
         assert_eq!(
-            parse_release_overlay_generation_config(config.as_bytes()).unwrap(),
-            identity
+            std::fs::read_to_string(root.join(CURRENT).join("a.conf")).unwrap(),
+            "two"
         );
-        assert_eq!(parse_release_overlay_generation(&body).unwrap(), identity);
-        assert!(release_overlay_observation_matches(&body, &identity));
-        let other = ReleaseOverlayGenerationIdentity::new(
-            identity.fleet_run_id,
-            identity.driver_operation_id,
-            identity.original_global_fence_token,
-            ReleaseOverlayKind::Candidate,
-            identity.route_set_digest.clone(),
-            identity.target_slot.as_str(),
-        )
-        .unwrap();
-        assert!(!release_overlay_observation_matches(&body, &other));
-        let mut unknown = serde_json::to_value(&identity).unwrap();
-        unknown["unknown"] = json!(true);
-        assert!(parse_release_overlay_generation(&serde_json::to_vec(&unknown).unwrap()).is_err());
-        assert!(parse_release_overlay_generation(&vec![b'x'; 1025]).is_err());
-
-        let mut noncanonical = config.into_bytes();
-        noncanonical.push(b'\n');
-        assert!(parse_release_overlay_generation_config(&noncanonical).is_err());
-        assert!(parse_release_overlay_generation_config(&vec![b'x'; 65_537]).is_err());
-
-        for invalid in [
-            json!({
-                "protocol_version":2,
-                "fleet_run_id":identity.fleet_run_id,
-                "driver_operation_id":identity.driver_operation_id,
-                "original_global_fence_token":91,
-                "overlay_kind":"maintenance",
-                "route_set_digest":identity.route_set_digest,
-                "target_slot":"blue"
-            }),
-            json!({
-                "protocol_version":1,
-                "fleet_run_id":identity.fleet_run_id,
-                "driver_operation_id":identity.driver_operation_id,
-                "original_global_fence_token":0,
-                "overlay_kind":"candidate",
-                "route_set_digest":identity.route_set_digest,
-                "target_slot":"blue"
-            }),
-        ] {
-            let body = serde_json::to_string(&invalid).unwrap();
-            let candidate = format!(
-                "server {{\n  listen 127.0.0.1:8083;\n  server_name _;\n  location = /_mb/release-overlay-generation {{\n    default_type application/json;\n    add_header Cache-Control 'no-store' always;\n    return 200 '{body}';\n  }}\n  location / {{ return 404; }}\n}}\n"
-            );
-            assert!(parse_release_overlay_generation_config(candidate.as_bytes()).is_err());
-        }
+        let third = publish_files(&root, &[]).unwrap();
+        replace_current(&root, &third).unwrap();
+        prune_generations(&root, &third, Some(&second));
+        assert!(!root.join(&first).exists());
+        assert!(root.join(&second).exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    #[ignore = "requires a local Docker daemon and nginx:1.29-alpine"]
-    fn real_nginx_observation_reports_loaded_generation_not_changed_disk() {
-        use std::process::Command;
-
-        struct ContainerGuard {
-            name: String,
-            root: PathBuf,
-        }
-        impl Drop for ContainerGuard {
-            fn drop(&mut self) {
-                let _ = Command::new("docker")
-                    .args(["rm", "-f", &self.name])
-                    .output();
-                let _ = std::fs::remove_dir_all(&self.root);
-            }
-        }
-
-        let root = std::env::temp_dir().join(format!("mb-gateway-generation-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(
-            root.join("nginx.conf"),
-            "worker_processes 1;\nevents {}\nhttp { include /etc/nginx/generation.conf; }\n",
-        )
-        .unwrap();
-        let first = generation('a');
-        let second = generation('b');
-        std::fs::write(
-            root.join("generation.conf"),
-            gateway_generation_config(&first).unwrap(),
-        )
-        .unwrap();
-        let name = format!("mb-gateway-generation-{}", Uuid::new_v4().simple());
-        let mount = format!("type=bind,src={},dst=/etc/nginx,readonly", root.display());
-        let started = Command::new("docker")
-            .args([
-                "run",
-                "--detach",
-                "--name",
-                &name,
-                "--mount",
-                &mount,
-                "nginx:1.29-alpine",
-            ])
-            .output()
-            .unwrap();
-        assert!(started.status.success());
-        let _guard = ContainerGuard {
-            name: name.clone(),
-            root: root.clone(),
-        };
-
-        let observe = || {
-            for _ in 0..20 {
-                let output = Command::new("docker")
-                    .args(["exec", &name, "wget", "-qO-", GATEWAY_GENERATION_ENDPOINT])
-                    .output()
-                    .unwrap();
-                if output.status.success() {
-                    return crate::route_generation_fs::parse_gateway_generation(&output.stdout)
-                        .unwrap();
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            panic!("Nginx generation endpoint did not become ready")
-        };
-        assert_eq!(observe(), first);
-
-        std::fs::write(
-            root.join("generation.conf"),
-            gateway_generation_config(&second).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            observe(),
-            first,
-            "changing candidate bytes must not change the running observation"
-        );
-        let reloaded = Command::new("docker")
-            .args(["exec", &name, "nginx", "-s", "reload"])
-            .output()
-            .unwrap();
-        assert!(reloaded.status.success());
-        let mut startup_reloaded = false;
-        for _ in 0..20 {
-            if observe() == second {
-                startup_reloaded = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(
-            startup_reloaded,
-            "Nginx did not serve the reloaded generation"
-        );
-
-        let first_release = release_generation('c');
-        let second_release = release_generation('d');
-        std::fs::write(
-            root.join("generation.conf"),
-            release_gateway_generation_config(&first_release).unwrap(),
-        )
-        .unwrap();
-        let reloaded = Command::new("docker")
-            .args(["exec", &name, "nginx", "-s", "reload"])
-            .output()
-            .unwrap();
-        assert!(reloaded.status.success());
-        let observe_release = || {
-            for _ in 0..20 {
-                let output = Command::new("docker")
-                    .args([
-                        "exec",
-                        &name,
-                        "wget",
-                        "-qO-",
-                        RELEASE_GATEWAY_GENERATION_ENDPOINT,
-                    ])
-                    .output()
-                    .unwrap();
-                if output.status.success() {
-                    return parse_release_gateway_generation(&output.stdout).unwrap();
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            panic!("Nginx release-generation endpoint did not become ready")
-        };
-        assert_eq!(observe_release(), first_release);
-        std::fs::write(
-            root.join("generation.conf"),
-            release_gateway_generation_config(&second_release).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(observe_release(), first_release);
-        let reloaded = Command::new("docker")
-            .args(["exec", &name, "nginx", "-s", "reload"])
-            .output()
-            .unwrap();
-        assert!(reloaded.status.success());
-        for _ in 0..20 {
-            if observe_release() == second_release {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        panic!("Nginx did not serve the reloaded release generation")
+    fn maintenance_answers_every_workshop_hostname_with_503() {
+        let config = maintenance_config(&["a.example.test", "docs-a.example.test"]);
+        assert!(config.contains("server_name a.example.test docs-a.example.test;"));
+        assert!(config.contains("return 503;"));
     }
 
     #[test]

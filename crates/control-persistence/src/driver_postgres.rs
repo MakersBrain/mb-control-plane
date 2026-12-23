@@ -238,30 +238,6 @@ pub async fn terminate_database_sessions_on_pool(
     Ok(())
 }
 
-/// Lists active slots for the shared Odoo runtime in durable order.
-pub async fn active_runtime_slots(pool: &PgPool) -> Result<Vec<String>, DriverPostgresError> {
-    Ok(sqlx::query_scalar(
-        "select slot from control.runtime_release_slots
-          where runtime_key='shared-odoo' and state='active' order by slot",
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(PersistenceError::from)?)
-}
-
-/// Reports whether a release-fleet run currently fences tenant provisioning.
-pub async fn release_fleet_provisioning_fenced(pool: &PgPool) -> Result<bool, DriverPostgresError> {
-    Ok(sqlx::query_scalar(
-        "select exists(
-             select 1 from control.release_fleet_runs
-              where state in ('preflighting','preparing','paused','activating')
-         )",
-    )
-    .fetch_one(pool)
-    .await
-    .map_err(PersistenceError::from)?)
-}
-
 /// Reads the connection limit of a managed database.
 pub async fn database_connection_limit(
     pool: &PgPool,
@@ -288,204 +264,6 @@ pub async fn role_is_unprivileged_login(
         "select exists(select 1 from pg_roles where rolname=$1 and rolcanlogin and not rolsuper and not rolcreatedb and not rolcreaterole and not rolreplication and not rolbypassrls)",
     )
     .bind(role)
-    .fetch_one(pool)
-    .await
-    .map_err(PersistenceError::from)?)
-}
-
-/// Checks that a workshop-scoped control operation lease is still current.
-pub async fn control_operation_lease_current(
-    pool: &PgPool,
-    operation_id: Uuid,
-    workshop_id: Uuid,
-    attempt: i32,
-    owner: &str,
-) -> Result<bool, DriverPostgresError> {
-    Ok(sqlx::query_scalar(
-        "select exists(
-             select 1 from control.operations
-              where id=$1 and workshop_id=$2 and state='in_flight'
-                and attempt=$3 and leased_by=$4 and lease_expires_at>now()
-         )",
-    )
-    .bind(operation_id)
-    .bind(workshop_id)
-    .bind(attempt)
-    .bind(owner)
-    .fetch_one(pool)
-    .await
-    .map_err(PersistenceError::from)?)
-}
-
-/// Finalizes an initial release reconciliation under its exact execution
-/// authority.
-pub async fn finish_initial_release_reconciliation(
-    pool: &PgPool,
-    reconciliation_id: Uuid,
-    instance_owner: Uuid,
-    execution_token: Uuid,
-    outcome: &str,
-    response: Option<&serde_json::Value>,
-) -> Result<bool, DriverPostgresError> {
-    Ok(
-        sqlx::query_scalar("select control.finish_initial_release_reconciliation($1,$2,$3,$4,$5)")
-            .bind(reconciliation_id)
-            .bind(instance_owner)
-            .bind(execution_token)
-            .bind(outcome)
-            .bind(response)
-            .fetch_one(pool)
-            .await
-            .map_err(PersistenceError::from)?,
-    )
-}
-
-/// Inputs for recovery maintenance-exit finalization.
-pub struct MaintenanceExitFinishRequest<'a> {
-    /// Effect run being finalized.
-    pub effect_run_id: Uuid,
-    /// Process instance holding the effect lease.
-    pub instance_owner: Uuid,
-    /// Per-attempt execution token.
-    pub execution_token: Uuid,
-    /// Resource lease token fencing the mutation.
-    pub resource_lease_token: Uuid,
-    /// Route fence token.
-    pub fence_token: i64,
-    /// Durable outcome vocabulary value.
-    pub outcome: &'a str,
-    /// Canonical rendered projection digest, when available.
-    pub rendered_digest: Option<&'a str>,
-    /// Structured maintenance evidence, when available.
-    pub evidence: Option<&'a serde_json::Value>,
-}
-
-/// Finalizes a recovery maintenance exit under its exact effect lease.
-pub async fn finish_workshop_route_maintenance_exit(
-    pool: &PgPool,
-    request: &MaintenanceExitFinishRequest<'_>,
-) -> Result<bool, DriverPostgresError> {
-    Ok(sqlx::query_scalar(
-        "select control.finish_workshop_route_maintenance_exit($1,$2,$3,$4,$5,$6,$7,$8,$9)",
-    )
-    .bind(request.effect_run_id)
-    .bind(request.instance_owner)
-    .bind(request.execution_token)
-    .bind(request.resource_lease_token)
-    .bind(request.fence_token)
-    .bind(request.outcome)
-    .bind(request.rendered_digest)
-    .bind(request.evidence)
-    .bind(Option::<&str>::None)
-    .fetch_one(pool)
-    .await
-    .map_err(PersistenceError::from)?)
-}
-
-/// Begins recovery route maintenance under its exact effect lease.
-pub async fn begin_workshop_route_maintenance(
-    pool: &PgPool,
-    effect_run_id: Uuid,
-    instance_owner: Uuid,
-    execution_token: Uuid,
-    resource_lease_token: Uuid,
-    fence_token: i64,
-) -> Result<bool, DriverPostgresError> {
-    Ok(
-        sqlx::query_scalar("select control.begin_workshop_route_maintenance($1,$2,$3,$4,$5)")
-            .bind(effect_run_id)
-            .bind(instance_owner)
-            .bind(execution_token)
-            .bind(resource_lease_token)
-            .bind(fence_token)
-            .fetch_one(pool)
-            .await
-            .map_err(PersistenceError::from)?,
-    )
-}
-
-/// Inputs for renewing a recovery route effect lease.
-pub struct RouteEffectRenewRequest<'a> {
-    /// Effect run being renewed.
-    pub effect_run_id: Uuid,
-    /// Control operation owning the effect.
-    pub control_operation_id: Uuid,
-    /// Current control-operation attempt.
-    pub control_operation_attempt: i32,
-    /// Control-operation lease owner.
-    pub control_operation_owner: &'a str,
-    /// Process instance holding the effect lease.
-    pub instance_owner: Uuid,
-    /// Per-attempt execution token.
-    pub execution_token: Uuid,
-    /// Resource lease token fencing the effect.
-    pub resource_lease_token: Uuid,
-    /// Route fence token.
-    pub fence_token: i64,
-    /// Requested lease duration in seconds.
-    pub lease_seconds: i32,
-}
-
-/// Renews a recovery route effect lease under all authority fences.
-pub async fn renew_workshop_route_effect(
-    pool: &PgPool,
-    request: &RouteEffectRenewRequest<'_>,
-) -> Result<bool, DriverPostgresError> {
-    Ok(
-        sqlx::query_scalar(
-            "select control.renew_workshop_route_effect($1,$2,$3,$4,$5,$6,$7,$8,$9)",
-        )
-        .bind(request.effect_run_id)
-        .bind(request.control_operation_id)
-        .bind(request.control_operation_attempt)
-        .bind(request.control_operation_owner)
-        .bind(request.instance_owner)
-        .bind(request.execution_token)
-        .bind(request.resource_lease_token)
-        .bind(request.fence_token)
-        .bind(request.lease_seconds)
-        .fetch_one(pool)
-        .await
-        .map_err(PersistenceError::from)?,
-    )
-}
-
-/// Inputs for recovery maintenance-entry finalization.
-pub struct MaintenanceEntryFinishRequest<'a> {
-    /// Effect run being finalized.
-    pub effect_run_id: Uuid,
-    /// Process instance holding the effect lease.
-    pub instance_owner: Uuid,
-    /// Per-attempt execution token.
-    pub execution_token: Uuid,
-    /// Resource lease token fencing the mutation.
-    pub resource_lease_token: Uuid,
-    /// Route fence token.
-    pub fence_token: i64,
-    /// Durable outcome vocabulary value.
-    pub outcome: &'a str,
-    /// Canonical rendered projection digest, when available.
-    pub rendered_digest: Option<&'a str>,
-    /// Structured maintenance evidence, when available.
-    pub evidence: Option<&'a serde_json::Value>,
-}
-
-/// Finalizes a recovery maintenance entry under its exact effect lease.
-pub async fn finish_workshop_route_maintenance_entry(
-    pool: &PgPool,
-    request: &MaintenanceEntryFinishRequest<'_>,
-) -> Result<bool, DriverPostgresError> {
-    Ok(sqlx::query_scalar(
-        "select control.finish_workshop_route_maintenance_entry($1,$2,$3,$4,$5,$6,$7,$8)",
-    )
-    .bind(request.effect_run_id)
-    .bind(request.instance_owner)
-    .bind(request.execution_token)
-    .bind(request.resource_lease_token)
-    .bind(request.fence_token)
-    .bind(request.outcome)
-    .bind(request.rendered_digest)
-    .bind(request.evidence)
     .fetch_one(pool)
     .await
     .map_err(PersistenceError::from)?)
@@ -550,6 +328,31 @@ pub async fn admit_driver_operation(
     }))
 }
 
+/// Reopens an unfinished or failed driver operation for another attempt.
+///
+/// The driver calls this while holding the operation's in-process lock, so an
+/// `in_progress` row can only be left over from an interrupted attempt.
+pub async fn retry_driver_operation(
+    pool: &PgPool,
+    workshop_id: Option<Uuid>,
+    action: &str,
+    idempotency_key: &str,
+) -> Result<(), DriverPostgresError> {
+    sqlx::query(
+        "update control.deployment_driver_operations
+            set state='in_progress',response=null,safe_error=null,updated_at=now()
+          where workshop_id is not distinct from $1
+            and action=$2 and idempotency_key=$3 and state<>'succeeded'",
+    )
+    .bind(workshop_id)
+    .bind(action)
+    .bind(idempotency_key)
+    .execute(pool)
+    .await
+    .map_err(PersistenceError::from)?;
+    Ok(())
+}
+
 /// Finalizes an idempotent driver operation under its unique scope.
 pub async fn finish_driver_operation(
     pool: &PgPool,
@@ -577,171 +380,6 @@ pub async fn finish_driver_operation(
     .map_err(PersistenceError::from)?
     .rows_affected()
         == 1)
-}
-
-/// Row returned by fleet-release reconciliation admission.
-pub struct FleetReconciliationAdmissionRecord {
-    /// Durable admission outcome.
-    pub outcome: String,
-    /// Reconciliation identity, when acquired.
-    pub reconciliation_id: Option<Uuid>,
-    /// Driver-operation identity, when acquired.
-    pub driver_operation_id: Option<Uuid>,
-    /// Original release fence, when acquired.
-    pub original_fence_token: Option<i64>,
-    /// Activation identity payload, when acquired.
-    pub activation_identity: Option<serde_json::Value>,
-    /// Stored response, when replaying.
-    pub stored_response: Option<serde_json::Value>,
-}
-
-/// Inputs for fleet-release reconciliation admission.
-pub struct FleetReconciliationAdmissionRequest<'a> {
-    /// Control operation identity.
-    pub operation_id: Uuid,
-    /// Control operation attempt.
-    pub operation_attempt: i32,
-    /// Control operation lease owner.
-    pub operation_owner: &'a str,
-    /// Idempotency key.
-    pub idempotency_key: &'a str,
-    /// Release target key.
-    pub target_key: &'a str,
-    /// Fleet run identity.
-    pub fleet_run_id: Uuid,
-    /// Request digest.
-    pub request_digest: &'a str,
-    /// Process instance identity.
-    pub instance_owner: Uuid,
-    /// Reconciliation execution token.
-    pub execution_token: Uuid,
-}
-
-/// Admits or replays a fleet-release reconciliation through PostgreSQL.
-pub async fn admit_fleet_release_reconciliation(
-    pool: &PgPool,
-    request: &FleetReconciliationAdmissionRequest<'_>,
-) -> Result<FleetReconciliationAdmissionRecord, DriverPostgresError> {
-    let row = sqlx::query_as::<
-        _,
-        (
-            String,
-            Option<Uuid>,
-            Option<Uuid>,
-            Option<i64>,
-            Option<serde_json::Value>,
-            Option<serde_json::Value>,
-        ),
-    >(
-        "select outcome,reconciliation_id,driver_operation_id,
-                original_fence_token,activation_identity,stored_response
-         from control.admit_fleet_release_reconciliation(
-            $1,$2,$3,$4,$5,$6,$7,$8,$9,600)",
-    )
-    .bind(request.operation_id)
-    .bind(request.operation_attempt)
-    .bind(request.operation_owner)
-    .bind(request.idempotency_key)
-    .bind(request.target_key)
-    .bind(request.fleet_run_id)
-    .bind(request.request_digest)
-    .bind(request.instance_owner)
-    .bind(request.execution_token)
-    .fetch_one(pool)
-    .await
-    .map_err(PersistenceError::from)?;
-    Ok(FleetReconciliationAdmissionRecord {
-        outcome: row.0,
-        reconciliation_id: row.1,
-        driver_operation_id: row.2,
-        original_fence_token: row.3,
-        activation_identity: row.4,
-        stored_response: row.5,
-    })
-}
-
-/// Row returned by recovery maintenance-exit claim.
-pub struct MaintenanceExitClaimRecord {
-    /// Durable claim outcome.
-    pub outcome: String,
-    /// Route fence token, when acquired.
-    pub route_fence_token: Option<i64>,
-    /// Durable reservation disposition.
-    pub disposition: Option<String>,
-    /// Route projection, when available.
-    pub projection: Option<serde_json::Value>,
-    /// Reservation generation, when acquired.
-    pub generation: Option<i64>,
-    /// Reservation projection digest, when acquired.
-    pub projection_digest: Option<String>,
-}
-
-/// Inputs for claiming a recovery maintenance exit.
-pub struct MaintenanceExitClaimRequest<'a> {
-    /// Effect run identity.
-    pub effect_run_id: Uuid,
-    /// Control operation identity.
-    pub control_operation_id: Uuid,
-    /// Control operation attempt.
-    pub control_operation_attempt: i32,
-    /// Control operation lease owner.
-    pub control_operation_owner: &'a str,
-    /// Process instance identity.
-    pub instance_owner: Uuid,
-    /// Per-attempt execution token.
-    pub execution_token: Uuid,
-    /// Resource lease token.
-    pub resource_lease_token: Uuid,
-    /// Effect lease duration in seconds.
-    pub lease_seconds: i32,
-    /// Workshop scope.
-    pub workshop_id: Uuid,
-}
-
-/// Row returned by recovery maintenance admission.
-pub struct RecoveryMaintenanceAdmissionRecord {
-    /// Durable admission outcome.
-    pub outcome: String,
-    /// Effect-run identity, when acquired.
-    pub effect_run_id: Option<Uuid>,
-    /// Route fence token, when acquired.
-    pub route_fence_token: Option<i64>,
-    /// Route projection, when available.
-    pub projection: Option<serde_json::Value>,
-    /// Stored response, when replaying.
-    pub stored_response: Option<serde_json::Value>,
-    /// Reservation generation, when acquired.
-    pub generation: Option<i64>,
-    /// Reservation projection digest, when acquired.
-    pub projection_digest: Option<String>,
-    /// Reservation disposition, when acquired.
-    pub disposition: Option<String>,
-    /// Maintenance evidence, when acquired.
-    pub maintenance_evidence: Option<serde_json::Value>,
-}
-
-/// Inputs for route-maintenance entry admission.
-pub struct RecoveryMaintenanceAdmissionRequest<'a> {
-    /// Control operation identity.
-    pub operation_id: Uuid,
-    /// Control operation attempt.
-    pub operation_attempt: i32,
-    /// Control operation lease owner.
-    pub operation_owner: &'a str,
-    /// Workshop scope.
-    pub workshop_id: Uuid,
-    /// Idempotency key.
-    pub idempotency_key: &'a str,
-    /// Request digest.
-    pub request_digest: &'a str,
-    /// Process instance identity.
-    pub instance_owner: Uuid,
-    /// Per-attempt execution token.
-    pub execution_token: Uuid,
-    /// Resource lease token.
-    pub resource_lease_token: Uuid,
-    /// Effect lease duration in seconds.
-    pub lease_seconds: i32,
 }
 
 /// Ensures that a login role and its owned database exist.
@@ -863,59 +501,69 @@ pub async fn drop_database_on_pool(
     Ok(())
 }
 
+/// Reports whether a validated database exists.
+pub async fn database_exists(pool: &PgPool, database: &str) -> Result<bool, DriverPostgresError> {
+    if !safe_identifier(database) {
+        return Err(DriverPostgresError::InvalidIdentifier);
+    }
+    sqlx::query_scalar("select exists(select 1 from pg_database where datname=$1)")
+        .bind(database)
+        .fetch_one(pool)
+        .await
+        .map_err(PersistenceError::from)
+        .map_err(Into::into)
+}
+
+/// Copies `source` into a new database `snapshot` with PostgreSQL's template
+/// copy. Sessions on the source are terminated first; any older snapshot of
+/// the same name is replaced.
+pub async fn snapshot_database_on_pool(
+    pool: &PgPool,
+    source: &str,
+    snapshot: &str,
+    owner: &str,
+) -> Result<(), DriverPostgresError> {
+    validate_database_and_owner(source, owner)?;
+    validate_database_and_owner(snapshot, owner)?;
+    drop_database_on_pool(pool, snapshot).await?;
+    terminate_database_sessions_on_pool(pool, source).await?;
+    sqlx::query(AssertSqlSafe(format!(
+        "create database \"{snapshot}\" template \"{source}\" owner \"{owner}\""
+    )))
+    .execute(pool)
+    .await
+    .map_err(PersistenceError::from)?;
+    Ok(())
+}
+
+/// Replaces `target` with the database `snapshot` by renaming it.
+pub async fn restore_database_snapshot_on_pool(
+    pool: &PgPool,
+    snapshot: &str,
+    target: &str,
+) -> Result<(), DriverPostgresError> {
+    if !safe_identifier(snapshot) || !safe_identifier(target) {
+        return Err(DriverPostgresError::InvalidIdentifier);
+    }
+    if !database_exists(pool, snapshot).await? {
+        return Err(DriverPostgresError::InvalidIdentifier);
+    }
+    drop_database_on_pool(pool, target).await?;
+    terminate_database_sessions_on_pool(pool, snapshot).await?;
+    sqlx::query(AssertSqlSafe(format!(
+        "alter database \"{snapshot}\" rename to \"{target}\""
+    )))
+    .execute(pool)
+    .await
+    .map_err(PersistenceError::from)?;
+    Ok(())
+}
+
 fn validate_database_and_owner(database: &str, owner: &str) -> Result<(), DriverPostgresError> {
     if !safe_identifier(database) || !safe_identifier(owner) {
         return Err(DriverPostgresError::InvalidIdentifier);
     }
     Ok(())
-}
-
-/// Checks the immutable release prerequisite before admitting provisioning effects.
-pub async fn provision_release_available(pool: &PgPool) -> Result<bool, DriverPostgresError> {
-    sqlx::query_scalar(
-        "select exists(select 1 from control.application_releases where status='active')",
-    )
-    .fetch_one(pool)
-    .await
-    .map_err(PersistenceError::from)
-    .map_err(Into::into)
-}
-
-/// Exact current worker authority for a certified bootstrap provisioning retry.
-pub struct BootstrapProvisionReclaim<'a> {
-    /// Original durable provisioning operation.
-    pub operation_id: Uuid,
-    /// Current lease attempt.
-    pub attempt: i32,
-    /// Current lease owner.
-    pub owner: &'a str,
-    /// Original workshop.
-    pub workshop_id: Uuid,
-    /// Original physical database identity.
-    pub database_id: Uuid,
-    /// Original driver idempotency key.
-    pub idempotency_key: &'a str,
-    /// Exact original payload digest.
-    pub request_digest: &'a str,
-}
-
-/// Reopens only a pre-effect failure certified during initial release activation.
-pub async fn reclaim_bootstrap_pending_provision(
-    pool: &PgPool,
-    request: &BootstrapProvisionReclaim<'_>,
-) -> Result<bool, DriverPostgresError> {
-    sqlx::query_scalar("select control.reclaim_bootstrap_pending_provision($1,$2,$3,$4,$5,$6,$7)")
-        .bind(request.operation_id)
-        .bind(request.attempt)
-        .bind(request.owner)
-        .bind(request.workshop_id)
-        .bind(request.database_id)
-        .bind(request.idempotency_key)
-        .bind(request.request_digest)
-        .fetch_one(pool)
-        .await
-        .map_err(PersistenceError::from)
-        .map_err(Into::into)
 }
 
 #[cfg(test)]

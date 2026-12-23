@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use control_domain::IntegrationError;
 use control_runtime_secrets::SecretString;
@@ -17,24 +17,13 @@ use rand::distr::{Alphanumeric, SampleString};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::net::{TcpListener, UnixListener};
+use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use uuid::Uuid;
-
-use crate::runtime::RuntimeBackendKind;
-use crate::task_supervision::{
-    DrainError, DriverTaskSupervisorHandle, DriverTaskSupervisorLifecycle,
-};
 
 /// Bounded HTTP error projected by driver application handlers.
 #[derive(Debug)]
 pub struct DriverError(pub StatusCode, pub String);
-
-impl From<crate::runtime::RuntimeError> for DriverError {
-    fn from(error: crate::runtime::RuntimeError) -> Self {
-        Self::internal(error.to_string())
-    }
-}
 
 /// Extracts a required UUID field from a driver request payload.
 ///
@@ -48,156 +37,6 @@ pub fn payload_uuid(payload: &Value, key: &str) -> Result<Uuid, DriverError> {
         .ok_or_else(|| DriverError::bad(format!("{key} is required")))?
         .parse()
         .map_err(|_| DriverError::bad(format!("{key} is invalid")))
-}
-
-/// Digest-bound route-projection admission contract.
-#[derive(Clone)]
-pub struct RouteProjectionContract {
-    /// Positive route generation number.
-    pub generation: i64,
-    /// SHA-256 digest of the canonical projection payload.
-    pub digest: String,
-    /// Route disposition (`present` or `absent`).
-    pub disposition: String,
-}
-
-/// Parses and verifies an optional digest-bound route projection contract.
-pub fn parse_route_projection_contract(
-    payload: &Value,
-) -> Result<Option<RouteProjectionContract>, DriverError> {
-    let generation = payload.get("route_generation");
-    let digest = payload.get("route_projection_digest");
-    if generation.is_none() && digest.is_none() {
-        return Ok(None);
-    }
-    let generation = generation
-        .and_then(Value::as_i64)
-        .filter(|value| *value > 0)
-        .ok_or_else(|| DriverError::bad("route projection generation is invalid"))?;
-    let digest = digest
-        .and_then(Value::as_str)
-        .filter(|value| {
-            value.len() == 71
-                && value.starts_with("sha256:")
-                && value[7..]
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        })
-        .ok_or_else(|| DriverError::bad("route projection digest is invalid"))?;
-    let disposition = match payload.get("route_disposition") {
-        None => "present",
-        Some(Value::String(value)) if matches!(value.as_str(), "present" | "absent") => value,
-        _ => return Err(DriverError::bad("route projection disposition is invalid")),
-    };
-    let mut projection = payload.clone();
-    let object = projection
-        .as_object_mut()
-        .ok_or_else(|| DriverError::bad("route projection must be an object"))?;
-    object.remove("route_generation");
-    object.remove("route_projection_digest");
-    object.remove("route_disposition");
-    let canonical = serde_jcs::to_vec(&projection)
-        .map_err(|_| DriverError::bad("route projection is not canonicalizable"))?;
-    let computed = format!("sha256:{:x}", Sha256::digest(canonical));
-    if computed != digest {
-        return Err(DriverError(
-            StatusCode::CONFLICT,
-            "route projection digest does not match its payload".into(),
-        ));
-    }
-    Ok(Some(RouteProjectionContract {
-        generation,
-        digest: digest.to_owned(),
-        disposition: disposition.to_owned(),
-    }))
-}
-
-/// Validates bounded custom-hostname entries and returns canonical pairs.
-pub fn parse_custom_hostname_pairs(payload: &Value) -> Result<Vec<(String, bool)>, DriverError> {
-    let Some(values) = payload.get("custom_hostnames") else {
-        return Ok(Vec::new());
-    };
-    let values = values
-        .as_array()
-        .filter(|values| values.len() <= 20)
-        .ok_or_else(|| DriverError::bad("custom_hostnames must be a bounded array"))?;
-    let mut result = Vec::with_capacity(values.len());
-    let mut canonical_seen = false;
-    let mut unique = std::collections::HashSet::new();
-    for value in values {
-        let object = value
-            .as_object()
-            .filter(|object| {
-                object.len() == 2
-                    && object.contains_key("hostname")
-                    && object.contains_key("canonical")
-            })
-            .ok_or_else(|| DriverError::bad("custom hostname route is invalid"))?;
-        let hostname = validated_hostname(value, "hostname")?.to_owned();
-        let canonical = object
-            .get("canonical")
-            .and_then(Value::as_bool)
-            .ok_or_else(|| DriverError::bad("custom hostname canonical flag is invalid"))?;
-        if !unique.insert(hostname.clone()) || (canonical && canonical_seen) {
-            return Err(DriverError::bad("custom hostname routes conflict"));
-        }
-        canonical_seen |= canonical;
-        result.push((hostname, canonical));
-    }
-    Ok(result)
-}
-
-/// Release-operation lease carried by authenticated driver request headers.
-#[derive(Clone)]
-pub struct ControlOperationLease {
-    /// Durable operation identifier.
-    pub id: Uuid,
-    /// Monotonic operation attempt.
-    pub attempt: i32,
-    /// Lease owner identity.
-    pub owner: String,
-}
-
-/// Parses a required release-operation lease from request headers.
-pub fn release_control_operation(
-    headers: &HeaderMap,
-) -> Result<ControlOperationLease, DriverError> {
-    let value = |name: &'static str| {
-        headers
-            .get(name)
-            .and_then(|value| value.to_str().ok())
-            .filter(|value| !value.is_empty() && value.len() <= 200)
-            .ok_or_else(|| DriverError::bad("release operation lease headers are required"))
-    };
-    let id = Uuid::parse_str(value("x-control-operation-id")?)
-        .map_err(|_| DriverError::bad("release operation id is invalid"))?;
-    let attempt = value("x-control-operation-attempt")?
-        .parse::<i32>()
-        .ok()
-        .filter(|value| *value > 0)
-        .ok_or_else(|| DriverError::bad("release operation attempt is invalid"))?;
-    Ok(ControlOperationLease {
-        id,
-        attempt,
-        owner: value("x-control-operation-lease-owner")?.to_owned(),
-    })
-}
-
-/// Parses an optional release-operation lease from request headers.
-pub fn optional_control_operation(
-    headers: &HeaderMap,
-) -> Result<Option<ControlOperationLease>, DriverError> {
-    let attempt = headers.get("x-control-operation-attempt");
-    let owner = headers.get("x-control-operation-lease-owner");
-    if attempt.is_none() && owner.is_none() {
-        return Ok(None);
-    }
-    if attempt.is_none() || owner.is_none() {
-        return Err(DriverError::bad(
-            "operation attempt and lease owner headers must be supplied together",
-        ));
-    }
-    release_control_operation(headers).map(Some)
 }
 
 /// Extracts and validates a hostname field from a JSON payload.
@@ -219,33 +58,36 @@ pub fn validated_hostname<'a>(
     Ok(value)
 }
 
-/// Builds a read-only Docker or Quadlet secret mount payload.
+/// Builds a read-only secret mount payload.
+///
+/// An absolute `source` is a host directory and is bind-mounted; otherwise it
+/// names a volume whose subpath is mounted.
 ///
 /// # Errors
 ///
 /// Returns a bounded driver error when the relative secret path is invalid.
 pub fn secret_mount_payload(
-    backend: RuntimeBackendKind,
     source: &str,
     relative: &Path,
     target: &str,
 ) -> Result<serde_json::Value, DriverError> {
     let relative = validate_secret_relative_path(relative)
         .map_err(|error| DriverError::internal(error.to_string()))?;
-    Ok(match backend {
-        RuntimeBackendKind::Docker => json!({
+    Ok(if Path::new(source).is_absolute() {
+        json!({
+            "Type":"bind",
+            "Source":Path::new(source).join(relative),
+            "Target":target,
+            "ReadOnly":true
+        })
+    } else {
+        json!({
             "Type":"volume",
             "Source":source,
             "Target":target,
             "ReadOnly":true,
             "VolumeOptions":{"Subpath":relative}
-        }),
-        RuntimeBackendKind::Quadlet => json!({
-            "Type":"bind",
-            "Source":Path::new(source).join(relative),
-            "Target":target,
-            "ReadOnly":true
-        }),
+        })
     })
 }
 
@@ -386,62 +228,6 @@ pub fn write_carrier_secret(
         "secret_ref": format!("docker/{workshop}/carrier/{id}"),
         "stored": true
     }))
-}
-
-/// Projects a release-admission outcome into its stable driver response.
-#[must_use]
-pub fn release_admission_error(outcome: &str) -> DriverError {
-    match outcome {
-        "busy" => DriverError(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "shared release resource is busy".into(),
-        ),
-        "route_busy" => DriverError(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "a workshop route executor is busy".into(),
-        ),
-        "route_uninitialized" => DriverError(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "a workshop route is not initialized".into(),
-        ),
-        "fleet_not_empty" => DriverError(
-            StatusCode::CONFLICT,
-            "initial release preparation requires an empty fleet".into(),
-        ),
-        "quarantined" | "route_quarantined" => DriverError(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "release or workshop route state requires reconciliation".into(),
-        ),
-        "upstream_lease_lost" => DriverError(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "release worker lease is no longer current".into(),
-        ),
-        "digest_conflict" => DriverError(
-            StatusCode::CONFLICT,
-            "release target or idempotency key was reused with different payload".into(),
-        ),
-        "failed" => DriverError(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "release driver operation previously failed".into(),
-        ),
-        "invalid_fleet" => DriverError::bad("release fleet snapshot is not admissible"),
-        _ => DriverError::bad("release lease admission was invalid"),
-    }
-}
-
-/// Stable wire error code for inconclusive fleet reconciliation.
-pub const FLEET_RECONCILIATION_INCONCLUSIVE_CODE: &str = "release_reconciliation_inconclusive";
-/// Stable wire message for inconclusive fleet reconciliation.
-pub const FLEET_RECONCILIATION_INCONCLUSIVE_MESSAGE: &str =
-    "fleet release forward observation was inconclusive";
-
-/// Creates the recovery-owned response for an inconclusive fleet observation.
-#[must_use]
-pub fn fleet_reconciliation_inconclusive() -> DriverError {
-    DriverError(
-        StatusCode::SERVICE_UNAVAILABLE,
-        FLEET_RECONCILIATION_INCONCLUSIVE_MESSAGE.into(),
-    )
 }
 
 /// Creates a private directory with the driver's standard mode.
@@ -687,68 +473,22 @@ pub fn prepare_startup_files(
         &postgres_admin_password,
     )?;
 
-    let expected_odoo_client_root = match config.backend {
-        crate::runtime::RuntimeBackendKind::Docker => PathBuf::from("/run/mb-odoo-client-secrets"),
-        crate::runtime::RuntimeBackendKind::Quadlet => {
-            Path::new(&config.runtime_secret_source).join("runtime/odoo-clients")
-        }
-    };
-    if config.odoo_client_secret_root != expected_odoo_client_root {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "DRIVER_ODOO_CLIENT_SECRET_ROOT must use the isolated Odoo client mount",
-        ));
-    }
     std::fs::create_dir_all(&config.odoo_client_secret_root)?;
     normalize_secret_permissions(&config.odoo_client_secret_root)?;
-    if config.backend == crate::runtime::RuntimeBackendKind::Docker {
-        std::os::unix::fs::chown(
-            &config.odoo_client_secret_root,
-            Some(config.odoo_uid),
-            Some(config.odoo_gid),
-        )?;
-    }
-
-    let expected_paperless_client_root = match config.backend {
-        crate::runtime::RuntimeBackendKind::Docker => {
-            PathBuf::from("/run/mb-paperless-client-secrets")
-        }
-        crate::runtime::RuntimeBackendKind::Quadlet => {
-            Path::new(&config.runtime_secret_source).join("runtime/paperless-clients")
-        }
-    };
-    if config.paperless_client_secret_root != expected_paperless_client_root {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "DRIVER_PAPERLESS_CLIENT_SECRET_ROOT must use the isolated Paperless client mount",
-        ));
-    }
+    std::os::unix::fs::chown(
+        &config.odoo_client_secret_root,
+        Some(config.odoo_uid),
+        Some(config.odoo_gid),
+    )?;
     std::fs::create_dir_all(&config.paperless_client_secret_root)?;
     normalize_secret_permissions(&config.paperless_client_secret_root)?;
-
-    let expected_job_root = match config.backend {
-        crate::runtime::RuntimeBackendKind::Docker => PathBuf::from("/run/mb-backup-secrets/jobs"),
-        crate::runtime::RuntimeBackendKind::Quadlet => {
-            Path::new(&config.runtime_secret_source).join("jobs")
-        }
-    };
-    if config.job_secret_root != expected_job_root {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "DRIVER_JOB_SECRET_ROOT must use the scoped runtime job-secret directory",
-        ));
-    }
     secure_directory(&config.job_secret_root)?;
-    if config.backend == crate::runtime::RuntimeBackendKind::Docker {
-        clear_stale_job_secrets(&config.job_secret_root)?;
-    } else {
-        validate_retained_job_secrets(&config.job_secret_root)?;
-    }
+    clear_stale_job_secrets(&config.job_secret_root)?;
     secure_directory(
         config
             .job_secret_root
             .parent()
-            .ok_or_else(|| std::io::Error::other("validated job-secret root has no parent"))?
+            .ok_or_else(|| std::io::Error::other("job-secret root has no parent"))?
             .join("runtime")
             .as_path(),
     )?;
@@ -757,7 +497,6 @@ pub fn prepare_startup_files(
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&config.route_root, std::fs::Permissions::from_mode(0o750))?;
     }
-    crate::host_guard::SharedOdooHostGuard::prepare(&config.route_root)?;
     std::fs::create_dir_all(&config.backup_root)
 }
 
@@ -831,37 +570,11 @@ impl DriverError {
 
 impl IntoResponse for DriverError {
     fn into_response(self) -> Response {
-        let mut body = json!({"error": self.1});
-        if self.0 == StatusCode::SERVICE_UNAVAILABLE
-            && body.get("error").and_then(serde_json::Value::as_str)
-                == Some(FLEET_RECONCILIATION_INCONCLUSIVE_MESSAGE)
-        {
-            body["error_code"] = json!(FLEET_RECONCILIATION_INCONCLUSIVE_CODE);
-        }
-        (self.0, axum::Json(body)).into_response()
+        (self.0, axum::Json(json!({"error": self.1}))).into_response()
     }
 }
 
-impl From<crate::route_projection::RouteProjectionError> for DriverError {
-    fn from(error: crate::route_projection::RouteProjectionError) -> Self {
-        Self::internal(error)
-    }
-}
-
-impl From<crate::executor_quiescence::ExecutorObservationError> for DriverError {
-    fn from(error: crate::executor_quiescence::ExecutorObservationError) -> Self {
-        Self::internal(error)
-    }
-}
-
-impl From<crate::route_generation_fs::GenerationIdentityError> for DriverError {
-    fn from(error: crate::route_generation_fs::GenerationIdentityError) -> Self {
-        Self::internal(error)
-    }
-}
-
-/// Hashes a bearer credential for secret-free long-lived driver state.
-#[must_use]
+/// SHA-256 digest of a bearer credential.
 pub fn bearer_digest(value: &[u8]) -> [u8; 32] {
     Sha256::digest(value).into()
 }
@@ -880,14 +593,9 @@ pub fn bearer_matches(value: &str, expected: &[u8; 32]) -> bool {
         == 0
 }
 
-/// Process-selected listener transport preserving both driver-server modes.
+/// TCP address the driver listens on.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DriverListen {
-    /// Explicit TCP address used by `control-docker-driver`.
-    Tcp(SocketAddr),
-    /// Systemd-activated Unix socket used by `control-container-driver`.
-    SystemdUnix(PathBuf),
-}
+pub struct DriverListen(pub SocketAddr);
 
 /// Bounded failure while resolving the driver's listener from process configuration.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -898,86 +606,31 @@ pub enum DriverListenConfigurationError {
     /// The TCP listener setting was not a socket address.
     #[error("driver listener configuration is invalid")]
     InvalidAddress,
-    /// The systemd runtime directory is required for the Quadlet backend.
-    #[error("driver systemd runtime directory is missing")]
-    MissingRuntimeDirectory,
-    /// The inherited Unix socket is not below the configured runtime directory.
-    #[error("driver Unix socket must be an absolute path below the systemd runtime directory")]
-    InvalidUnixSocket,
 }
 
 impl DriverListen {
-    /// Resolves and validates the listener settings for a selected backend.
-    ///
-    /// This keeps backend-specific process configuration at the driver boundary;
-    /// callers receive only the typed listener transport and cannot bypass the
-    /// Quadlet path containment check.
+    /// Reads `DRIVER_LISTEN`.
     ///
     /// # Errors
     ///
-    /// Returns a bounded configuration error when the required setting is
-    /// absent, malformed, or outside the configured systemd runtime directory.
-    pub fn from_environment(
-        backend: RuntimeBackendKind,
-        systemd_runtime_dir: Option<&std::path::Path>,
-    ) -> Result<Self, DriverListenConfigurationError> {
-        let value = control_runtime_secrets::required_configuration(match backend {
-            RuntimeBackendKind::Docker => "DRIVER_LISTEN",
-            RuntimeBackendKind::Quadlet => "DRIVER_UNIX_SOCKET",
-        })
-        .map_err(|_| DriverListenConfigurationError::Missing)?;
-        Self::from_value(backend, Some(value.as_str()), systemd_runtime_dir)
+    /// Returns a bounded configuration error when it is absent or malformed.
+    pub fn from_environment() -> Result<Self, DriverListenConfigurationError> {
+        let value = control_runtime_secrets::required_configuration("DRIVER_LISTEN")
+            .map_err(|_| DriverListenConfigurationError::Missing)?;
+        value
+            .parse()
+            .map(Self)
+            .map_err(|_| DriverListenConfigurationError::InvalidAddress)
     }
 
-    fn from_value(
-        backend: RuntimeBackendKind,
-        value: Option<&str>,
-        systemd_runtime_dir: Option<&std::path::Path>,
-    ) -> Result<Self, DriverListenConfigurationError> {
-        let value = value.ok_or(DriverListenConfigurationError::Missing)?;
-        match backend {
-            RuntimeBackendKind::Docker => value
-                .parse()
-                .map(Self::Tcp)
-                .map_err(|_| DriverListenConfigurationError::InvalidAddress),
-            RuntimeBackendKind::Quadlet => {
-                let runtime_dir = systemd_runtime_dir
-                    .ok_or(DriverListenConfigurationError::MissingRuntimeDirectory)?;
-                let socket = PathBuf::from(value);
-                if !socket.is_absolute() || !socket.starts_with(runtime_dir) {
-                    return Err(DriverListenConfigurationError::InvalidUnixSocket);
-                }
-                Ok(Self::SystemdUnix(socket))
-            }
-        }
-    }
-
-    /// Binds the configured listener, including systemd socket activation.
-    ///
-    /// Keeping listener acquisition here ensures binary composition cannot
-    /// bypass the driver's transport contract or duplicate descriptor logic.
+    /// Binds the configured listener.
     ///
     /// # Errors
     ///
-    /// Returns the operating-system bind or socket-adoption error.
-    pub async fn bind(self) -> Result<DriverListener, std::io::Error> {
-        match self {
-            Self::Tcp(address) => TcpListener::bind(address).await.map(DriverListener::Tcp),
-            Self::SystemdUnix(path) => {
-                let listener = control_driver_os::adopt_systemd_unix_listener(&path)
-                    .map_err(std::io::Error::other)?;
-                UnixListener::from_std(listener).map(DriverListener::Unix)
-            }
-        }
+    /// Returns the operating-system bind error.
+    pub async fn bind(self) -> Result<TcpListener, std::io::Error> {
+        TcpListener::bind(self.0).await
     }
-}
-
-/// Owned asynchronous listener; inherited raw descriptors never cross this boundary.
-pub enum DriverListener {
-    /// Bound development TCP listener.
-    Tcp(TcpListener),
-    /// Safely adopted systemd Unix listener.
-    Unix(UnixListener),
 }
 
 /// Authenticated HTTP capabilities retained by the driver after startup.
@@ -1067,16 +720,6 @@ pub enum DigestImageError {
     /// The image is missing an exact lower-case SHA-256 digest.
     #[error("driver image must be digest pinned")]
     Invalid,
-}
-
-/// Projects startup readiness and task admission into an HTTP status.
-#[must_use]
-pub fn readiness_status(startup_ready: bool, accepting_tasks: bool) -> axum::http::StatusCode {
-    if startup_ready && accepting_tasks {
-        axum::http::StatusCode::OK
-    } else {
-        axum::http::StatusCode::SERVICE_UNAVAILABLE
-    }
 }
 
 /// Validates a bounded filename for a scoped runtime job secret.
@@ -1315,186 +958,35 @@ impl DriverTransport {
     }
 }
 
-/// HTTP router and lifecycle owner composed by a driver binary.
-pub struct DriverServerApplication<L> {
-    router: Router,
-    lifecycle: L,
-}
-
-/// Failure while serving the driver or draining its admitted tasks.
-#[derive(Debug, Error)]
-pub enum DriverServerError {
-    /// The HTTP server terminated with an I/O error.
-    #[error("driver HTTP server failed")]
-    Http(#[source] std::io::Error),
-    /// An admitted task failed while the driver was draining.
-    #[error("driver task drain failed")]
-    Drain(DrainError),
-    /// The operating-system shutdown signal could not be received.
-    #[error("driver shutdown signal failed")]
-    Shutdown,
-}
-
-/// Generic lifecycle owner that keeps application state alive while tasks drain.
-#[derive(Clone)]
-pub struct DriverLifecycle {
-    supervisor: Arc<DriverTaskSupervisorLifecycle>,
-    _state: Arc<dyn Send + Sync>,
-}
-
-/// Startup admission capability backed by the driver task supervisor.
-#[derive(Clone)]
-pub struct DriverAdmission {
-    supervisor: DriverTaskSupervisorHandle,
-}
-
-impl DriverAdmission {
-    /// Creates an admission capability from the supervisor handle.
-    #[must_use]
-    pub fn new(supervisor: DriverTaskSupervisorHandle) -> Self {
-        Self { supervisor }
-    }
-
-    /// Returns whether startup currently accepts new work.
-    #[must_use]
-    pub fn is_accepting(&self) -> bool {
-        self.supervisor.is_accepting()
+/// Validates a deterministic runtime container or volume name.
+///
+/// # Errors
+///
+/// Returns a bounded driver error for any other value.
+pub fn validate_name(value: &str) -> Result<(), DriverError> {
+    if valid_runtime_name(value) {
+        Ok(())
+    } else {
+        Err(DriverError::internal("runtime name is invalid"))
     }
 }
 
-impl DriverLifecycle {
-    /// Creates a lifecycle owner for the supplied state and supervisor.
-    #[must_use]
-    pub fn new<S: Send + Sync + 'static>(
-        supervisor: DriverTaskSupervisorLifecycle,
-        state: Arc<S>,
-    ) -> Self {
-        Self {
-            supervisor: Arc::new(supervisor),
-            _state: state,
-        }
-    }
-
-    /// Starts graceful draining and rejects new admitted work.
-    pub fn begin_draining(&self) {
-        self.supervisor.begin_draining();
-    }
-
-    /// Returns whether new work is currently admitted.
-    #[must_use]
-    pub fn is_accepting(&self) -> bool {
-        self.supervisor.is_accepting()
-    }
-
-    /// Drains all owned tasks and reports any bounded task failures.
-    pub async fn shutdown(&self) -> Result<(), DrainError> {
-        self.supervisor.drain().await.map(|_| ())
-    }
-}
-
-impl<L> DriverServerApplication<L> {
-    /// Creates a server application from its router and lifecycle owner.
-    #[must_use]
-    pub fn new(router: Router, lifecycle: L) -> Self {
-        Self { router, lifecycle }
-    }
-
-    /// Separates the router from the lifecycle while preserving ownership.
-    pub fn into_parts(self) -> (Router, L) {
-        (self.router, self.lifecycle)
-    }
-}
-
-/// Serves a composed driver router and drains admitted work on shutdown.
-pub async fn serve_driver(
-    listener: DriverListener,
-    router: Router,
-    lifecycle: DriverLifecycle,
-) -> Result<(), DriverServerError> {
-    let (cancel, cancelled) = tokio::sync::oneshot::channel();
-    let signal_lifecycle = lifecycle.clone();
-    let outcome = match listener {
-        DriverListener::Tcp(listener) => {
-            let server = axum::serve(listener, router).with_graceful_shutdown(async move {
-                let _ = cancelled.await;
-            });
-            control_process_runtime::supervise_shutdown(
-                control_process_runtime::shutdown_signal(),
-                async move { server.await },
-                move || {
-                    signal_lifecycle.begin_draining();
-                    let _ = cancel.send(());
-                },
-            )
-            .await
-        }
-        DriverListener::Unix(listener) => {
-            let server = axum::serve(listener, router).with_graceful_shutdown(async move {
-                let _ = cancelled.await;
-            });
-            control_process_runtime::supervise_shutdown(
-                control_process_runtime::shutdown_signal(),
-                async move { server.await },
-                move || {
-                    signal_lifecycle.begin_draining();
-                    let _ = cancel.send(());
-                },
-            )
-            .await
-        }
-    };
-    lifecycle.begin_draining();
-    let drain = lifecycle.shutdown().await;
-    if let Err(error) = outcome.service {
-        return Err(DriverServerError::Http(error));
-    }
-    if let Err(error) = drain {
-        return Err(DriverServerError::Drain(error));
-    }
-    if outcome.signal_failed() {
-        return Err(DriverServerError::Shutdown);
-    }
-    Ok(())
+/// Serves the driver router until the process receives a shutdown signal.
+///
+/// # Errors
+///
+/// Returns the HTTP server's I/O error.
+pub async fn serve_driver(listener: TcpListener, router: Router) -> Result<(), std::io::Error> {
+    axum::serve(listener, router)
+        .with_graceful_shutdown(async {
+            let _ = control_process_runtime::shutdown_signal().await;
+        })
+        .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn listener_configuration_rejects_missing_or_malformed_values() {
-        assert_eq!(
-            DriverListen::from_value(RuntimeBackendKind::Docker, None, None),
-            Err(DriverListenConfigurationError::Missing)
-        );
-        assert_eq!(
-            DriverListen::from_value(RuntimeBackendKind::Docker, Some("not-an-address"), None),
-            Err(DriverListenConfigurationError::InvalidAddress)
-        );
-    }
-
-    #[test]
-    fn quadlet_listener_configuration_is_contained_by_runtime_directory() {
-        let runtime = std::path::Path::new("/run/mb-driver");
-        assert_eq!(
-            DriverListen::from_value(
-                RuntimeBackendKind::Quadlet,
-                Some("/run/mb-driver/driver.sock"),
-                Some(runtime)
-            ),
-            Ok(DriverListen::SystemdUnix(std::path::PathBuf::from(
-                "/run/mb-driver/driver.sock"
-            )))
-        );
-        assert_eq!(
-            DriverListen::from_value(
-                RuntimeBackendKind::Quadlet,
-                Some("/run/other/driver.sock"),
-                Some(runtime)
-            ),
-            Err(DriverListenConfigurationError::InvalidUnixSocket)
-        );
-    }
 
     #[test]
     fn bearer_matching_is_exact_and_digest_only() {
@@ -1553,19 +1045,6 @@ mod tests {
                 "A".repeat(64)
             )),
             Err(DigestImageError::Invalid)
-        );
-    }
-
-    #[test]
-    fn readiness_requires_both_startup_and_admission() {
-        assert_eq!(readiness_status(true, true), axum::http::StatusCode::OK);
-        assert_eq!(
-            readiness_status(false, true),
-            axum::http::StatusCode::SERVICE_UNAVAILABLE
-        );
-        assert_eq!(
-            readiness_status(true, false),
-            axum::http::StatusCode::SERVICE_UNAVAILABLE
         );
     }
 
@@ -1692,16 +1171,5 @@ mod tests {
             runtime_secret_root(Path::new("jobs")),
             Some(PathBuf::from("runtime"))
         );
-    }
-
-    #[tokio::test]
-    async fn uncertain_release_response_keeps_worker_reconciliation_owned() {
-        let response = fleet_reconciliation_inconclusive().into_response();
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let bytes = axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["error_code"], "release_reconciliation_inconclusive");
     }
 }

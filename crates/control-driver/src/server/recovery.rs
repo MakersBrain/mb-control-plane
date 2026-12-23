@@ -2,21 +2,6 @@ use super::*;
 use control_paperless_client::PaperlessClient;
 
 #[derive(Clone, Copy)]
-struct FleetRecoveryLedger<'a> {
-    store: &'a control_persistence::Store,
-}
-
-impl<'a> FleetRecoveryLedger<'a> {
-    const fn new(state: &'a DriverState) -> Self {
-        Self::from_store(&state.persistence.store)
-    }
-
-    const fn from_store(store: &'a control_persistence::Store) -> Self {
-        Self { store }
-    }
-}
-
-#[derive(Clone, Copy)]
 pub(super) struct WorkshopRecoveryLedger<'a> {
     store: &'a TenantStore,
     workshop: Uuid,
@@ -32,26 +17,9 @@ impl<'a> WorkshopRecoveryLedger<'a> {
     }
 }
 
-async fn release_odoo_ref(
-    ledger: FleetRecoveryLedger<'_>,
-    release_id: &str,
-) -> Result<String, DriverError> {
-    use control_persistence::worker_release::ReleasePersistenceError;
-    let manifest = control_persistence::worker_release::release_manifest(ledger.store, release_id)
-        .await
-        .map_err(|error| match error {
-            ReleasePersistenceError::NotFound => {
-                DriverError::internal("recovery source release is absent")
-            }
-            other => DriverError::internal(other),
-        })?;
-    let manifest: control_domain::release::ApplicationReleaseManifest =
-        serde_json::from_value(manifest)
-            .map_err(|_| DriverError::internal("recovery source release manifest is invalid"))?;
-    manifest
-        .validate()
-        .map_err(|_| DriverError::internal("recovery source release manifest is invalid"))?;
-    Ok(manifest.odoo_runtime.deployment_ref)
+/// Odoo image recorded in a recovery manifest for the active release.
+async fn release_odoo_ref(state: &DriverState) -> Result<String, DriverError> {
+    super::release::current_odoo_image(state).await
 }
 
 pub(super) async fn download_backup(
@@ -186,44 +154,22 @@ pub(super) async fn lifecycle(
     let result = async {
         let operation = async {
             if paperless_running {
-                match &state.backend {
-                    RuntimeBackend::Docker => {
-                        docker_ensure_restart_policy(
-                            state,
-                            &paperless_container,
-                            DockerRestartPolicy::No,
-                        )
-                        .await?;
-                        docker_stop_container(state, &paperless_container).await?;
-                    }
-                    RuntimeBackend::Quadlet(backend) => {
-                        backend
-                            .set_container_boot_selected(&paperless_container, false)
-                            .await?;
-                    }
-                }
+                docker_ensure_restart_policy(state, &paperless_container, DockerRestartPolicy::No)
+                    .await?;
+                docker_stop_container(state, &paperless_container).await?;
             }
             drain_workshop_operations(state, workshop).await?;
             lifecycle_quiesced(state, workshop, payload, duplicate_target.as_deref()).await
         }
         .await;
         let restart = if paperless_running && !(deleting && operation.is_ok()) {
-            let start = match &state.backend {
-                RuntimeBackend::Docker => {
-                    docker_ensure_restart_policy(
-                        state,
-                        &paperless_container,
-                        DockerRestartPolicy::UnlessStopped,
-                    )
-                    .await?;
-                    docker_start_container(state, &paperless_container).await
-                }
-                RuntimeBackend::Quadlet(backend) => {
-                    backend
-                        .set_container_boot_selected(&paperless_container, true)
-                        .await
-                }
-            };
+            docker_ensure_restart_policy(
+                state,
+                &paperless_container,
+                DockerRestartPolicy::UnlessStopped,
+            )
+            .await?;
+            let start = docker_start_container(state, &paperless_container).await;
             match start {
                 Ok(()) => {
                     wait_for_healthy_container(state, &paperless_container, "Paperless").await
@@ -242,21 +188,8 @@ pub(super) async fn lifecycle(
     .await;
     if deleting && result.is_ok() {
         if paperless_exists {
-            match &state.backend {
-                RuntimeBackend::Docker => {
-                    docker_ensure_restart_policy(
-                        state,
-                        &paperless_container,
-                        DockerRestartPolicy::No,
-                    )
-                    .await?;
-                }
-                RuntimeBackend::Quadlet(backend) => {
-                    backend
-                        .remove_persistent_container(&paperless_container)
-                        .await?;
-                }
-            }
+            docker_ensure_restart_policy(state, &paperless_container, DockerRestartPolicy::No)
+                .await?;
         }
         let carrier_secrets = state
             .config
@@ -659,144 +592,6 @@ pub(super) async fn drain_workshop_operations(
     ))
 }
 
-async fn apply_recovery_route_effect(
-    state: &DriverState,
-    lease: &RecoveryRouteEffectLease,
-    contents: Option<&[u8]>,
-) -> Result<String, DriverError> {
-    if lease.workshop.is_nil() {
-        return Err(DriverError::internal(
-            "recovery route effect has no workshop",
-        ));
-    }
-    // A recovery effect publishes a complete route set like any other
-    // publication; the maintenance page or restored routes are this workshop's
-    // entry in it.
-    let rendered = contents.unwrap_or(&[]);
-    let digest = format!("sha256:{:x}", Sha256::digest(rendered));
-    renew_recovery_route_effect(state, lease).await?;
-    super::route_set_application::publish(
-        &state.persistence.store,
-        &state.config.route_root,
-        &lease.publication,
-        rendered,
-        &digest,
-        async || super::gateway::observe_running_route_worker_identity(state).await,
-        async |identity| {
-            reload_gateway_runtime(state, &digest).await?;
-            super::gateway::observe_running_route_set_generation(state, identity).await?;
-            Ok(())
-        },
-    )
-    .await?;
-    Ok(digest)
-}
-
-#[tracing::instrument(
-    name = "deployment_driver.recovery_route.enter",
-    skip_all,
-    fields(workshop_id = %lease.workshop, route.effect_run_id = %lease.effect_run_id,
-        route.generation = lease.generation)
-)]
-pub(super) async fn apply_recovery_maintenance_entry(
-    state: &DriverState,
-    lease: &RecoveryRouteEffectLease,
-    projection: &Value,
-) -> Result<(String, Value), DriverError> {
-    if lease.disposition != "present" {
-        return Err(DriverError::internal(
-            "recovery maintenance requires a present applied projection",
-        ));
-    }
-    let projection = route_projection::RouteProjection::parse(
-        projection,
-        &lease.projection_digest,
-        route_projection::RouteDisposition::Present,
-    )?;
-    let rendered = projection.render_maintenance()?;
-    let expected_rendered_digest = rendered.rendered_digest().to_owned();
-    let rendered_digest =
-        apply_recovery_route_effect(state, lease, rendered.contents().map(str::as_bytes)).await?;
-    if rendered_digest != expected_rendered_digest {
-        return Err(DriverError::internal(
-            "recovery maintenance rendered digest changed while applying",
-        ));
-    }
-    let evidence = json!({
-        "effect_run_id":lease.effect_run_id,
-        "workshop_id":lease.workshop,
-        "generation":lease.generation,
-        "projection_digest":lease.projection_digest,
-        "disposition":lease.disposition,
-        "rendered_digest":rendered_digest,
-        "route_fence_token":lease.fence_token,
-        "mode":"maintenance",
-    });
-    Ok((rendered_digest, evidence))
-}
-
-#[tracing::instrument(
-    name = "deployment_driver.recovery_route.exit",
-    skip_all,
-    fields(workshop_id = %lease.workshop, route.effect_run_id = %lease.effect_run_id,
-        route.generation = lease.generation, route.disposition = %lease.disposition)
-)]
-pub(super) async fn apply_recovery_maintenance_exit(
-    state: &DriverState,
-    lease: &RecoveryRouteEffectLease,
-    projection: Option<&Value>,
-) -> Result<(String, Value), DriverError> {
-    let disposition = route_projection::RouteDisposition::parse(&lease.disposition)?;
-    let projection =
-        parse_recovery_exit_projection(projection, &lease.projection_digest, disposition)?;
-    let paperless_container =
-        (projection.paperless_mode() != route_projection::PaperlessRouteMode::Absent).then(|| {
-            state
-                .config
-                .docker_resource(format!("paperless-{}", tenant_key(lease.workshop)))
-        });
-    let odoo_container = match disposition {
-        route_projection::RouteDisposition::Present => {
-            Some(active_odoo_runtime_container(state).await?)
-        }
-        route_projection::RouteDisposition::Absent => None,
-    };
-    let rendered = projection.render(odoo_container.as_deref().map(|odoo_upstream| {
-        route_projection::RouteRuntime {
-            odoo_upstream,
-            paperless_upstream: paperless_container.as_deref(),
-        }
-    }))?;
-    let expected_rendered_digest = rendered.rendered_digest().to_owned();
-    let rendered_digest =
-        apply_recovery_route_effect(state, lease, rendered.contents().map(str::as_bytes)).await?;
-    if rendered_digest != expected_rendered_digest {
-        return Err(DriverError::internal(
-            "recovery exit rendered digest changed while applying",
-        ));
-    }
-    let evidence = json!({
-        "effect_run_id":lease.effect_run_id,
-        "workshop_id":lease.workshop,
-        "generation":lease.generation,
-        "projection_digest":lease.projection_digest,
-        "disposition":lease.disposition,
-        "rendered_digest":rendered_digest,
-        "route_fence_token":lease.fence_token,
-        "mode":"restored",
-    });
-    Ok((rendered_digest, evidence))
-}
-
-fn parse_recovery_exit_projection(
-    projection: Option<&Value>,
-    projection_digest: &str,
-    disposition: route_projection::RouteDisposition,
-) -> Result<route_projection::RouteProjection, DriverError> {
-    route_projection::RouteProjection::parse_optional(projection, projection_digest, disposition)
-        .map_err(Into::into)
-}
-
 async fn mark_recovery_ready_in_driver(
     ledger: WorkshopRecoveryLedger<'_>,
     recovery: Uuid,
@@ -927,26 +722,21 @@ async fn duplicate_target_ref(
     .ok_or_else(|| DriverError(StatusCode::NOT_FOUND, "duplicate target not found".into()))
 }
 
+/// Identifier of the active Odoo release.
 pub(super) async fn active_platform_release(state: &DriverState) -> Result<String, DriverError> {
-    control_persistence::driver_recovery::active_release_id(FleetRecoveryLedger::new(state).store)
+    control_persistence::driver_routes::active_release_id(&state.persistence.ledger)
         .await
         .map_err(DriverError::internal)?
-        .ok_or_else(|| DriverError::bad("an active immutable application release is required"))
+        .ok_or_else(|| DriverError::bad("an active application release is required"))
 }
 
+/// Release a workshop's database currently runs: there is one shared runtime.
 async fn source_workshop_release(
     state: &DriverState,
-    workshop: Uuid,
-    database_ref: &str,
+    _workshop: Uuid,
+    _database_ref: &str,
 ) -> Result<String, DriverError> {
-    control_persistence::driver_recovery::source_workshop_release(
-        &state.persistence.tenant_ledger,
-        workshop,
-        database_ref,
-    )
-    .await
-    .map_err(DriverError::internal)?
-    .ok_or_else(|| DriverError::bad("the workshop has no recorded immutable application release"))
+    active_platform_release(state).await
 }
 
 pub(super) async fn create_recovery_set(
@@ -1039,7 +829,7 @@ pub(super) async fn create_recovery_set(
     } else {
         None
     };
-    let odoo_version = release_odoo_ref(FleetRecoveryLedger::new(state), &source_release).await?;
+    let odoo_version = release_odoo_ref(state).await?;
     let manifest = RecoveryManifest {
         format: RECOVERY_FORMAT_V2.to_owned(),
         recovery_id: recovery,
@@ -1348,7 +1138,7 @@ async fn create_remote_recovery_set(
             )?);
         }
     }
-    let odoo_version = release_odoo_ref(FleetRecoveryLedger::new(state), &source_release).await?;
+    let odoo_version = release_odoo_ref(state).await?;
     let manifest = RecoveryManifest {
         format: RECOVERY_FORMAT_V2.to_owned(),
         recovery_id: recovery,
@@ -1646,28 +1436,6 @@ async fn validate_recovery_database_content(
     Ok(())
 }
 
-/// Opens the one-database identity reader for a tenant database.
-pub(super) async fn release_database_reader(
-    state: &DriverState,
-    database: &str,
-) -> Result<
-    control_persistence::driver_release_database_identity::ReleaseDatabaseIdentityReader,
-    DriverError,
-> {
-    use control_persistence::driver_persistence::TenantDatabaseError;
-    control_persistence::driver_release_database_identity::ReleaseDatabaseIdentityReader::connect(
-        &state.persistence,
-        database,
-    )
-    .await
-    .map_err(|error| match error {
-        TenantDatabaseError::UnsafeIdentifier => {
-            DriverError::bad("unsafe database validation target")
-        }
-        TenantDatabaseError::Connect(error) => DriverError::internal(error),
-    })
-}
-
 /// Maps a restored-database content failure to the driver's bounded errors.
 fn content_check<T>(
     result: Result<T, control_persistence::driver_recovery_content::RecoveryContentError>,
@@ -1746,57 +1514,6 @@ fn aws_secret_prelude() -> &'static str {
     "export AWS_ACCESS_KEY_ID=$(cat /run/mb-job-secrets/aws-access-key-id); export AWS_SECRET_ACCESS_KEY=$(cat /run/mb-job-secrets/aws-secret-access-key)"
 }
 
-pub(super) struct VerifiedRestoreIdentity<'a> {
-    pub recovery_id: Uuid,
-    pub manifest_digest: &'a str,
-    pub source_release: &'a str,
-    pub database_ref: &'a str,
-    pub encryption_key_id: &'a str,
-}
-
-fn validate_verified_restore_identity(
-    manifest: &RecoveryManifest,
-    cipher_digest: &str,
-    expected: &VerifiedRestoreIdentity<'_>,
-) -> Result<(), DriverError> {
-    if manifest.recovery_id != expected.recovery_id
-        || cipher_digest != expected.manifest_digest
-        || manifest.source_release != expected.source_release
-        || manifest.database_ref != expected.database_ref
-        || manifest.encryption_key_id.as_deref() != Some(expected.encryption_key_id)
-    {
-        return Err(DriverError::bad(
-            "recovery set differs from certified release backup",
-        ));
-    }
-    Ok(())
-}
-
-pub(super) async fn restore_recovery_set_verified(
-    state: &DriverState,
-    workshop: Uuid,
-    storage_ref: &str,
-    expected_scope: &[String],
-    format_version: &str,
-    expected: &VerifiedRestoreIdentity<'_>,
-) -> Result<(), DriverError> {
-    if format_version != RECOVERY_FORMAT_V2 || !storage_ref.starts_with("s3://") {
-        return Err(DriverError::bad(
-            "verified fleet restore requires an encrypted remote recovery set",
-        ));
-    }
-    restore_remote_recovery_set_expected(
-        state,
-        workshop,
-        expected.database_ref,
-        storage_ref,
-        expected_scope,
-        false,
-        Some(expected),
-    )
-    .await
-}
-
 async fn restore_remote_recovery_set(
     state: &DriverState,
     workshop: Uuid,
@@ -1804,27 +1521,6 @@ async fn restore_remote_recovery_set(
     storage_ref: &str,
     expected_scope: &[String],
     preflight_only: bool,
-) -> Result<(), DriverError> {
-    restore_remote_recovery_set_expected(
-        state,
-        workshop,
-        target_database,
-        storage_ref,
-        expected_scope,
-        preflight_only,
-        None,
-    )
-    .await
-}
-
-async fn restore_remote_recovery_set_expected(
-    state: &DriverState,
-    workshop: Uuid,
-    target_database: &str,
-    storage_ref: &str,
-    expected_scope: &[String],
-    preflight_only: bool,
-    expected: Option<&VerifiedRestoreIdentity<'_>>,
 ) -> Result<(), DriverError> {
     let s3 = state
         .config
@@ -1857,7 +1553,6 @@ async fn restore_remote_recovery_set_expected(
         image,
         s3,
         preflight_only,
-        expected,
     )
     .await;
     let cleanup = std::fs::remove_dir_all(&directory).map_err(DriverError::internal);
@@ -1880,7 +1575,6 @@ async fn restore_remote_recovery_inner(
     image: &str,
     s3: &S3BackupConfig,
     preflight_only: bool,
-    expected: Option<&VerifiedRestoreIdentity<'_>>,
 ) -> Result<(), DriverError> {
     // Rehearsals are part of routine backup verification and use the append-only
     // writer's read permission. Live restores use the separately granted,
@@ -1950,9 +1644,6 @@ async fn restore_remote_recovery_inner(
         || manifest.expires_at_unix != commit.get("expires_at_unix").and_then(Value::as_i64)
     {
         return Err(DriverError::bad("remote recovery scope is incompatible"));
-    }
-    if let Some(expected) = expected {
-        validate_verified_restore_identity(&manifest, &manifest_cipher_digest, expected)?;
     }
     let expected_paperless_database = expected_scope
         .iter()
@@ -2053,29 +1744,8 @@ async fn restore_remote_recovery_inner(
         return Ok(());
     }
 
-    // Release recovery restores Odoo only. A full workshop archive is verified
-    // above, but Paperless has not been upgraded or stopped by this release.
-    let odoo_scope = ["odoo".to_owned()];
-    let restore_scope = if expected.is_some() {
-        &odoo_scope[..]
-    } else {
-        expected_scope
-    };
-    if expected.is_some() {
-        // The legacy bootstrap Odoo process must not reconnect to a half-restored
-        // database. pg_restore authenticates as the administrator and SET ROLEs
-        // to odoo, so object ownership can be preserved without runtime CONNECT.
-        replace_database_owned(state, target_database, "postgres").await?;
-        content_check(
-            control_persistence::driver_recovery_content::fence_restore_target(
-                &state.persistence,
-                target_database,
-            )
-            .await,
-        )?;
-    } else {
-        replace_database(state, target_database).await?;
-    }
+    let restore_scope = expected_scope;
+    replace_database(state, target_database).await?;
     let compact = tenant_key(workshop);
     let paperless_database = format!("pl_{compact}");
     if restore_scope.iter().any(|item| item == "paperless") {
@@ -2656,6 +2326,8 @@ async fn validate_local_dump(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[tokio::test]
     async fn tenant_validation_retains_authenticated_connection_options() {
         use sqlx::ConnectOptions;
@@ -2732,20 +2404,6 @@ mod tests {
             &"a".repeat(64),
         )
         .unwrap();
-        let tenant = control_persistence::driver_release_operation::ReleaseTenant {
-            id: Uuid::new_v4(),
-            workshop_id: workshop,
-            database_id: Uuid::new_v4(),
-            database_ref: "mb_test".into(),
-            public_hostname: "example.test".into(),
-            backup_recovery_id: recovery,
-            component_scope: vec!["odoo".into()],
-        };
-        assert!(
-            control_persistence::driver_release_operation::valid_release_backup_receipt(
-                &tenant, &receipt
-            )
-        );
         for component in receipt["components"].as_array().unwrap() {
             let path = component["path"].as_str().unwrap();
             assert_eq!(
@@ -2758,48 +2416,7 @@ mod tests {
             legacy.sha256, manifest_digest,
             "legacy local snapshots retain framed hashes"
         );
-        let mut wrong = receipt;
-        let part = wrong["components"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|p| p["name"] == "manifest")
-            .unwrap();
-        part["sha256"] = json!(legacy.sha256);
-        assert!(
-            !control_persistence::driver_release_operation::valid_release_backup_receipt(
-                &tenant, &wrong
-            )
-        );
         std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    use super::*;
-
-    #[test]
-    fn absent_recovery_exit_accepts_omitted_projection_with_exact_digest() {
-        let absent = json!({"database_id":null,"database_ref":null,
-            "public_hostname":null,"paperless_mode":"absent",
-            "paperless_hostname":null,"custom_hostnames":[]});
-        let digest = format!(
-            "sha256:{:x}",
-            Sha256::digest(serde_jcs::to_vec(&absent).unwrap())
-        );
-        let parsed = parse_recovery_exit_projection(
-            None,
-            &digest,
-            route_projection::RouteDisposition::Absent,
-        )
-        .unwrap();
-        assert!(parsed.render(None).unwrap().contents().is_none());
-        assert!(
-            parse_recovery_exit_projection(
-                None,
-                &digest,
-                route_projection::RouteDisposition::Present,
-            )
-            .is_err()
-        );
     }
 
     #[tokio::test]
@@ -2847,10 +2464,8 @@ mod tests {
         let tenant_store = store.worker_tenant_scope();
         let workshop = Uuid::new_v4();
 
-        let fleet = FleetRecoveryLedger::from_store(&store);
         let tenant = WorkshopRecoveryLedger::from_store(&tenant_store, workshop);
 
-        assert!(std::ptr::eq(fleet.store, &store));
         assert!(std::ptr::eq(tenant.store, &tenant_store));
         assert_eq!(tenant.workshop, workshop);
     }
@@ -2968,40 +2583,5 @@ mod tests {
         assert_eq!(binds[0], "mb-backups:/backups");
         assert_eq!(binds[1], "mb-odoo:/odoo:ro");
         assert!(binds[2].starts_with("mb-dev1-paperless-"));
-    }
-}
-
-#[cfg(test)]
-mod certified_release_backup_tests {
-    use super::*;
-    #[test]
-    fn certified_restore_binds_backup_digest_release_and_database_before_effects() {
-        let recovery_id = Uuid::new_v4();
-        let manifest: RecoveryManifest = serde_json::from_value(json!({
-            "format":RECOVERY_FORMAT_V2,"recovery_id":recovery_id,"workshop_id":Uuid::new_v4(),
-            "database_ref":"mb_exact","kind":"backup","source_release":"prior-release",
-            "odoo_version":"19","created_at_unix":1,"encryption_key_id":"test-key","component_scope":["odoo"],"components":[]
-        }))
-        .unwrap();
-        let expected = VerifiedRestoreIdentity {
-            recovery_id,
-            manifest_digest: "cipher-digest",
-            source_release: "prior-release",
-            database_ref: "mb_exact",
-            encryption_key_id: "test-key",
-        };
-        validate_verified_restore_identity(&manifest, "cipher-digest", &expected).unwrap();
-        assert!(
-            validate_verified_restore_identity(&manifest, "substituted-cipher", &expected).is_err()
-        );
-        let mut changed = manifest.clone();
-        changed.recovery_id = Uuid::new_v4();
-        assert!(validate_verified_restore_identity(&changed, "cipher-digest", &expected).is_err());
-        changed = manifest.clone();
-        changed.source_release = "other-release".into();
-        assert!(validate_verified_restore_identity(&changed, "cipher-digest", &expected).is_err());
-        changed = manifest;
-        changed.database_ref = "mb_other".into();
-        assert!(validate_verified_restore_identity(&changed, "cipher-digest", &expected).is_err());
     }
 }

@@ -202,25 +202,25 @@ pub struct OperationResponse {
     pub progress_updated_at: Option<String>,
 }
 
+/// One Odoo release image.
 #[derive(Serialize, ToSchema)]
 pub struct ApplicationReleaseResponse {
-    pub runtime_availability: String,
     pub id: String,
+    pub odoo_image: String,
+    pub source_commit: Option<String>,
+    pub capability_registry_version: i32,
     pub status: String,
+    pub failure: Option<String>,
     pub affected_workshops: i64,
-    pub fleet_state: Option<String>,
-    pub fleet_operation_state: Option<String>,
-    pub readiness_state: Option<String>,
-    pub readiness_failure: Option<String>,
-    pub source_commit: String,
-    pub odoo_subject_digest: String,
-    pub extension_subject_digest: String,
-    pub change_class: String,
-    pub odoo_version: String,
+    pub operation_state: Option<String>,
     pub version: i64,
     pub published_at: String,
+    pub activated_at: Option<String>,
     pub updated_at: String,
 }
+
+/// Release detail: the same projection as the listing.
+pub type ApplicationReleaseDetailResponse = ApplicationReleaseResponse;
 
 #[derive(Serialize, ToSchema)]
 pub struct DataSubjectExportStatusResponse {
@@ -436,69 +436,6 @@ pub struct PlatformWorkshopResponse {
     pub created_at: String,
     pub member_count: i64,
     pub degraded_service_count: i64,
-}
-
-#[derive(Serialize, ToSchema)]
-pub struct RuntimeReleaseSlotResponse {
-    pub runtime_key: String,
-    pub slot: String,
-    pub release_id: String,
-    pub state: String,
-    pub odoo_subject_digest: String,
-    pub extension_subject_digest: String,
-    pub extension_volume: String,
-    pub pair_qualification_digest: String,
-    pub version: i64,
-    #[schema(value_type = Object)]
-    pub evidence: serde_json::Value,
-}
-
-#[derive(Serialize, ToSchema)]
-pub struct ApplicationReleaseDetailResponse {
-    pub runtime_availability: String,
-    pub id: String,
-    pub status: String,
-    pub affected_workshops: i64,
-    pub fleet_state: Option<String>,
-    pub fleet_operation_state: Option<String>,
-    pub readiness_state: Option<String>,
-    pub readiness_failure: Option<String>,
-    pub source_commit: String,
-    pub odoo_subject_digest: String,
-    pub extension_subject_digest: String,
-    pub manifest_digest: String,
-    pub change_class: String,
-    #[schema(value_type = Object)]
-    pub addon_versions: serde_json::Value,
-    #[schema(value_type = Object)]
-    pub compatibility: serde_json::Value,
-    pub bridge_contract: String,
-    pub schema_epoch: i64,
-    #[schema(value_type = Object)]
-    pub required_postconditions: serde_json::Value,
-    #[schema(value_type = Object)]
-    pub manifest: serde_json::Value,
-    pub version: i64,
-    pub published_at: String,
-    pub updated_at: String,
-    pub runtime_slots: Vec<RuntimeReleaseSlotResponse>,
-}
-
-#[derive(Serialize, ToSchema)]
-pub struct TenantReleaseAdoptionResponse {
-    pub workshop_id: Uuid,
-    pub workshop_name: String,
-    pub database_id: Uuid,
-    pub release_id: String,
-    pub source_release_id: Option<String>,
-    pub state: String,
-    pub operation_id: Option<Uuid>,
-    pub backup_recovery_id: Option<Uuid>,
-    pub failure_class: Option<String>,
-    #[schema(value_type = Object)]
-    pub evidence: serde_json::Value,
-    pub version: i64,
-    pub updated_at: String,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -810,21 +747,8 @@ pub struct WorkshopDeletionCommandResponse {
 }
 
 #[derive(Deserialize, Serialize, ToSchema)]
-pub struct ReleasePreflightCommandResponse {
-    pub operation_id: Uuid,
-    pub status: String,
-    pub version: i64,
-}
-
-#[derive(Deserialize, Serialize, ToSchema)]
 pub struct ReleaseAdoptionCommandResponse {
     pub operation_id: Option<Uuid>,
-    pub fleet_run_id: Option<Uuid>,
-    pub message: Option<String>,
-    pub release_id: Option<String>,
-    pub runtime_key: Option<String>,
-    pub slot: Option<String>,
-    pub tenant_count: usize,
     pub status: String,
     pub version: i64,
 }
@@ -929,11 +853,10 @@ pub struct OperationRetryResponse {
     pub state: String,
 }
 
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Deserialize, Serialize, ToSchema)]
 pub struct ReleasePublicationResponse {
     pub id: String,
-    pub manifest_digest: String,
+    pub odoo_image: String,
     pub status: String,
     pub version: i64,
-    pub replayed: bool,
 }

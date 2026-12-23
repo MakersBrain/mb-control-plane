@@ -10,7 +10,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 /// Runtime settings for the fixture boundary.
@@ -71,58 +70,31 @@ fn authorized(headers: &HeaderMap, expected: &str) -> bool {
         == Some(&format!("Bearer {expected}"))
 }
 
-fn sha256_digest(bytes: &[u8]) -> String {
-    format!("sha256:{:x}", Sha256::digest(bytes))
+/// Mirrors the driver's route answer: the gateway was regenerated from the database.
+fn route_project(workshop: Uuid) -> Json<Value> {
+    Json(json!({
+        "outcome": "applied",
+        "workshop_id": workshop,
+        "route_evidence": {"fixture": true},
+    }))
 }
 
-/// Derives a stable non-nil operation id so replays of one request agree.
-fn operation_id(idempotency_key: &str) -> Uuid {
-    let digest = Sha256::digest(idempotency_key.as_bytes());
-    let mut bytes = [0_u8; 16];
-    bytes.copy_from_slice(&digest[..16]);
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    Uuid::from_bytes(bytes)
-}
-
-fn route_project(
-    workshop: Uuid,
-    headers: &HeaderMap,
-    body: &Value,
-) -> Result<Json<Value>, Rejection> {
-    let contract = control_driver::application::parse_route_projection_contract(body)
-        .map_err(|error| {
-            let code = if error.0 == StatusCode::CONFLICT {
-                "route_projection_digest_mismatch"
-            } else {
-                "route_projection_invalid"
-            };
-            reject(error.0, code)
-        })?
-        .ok_or_else(|| reject(StatusCode::BAD_REQUEST, "route_projection_required"))?;
-    let idempotency_key = headers
-        .get("idempotency-key")
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| reject(StatusCode::BAD_REQUEST, "idempotency_key_required"))?;
-    let rendered_digest = if contract.disposition == "absent" {
-        sha256_digest(b"")
+/// Mirrors the driver's maintenance answer for one workshop.
+fn maintenance(workshop: Uuid, enter: bool, body: &Value) -> Result<Json<Value>, Rejection> {
+    let effect_run_id = if enter {
+        Uuid::new_v4()
     } else {
-        let rendered = serde_jcs::to_vec(body)
-            .map_err(|_| reject(StatusCode::BAD_REQUEST, "route_projection_invalid"))?;
-        sha256_digest(&rendered)
+        body.get("effect_run_id")
+            .and_then(Value::as_str)
+            .and_then(|value| Uuid::parse_str(value).ok())
+            .ok_or_else(|| reject(StatusCode::BAD_REQUEST, "effect_run_id_required"))?
     };
     Ok(Json(json!({
-        "outcome": "applied",
-        "route_evidence": {
-            "workshop_id": workshop,
-            "route_generation": contract.generation,
-            "projection_digest": contract.digest,
-            "disposition": contract.disposition,
-            "rendered_digest": rendered_digest,
-            "driver_operation_id": operation_id(idempotency_key),
-            "route_fence_token": contract.generation,
-        }
+        "outcome": if enter { "maintenance" } else { "restored" },
+        "workshop_id": workshop,
+        "effect_run_id": effect_run_id,
+        "route_present": true,
+        "route_evidence": {"fixture": true},
     })))
 }
 
@@ -196,7 +168,9 @@ async fn tenant(
     }
     match action.as_str() {
         "provision" | "reconcile" => Ok(provision(&config, workshop, &action, &body)),
-        "route-project" => route_project(workshop, &headers, &body),
+        "route-project" | "restrict" => Ok(route_project(workshop)),
+        "route-maintenance-enter" => maintenance(workshop, true, &body),
+        "route-maintenance-exit" => maintenance(workshop, false, &body),
         "lifecycle" => lifecycle(&config, workshop, &body),
         _ => Err(reject(StatusCode::NOT_FOUND, "action_not_found")),
     }

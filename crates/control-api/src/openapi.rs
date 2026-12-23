@@ -22,9 +22,7 @@ pub fn document(
     ];
     let versioned_mutations = [
         "/v1/platform/workshops/{id}/deletion",
-        "/v1/platform/releases/{id}/preflight",
         "/v1/platform/releases/{id}/adopt",
-        "/v1/platform/releases/{id}/retry-failed-tenants",
         "/v1/platform/roles/{id}",
         "/v1/platform/privacy/requests/{id}/decision",
         "/v1/platform/privacy/processor-tasks/{id}/acknowledge",
@@ -65,9 +63,7 @@ pub fn document(
                     .and_then(|part| part.strip_suffix('}'))
             })
             .map(|name| {
-                let schema = if path == "/v1/platform/release-builds/{id}/import" {
-                    json!({"type":"integer","format":"int64","minimum":1})
-                } else if (name == "id" || name.ends_with("_id"))
+                let schema = if (name == "id" || name.ends_with("_id"))
                     && !path.starts_with("/v1/platform/releases/")
                 {
                     json!({"type":"string","format":"uuid"})
@@ -191,13 +187,6 @@ pub fn document(
             ("/v1/operations/{id}", "get") => {
                 json!({"$ref":"#/components/schemas/OperationResponse"})
             }
-            ("/v1/platform/release-builds/{id}/import", "post") => {
-                typed("ReleasePublicationResponse")
-            }
-            ("/v1/platform/release-builds", "get") => typed("CiBuildsResponse"),
-            ("/v1/platform/release-builds", "post") => typed("CiBuildRequestResponse"),
-            ("/v1/platform/local-release-builds", "get") => typed("LocalReleaseBuildList"),
-            ("/v1/platform/local-release-builds", "post") => typed("LocalReleaseBuild"),
             ("/v1/platform/releases", "get") => {
                 json!({"type":"array","items":{"$ref":"#/components/schemas/ApplicationReleaseResponse"}})
             }
@@ -235,10 +224,7 @@ pub fn document(
                 json!({"$ref":"#/components/schemas/PlatformWorkshopDetailResponse"})
             }
             ("/v1/platform/releases/{id}", "get") => {
-                json!({"$ref":"#/components/schemas/ApplicationReleaseDetailResponse"})
-            }
-            ("/v1/platform/releases/{id}/tenants", "get") => {
-                json!({"type":"array","items":{"$ref":"#/components/schemas/TenantReleaseAdoptionResponse"}})
+                json!({"$ref":"#/components/schemas/ApplicationReleaseResponse"})
             }
             ("/v1/platform/privacy", "get") => {
                 json!({"$ref":"#/components/schemas/PrivacyOverviewResponse"})
@@ -251,9 +237,6 @@ pub fn document(
             }
             ("/v1/platform/workshops/{id}/reconcile", "post") => {
                 command("OperationCommandResponse")
-            }
-            ("/v1/platform/releases/{id}/preflight", "post") => {
-                command("ReleasePreflightCommandResponse")
             }
             ("/v1/platform/releases/{id}/adopt", "post") => {
                 command("ReleaseAdoptionCommandResponse")
@@ -305,10 +288,7 @@ pub fn document(
                 command("DuplicateCommandResponse")
             }
             ("/v1/operations/{id}/retry", "post") => command("OperationRetryResponse"),
-            ("/v1/invitations/{id}", "delete")
-            | ("/v1/platform/releases/{id}/retry-failed-tenants", "post") => {
-                json!({"type":"null"})
-            }
+            ("/v1/invitations/{id}", "delete") => json!({"type":"null"}),
             ("/v1/privacy/requests/{id}/export", "post")
             | ("/v1/workshops/{id}/database/backups/{recovery_id}/download", "post") => {
                 json!({"type":"string","format":"binary"})
@@ -316,8 +296,6 @@ pub fn document(
             _ => json!({"type":"object","additionalProperties":true}),
         };
         let request_schema = match (path, method) {
-            ("/v1/platform/release-builds", "post") => Some("BuildRequest"),
-            ("/v1/platform/local-release-builds", "post") => Some("LocalReleaseBuildRequest"),
             ("/v1/platform/workshops/{id}/deletion", "post") => Some("DeleteWorkshopBody"),
             ("/v1/platform/releases/{id}/adopt", "post") => Some("AdoptReleaseBody"),
             ("/v1/platform/roles", "post") => Some("PlatformRoleGrant"),

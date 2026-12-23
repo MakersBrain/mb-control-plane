@@ -674,19 +674,7 @@ fn release_mutation_router<S>(
 where
     S: Clone + Send + Sync + 'static,
 {
-    let reads = control_api::platform::release_build_read_router::<S>(state.clone())
-        .route_layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            bridge_release_mutation_authority,
-        ))
-        .route_layer(axum::middleware::from_fn_with_state(
-            RouteAuthorization {
-                lookup: lookup.clone(),
-                access: RouteAccess::Platform(PlatformPermission::ViewPlatform),
-            },
-            enforce_route_access,
-        ));
-    let writes = control_api::platform::release_mutation_router::<S>(state.clone())
+    control_api::platform::release_mutation_router::<S>(state.clone())
         .route_layer(axum::middleware::from_fn_with_state(
             state,
             bridge_release_mutation_authority,
@@ -697,8 +685,7 @@ where
                 access: RouteAccess::Platform(PlatformPermission::OperateFleet),
             },
             enforce_route_access,
-        ));
-    reads.merge(writes)
+        ))
 }
 
 async fn bridge_email_domain_scope(
@@ -2647,22 +2634,10 @@ mod tests {
             &Uuid::new_v4().simple().to_string()[..12]
         );
         sqlx::query(
-            "insert into control.application_releases(
-             id,source_commit,odoo_version,odoo_subject_digest,extension_subject_digest,
-             odoo_runtime,extension_bundle,pair_qualifications,manifest_digest,addon_versions,
-             compatibility,bridge_contract,schema_epoch,change_class,required_postconditions,
-             manifest,signature_bundle_ref,extension_signature_ref,sbom_ref,published_at,
-             publication_idempotency_key,publication_request_digest)
-             values($1,$2,'19.0',$3,$3,'{}','{}','[{}]',$3,'{}','{}','>=3.2.0,<4.0.0',1,
-             'A','[]','{}','oci://signature','oci://extension-signature','oci://sbom',now(),$1,$4)",
+            "insert into control.application_releases(id,odoo_image,capability_registry_version)
+             values($1,'mb-odoo:route-test',1)",
         )
         .bind(&release_id)
-        .bind("a".repeat(40))
-        .bind(format!(
-            "sha256:{}",
-            Uuid::new_v4().simple().to_string().repeat(2)
-        ))
-        .bind(vec![7_u8; 32])
         .execute(state.store.pool())
         .await
         .expect("release fixture");
@@ -2694,29 +2669,18 @@ mod tests {
         )
         .with_state(state.clone());
         let release_path = format!("/v1/platform/releases/{release_id}");
-        let preflight_path = format!("{release_path}/preflight");
+        let adopt_path = format!("{release_path}/adopt");
+        let adopt_body = format!(r#"{{"confirmation":"{release_id}"}}"#);
         let reconcile_path = format!("/v1/platform/workshops/{}/reconcile", Uuid::new_v4());
         for (method, path, body, expected) in [
             (Method::GET, "/v1/platform/releases", "", StatusCode::OK),
-            (
-                Method::GET,
-                "/v1/platform/release-builds",
-                "",
-                StatusCode::OK,
-            ),
-            (
-                Method::GET,
-                "/v1/platform/local-release-builds",
-                "",
-                StatusCode::OK,
-            ),
             (Method::GET, release_path.as_str(), "", StatusCode::OK),
             (Method::GET, "/v1/platform/roles", "", StatusCode::OK),
             (Method::GET, "/v1/platform/privacy", "", StatusCode::OK),
             (
                 Method::POST,
-                preflight_path.as_str(),
-                "",
+                adopt_path.as_str(),
+                adopt_body.as_str(),
                 StatusCode::PRECONDITION_REQUIRED,
             ),
             (
@@ -2740,7 +2704,7 @@ mod tests {
                         .uri(path)
                         .header(header::AUTHORIZATION, "Bearer platform-route-test")
                         .header(header::CONTENT_TYPE, "application/json")
-                        .body(Body::from(body))
+                        .body(Body::from(body.to_owned()))
                         .expect("platform route request"),
                 )
                 .await
@@ -2780,53 +2744,6 @@ mod tests {
             .execute(state.store.pool())
             .await
             .expect("second technical administrator");
-        // Viewer authority can inspect both build sources but cannot enqueue a build.
-        sqlx::query("delete from control.platform_role_assignments where user_id=$1")
-            .bind(principal.user_id)
-            .execute(state.store.pool())
-            .await
-            .expect("remove operator grant");
-        sqlx::query("insert into control.platform_role_assignments(id,user_id,role,granted_by,grant_reason_code) values($1,$2,'auditor',$2,'test')")
-            .bind(Uuid::new_v4()).bind(principal.user_id).execute(state.store.pool()).await.expect("grant viewer role");
-        for path in [
-            "/v1/platform/release-builds",
-            "/v1/platform/local-release-builds",
-        ] {
-            let response = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri(path)
-                        .header(header::AUTHORIZATION, "Bearer platform-route-test")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK, "viewer reads {path}");
-            let response = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method(Method::POST)
-                        .uri(path)
-                        .header(header::AUTHORIZATION, "Bearer platform-route-test")
-                        .header(header::CONTENT_TYPE, "application/json")
-                        .body(Body::from(format!(
-                            r#"{{"request_id":"{}"}}"#,
-                            Uuid::new_v4()
-                        )))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(
-                response.status(),
-                StatusCode::FORBIDDEN,
-                "viewer cannot enqueue {path}"
-            );
-        }
-
         // A cached outer guard grant must not replace the durable revalidation
         // performed by each bridge.
         sqlx::query("delete from control.platform_role_assignments where user_id=$1")
@@ -2836,10 +2753,8 @@ mod tests {
             .expect("revoke durable platform authority");
         for (method, path) in [
             (Method::GET, release_path.as_str()),
-            (Method::GET, "/v1/platform/release-builds"),
-            (Method::GET, "/v1/platform/local-release-builds"),
             (Method::GET, "/v1/platform/roles"),
-            (Method::POST, preflight_path.as_str()),
+            (Method::POST, adopt_path.as_str()),
             (Method::POST, "/v1/platform/privacy/retention-runs"),
         ] {
             let response = app
@@ -3126,10 +3041,8 @@ mod tests {
             .expect("trace test principal");
         // Workshop creation requires a deployed (active) application release.
         let release_id = format!("odoo-2026.09.14-{}", Uuid::new_v4().simple());
-        sqlx::query("insert into control.application_releases(id,source_commit,odoo_version,odoo_subject_digest,extension_subject_digest,odoo_runtime,extension_bundle,pair_qualifications,manifest_digest,addon_versions,compatibility,bridge_contract,schema_epoch,change_class,required_postconditions,manifest,signature_bundle_ref,extension_signature_ref,sbom_ref,published_at,publication_idempotency_key,publication_request_digest,status,version) values($1,repeat('a',40),'19.0',$2,$2,'{}','{}','[{}]',$2,'{}','{}','mb_control/v1',1,'A','[]','{}','oci://signature','oci://extension-signature','oci://sbom',now(),$1,$3,'active',1)")
+        sqlx::query("insert into control.application_releases(id,odoo_image,capability_registry_version,status) values($1,'mb-odoo:test',1,'active')")
             .bind(&release_id)
-            .bind(format!("sha256:{}", Uuid::new_v4().simple().to_string().repeat(2)))
-            .bind(vec![7_u8; 32])
             .execute(state.store.pool())
             .await
             .expect("active release fixture");

@@ -64,15 +64,68 @@ impl crate::oidc::OidcTransport for RauthyOidcTransport<'_> {
     }
 }
 
-pub(super) async fn ensure_redis_acl(
-    address: &str,
-    username: &str,
+/// Starts the workshop's private Redis broker for Paperless and returns its URL.
+///
+/// Each workshop gets its own small Redis container with a password, so no
+/// shared Redis and no ACL management are needed.
+pub(super) async fn ensure_paperless_redis(
+    state: &DriverState,
+    workshop: Uuid,
+    container: &str,
     password: &str,
-    prefix: &str,
-) -> Result<(), DriverError> {
-    crate::redis_acl::ensure_acl(address, username, password, prefix)
-        .await
-        .map_err(|error| DriverError::internal(error.to_string()))
+) -> Result<String, DriverError> {
+    let directory = runtime_secret_root(&state.config.job_secret_root)
+        .expect("validated job-secret root has a parent")
+        .join("paperless-redis")
+        .join(workshop.to_string());
+    secure_directory(&directory).map_err(DriverError::internal)?;
+    let configuration =
+        format!("requirepass {password}\nsave \"\"\nappendonly no\nprotected-mode no\n");
+    write_protected_configuration(&directory.join("redis.conf"), &configuration)
+        .map_err(DriverError::internal)?;
+    let config_digest = format!(
+        "{:x}",
+        Sha256::digest(format!("{}\0{configuration}", state.config.redis_image).as_bytes())
+    );
+    if let Some(inspect) = docker_inspect_optional_container(state, container).await? {
+        if inspect
+            .pointer("/Config/Labels/mb.config-digest")
+            .and_then(Value::as_str)
+            == Some(config_digest.as_str())
+        {
+            if inspect.pointer("/State/Running").and_then(Value::as_bool) != Some(true) {
+                docker_start_container(state, container).await?;
+            }
+            return Ok(format!("redis://:{password}@{container}:6379"));
+        }
+        let _ = docker_stop_container(state, container).await;
+        docker_delete_container(state, container).await?;
+    }
+    docker_create_container(
+        state,
+        container,
+        DockerRestartPolicy::UnlessStopped,
+        json!({
+            "Image":state.config.redis_image,
+            "Cmd":["redis-server","/run/mb-secrets/redis.conf"],
+            "Labels":{"mb.kind":"paperless-redis","mb.workshop":workshop.to_string(),"mb.config-digest":config_digest},
+            "HostConfig":{
+                "NetworkMode":state.config.docker_network,
+                "ReadonlyRootfs":true,
+                "CapDrop":["ALL"],
+                "GroupAdd":["0"],
+                "Tmpfs":{"/data":"rw,noexec,nosuid,size=64m"},
+                "Mounts":[secret_mount_payload(
+                    &state.config.runtime_secret_source,
+                    &Path::new("runtime").join("paperless-redis").join(workshop.to_string()),
+                    "/run/mb-secrets",
+                )?]
+            }
+        }),
+    )
+    .await?;
+    docker_start_container(state, container).await?;
+    Ok(format!("redis://:{password}@{container}:6379"))
 }
 
 pub(super) async fn ensure_oidc_clients(
@@ -103,7 +156,7 @@ pub(super) async fn ensure_odoo_database(
         .map_err(DriverError::internal)?;
     let odoo_postgres_password = secret_value(&state.config.odoo_postgres_password_path, 65_536)
         .map_err(DriverError::internal)?;
-    let (image, extension_volume) = active_odoo_artifacts(state).await?;
+    let image = super::release::current_odoo_image(state).await?;
     let container = state
         .config
         .docker_resource(format!("odoo-init-{tenant_key}"));
@@ -115,18 +168,17 @@ pub(super) async fn ensure_odoo_database(
         &container,
         json!({
             "Image":image,
-            "Cmd":["odoo","--database",database_ref,"--stop-after-init","--no-http","--no-database-list","--addons-path=/opt/mb-extension/addons,/usr/lib/python3/dist-packages/odoo/addons","--init=mb_control_bridge,mb_brand,mb_workshop_pos,l10n_fr_micro_enterprise","--update=mb_control_bridge","--without-demo=all"],
+            "Cmd":["odoo","--database",database_ref,"--stop-after-init","--no-http","--no-database-list",super::release::ODOO_ADDONS_PATH_ARG,"--init=mb_control_bridge,mb_brand,mb_workshop_pos,l10n_fr_micro_enterprise","--update=mb_control_bridge","--without-demo=all"],
             "Env":[
                 format!("MB_ODOO_DATABASE={database_ref}"),
                 format!("HOST={}",state.config.postgres_host),
                 format!("PORT={}",state.config.postgres_port),
                 "USER=odoo",
                 "ODOO_RC=/run/mb-job-secrets/odoo.conf",
-                "PYTHONPATH=/opt/mb-extension/python",
                 "MB_CONTROL_BRIDGE_TOKEN_FILE=/run/mb-job-secrets/bridge-token"
             ],
             "Labels":{"mb.kind":"odoo-init"},
-            "HostConfig":{"NetworkMode":state.config.docker_network,"ReadonlyRootfs":true,"CapDrop":["ALL"],"Tmpfs":{"/tmp":"rw,noexec,nosuid,size=64m","/var/run/odoo":"rw,noexec,nosuid,size=16m"},"Binds":[format!("{}:/var/lib/odoo",state.config.odoo_volume),format!("{extension_volume}:/opt/mb-extension:ro")]}
+            "HostConfig":{"NetworkMode":state.config.docker_network,"ReadonlyRootfs":true,"CapDrop":["ALL"],"Tmpfs":{"/tmp":"rw,noexec,nosuid,size=64m","/var/run/odoo":"rw,noexec,nosuid,size=16m"},"Binds":[format!("{}:/var/lib/odoo",state.config.odoo_volume)]}
         }),
         &[
             ("odoo.conf", &super::release::odoo_configuration(state, "odoo", &odoo_postgres_password)?),
@@ -137,33 +189,6 @@ pub(super) async fn ensure_odoo_database(
     Ok(())
 }
 
-async fn active_odoo_artifacts(state: &DriverState) -> Result<(String, String), DriverError> {
-    let artifacts =
-        control_persistence::driver_services::active_odoo_artifacts(&state.persistence.store)
-            .await
-            .map_err(DriverError::internal)?
-            .ok_or_else(|| {
-                DriverError::bad("Odoo provisioning requires an active paired release")
-            })?;
-    let manifest: control_domain::release::ApplicationReleaseManifest =
-        serde_json::from_value(artifacts.manifest)
-            .map_err(|_| DriverError::internal("active application release manifest is invalid"))?;
-    manifest
-        .validate()
-        .map_err(|_| DriverError::internal("active application release manifest is invalid"))?;
-    if manifest.odoo_runtime.subject_digest != artifacts.runtime_subject_digest
-        || manifest.extension_bundle.subject_digest != artifacts.extension_subject_digest
-    {
-        return Err(DriverError::internal(
-            "active runtime slot does not match its paired release",
-        ));
-    }
-    Ok((
-        manifest.odoo_runtime.deployment_ref,
-        artifacts.extension_volume,
-    ))
-}
-
 pub(super) async fn ensure_odoo_break_glass(
     state: &DriverState,
     workshop: Uuid,
@@ -172,7 +197,7 @@ pub(super) async fn ensure_odoo_break_glass(
 ) -> Result<(), DriverError> {
     let odoo_postgres_password = secret_value(&state.config.odoo_postgres_password_path, 65_536)
         .map_err(DriverError::internal)?;
-    let (image, extension_volume) = active_odoo_artifacts(state).await?;
+    let image = super::release::current_odoo_image(state).await?;
     let container = state
         .config
         .docker_resource(format!("odoo-break-glass-{tenant_key}"));
@@ -187,7 +212,7 @@ pub(super) async fn ensure_odoo_break_glass(
             "Cmd":[
                 "/bin/sh",
                 "-ec",
-                "odoo shell --database=\"$MB_ODOO_DATABASE\" --no-http --addons-path=/opt/mb-extension/addons,/usr/lib/python3/dist-packages/odoo/addons < /opt/mb-extension/addons/mb_control_bridge/scripts/set_break_glass_password.py"
+                "odoo shell --database=\"$MB_ODOO_DATABASE\" --no-http --addons-path=/mnt/extra-addons,/usr/lib/python3/dist-packages/odoo/addons < /mnt/extra-addons/mb_control_bridge/scripts/set_break_glass_password.py"
             ],
             "Env":[
                 format!("MB_ODOO_DATABASE={database_ref}"),
@@ -195,7 +220,6 @@ pub(super) async fn ensure_odoo_break_glass(
                 format!("PORT={}",state.config.postgres_port),
                 "USER=odoo",
                 "ODOO_RC=/run/mb-job-secrets/odoo.conf",
-                "PYTHONPATH=/opt/mb-extension/python",
                 "MB_BREAK_GLASS_PASSWORD_FILE=/run/mb-odoo-secrets/admin-password"
             ],
             "Labels":{"mb.kind":"odoo-break-glass"},
@@ -203,8 +227,8 @@ pub(super) async fn ensure_odoo_break_glass(
                 "NetworkMode":state.config.docker_network,
                 "GroupAdd":["0"],
                 "ReadonlyRootfs":true,"CapDrop":["ALL"],"Tmpfs":{"/tmp":"rw,noexec,nosuid,size=64m","/var/run/odoo":"rw,noexec,nosuid,size=16m"},
-                "Binds":[format!("{}:/var/lib/odoo",state.config.odoo_volume),format!("{extension_volume}:/opt/mb-extension:ro")],
-                "Mounts":[secret_mount_payload(state.config.backend, &state.config.runtime_secret_source, &Path::new("runtime").join(PathBuf::from("odoo").join(workshop.to_string())), "/run/mb-odoo-secrets")?]
+                "Binds":[format!("{}:/var/lib/odoo",state.config.odoo_volume)],
+                "Mounts":[secret_mount_payload(&state.config.runtime_secret_source, &Path::new("runtime").join(PathBuf::from("odoo").join(workshop.to_string())), "/run/mb-odoo-secrets")?]
             }
         }),
         &[("odoo.conf", &super::release::odoo_configuration(state, "odoo", &odoo_postgres_password)?)],
@@ -223,9 +247,7 @@ pub(super) async fn ensure_paperless(
     database_password: &str,
     admin_password: &str,
     secret_key: &str,
-    redis_user: &str,
-    redis_password: &str,
-    redis_prefix: &str,
+    redis_url: &str,
     oidc_client_id: &str,
     oidc_secret: &str,
     tenant_bridge_token: &str,
@@ -240,10 +262,7 @@ pub(super) async fn ensure_paperless(
         let volume = state
             .config
             .docker_resource(format!("paperless-{workshop}-{suffix}"));
-        match &state.backend {
-            RuntimeBackend::Docker => docker_create_volume(state, &volume).await?,
-            RuntimeBackend::Quadlet(backend) => backend.ensure_volume(&volume).await?,
-        }
+        docker_create_volume(state, &volume).await?;
     }
     let providers = json!({"openid_connect":{"APPS":[{"provider_id":"rauthy","name":"MakersBrain","client_id":oidc_client_id,"secret":oidc_secret,"settings":{"server_url":format!("{}/.well-known/openid-configuration",state.config.oidc_issuer),"oauth_pkce_enabled":true,"email_authentication":true}}]}}).to_string();
     let tenant_secret_dir = runtime_secret_root(&state.config.job_secret_root)
@@ -259,20 +278,12 @@ pub(super) async fn ensure_paperless(
     ] {
         write_secret(&tenant_secret_dir.join(name), value).map_err(DriverError::internal)?;
     }
-    write_secret(
-        &tenant_secret_dir.join("redis-url"),
-        &format!(
-            "redis://{redis_user}:{redis_password}@{}",
-            state.config.redis_address
-        ),
-    )
-    .map_err(DriverError::internal)?;
+    write_secret(&tenant_secret_dir.join("redis-url"), redis_url).map_err(DriverError::internal)?;
     write_secret(&tenant_secret_dir.join("providers"), &providers)
         .map_err(DriverError::internal)?;
     let public_origin = state.config.public_origin(public_hostname);
     let mut environment = vec![
         "PAPERLESS_REDIS_FILE=/run/mb-secrets/redis-url".into(),
-        format!("PAPERLESS_REDIS_PREFIX={redis_prefix}"),
         "PAPERLESS_DBENGINE=postgresql".into(),
         format!("PAPERLESS_DBHOST={}", state.config.postgres_host),
         format!("PAPERLESS_DBPORT={}", state.config.postgres_port),
@@ -299,7 +310,6 @@ pub(super) async fn ensure_paperless(
         ),
     ];
     let mut mounts = vec![secret_mount_payload(
-        state.config.backend,
         &state.config.runtime_secret_source,
         &Path::new("runtime").join(PathBuf::from("paperless").join(workshop.to_string())),
         "/run/mb-secrets",
@@ -322,7 +332,7 @@ pub(super) async fn ensure_paperless(
                 database_password,
                 admin_password,
                 secret_key,
-                redis_password,
+                redis_url,
                 oidc_secret,
                 tenant_bridge_token,
             ))
@@ -343,41 +353,9 @@ pub(super) async fn ensure_paperless(
         "container_name": container,
         "database_ref": database,
         "database_role": role,
-        "redis_identity": redis_user,
         "public_hostname": public_hostname,
         "volumes": volumes,
     });
-    if let RuntimeBackend::Quadlet(backend) = &state.backend {
-        let environment = environment
-            .iter()
-            .map(|entry| {
-                entry
-                    .split_once('=')
-                    .map(|(key, value)| (key.to_owned(), value.to_owned()))
-                    .ok_or_else(|| DriverError::internal("invalid Paperless environment entry"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        backend
-            .ensure_paperless(&PaperlessDesired {
-                workshop,
-                container_name: container.to_owned(),
-                image: paperless_image.to_owned(),
-                config_digest: config_digest.clone(),
-                environment,
-                secret_directory: tenant_secret_dir,
-                volumes: volumes
-                    .iter()
-                    .zip(["data", "media", "consume"])
-                    .map(|(volume, suffix)| {
-                        (volume.clone(), format!("/usr/src/paperless/{suffix}"))
-                    })
-                    .collect(),
-                network: state.config.docker_network.clone(),
-            })
-            .await?;
-        persist_paperless_runtime_spec(state, workshop, &runtime_spec).await?;
-        return Ok(());
-    }
     if docker_container_exists(state, container).await? {
         let inspect = docker_inspect_container(state, container).await?;
         let current_digest = inspect

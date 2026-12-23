@@ -298,15 +298,9 @@ impl OperationPersistence {
             }
         }
 
-        let release_preflight = current.1 == "odoo.release.adopt"
-            && current.0.is_none()
-            && current.2["phase"] == "preflight";
-        if release_preflight
-            && !current_platform_roles
-                .iter()
-                .any(|role| matches!(role.as_str(), "technical_admin" | "release_operator"))
-        {
-            return Err(OperationWorkflowError::Forbidden);
+        // A failed release adoption is retried by adopting the release again.
+        if current.1 == "odoo.release.adopt" {
+            return Err(OperationWorkflowError::Conflict);
         }
 
         let semantic = json!({"operation_id": command.operation_id});
@@ -350,78 +344,19 @@ impl OperationPersistence {
         };
 
         // A retry retains the original operation, payload, checkpoint and driver
-        // idempotency identity. Only a failed latest preflight with no rollout
-        // may restore the release's readiness state.
-        let retry_release = if release_preflight {
-            let release_id = current.2["release_id"]
-                .as_str()
-                .ok_or(OperationWorkflowError::ContractDrift)?;
-            let status: Option<String> = sqlx::query_scalar(
-                "select status from control.application_releases where id=$1 for update",
-            )
-            .bind(release_id)
-            .fetch_optional(&mut *transaction)
-            .await
-            .map_err(PersistenceError::from)?;
-            if status.as_deref() != Some("failed") {
-                return Err(OperationWorkflowError::Conflict);
-            }
-            let latest: Option<Uuid> = sqlx::query_scalar("select id from control.operations where kind='odoo.release.adopt' and queue='release-adoption' and workshop_id is null and payload->>'phase'='preflight' and payload->>'release_id'=$1 order by created_at desc,id desc limit 1")
-                .bind(release_id).fetch_optional(&mut *transaction).await.map_err(PersistenceError::from)?;
-            let rollout: bool = sqlx::query_scalar("select exists(select 1 from control.release_fleet_runs where release_id=$1) or exists(select 1 from control.runtime_release_slots where release_id=$1 and state='active')")
-                .bind(release_id).fetch_one(&mut *transaction).await.map_err(PersistenceError::from)?;
-            if latest != Some(command.operation_id) || rollout {
-                return Err(OperationWorkflowError::Conflict);
-            }
-            Some(release_id)
-        } else {
-            None
-        };
-
-        let certified_abort = current.1 == "odoo.release.adopt"
-            && current.2["phase"] == "adopt"
-            && sqlx::query_scalar::<_, bool>(
-                "select control.worker_release_preupgrade_abort_eligible($1)",
-            )
-            .bind(command.operation_id)
-            .fetch_one(&mut *transaction)
-            .await
-            .map_err(PersistenceError::from)?;
-        if certified_abort
-            && !current_platform_roles
-                .iter()
-                .any(|role| matches!(role.as_str(), "technical_admin" | "release_operator"))
-        {
-            return Err(OperationWorkflowError::Forbidden);
-        }
-        let retry_state = if certified_abort {
-            "awaiting_reconciliation"
-        } else {
-            "pending"
-        };
+        // idempotency identity.
         let changed = sqlx::query(
-            "update control.operations set state=$2,
-               attempt=case when $3 then attempt else 0 end,
-               max_attempts=case when $3 then greatest(max_attempts,attempt+1) else max_attempts end,
+            "update control.operations set state='pending',attempt=0,
                next_attempt_at=now(),failure_class=null,finished_at=null
              where id=$1 and state='dead_letter'",
         )
         .bind(command.operation_id)
-        .bind(retry_state)
-        .bind(certified_abort)
         .execute(&mut *transaction)
         .await
         .map_err(PersistenceError::from)?
         .rows_affected();
         if changed != 1 {
             return Err(OperationWorkflowError::Conflict);
-        }
-        if let Some(release_id) = retry_release {
-            let restored=sqlx::query("update control.application_releases set status='preflighting',version=version+1 where id=$1 and status='failed'")
-                .bind(release_id).execute(&mut *transaction).await.map_err(PersistenceError::from)?.rows_affected();
-            if restored != 1 {
-                return Err(OperationWorkflowError::Conflict);
-            }
         }
         let audit = sqlx::query(
             "insert into control.audit_events(
@@ -446,7 +381,7 @@ impl OperationPersistence {
         if audit != 1 {
             return Err(OperationWorkflowError::ContractDrift);
         }
-        let body = json!({"id": command.operation_id, "state": retry_state});
+        let body = json!({"id": command.operation_id, "state": "pending"});
         transaction
             .complete_command(
                 command_id,

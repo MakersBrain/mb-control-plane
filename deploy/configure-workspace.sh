@@ -77,11 +77,6 @@ for source in "$resolved_root"/compose/*; do
   [ -f "$source" ] || continue
   install -m 0444 "$source" "$compose_secrets/$(basename -- "$source")"
 done
-# Older exports predate the optional GitHub connection. An empty mount disables
-# CI actions while local builds remain available.
-if [ ! -f "$compose_secrets/control_release_github_token" ]; then
-  install -m 0444 /dev/null "$compose_secrets/control_release_github_token"
-fi
 install -m 0444 "$resolved_root/recovery/BACKUP_AGE_IDENTITY" "$recovery_secrets/BACKUP_AGE_IDENTITY"
 install -m 0444 "$resolved_root/application/INVITATION_VERIFICATION_PUBLIC_KEYS_JSON" "$public_files/invitation-verification-public-keys.json"
 install -m 0444 "$resolved_root/application/INVITATION_SIGNING_PRIVATE_KEYS_JSON" "$invitation_files/invitation-signing-private-keys.json"
@@ -99,8 +94,6 @@ jq --arg members "$members_origin" '
 mv "$workspace_config/rauthy/clients.json.tmp" "$workspace_config/rauthy/clients.json"
 chmod 0600 "$workspace_config/rauthy/clients.json"
 
-bash "$SCRIPT_DIR/configure-local-releases.sh" "$workspace_config"
-local_registry_port=$(($(jq -r '.ports.control_api' <<<"$workspace_json") - 3000))
 
 workspace_env="$workspace_config/.env"
 temporary="$workspace_config/.env.tmp"
@@ -118,11 +111,6 @@ WORKSPACE_RAUTHY_API_KEYS_FILE=$resolved_root/derived/rauthy_api_keys.json
 WORKSPACE_RAUTHY_CLIENTS_FILE=$workspace_config/rauthy/clients.json
 PUBLIC_DOMAIN=$public_domain
 CONTROL_DATA_MODE=synthetic
-CONTROL_LOCAL_RELEASE_BUILDS_ENABLED=true
-CONTROL_LOCAL_RELEASE_REGISTRY_PORT=$local_registry_port
-CONTROL_LOCAL_RELEASE_REGISTRY_PREFIX=127.0.0.1:$local_registry_port/$namespace
-WORKSPACE_LOCAL_RELEASE_ROOT=$runtime_config/local-release
-WORKSPACE_LOCAL_RELEASE_SOURCE=$CONTROL_ROOT/../mb-odoo-addons
 CONTROL_API_PORT=$(jq -r '.ports.control_api' <<<"$workspace_json")
 CONTROL_WEB_PORT=$(jq -r '.ports.control_web' <<<"$workspace_json")
 RAUTHY_HTTP_PORT=$(jq -r '.ports.rauthy_http' <<<"$workspace_json")

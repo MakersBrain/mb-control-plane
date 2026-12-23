@@ -1,80 +1,4 @@
 services:
-  # All clients use the same loopback OCI identity. The worker and builder share
-  # the registry network namespace; the host Docker daemon uses its published port.
-  local-release-registry:
-    image: registry:2.8.3@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
-    environment:
-      REGISTRY_HTTP_ADDR: "0.0.0.0:${CONTROL_LOCAL_RELEASE_REGISTRY_PORT:?local registry port is required}"
-    ports:
-      - "127.0.0.1:${CONTROL_LOCAL_RELEASE_REGISTRY_PORT}:${CONTROL_LOCAL_RELEASE_REGISTRY_PORT}"
-    volumes: [local-release-registry:/var/lib/registry]
-    restart: unless-stopped
-
-  local-release-init:
-    image: postgres:17-alpine@sha256:742f40ea20b9ff2ff31db5458d127452988a2164df9e17441e191f3b72252193
-    entrypoint: ["/bin/sh", "/run/mb/local-release-init.sh"]
-    environment:
-      CONTROL_DATA_MODE: ${CONTROL_DATA_MODE}
-      CONTROL_LOCAL_RELEASE_BUILDS_ENABLED: ${CONTROL_LOCAL_RELEASE_BUILDS_ENABLED:-false}
-    volumes:
-      - ./local-release-init.sh:/run/mb/local-release-init.sh:ro
-    secrets: [postgres_superuser_password, local_release_database_password]
-    depends_on:
-      postgres: {condition: service_healthy}
-    restart: "no"
-
-  control-migrate:
-    depends_on:
-      local-release-init: {condition: service_completed_successfully}
-
-  control-api:
-    environment:
-      CONTROL_LOCAL_RELEASE_BUILDS_ENABLED: ${CONTROL_LOCAL_RELEASE_BUILDS_ENABLED:-false}
-      CONTROL_WORKSPACE: ${WORKSPACE}
-      CONTROL_RELEASE_GITHUB_TOKEN: "@/run/secrets/control_release_github_token"
-      CONTROL_RELEASE_GITHUB_REPOSITORY: MakersBrain/mb-odoo-addons
-      CONTROL_RELEASE_GITHUB_WORKFLOW: release.yml
-      CONTROL_RELEASE_GITHUB_BRANCH: main
-    secrets: [control_release_github_token]
-
-  worker-release:
-    network_mode: service:local-release-registry
-    environment:
-      CONTROL_DATA_MODE: ${CONTROL_DATA_MODE}
-      CONTROL_LOCAL_RELEASE_BUILDS_ENABLED: ${CONTROL_LOCAL_RELEASE_BUILDS_ENABLED:-false}
-      CONTROL_LOCAL_RELEASE_REGISTRY_PREFIX: ${CONTROL_LOCAL_RELEASE_REGISTRY_PREFIX}
-      CONTROL_LOCAL_RELEASE_PUBLIC_KEY: /run/secrets/local_release_public_key
-    secrets: [local_release_public_key]
-    depends_on:
-      local-release-registry: {condition: service_started}
-
-  local-release-builder:
-    build:
-      context: ..
-      dockerfile: deploy/local-release-builder.Dockerfile
-    network_mode: service:local-release-registry
-    environment:
-      CONTROL_DATA_MODE: ${CONTROL_DATA_MODE}
-      CONTROL_LOCAL_RELEASE_BUILDS_ENABLED: ${CONTROL_LOCAL_RELEASE_BUILDS_ENABLED:-false}
-      CONTROL_WORKSPACE: ${WORKSPACE}
-      CONTROL_LOCAL_RELEASE_REGISTRY_PREFIX: ${CONTROL_LOCAL_RELEASE_REGISTRY_PREFIX}
-      CONTROL_LOCAL_RELEASE_SOURCE: /source/mb-odoo-addons
-      CONTROL_LOCAL_RELEASE_BUILD_ROOT: ${WORKSPACE_LOCAL_RELEASE_ROOT}/builds
-      CONTROL_LOCAL_RELEASE_DATABASE_URL_FILE: /run/secrets/local_release_database_url
-      CONTROL_LOCAL_RELEASE_SIGNING_KEY: /run/secrets/local_release_private_key
-      CONTROL_LOCAL_RELEASE_PUBLISH_TOKEN_FILE: /run/secrets/control_release_publish_token
-      CONTROL_LOCAL_RELEASE_API_URL: http://control-api:8080
-      COSIGN_PASSWORD: ""
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
-      - ${WORKSPACE_LOCAL_RELEASE_SOURCE:?local build source is required}:/source/mb-odoo-addons:ro
-      - ${WORKSPACE_LOCAL_RELEASE_ROOT}/builds:${WORKSPACE_LOCAL_RELEASE_ROOT}/builds
-    secrets: [local_release_database_url, local_release_private_key, control_release_publish_token]
-    depends_on:
-      local-release-registry: {condition: service_started}
-      control-api: {condition: service_healthy}
-    restart: unless-stopped
-
   minio:
     image: quay.io/minio/minio:RELEASE.2025-07-23T15-54-02Z
     entrypoint: ["/bin/sh", "-ec"]
@@ -134,23 +58,11 @@ services:
       minio-init: {condition: service_completed_successfully}
 
 secrets:
-  control_release_github_token:
-    file: ${WORKSPACE_SECRET_ROOT}/control_release_github_token
-  local_release_database_password:
-    file: ${WORKSPACE_LOCAL_RELEASE_ROOT}/database-password
-  local_release_database_url:
-    file: ${WORKSPACE_LOCAL_RELEASE_ROOT}/database-url
-  local_release_private_key:
-    file: ${WORKSPACE_LOCAL_RELEASE_ROOT}/keys/cosign.key
-  local_release_public_key:
-    file: ${WORKSPACE_LOCAL_RELEASE_ROOT}/keys/cosign.pub
   minio_root_user:
     file: ${WORKSPACE_EXPORT_ROOT:?WORKSPACE_EXPORT_ROOT is required}/storage-admin/MINIO_ROOT_USER
   minio_root_password:
     file: ${WORKSPACE_EXPORT_ROOT:?WORKSPACE_EXPORT_ROOT is required}/storage-admin/MINIO_ROOT_PASSWORD
 
 volumes:
-  local-release-registry:
-    name: ${WORKSPACE_DOCKER_NAMESPACE}-local-release-registry
   minio-data:
     name: ${WORKSPACE_DOCKER_NAMESPACE:?WORKSPACE_DOCKER_NAMESPACE is required}-minio-data

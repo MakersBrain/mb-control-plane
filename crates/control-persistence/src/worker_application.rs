@@ -967,7 +967,6 @@ pub async fn record_enabling_paperless_service(
 /// bounded persistence error.
 pub async fn record_provisioned_database(
     transaction: &mut WorkshopTransaction<'_>,
-    operation: &LeasedOperation,
     expected_database_reference: &str,
     expected_public_hostname: &str,
     response: &Value,
@@ -1013,25 +1012,19 @@ pub async fn record_provisioned_database(
     .await
     .map_err(PersistenceError::from)?;
     sqlx::query(
-        "insert into control.tenant_release_adoptions(
-             id,workshop_id,database_id,release_id,registry_version,state,operation_id,
-             target_schema_epoch,started_at,verified_at,activated_at,evidence)
-         select $1,$2,$3,release.id,
-                (release.manifest->>'capability_registry_version')::integer,
-                'active',$4,release.schema_epoch,now(),now(),now(),
-                jsonb_build_object('source','tenant_provisioning','release_id',release.id,
-                  'registry_version',(release.manifest->>'capability_registry_version')::integer)
+        "insert into control.tenant_release_adoptions(id,workshop_id,database_id,release_id,registry_version)
+         select $1,$2,$3,release.id,release.capability_registry_version
            from control.application_releases release
            join control.capability_registry_versions registry
-             on registry.version=(release.manifest->>'capability_registry_version')::integer
-            and registry.active
-          where release.id=$5 and release.status='active'
-         on conflict(workshop_id,database_id,release_id) do nothing",
+             on registry.version=release.capability_registry_version and registry.active
+          where release.id=$4 and release.status='active'
+         on conflict(workshop_id,database_id) where state='active' do update
+            set release_id=excluded.release_id,registry_version=excluded.registry_version,
+                activated_at=now(),version=control.tenant_release_adoptions.version+1,updated_at=now()",
     )
     .bind(Uuid::new_v4())
     .bind(workshop_id)
     .bind(database_id)
-    .bind(operation.id)
     .bind(release_id)
     .execute(&mut **transaction)
     .await

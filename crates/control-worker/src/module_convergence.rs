@@ -442,7 +442,6 @@ pub async fn converge_tenant<E: ModuleConvergenceEffects>(
     if action == TenantAction::Provision {
         record_provisioned_database(
             &mut transaction,
-            operation,
             payload_str(operation, "database_ref")?,
             payload_str(operation, "public_hostname")?,
             &response,

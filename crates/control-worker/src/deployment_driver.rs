@@ -272,29 +272,56 @@ pub async fn project_route(
     .await
 }
 
-/// Sends a fleet-scoped release request with an explicit idempotency key.
+/// A driver refusal of a release, with the driver's own explanation.
+#[derive(Debug)]
+pub struct DriverRefusal {
+    /// Bounded classification of the refusal.
+    pub error: IntegrationError,
+    /// The driver's error message, when it returned one.
+    pub message: Option<String>,
+}
+
+/// Asks the driver to adopt a release for the whole fleet.
 ///
 /// # Errors
 ///
-/// Returns a bounded integration error for transport failure, malformed
-/// responses, rejected responses, or an invalid lease-owner header.
-pub async fn release_driver_request_with_key(
+/// Returns the refusal classification and the driver's message.
+pub async fn release_driver_request(
     operation: DriverOperationLease<'_>,
     idempotency_key: &str,
     payload: &Value,
     deployment_driver: &DeploymentDriverConfig,
     decorate: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
-) -> Result<Value, IntegrationError> {
-    send_driver_request(
+) -> Result<Value, DriverRefusal> {
+    let request = build_driver_request(
         operation,
         Uuid::nil(),
         "release",
         idempotency_key,
         payload,
         deployment_driver,
-        decorate,
     )
-    .await
+    .map_err(|error| DriverRefusal {
+        error,
+        message: None,
+    })?;
+    let unknown = || DriverRefusal {
+        error: IntegrationError::UnknownOutcome,
+        message: None,
+    };
+    let response = decorate(request).send().await.map_err(|_| unknown())?;
+    let status = response.status();
+    let value: Value = response.json().await.map_err(|_| unknown())?;
+    if status.is_success() {
+        return Ok(value);
+    }
+    Err(DriverRefusal {
+        error: classify_driver_response("release", status, &value),
+        message: value
+            .get("error")
+            .and_then(Value::as_str)
+            .map(|message| message.chars().take(500).collect()),
+    })
 }
 
 async fn send_driver_request(

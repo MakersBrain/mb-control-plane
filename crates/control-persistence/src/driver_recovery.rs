@@ -410,7 +410,7 @@ pub async fn active_release_id(store: &Store) -> Result<Option<String>, DriverRe
         .map_err(database)
 }
 
-/// Resolves the application release a workshop database is running or upgrading from.
+/// Resolves the application release a workshop database is running.
 pub async fn source_workshop_release(
     tenants: &TenantStore,
     workshop: Uuid,
@@ -419,11 +419,6 @@ pub async fn source_workshop_release(
     let mut tx = tenants.begin(workshop).await?;
     let release: Option<Option<String>> = sqlx::query_scalar(
         "select coalesce(
-            (select a.source_release_id from control.tenant_release_adoptions a
-             join control.odoo_databases d on d.id=a.database_id
-             where a.workshop_id=$1 and d.database_ref=$2
-               and a.state in ('isolating','backing_up','upgrading','verifying','prepared','failed','restoring')
-               and a.source_release_id is not null order by a.created_at desc limit 1),
             (select a.release_id from control.tenant_release_adoptions a
              join control.odoo_databases d on d.id=a.database_id
              where a.workshop_id=$1 and d.database_ref=$2 and a.state='active'

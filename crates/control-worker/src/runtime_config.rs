@@ -8,7 +8,7 @@ use url::Url;
 
 use crate::config::{
     AuthenticatedEndpointInputs, InventoryExtractionInputs, InvoiceExtractionInputs, RauthyInputs,
-    ReleaseProvenanceInputs, WorkerConfigError, WorkerRuntimeInputs,
+    WorkerConfigError, WorkerRuntimeInputs,
 };
 use crate::email_delivery::{EmailDeliveryConfig, EmailDeliveryConfigError};
 #[cfg(test)]
@@ -50,7 +50,6 @@ pub struct WorkerRuntimeConfig {
     privacy_processor: Option<PrivacyProcessorClient>,
     custom_hostname_provider: Option<CloudflareCustomHostnameClient>,
     rauthy: Option<RauthyClient>,
-    release_provenance: Option<ReleaseProvenanceInputs>,
     email_domain_provider: Option<crate::email_domains::ScalewayEmailDomains>,
 }
 
@@ -88,7 +87,6 @@ impl WorkerRuntimeConfig {
             privacy_driver,
             custom_hostname_provider,
             rauthy,
-            release_provenance,
             privacy_crypto,
             email_domain_provider,
         ) = inputs.into_components();
@@ -122,7 +120,6 @@ impl WorkerRuntimeConfig {
                 })
                 .transpose()?,
             rauthy: rauthy.map(build_rauthy).transpose()?,
-            release_provenance,
             email_domain_provider: email_domain_provider
                 .map(crate::email_domains::ScalewayEmailDomains::from_inputs)
                 .transpose()
@@ -230,7 +227,6 @@ impl WorkerRuntimeConfig {
             privacy_processor,
             custom_hostname_provider,
             rauthy,
-            release_provenance: None,
             email_domain_provider: None,
         })
     }
@@ -284,11 +280,6 @@ impl WorkerRuntimeConfig {
     /// Returns the Rauthy administration client when owned by this queue.
     pub fn rauthy(&self) -> Option<&RauthyClient> {
         self.rauthy.as_ref()
-    }
-
-    /// Returns release-provenance policy when owned by this queue.
-    pub fn release_provenance(&self) -> Option<&ReleaseProvenanceInputs> {
-        self.release_provenance.as_ref()
     }
 
     /// Returns the email-domain provider when owned by this queue.

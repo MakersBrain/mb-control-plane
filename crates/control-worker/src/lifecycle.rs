@@ -162,16 +162,6 @@ impl MaintenanceSession {
     }
 }
 
-fn is_sha256_digest(value: Option<&str>) -> bool {
-    value.is_some_and(|value| {
-        value.len() == 71
-            && value.starts_with("sha256:")
-            && value[7..]
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-    })
-}
-
 fn is_raw_sha256_digest(value: &str) -> bool {
     value.len() == 64
         && value
@@ -179,7 +169,7 @@ fn is_raw_sha256_digest(value: &str) -> bool {
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
-/// Validates exact route-maintenance entry evidence.
+/// Validates a route-maintenance entry receipt for this workshop.
 pub fn confirm_maintenance_entry(
     response: &Value,
     workshop: Uuid,
@@ -188,46 +178,23 @@ pub fn confirm_maintenance_entry(
         .get("effect_run_id")
         .and_then(Value::as_str)
         .and_then(|value| Uuid::parse_str(value).ok())
+        .filter(|value| !value.is_nil())
         .ok_or(IntegrationError::UnknownOutcome)?;
-    if response.get("outcome").and_then(Value::as_str) == Some("restored") {
-        confirm_maintenance_exit(response, workshop, effect_run_id)?;
-        return Ok(MaintenanceEntry::AlreadyRestored);
-    }
-    if response.get("outcome").and_then(Value::as_str) != Some("maintenance") {
-        return Err(IntegrationError::UnknownOutcome);
-    }
-    let fence = response
-        .get("route_fence_token")
-        .and_then(Value::as_i64)
-        .filter(|value| *value > 0)
-        .ok_or(IntegrationError::UnknownOutcome)?;
-    let evidence = response
-        .get("route_evidence")
-        .and_then(Value::as_object)
-        .ok_or(IntegrationError::UnknownOutcome)?;
-    if evidence.len() != 8
-        || evidence.get("effect_run_id").and_then(Value::as_str)
-            != Some(effect_run_id.to_string().as_str())
-        || evidence.get("workshop_id").and_then(Value::as_str)
-            != Some(workshop.to_string().as_str())
-        || evidence.get("route_fence_token").and_then(Value::as_i64) != Some(fence)
-        || evidence.get("mode").and_then(Value::as_str) != Some("maintenance")
-        || evidence.get("disposition").and_then(Value::as_str) != Some("present")
-        || evidence
-            .get("generation")
-            .and_then(Value::as_i64)
-            .is_none_or(|value| value <= 0)
-        || !is_sha256_digest(evidence.get("projection_digest").and_then(Value::as_str))
-        || !is_sha256_digest(evidence.get("rendered_digest").and_then(Value::as_str))
+    if response.get("workshop_id").and_then(Value::as_str) != Some(workshop.to_string().as_str())
+        || !response.get("route_evidence").is_some_and(Value::is_object)
     {
         return Err(IntegrationError::UnknownOutcome);
     }
-    Ok(MaintenanceEntry::Active(MaintenanceSession {
-        effect_run_id,
-    }))
+    match response.get("outcome").and_then(Value::as_str) {
+        Some("maintenance") => Ok(MaintenanceEntry::Active(MaintenanceSession {
+            effect_run_id,
+        })),
+        Some("restored") => Ok(MaintenanceEntry::AlreadyRestored),
+        _ => Err(IntegrationError::UnknownOutcome),
+    }
 }
 
-/// Validates exact route-maintenance exit evidence.
+/// Validates a route-maintenance exit receipt for this workshop and effect run.
 pub fn confirm_maintenance_exit(
     response: &Value,
     workshop: Uuid,
@@ -236,33 +203,9 @@ pub fn confirm_maintenance_exit(
     if response.get("outcome").and_then(Value::as_str) != Some("restored")
         || response.get("effect_run_id").and_then(Value::as_str)
             != Some(effect_run_id.to_string().as_str())
-    {
-        return Err(IntegrationError::UnknownOutcome);
-    }
-    let evidence = response
-        .get("route_evidence")
-        .and_then(Value::as_object)
-        .ok_or(IntegrationError::UnknownOutcome)?;
-    if evidence.len() != 8
-        || evidence.get("effect_run_id").and_then(Value::as_str)
-            != Some(effect_run_id.to_string().as_str())
-        || evidence.get("workshop_id").and_then(Value::as_str)
+        || response.get("workshop_id").and_then(Value::as_str)
             != Some(workshop.to_string().as_str())
-        || evidence.get("mode").and_then(Value::as_str) != Some("restored")
-        || evidence
-            .get("route_fence_token")
-            .and_then(Value::as_i64)
-            .is_none_or(|value| value <= 0)
-        || evidence
-            .get("generation")
-            .and_then(Value::as_i64)
-            .is_none_or(|value| value <= 0)
-        || !is_sha256_digest(evidence.get("projection_digest").and_then(Value::as_str))
-        || !is_sha256_digest(evidence.get("rendered_digest").and_then(Value::as_str))
-        || !matches!(
-            evidence.get("disposition").and_then(Value::as_str),
-            Some("present" | "absent")
-        )
+        || !response.get("route_evidence").is_some_and(Value::is_object)
     {
         return Err(IntegrationError::UnknownOutcome);
     }
@@ -1488,13 +1431,13 @@ mod tests {
     fn maintenance_receipts_are_bound_to_effect_and_workshop() {
         let workshop = Uuid::new_v4();
         let effect = Uuid::new_v4();
-        let entry = json!({"outcome":"maintenance","effect_run_id":effect,"route_fence_token":7,"route_evidence":{"effect_run_id":effect,"workshop_id":workshop,"generation":3,"projection_digest":format!("sha256:{}", "a".repeat(64)),"disposition":"present","rendered_digest":format!("sha256:{}", "b".repeat(64)),"route_fence_token":7,"mode":"maintenance"}});
+        let entry = json!({"outcome":"maintenance","workshop_id":workshop,"effect_run_id":effect,"route_present":true,"route_evidence":{"outcome":"applied","routes":1}});
         assert!(matches!(
             confirm_maintenance_entry(&entry, workshop),
             Ok(MaintenanceEntry::Active(session)) if session.effect_run_id == effect
         ));
         let mut stale = entry;
-        stale["route_evidence"]["workshop_id"] = json!(Uuid::new_v4());
+        stale["workshop_id"] = json!(Uuid::new_v4());
         assert_eq!(
             confirm_maintenance_entry(&stale, workshop),
             Err(IntegrationError::UnknownOutcome)
@@ -1505,7 +1448,7 @@ mod tests {
     fn recovery_authority_progresses_maintenance_then_erasure_then_exit_without_route_bytes() {
         let workshop = Uuid::new_v4();
         let effect = Uuid::new_v4();
-        let entry = json!({"outcome":"maintenance","effect_run_id":effect,"route_fence_token":7,"route_evidence":{"effect_run_id":effect,"workshop_id":workshop,"generation":3,"projection_digest":format!("sha256:{}", "a".repeat(64)),"disposition":"present","rendered_digest":format!("sha256:{}", "b".repeat(64)),"route_fence_token":7,"mode":"maintenance"}});
+        let entry = json!({"outcome":"maintenance","workshop_id":workshop,"effect_run_id":effect,"route_present":true,"route_evidence":{"outcome":"applied","routes":1}});
         let mut events = vec!["maintenance"];
         let session = match confirm_maintenance_entry(&entry, workshop).unwrap() {
             MaintenanceEntry::Active(session) => session,
@@ -1513,7 +1456,7 @@ mod tests {
         };
         events.push("erasure");
         let exit = session.after_erasure_phase();
-        let response = json!({"outcome":"restored","effect_run_id":effect,"route_evidence":{"effect_run_id":effect,"workshop_id":workshop,"generation":3,"projection_digest":format!("sha256:{}", "a".repeat(64)),"disposition":"present","rendered_digest":format!("sha256:{}", "b".repeat(64)),"route_fence_token":8,"mode":"restored"}});
+        let response = json!({"outcome":"restored","workshop_id":workshop,"effect_run_id":effect,"route_present":true,"route_evidence":{"outcome":"applied","routes":1}});
         confirm_maintenance_exit(&response, workshop, exit.effect_run_id).unwrap();
         events.push("exit");
         assert_eq!(events, ["maintenance", "erasure", "exit"]);

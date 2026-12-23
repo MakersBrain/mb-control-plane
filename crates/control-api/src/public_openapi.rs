@@ -1,6 +1,5 @@
 //! Typed public OpenAPI schema registry owned by the API application.
 
-use crate::release_ci::{BuildRequest, CiBuildRequestResponse, CiBuildResponse, CiBuildsResponse};
 use serde_json::Value;
 use utoipa::OpenApi;
 
@@ -9,10 +8,10 @@ use crate::carrier_secrets::http::{
     CarrierTargetResponse,
 };
 use crate::contracts::{
-    ApplicationReleaseDetailResponse, ApplicationReleaseResponse, AttentionOperationResponse,
-    AuditEventResponse, BackupStatusResponse, CommandInProgressResponse, CountDisabledResponse,
-    CountHealthResponse, CountOperationsResponse, DataSubjectExportStatusResponse,
-    DatabaseResponse, DuplicateCommandResponse, DuplicateDatabaseResponse, EmailDeliveryResponse,
+    ApplicationReleaseResponse, AttentionOperationResponse, AuditEventResponse,
+    BackupStatusResponse, CommandInProgressResponse, CountDisabledResponse, CountHealthResponse,
+    CountOperationsResponse, DataSubjectExportStatusResponse, DatabaseResponse,
+    DuplicateCommandResponse, DuplicateDatabaseResponse, EmailDeliveryResponse,
     EntitlementResponse, ErasureRestoreReplayResponse, IntegrationResponse,
     InvitationAcceptanceResponse, InvitationCreateResponse, InvitationResendResponse,
     InvitationResponse, InvitationValidationResponse, LegalHoldCreateResponse, LegalHoldResponse,
@@ -28,19 +27,16 @@ use crate::contracts::{
     PrivacyPlatformStateResponse, PrivacyPolicyVersionResponse, PrivacyRequestCommandResponse,
     PrivacyRequestResponse, ProcessorApprovalResponse, ProcessorTaskResponse, QueueStatusResponse,
     RecoveryPointCommandResponse, RecoveryPointResponse, RehearsalStatusResponse,
-    ReleaseAdoptionCommandResponse, ReleasePreflightCommandResponse, ReleasePublicationResponse,
-    ReleasedCommandResponse, ReplayResponse, RestoreCommandResponse, RetentionRunCommandResponse,
-    RetentionRunResponse, RoleGrantCommandResponse, RoleRevokeCommandResponse,
-    RuntimeReleaseSlotResponse, ServiceStatusResponse, StateCommandResponse, TargetStateResponse,
-    TenantReleaseAdoptionResponse, UsageCounterResponse, VersionedOperationCommandResponse,
-    WorkerStatusResponse, WorkshopCreateCommandResponse, WorkshopDeletionCommandResponse,
-    WorkshopDeletionResponse, WorkshopRoleSchema, WorkshopSummaryResponse,
+    ReleaseAdoptionCommandResponse, ReleasePublicationResponse, ReleasedCommandResponse,
+    ReplayResponse, RestoreCommandResponse, RetentionRunCommandResponse, RetentionRunResponse,
+    RoleGrantCommandResponse, RoleRevokeCommandResponse, ServiceStatusResponse,
+    StateCommandResponse, TargetStateResponse, UsageCounterResponse,
+    VersionedOperationCommandResponse, WorkerStatusResponse, WorkshopCreateCommandResponse,
+    WorkshopDeletionCommandResponse, WorkshopDeletionResponse, WorkshopRoleSchema,
+    WorkshopSummaryResponse,
 };
 use crate::domains::{CustomDomainCreateBody, WebshopDomainResponse};
 use crate::email_domains::{EmailDomainCreateBody, EmailDomainResponse};
-use crate::local_release_builds::{
-    LocalReleaseBuild, LocalReleaseBuildList, LocalReleaseBuildRequest, LocalReleaseBuildStatus,
-};
 use crate::platform::{
     CreateLegalHold, CreatePrivacyIncident, CreatePrivacyRequest, CreateRetentionRun,
     PlatformRoleGrant, PlatformRoleRevoke, PrivacyDecision, PrivacyIncidentAssessment,
@@ -58,15 +54,7 @@ use crate::workshops::{CreateWorkshop, InvitationTokenBody, InviteBody, RoleBody
 #[derive(OpenApi)]
 #[openapi(components(schemas(
     MeResponse,
-    BuildRequest,
     ReleasePublicationResponse,
-    CiBuildResponse,
-    CiBuildRequestResponse,
-    CiBuildsResponse,
-    LocalReleaseBuildList,
-    LocalReleaseBuild,
-    LocalReleaseBuildStatus,
-    LocalReleaseBuildRequest,
     WorkshopRoleSchema,
     WorkshopSummaryResponse,
     TargetStateResponse,
@@ -102,9 +90,6 @@ use crate::workshops::{CreateWorkshop, InvitationTokenBody, InviteBody, RoleBody
     AttentionOperationResponse,
     PlatformOverviewResponse,
     PlatformWorkshopResponse,
-    RuntimeReleaseSlotResponse,
-    ApplicationReleaseDetailResponse,
-    TenantReleaseAdoptionResponse,
     PrivacyPlatformStateResponse,
     PrivacyPolicyVersionResponse,
     ProcessorApprovalResponse,
@@ -136,7 +121,6 @@ use crate::workshops::{CreateWorkshop, InvitationTokenBody, InviteBody, RoleBody
     LegalHoldCreateResponse,
     ReleasedCommandResponse,
     WorkshopDeletionCommandResponse,
-    ReleasePreflightCommandResponse,
     ReleaseAdoptionCommandResponse,
     WorkshopCreateCommandResponse,
     InvitationCreateResponse,

@@ -8,7 +8,6 @@ use thiserror::Error;
 use crate::application::DriverListen;
 use crate::application::{validate_digest_pinned_image, validate_tenant_domain};
 use crate::recovery_contracts::S3BackupConfig;
-use crate::runtime::RuntimeBackendKind;
 
 /// Bounded failure while loading driver process configuration.
 #[derive(Debug, Error)]
@@ -46,18 +45,8 @@ pub struct DriverStartupConfig {
     pub token_digest: [u8; 32],
     /// Digest of the privacy-export bearer credential.
     pub privacy_token_digest: [u8; 32],
-    /// Selected runtime backend.
-    pub backend: RuntimeBackendKind,
-    /// Optional Docker runtime socket.
+    /// Docker-compatible runtime socket (Docker, or Podman's compatible API).
     pub runtime_socket: Option<PathBuf>,
-    /// Quadlet unit root.
-    pub quadlet_root: Option<PathBuf>,
-    /// Systemd runtime directory.
-    pub systemd_runtime_dir: Option<PathBuf>,
-    /// Image-grant root.
-    pub image_grant_root: Option<PathBuf>,
-    /// Whether raw Podman migration is allowed.
-    pub allow_raw_podman_migration: bool,
     /// Driver database URL consumed during startup.
     pub database_url: Option<String>,
     /// PostgreSQL administrator URL, scrubbed before retention.
@@ -82,8 +71,6 @@ pub struct DriverStartupConfig {
     pub odoo_bridge_token: Option<String>,
     /// Path for the Odoo bridge token file.
     pub odoo_bridge_token_path: PathBuf,
-    /// Extension-helper image.
-    pub extension_helper_image: String,
     /// PostgreSQL image.
     pub postgres_image: String,
     /// Optional Paperless image.
@@ -108,10 +95,8 @@ pub struct DriverStartupConfig {
     pub backup_agent_image: Option<String>,
     /// Optional S3 backup configuration.
     pub s3_backup: Option<S3BackupConfig>,
-    /// Redis address.
-    pub redis_address: String,
-    /// Redis administrator address.
-    pub redis_admin_address: String,
+    /// Redis image used for each workshop's Paperless broker.
+    pub redis_image: String,
     /// Driver secret root.
     pub secret_root: PathBuf,
     /// Odoo client secret root.
@@ -165,14 +150,6 @@ impl DriverStartupConfig {
     /// Loads and validates the complete driver process environment.
     pub fn from_environment() -> Result<Self, DriverConfigError> {
         let environment = required("DRIVER_ENVIRONMENT")?;
-        let backend = RuntimeBackendKind::parse(&required("DRIVER_BACKEND")?)
-            .map_err(|_| invalid("DRIVER_BACKEND", "must be docker or quadlet"))?;
-        if backend == RuntimeBackendKind::Docker && environment != "development" {
-            return Err(invalid(
-                "DRIVER_ENVIRONMENT",
-                "the Docker socket driver is development-only; staging and production must use the infrastructure driver",
-            ));
-        }
         if !matches!(
             environment.as_str(),
             "development" | "staging" | "production"
@@ -182,50 +159,14 @@ impl DriverStartupConfig {
                 "must be development, staging, or production",
             ));
         }
-        let runtime_socket = optional("DRIVER_RUNTIME_SOCKET")?.map(PathBuf::from);
-        if backend == RuntimeBackendKind::Docker
-            && runtime_socket
-                .as_ref()
-                .is_none_or(|path| !path.is_absolute())
+        let runtime_socket = Some(PathBuf::from(required("DRIVER_RUNTIME_SOCKET")?));
+        if runtime_socket
+            .as_ref()
+            .is_none_or(|path| !path.is_absolute())
         {
             return Err(invalid(
                 "DRIVER_RUNTIME_SOCKET",
-                "must be an absolute Unix-socket path for Docker",
-            ));
-        }
-        if backend == RuntimeBackendKind::Quadlet && runtime_socket.is_some() {
-            return Err(invalid(
-                "DRIVER_RUNTIME_SOCKET",
-                "is forbidden for the Quadlet backend",
-            ));
-        }
-        let quadlet_root = optional("DRIVER_QUADLET_ROOT")?.map(PathBuf::from);
-        let systemd_runtime_dir = optional("DRIVER_SYSTEMD_RUNTIME_DIR")?.map(PathBuf::from);
-        let image_grant_root = optional("DRIVER_IMAGE_GRANT_ROOT")?.map(PathBuf::from);
-        let allow_raw_podman_migration = optional("DRIVER_ALLOW_RAW_PODMAN_MIGRATION")?
-            .as_deref()
-            .map(str::parse::<bool>)
-            .transpose()
-            .map_err(|error| parse_error("DRIVER_ALLOW_RAW_PODMAN_MIGRATION", error))?
-            .unwrap_or(false);
-        if allow_raw_podman_migration && environment != "staging" {
-            return Err(invalid(
-                "DRIVER_ALLOW_RAW_PODMAN_MIGRATION",
-                "is allowed only in staging",
-            ));
-        }
-        if backend == RuntimeBackendKind::Quadlet
-            && [
-                quadlet_root.as_ref(),
-                systemd_runtime_dir.as_ref(),
-                image_grant_root.as_ref(),
-            ]
-            .into_iter()
-            .any(|path| path.is_none_or(|path| !path.is_absolute()))
-        {
-            return Err(invalid(
-                "DRIVER_QUADLET_ROOT",
-                "Quadlet roots must be absolute",
+                "must be an absolute Unix-socket path",
             ));
         }
         let public_scheme = required("DRIVER_PUBLIC_SCHEME")?;
@@ -263,22 +204,6 @@ impl DriverStartupConfig {
         let privacy_token_digest = crate::application::bearer_digest(privacy_token.as_bytes());
         let runtime_secret_source = required("DRIVER_RUNTIME_SECRET_SOURCE")?;
         let recovery_secret_source = required("DRIVER_RECOVERY_SECRET_SOURCE")?;
-        if backend == RuntimeBackendKind::Quadlet
-            && !Path::new(&runtime_secret_source).is_absolute()
-        {
-            return Err(invalid(
-                "DRIVER_RUNTIME_SECRET_SOURCE",
-                "must be an absolute host path for Podman",
-            ));
-        }
-        if backend == RuntimeBackendKind::Quadlet
-            && !Path::new(&recovery_secret_source).is_absolute()
-        {
-            return Err(invalid(
-                "DRIVER_RECOVERY_SECRET_SOURCE",
-                "must be an absolute host path for Podman",
-            ));
-        }
         if recovery_secret_source == runtime_secret_source {
             return Err(invalid(
                 "DRIVER_RECOVERY_SECRET_SOURCE",
@@ -300,17 +225,6 @@ impl DriverStartupConfig {
             ));
         }
         let workspace_namespace = required("DRIVER_WORKSPACE_NAMESPACE")?;
-        if backend == RuntimeBackendKind::Docker
-            && !matches!(
-                workspace_namespace.as_str(),
-                "mb-control" | "mb-dev1" | "mb-dev2" | "mb-dev3" | "mb-dev4"
-            )
-        {
-            return Err(invalid(
-                "DRIVER_WORKSPACE_NAMESPACE",
-                "is not an allowed Docker namespace",
-            ));
-        }
         if !workspace_namespace
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
@@ -320,20 +234,9 @@ impl DriverStartupConfig {
                 "contains unsafe characters",
             ));
         }
-        let listen = DriverListen::from_environment(backend, systemd_runtime_dir.as_deref())
+        let listen = DriverListen::from_environment()
             .map_err(|error| invalid("DRIVER_LISTEN", error.to_string()))?;
         let secret_root: PathBuf = required("DRIVER_SECRET_ROOT")?.into();
-        let image = required("DRIVER_EXTENSION_HELPER_IMAGE")?;
-        let extension_helper_image = if environment == "development" {
-            image
-        } else {
-            validate_digest_pinned_image(&image).map_err(|_| {
-                invalid(
-                    "DRIVER_EXTENSION_HELPER_IMAGE",
-                    "must be an exact sha256 digest-pinned image reference",
-                )
-            })?
-        };
         let paperless_image = optional("DRIVER_PAPERLESS_IMAGE")?
             .map(|image| {
                 if environment == "development" {
@@ -352,12 +255,7 @@ impl DriverStartupConfig {
             listen,
             token_digest,
             privacy_token_digest,
-            backend,
             runtime_socket,
-            quadlet_root,
-            systemd_runtime_dir,
-            image_grant_root,
-            allow_raw_podman_migration,
             database_url: Some(required_secret("DRIVER_DATABASE_URL")?),
             postgres_admin_url,
             postgres_admin_user,
@@ -370,7 +268,6 @@ impl DriverStartupConfig {
             odoo_postgres_password_path: secret_root.join("odoo-postgres-password"),
             odoo_bridge_token: Some(required_secret("DRIVER_ODOO_BRIDGE_TOKEN")?),
             odoo_bridge_token_path: secret_root.join("odoo-bridge-token"),
-            extension_helper_image,
             postgres_image: required("DRIVER_POSTGRES_IMAGE")?,
             paperless_image,
             workspace_namespace,
@@ -383,8 +280,7 @@ impl DriverStartupConfig {
             backup_root: required("DRIVER_BACKUP_ROOT")?.into(),
             backup_agent_image,
             s3_backup,
-            redis_address: required("DRIVER_REDIS_ADDRESS")?,
-            redis_admin_address: required("DRIVER_REDIS_ADMIN_ADDRESS")?,
+            redis_image: required("DRIVER_REDIS_IMAGE")?,
             secret_root,
             odoo_client_secret_root: required("DRIVER_ODOO_CLIENT_SECRET_ROOT")?.into(),
             paperless_client_secret_root: required("DRIVER_PAPERLESS_CLIENT_SECRET_ROOT")?.into(),

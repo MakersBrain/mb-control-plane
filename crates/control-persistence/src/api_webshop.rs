@@ -1615,7 +1615,7 @@ async fn ensure_lifecycle_idle(
     let active = sqlx::query_scalar::<_, bool>(
         "select
          exists(select 1 from control.operations where workshop_id=$1 and kind='tenant.lifecycle' and state in ('pending','in_flight','awaiting_reconciliation'))
-         or exists(select 1 from control.tenant_release_adoptions where workshop_id=$1 and state in ('pending','isolating','backing_up','upgrading','verifying','prepared','failed','restoring'))",
+         or exists(select 1 from control.application_releases where status='upgrading')",
     )
     .bind(workshop_id)
     .fetch_one(&mut **transaction)

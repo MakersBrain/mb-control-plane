@@ -104,7 +104,6 @@
     ],
     "docker_driver": [
       "DRIVER_ENVIRONMENT",
-      "DRIVER_BACKEND",
       "DRIVER_WORKSPACE_NAMESPACE",
       "DRIVER_LISTEN",
       "DRIVER_TOKEN",
@@ -115,8 +114,8 @@
       "DRIVER_POSTGRES_PORT",
       "DRIVER_ODOO_POSTGRES_PASSWORD",
       "DRIVER_ODOO_BRIDGE_TOKEN",
-      "DRIVER_EXTENSION_HELPER_IMAGE",
       "DRIVER_POSTGRES_IMAGE",
+      "DRIVER_REDIS_IMAGE",
       "DRIVER_RUNTIME_NETWORK",
       "DRIVER_ODOO_VOLUME",
       "DRIVER_ODOO_UID",
@@ -124,8 +123,6 @@
       "DRIVER_BACKUP_VOLUME",
       "DRIVER_ODOO_DATA_ROOT",
       "DRIVER_BACKUP_ROOT",
-      "DRIVER_REDIS_ADDRESS",
-      "DRIVER_REDIS_ADMIN_ADDRESS",
       "DRIVER_SECRET_ROOT",
       "DRIVER_ODOO_CLIENT_SECRET_ROOT",
       "DRIVER_PAPERLESS_CLIENT_SECRET_ROOT",
@@ -213,12 +210,7 @@
       "CONTROL_DATABASE_URL",
       "CONTROL_RELEASE_ID",
       "CONTROL_DEPLOYMENT_DRIVER_URL",
-      "CONTROL_DEPLOYMENT_DRIVER_TOKEN",
-      "CONTROL_RELEASE_COSIGN_EXECUTABLE",
-      "CONTROL_RELEASE_ORAS_EXECUTABLE",
-      "CONTROL_RELEASE_COSIGN_OIDC_ISSUER",
-      "CONTROL_RELEASE_COSIGN_IDENTITY",
-      "CONTROL_RELEASE_COSIGN_REPOSITORY"
+      "CONTROL_DEPLOYMENT_DRIVER_TOKEN"
     ],
     "privacy_worker": [
       "CONTROL_DATABASE_URL",
@@ -273,10 +265,6 @@
         "CONTROL_METRICS_TOKEN",
         "CONTROL_MAIL_EVENT_TOKEN",
         "CONTROL_RELEASE_PUBLISH_TOKEN",
-        "CONTROL_RELEASE_GITHUB_TOKEN",
-        "CONTROL_RELEASE_GITHUB_REPOSITORY",
-        "CONTROL_RELEASE_GITHUB_WORKFLOW",
-        "CONTROL_RELEASE_GITHUB_BRANCH",
         "CONTROL_INVITATION_SIGNING_KEY_ID",
         "CONTROL_INVITATION_VERIFICATION_KEYS_FILE",
         "CONTROL_EXTRACTION_BROKER_URL",
@@ -291,9 +279,7 @@
         "CONTROL_SECRET_ROOT",
         "OTEL_EXPORTER_OTLP_ENDPOINT",
         "OTEL_TRACES_SAMPLER",
-        "OTEL_TRACES_SAMPLER_ARG",
-        "CONTROL_LOCAL_RELEASE_BUILDS_ENABLED",
-        "CONTROL_WORKSPACE"
+        "OTEL_TRACES_SAMPLER_ARG"
       ]
     },
     "document-extraction": {
@@ -353,7 +339,6 @@
       "process": "docker_driver",
       "variables": [
         "DRIVER_ENVIRONMENT",
-        "DRIVER_BACKEND",
         "DRIVER_RUNTIME_SOCKET",
         "DRIVER_WORKSPACE_NAMESPACE",
         "DRIVER_LISTEN",
@@ -366,8 +351,8 @@
         "DRIVER_POSTGRES_CA_SOURCE",
         "DRIVER_ODOO_POSTGRES_PASSWORD",
         "DRIVER_ODOO_BRIDGE_TOKEN",
-        "DRIVER_EXTENSION_HELPER_IMAGE",
         "DRIVER_POSTGRES_IMAGE",
+        "DRIVER_REDIS_IMAGE",
         "DRIVER_PAPERLESS_IMAGE",
         "DRIVER_RUNTIME_NETWORK",
         "DRIVER_ODOO_VOLUME",
@@ -388,8 +373,6 @@
         "BACKUP_AGE_IDENTITY_FILE",
         "BACKUP_ENCRYPTION_KEY_ID",
         "BACKUP_RETENTION_DAYS",
-        "DRIVER_REDIS_ADDRESS",
-        "DRIVER_REDIS_ADMIN_ADDRESS",
         "DRIVER_SECRET_ROOT",
         "DRIVER_ODOO_CLIENT_SECRET_ROOT",
         "DRIVER_PAPERLESS_CLIENT_SECRET_ROOT",
@@ -529,18 +512,9 @@
         "CONTROL_RELEASE_ID",
         "CONTROL_DEPLOYMENT_DRIVER_URL",
         "CONTROL_DEPLOYMENT_DRIVER_TOKEN",
-        "CONTROL_RELEASE_COSIGN_EXECUTABLE",
-        "CONTROL_RELEASE_ORAS_EXECUTABLE",
-        "CONTROL_RELEASE_COSIGN_OIDC_ISSUER",
-        "CONTROL_RELEASE_COSIGN_IDENTITY",
-        "CONTROL_RELEASE_COSIGN_REPOSITORY",
         "OTEL_EXPORTER_OTLP_ENDPOINT",
         "OTEL_TRACES_SAMPLER",
-        "OTEL_TRACES_SAMPLER_ARG",
-        "CONTROL_DATA_MODE",
-        "CONTROL_LOCAL_RELEASE_BUILDS_ENABLED",
-        "CONTROL_LOCAL_RELEASE_REGISTRY_PREFIX",
-        "CONTROL_LOCAL_RELEASE_PUBLIC_KEY"
+        "OTEL_TRACES_SAMPLER_ARG"
       ]
     },
     "worker-privacy": {
@@ -710,7 +684,6 @@
       "control_mail_event_token",
       "control_metrics_token",
       "control_privacy_export_key",
-      "control_release_github_token",
       "control_release_publish_token",
       "control_tenant_api_database_url",
       "deployment_driver_token",
@@ -735,10 +708,6 @@
       "restore_s3_secret_access_key",
       "backup_age_recipient",
       "control_rauthy_deployment_key"
-    ],
-    "odoo": [
-      "odoo_postgres_password",
-      "odoo_bridge_token"
     ],
     "minio": [
       "minio_root_user",
@@ -786,8 +755,7 @@
     ],
     "worker-release": [
       "control_release_database_url",
-      "deployment_driver_token",
-      "local_release_public_key"
+      "deployment_driver_token"
     ],
     "worker-privacy": [
       "control_privacy_database_url",
@@ -801,39 +769,11 @@
     ],
     "cloudflared": [
       "cloudflare_tunnel_token"
-    ],
-    "local-release-builder": [
-      "local_release_database_url",
-      "local_release_private_key",
-      "control_release_publish_token"
-    ],
-    "local-release-init": [
-      "postgres_superuser_password",
-      "local_release_database_password"
     ]
   },
   "optional_environment": {
-    "local_release_builds": [
-      "CONTROL_LOCAL_RELEASE_BUILDS_ENABLED",
-      "CONTROL_WORKSPACE",
-      "CONTROL_LOCAL_RELEASE_REGISTRY_PREFIX",
-      "CONTROL_LOCAL_RELEASE_PUBLIC_KEY"
-    ],
-    "release_ci": [
-      "CONTROL_RELEASE_GITHUB_TOKEN",
-      "CONTROL_RELEASE_GITHUB_REPOSITORY",
-      "CONTROL_RELEASE_GITHUB_WORKFLOW",
-      "CONTROL_RELEASE_GITHUB_BRANCH"
-    ],
     "deployment_driver_socket": [
       "CONTROL_DEPLOYMENT_DRIVER_SOCKET"
-    ],
-    "quadlet_driver": [
-      "DRIVER_QUADLET_ROOT",
-      "DRIVER_SYSTEMD_RUNTIME_DIR",
-      "DRIVER_IMAGE_GRANT_ROOT",
-      "DRIVER_ALLOW_RAW_PODMAN_MIGRATION",
-      "DRIVER_UNIX_SOCKET"
     ],
     "tenant_public_port": [
       "CONTROL_TENANT_PUBLIC_PORT"
@@ -977,10 +917,6 @@
     "CONTROL_METRICS_TOKEN",
     "CONTROL_MAIL_EVENT_TOKEN",
     "CONTROL_RELEASE_PUBLISH_TOKEN",
-    "CONTROL_RELEASE_GITHUB_TOKEN",
-    "CONTROL_RELEASE_GITHUB_REPOSITORY",
-    "CONTROL_RELEASE_GITHUB_WORKFLOW",
-    "CONTROL_RELEASE_GITHUB_BRANCH",
     "CONTROL_RELEASE_ID",
     "ODOO_BRIDGE_TOKEN",
     "DOCUMENT_EXTRACTION_TOKEN",
@@ -1050,11 +986,7 @@
     "WORKSPACE_RECOVERY_SECRET_SOURCE",
     "WORKSPACE_SECRET_ROOT",
     "POSTGRES_SUPERUSER_PASSWORD",
-    "CONTROL_LOCAL_RELEASE_BUILDS_ENABLED",
-    "CONTROL_LOCAL_RELEASE_REGISTRY_PORT",
-    "CONTROL_LOCAL_RELEASE_REGISTRY_PREFIX",
-    "WORKSPACE",
-    "WORKSPACE_LOCAL_RELEASE_ROOT"
+    "WORKSPACE"
   ],
   "secrets": [
     "CONTROL_DATABASE_URL",
@@ -1110,7 +1042,6 @@
     "CONTROL_METRICS_TOKEN",
     "CONTROL_MAIL_EVENT_TOKEN",
     "CONTROL_RELEASE_PUBLISH_TOKEN",
-    "CONTROL_RELEASE_GITHUB_TOKEN",
     "ODOO_BRIDGE_TOKEN",
     "DOCUMENT_EXTRACTION_TOKEN",
     "INVOICE_CLI_BROKER_TOKEN",

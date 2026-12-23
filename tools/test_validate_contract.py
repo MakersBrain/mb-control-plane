@@ -23,12 +23,12 @@ class RustModuleSourceTests(unittest.TestCase):
             validate_contract.CONTROL / "crates/control-driver/src/lib.rs"
         )
         for marker in (
-            "release_fleet",
+            "ensure_odoo_runtime",
             "create_remote_recovery_set",
             "docker_create_container",
             "ensure_database",
             "ensure_oidc_clients",
-            "restrict_capability",
+            "sync_routes",
             "privacy export is not authorized",
         ):
             self.assertIn(marker, source)

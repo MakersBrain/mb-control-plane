@@ -11,9 +11,6 @@ use control_worker::routes::{ConfirmedRouteApplication, RouteDriver};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-const EMPTY_RENDERED_DIGEST: &str =
-    "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-
 #[derive(Clone, Copy)]
 enum Fault {
     None,
@@ -75,7 +72,7 @@ impl LifecycleEffects for RestoreEffects {
             return Err(IntegrationError::Unavailable);
         }
         Ok(
-            json!({"outcome":"maintenance","effect_run_id":self.effect,"route_fence_token":7,"route_evidence":{"effect_run_id":self.effect,"workshop_id":workshop,"generation":3,"projection_digest":format!("sha256:{}", "a".repeat(64)),"disposition":"present","rendered_digest":format!("sha256:{}", "b".repeat(64)),"route_fence_token":7,"mode":"maintenance"}}),
+            json!({"outcome":"maintenance","effect_run_id":self.effect,"workshop_id":workshop,"route_present":true,"route_evidence":{"applied":true}}),
         )
     }
 
@@ -99,7 +96,7 @@ impl LifecycleEffects for RestoreEffects {
             return Err(IntegrationError::Unavailable);
         }
         Ok(
-            json!({"outcome":"restored","effect_run_id":effect,"route_evidence":{"effect_run_id":effect,"workshop_id":workshop,"generation":3,"projection_digest":format!("sha256:{}", "a".repeat(64)),"disposition":"present","rendered_digest":format!("sha256:{}", "b".repeat(64)),"route_fence_token":8,"mode":"restored"}}),
+            json!({"outcome":"restored","effect_run_id":effect,"workshop_id":workshop,"route_present":true,"route_evidence":{"applied":true}}),
         )
     }
 
@@ -156,14 +153,10 @@ impl RouteDriver for TombstoneDriver<'_> {
         }
         Ok(json!({
             "outcome":"applied",
+            "workshop_id":workshop,
             "route_evidence":{
-                "workshop_id":workshop,
                 "route_generation":payload["route_generation"],
-                "projection_digest":payload["route_projection_digest"],
-                "disposition":"absent",
-                "rendered_digest":EMPTY_RENDERED_DIGEST,
-                "driver_operation_id":Uuid::new_v4(),
-                "route_fence_token":7
+                "disposition":"absent"
             }
         }))
     }

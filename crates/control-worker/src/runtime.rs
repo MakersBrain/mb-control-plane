@@ -508,14 +508,6 @@ where
         worker_id: &str,
         due: crate::runner::PeriodicDue,
     ) -> Result<(), crate::runner::PeriodicError> {
-        if queue == "release-adoption" {
-            control_persistence::worker_release::schedule_candidate_preflights(
-                &self.store,
-                (self.trace.current)(),
-            )
-            .await
-            .map_err(|_| crate::runner::PeriodicError)?;
-        }
         if queue == "tenant-reconciliation" {
             if let Some(admission) =
                 control_persistence::worker_application::admit_capability_restriction(
@@ -882,9 +874,6 @@ where
             &self.store,
             operation,
             deployment_driver(&self.config)?,
-            self.config
-                .release_provenance()
-                .ok_or(IntegrationError::ContractDrift)?,
             self.trace.decorate,
         )
         .await

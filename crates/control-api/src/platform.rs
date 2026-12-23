@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use time::OffsetDateTime;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -36,8 +36,7 @@ use crate::contracts::{
     PrivacyIncidentResponse, PrivacyOverviewResponse, PrivacyPlatformStateResponse,
     PrivacyPolicyVersionResponse, PrivacyRequestCommandResponse, PrivacyRequestResponse,
     ProcessorApprovalResponse, ProcessorTaskResponse, QueueStatusResponse, RehearsalStatusResponse,
-    RetentionRunCommandResponse, RetentionRunResponse, RuntimeReleaseSlotResponse,
-    ServiceStatusResponse, TenantReleaseAdoptionResponse, UsageCounterResponse,
+    RetentionRunCommandResponse, RetentionRunResponse, ServiceStatusResponse, UsageCounterResponse,
     WorkerStatusResponse, WorkshopDeletionResponse,
 };
 
@@ -169,18 +168,6 @@ pub struct WorkshopDeletionCommand {
     pub trace_context: control_persistence::W3cTraceContext,
 }
 
-/// Trusted command metadata supplied by the release-preflight HTTP boundary.
-pub struct ReleasePreflightCommand {
-    /// Validated idempotency key.
-    pub idempotency_key: String,
-    /// Parsed positive `If-Match` release version.
-    pub expected_version: i64,
-    /// Request correlation identity.
-    pub correlation_id: Uuid,
-    /// Validated current trace context.
-    pub trace_context: control_persistence::W3cTraceContext,
-}
-
 /// Trusted metadata supplied by the authenticated release-publisher boundary.
 pub struct ReleasePublicationCommand {
     /// Validated publication idempotency key.
@@ -208,10 +195,6 @@ pub struct ReleaseAdoptionCommand {
     pub idempotency_key: String,
     /// Parsed positive release `If-Match` version.
     pub expected_version: i64,
-    /// Fleet-operation identity allocated for a new command.
-    pub operation_id: Uuid,
-    /// Fleet-run identity allocated for a new command.
-    pub fleet_run_id: Uuid,
     /// Request correlation identity.
     pub correlation_id: Uuid,
     /// Validated current trace context.
@@ -696,12 +679,6 @@ const RELEASE_ROUTE: crate::router::PublicRouteSpec = crate::router::PublicRoute
     handler: "platform::release",
     access: crate::router::RouteAccess::Platform(PlatformPermission::ViewPlatform),
 };
-const RELEASE_TENANTS_ROUTE: crate::router::PublicRouteSpec = crate::router::PublicRouteSpec {
-    path: "/v1/platform/releases/{id}/tenants",
-    method: "get",
-    handler: "platform::release_tenants",
-    access: crate::router::RouteAccess::Platform(PlatformPermission::ViewPlatform),
-};
 const EMAIL_DELIVERIES_ROUTE: crate::router::PublicRouteSpec = crate::router::PublicRouteSpec {
     path: "/v1/platform/email-deliveries",
     method: "get",
@@ -784,8 +761,6 @@ pub struct ReleaseMutationState {
     overview: PlatformOverviewStore,
     pub(crate) mutations: PlatformMutationStore,
     trace: TraceContextSupplier,
-    pub(crate) ci: Option<crate::release_ci::ReleaseCi>,
-    pub(crate) local_builds: crate::local_release_builds::LocalBuildConfig,
 }
 
 impl ReleaseMutationState {
@@ -800,25 +775,7 @@ impl ReleaseMutationState {
             overview,
             mutations,
             trace,
-            ci: None,
-            local_builds: Default::default(),
         }
-    }
-
-    /// Attaches the startup-validated development build capability.
-    #[must_use]
-    pub fn with_local_builds(
-        mut self,
-        config: crate::local_release_builds::LocalBuildConfig,
-    ) -> Self {
-        self.local_builds = config;
-        self
-    }
-
-    /// Attaches the optional CI capability admitted during startup.
-    pub fn with_ci(mut self, ci: Option<crate::release_ci::ReleaseCi>) -> Self {
-        self.ci = ci;
-        self
     }
 
     /// Revalidates current durable platform roles for a release command.
@@ -844,16 +801,16 @@ where
         .layer(Extension(state))
 }
 
-/// Publishes one release manifest after internal route middleware has admitted
+/// Publishes one release image after internal route middleware has admitted
 /// the release-publisher credential.
 pub async fn publish_release_handler(
     Extension(state): Extension<Arc<ReleaseMutationState>>,
     headers: HeaderMap,
-    Json(manifest_value): Json<Value>,
+    Json(body): Json<Value>,
 ) -> Result<(StatusCode, HeaderMap, Json<Value>), PlatformHttpError> {
     let outcome = publish_release(
         &state.mutations,
-        manifest_value,
+        body,
         ReleasePublicationCommand {
             idempotency_key: required_idempotency(&headers)?,
             correlation_id: Uuid::new_v4(),
@@ -1093,103 +1050,26 @@ pub const fn privacy_mutation_route_specs() -> [crate::router::PublicRouteSpec; 
     ]
 }
 
-const RELEASE_PREFLIGHT_ROUTE: crate::router::PublicRouteSpec = crate::router::PublicRouteSpec {
-    path: "/v1/platform/releases/{id}/preflight",
-    method: "post",
-    handler: "platform::release_preflight",
-    access: crate::router::RouteAccess::Platform(PlatformPermission::OperateFleet),
-};
 const RELEASE_ADOPT_ROUTE: crate::router::PublicRouteSpec = crate::router::PublicRouteSpec {
     path: "/v1/platform/releases/{id}/adopt",
     method: "post",
     handler: "platform::release_adopt",
     access: crate::router::RouteAccess::Platform(PlatformPermission::OperateFleet),
 };
-const RELEASE_RETRY_ROUTE: crate::router::PublicRouteSpec = crate::router::PublicRouteSpec {
-    path: "/v1/platform/releases/{id}/retry-failed-tenants",
-    method: "post",
-    handler: "platform::release_retry_failed",
-    access: crate::router::RouteAccess::Platform(PlatformPermission::OperateFleet),
-};
 
 /// Returns authoritative metadata for platform release command routes.
 #[must_use]
-pub const fn release_mutation_route_specs() -> [crate::router::PublicRouteSpec; 8] {
-    [
-        crate::router::PublicRouteSpec {
-            path: "/v1/platform/local-release-builds",
-            method: "get",
-            handler: "local_release_builds::list",
-            access: crate::router::RouteAccess::Platform(PlatformPermission::ViewPlatform),
-        },
-        crate::router::PublicRouteSpec {
-            path: "/v1/platform/local-release-builds",
-            method: "post",
-            handler: "local_release_builds::enqueue",
-            access: crate::router::RouteAccess::Platform(PlatformPermission::OperateFleet),
-        },
-        RELEASE_PREFLIGHT_ROUTE,
-        RELEASE_ADOPT_ROUTE,
-        RELEASE_RETRY_ROUTE,
-        crate::router::PublicRouteSpec {
-            path: "/v1/platform/release-builds",
-            method: "get",
-            handler: "release_ci::list",
-            access: crate::router::RouteAccess::Platform(PlatformPermission::ViewPlatform),
-        },
-        crate::router::PublicRouteSpec {
-            path: "/v1/platform/release-builds",
-            method: "post",
-            handler: "release_ci::dispatch",
-            access: crate::router::RouteAccess::Platform(PlatformPermission::OperateFleet),
-        },
-        crate::router::PublicRouteSpec {
-            path: "/v1/platform/release-builds/{id}/import",
-            method: "post",
-            handler: "release_ci::import",
-            access: crate::router::RouteAccess::Platform(PlatformPermission::OperateFleet),
-        },
-    ]
+pub const fn release_mutation_route_specs() -> [crate::router::PublicRouteSpec; 1] {
+    [RELEASE_ADOPT_ROUTE]
 }
 
-/// Builds viewer-accessible build status routes.
-pub fn release_build_read_router<S>(state: Arc<ReleaseMutationState>) -> Router<S>
-where
-    S: Clone + Send + Sync + 'static,
-{
-    Router::new()
-        .route("/v1/platform/release-builds", get(crate::release_ci::list))
-        .route(
-            "/v1/platform/local-release-builds",
-            get(crate::local_release_builds::list),
-        )
-        .layer(Extension(state))
-}
-
-/// Builds package-owned platform release command routes.
+/// Builds the platform release adoption route.
 pub fn release_mutation_router<S>(state: Arc<ReleaseMutationState>) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {
     Router::new()
-        .route(
-            RELEASE_PREFLIGHT_ROUTE.path,
-            post(release_preflight_handler),
-        )
         .route(RELEASE_ADOPT_ROUTE.path, post(release_adopt_handler))
-        .route(RELEASE_RETRY_ROUTE.path, post(release_retry_handler))
-        .route(
-            "/v1/platform/release-builds",
-            post(crate::release_ci::dispatch),
-        )
-        .route(
-            "/v1/platform/local-release-builds",
-            post(crate::local_release_builds::enqueue),
-        )
-        .route(
-            "/v1/platform/release-builds/{id}/import",
-            post(crate::release_ci::import),
-        )
         .layer(Extension(state))
 }
 
@@ -1662,32 +1542,6 @@ async fn privacy_legal_hold_release_handler(
     ))
 }
 
-async fn release_preflight_handler(
-    Extension(state): Extension<Arc<ReleaseMutationState>>,
-    Extension(scope): Extension<PlatformAuthority>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<(StatusCode, HeaderMap, Json<Value>), PlatformHttpError> {
-    let resource = format!("release-{id}");
-    let outcome = preflight_release(
-        &state.mutations,
-        &scope,
-        &id,
-        ReleasePreflightCommand {
-            idempotency_key: required_idempotency(&headers)?,
-            expected_version: required_version(&headers, &resource)?,
-            correlation_id: Uuid::new_v4(),
-            trace_context: (state.trace)(),
-        },
-    )
-    .await?;
-    Ok((
-        StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::ACCEPTED),
-        version_header(&resource, outcome.version)?,
-        Json(outcome.body),
-    ))
-}
-
 async fn release_adopt_handler(
     Extension(state): Extension<Arc<ReleaseMutationState>>,
     Extension(scope): Extension<PlatformAuthority>,
@@ -1704,8 +1558,6 @@ async fn release_adopt_handler(
         ReleaseAdoptionCommand {
             idempotency_key: required_idempotency(&headers)?,
             expected_version: required_version(&headers, &resource)?,
-            operation_id: Uuid::new_v4(),
-            fleet_run_id: Uuid::new_v4(),
             correlation_id: Uuid::new_v4(),
             trace_context: (state.trace)(),
         },
@@ -1716,19 +1568,6 @@ async fn release_adopt_handler(
         version_header(&resource, outcome.version)?,
         Json(outcome.body),
     ))
-}
-
-async fn release_retry_handler(
-    Extension(state): Extension<Arc<ReleaseMutationState>>,
-    Extension(scope): Extension<PlatformAuthority>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Json<Value>, PlatformHttpError> {
-    let _ = required_idempotency(&headers)?;
-    let resource = format!("release-{id}");
-    let _ = required_version(&headers, &resource)?;
-    retry_failed_release(&state.mutations, &scope, &id).await?;
-    Err(PlatformError::StoredContract.into())
 }
 
 impl PlatformReadState {
@@ -1762,7 +1601,6 @@ where
         .route(STATUS_ROUTE.path, get(status_handler))
         .route(RELEASES_ROUTE.path, get(releases_handler))
         .route(RELEASE_ROUTE.path, get(release_handler))
-        .route(RELEASE_TENANTS_ROUTE.path, get(release_tenants_handler))
         .route(EMAIL_DELIVERIES_ROUTE.path, get(email_deliveries_handler))
         .route(AUDIT_EVENTS_ROUTE.path, get(audit_events_handler))
         .layer(Extension(state))
@@ -1776,14 +1614,13 @@ pub const fn read_route_specs() -> [crate::router::PublicRouteSpec; 3] {
 
 /// Returns authoritative metadata for the remaining platform dashboard reads.
 #[must_use]
-pub const fn dashboard_route_specs() -> [crate::router::PublicRouteSpec; 8] {
+pub const fn dashboard_route_specs() -> [crate::router::PublicRouteSpec; 7] {
     [
         OPERATIONS_ROUTE,
         USERS_ROUTE,
         STATUS_ROUTE,
         RELEASES_ROUTE,
         RELEASE_ROUTE,
-        RELEASE_TENANTS_ROUTE,
         EMAIL_DELIVERIES_ROUTE,
         AUDIT_EVENTS_ROUTE,
     ]
@@ -1951,17 +1788,6 @@ async fn release_handler(
         version_header(&format!("release-{id}"), response.version)?,
         Json(response),
     ))
-}
-
-async fn release_tenants_handler(
-    Extension(state): Extension<Arc<PlatformReadState>>,
-    Extension(scope): Extension<PlatformAuthority>,
-    Path(id): Path<String>,
-) -> Result<Json<Vec<TenantReleaseAdoptionResponse>>, PlatformHttpError> {
-    release_tenants(&state.store, &scope, &id)
-        .await
-        .map(Json)
-        .map_err(PlatformHttpError::from)
 }
 
 async fn email_deliveries_handler(
@@ -2366,96 +2192,39 @@ pub async fn reconcile_workshop(
         })
 }
 
-/// Validates and atomically publishes an application-release manifest.
+/// Validates and publishes a release image:
+/// `{"id", "odoo_image", "source_commit"?, "capability_registry_version"}`.
 pub async fn publish_release(
     store: &control_persistence::api_platform::PlatformMutationStore,
-    manifest_value: Value,
+    body: Value,
     command: ReleasePublicationCommand,
 ) -> Result<control_persistence::api_platform::VersionedPlatformMutationOutcome, PlatformError> {
-    let manifest: control_domain::release::ApplicationReleaseManifest =
-        serde_json::from_value(manifest_value)
-            .map_err(|_| PlatformError::Validation("application release manifest is invalid"))?;
-    manifest
+    let publication: control_domain::release::ReleasePublication = serde_json::from_value(body)
+        .map_err(|_| PlatformError::Validation("release publication is invalid"))?;
+    publication
         .validate()
-        .map_err(|_| PlatformError::Validation("application release manifest is invalid"))?;
-    let registry_version = i32::try_from(manifest.capability_registry_version)
+        .map_err(|_| PlatformError::Validation("release publication is invalid"))?;
+    let registry_version = i32::try_from(publication.capability_registry_version)
         .map_err(|_| PlatformError::Validation("capability registry version is too large"))?;
-    let registry_modules = store
+    if store
         .release_registry_modules(registry_version)
         .await
-        .map_err(PlatformError::Persistence)?;
-    if registry_modules.is_empty() {
-        return Err(PlatformError::Validation(
-            "application release names an unknown capability registry version",
-        ));
-    }
-    if registry_modules
-        .iter()
-        .flatten()
-        .any(|module| !manifest.addons.contains_key(module))
+        .map_err(PlatformError::Persistence)?
+        .is_empty()
     {
         return Err(PlatformError::Validation(
-            "application release does not contain every registry Odoo module",
+            "release names an unknown capability registry version",
         ));
     }
-    let canonical = serde_jcs::to_vec(&manifest).map_err(|_| PlatformError::StoredContract)?;
-    let manifest_digest = format!("sha256:{:x}", Sha256::digest(&canonical));
-    let semantic = serde_json::to_value(&manifest).map_err(|_| PlatformError::StoredContract)?;
-    let request_digest = control_persistence::api_commands::request_digest(&semantic)
-        .map_err(|_| PlatformError::StoredContract)?;
-    let published_at = OffsetDateTime::parse(&manifest.built_at, &Rfc3339)
-        .map_err(|_| PlatformError::Validation("built_at must be an RFC 3339 timestamp"))?;
-    let change_class = match manifest.change_class {
-        control_domain::release::ChangeClass::A => "A",
-        control_domain::release::ChangeClass::B => "B",
-        control_domain::release::ChangeClass::C => "C",
-    };
-    let compatibility = json!({"upgradeable_from":&manifest.upgradeable_from,"database_runtime_compatibility":&manifest.database_runtime_compatibility});
-    let postconditions = serde_json::to_value(&manifest.required_postconditions)
-        .map_err(|_| PlatformError::StoredContract)?;
-    let addons =
-        serde_json::to_value(&manifest.addons).map_err(|_| PlatformError::StoredContract)?;
-    let schema_epoch = i64::try_from(manifest.schema_epoch)
-        .map_err(|_| PlatformError::Validation("schema_epoch is too large"))?;
-    let extension_signature_ref = manifest.extension_bundle.platforms[0]
-        .signature
-        .reference
-        .clone();
-    let sbom_ref = manifest.odoo_runtime.platforms[0]
-        .evidence
-        .sbom
-        .reference
-        .clone();
-    let release = control_persistence::api_platform::NewApplicationRelease {
-        id: manifest.release_id,
-        source_commit: manifest.source_commit,
-        odoo_version: manifest.odoo_runtime.version.clone(),
-        odoo_subject_digest: manifest.odoo_runtime.subject_digest.clone(),
-        extension_subject_digest: manifest.extension_bundle.subject_digest.clone(),
-        odoo_runtime: serde_json::to_value(&manifest.odoo_runtime)
-            .map_err(|_| PlatformError::StoredContract)?,
-        extension_bundle: serde_json::to_value(&manifest.extension_bundle)
-            .map_err(|_| PlatformError::StoredContract)?,
-        pair_qualifications: serde_json::to_value(&manifest.pair_qualifications)
-            .map_err(|_| PlatformError::StoredContract)?,
-        manifest_digest,
-        addon_versions: addons,
-        compatibility,
-        bridge_contract: manifest.bridge_contract,
-        schema_epoch,
-        change_class: change_class.into(),
-        required_postconditions: postconditions,
-        manifest: semantic,
-        signature_bundle_ref: manifest.admission_signature.reference,
-        extension_signature_ref,
-        sbom_ref,
-        published_at,
-        idempotency_key: command.idempotency_key,
-        request_digest,
-        correlation_id: command.correlation_id,
-    };
     store
-        .publish_release(release)
+        .publish_release(control_persistence::api_platform::NewApplicationRelease {
+            id: publication.id,
+            odoo_image: publication.odoo_image,
+            source_commit: publication.source_commit,
+            capability_registry_version: registry_version,
+            idempotency_key: command.idempotency_key,
+            correlation_id: command.correlation_id,
+        })
         .await
         .map_err(map_mutation_error)
 }
@@ -3646,112 +3415,11 @@ pub async fn adopt_release(
             confirmation: &confirmed.confirmation,
             idempotency_key: &command.idempotency_key,
             expected_version: command.expected_version,
-            max_fleet_tenants: control_domain::release::MAX_FLEET_TENANTS,
-            operation_id: command.operation_id,
-            fleet_run_id: command.fleet_run_id,
             correlation_id: command.correlation_id,
             trace_context: command.trace_context,
         })
         .await
         .map_err(map_mutation_error)
-}
-
-/// Starts release preflight through the atomic persistence-owned command workflow.
-pub async fn preflight_release(
-    store: &control_persistence::api_platform::PlatformMutationStore,
-    scope: &PlatformAuthority,
-    release_id: &str,
-    command: ReleasePreflightCommand,
-) -> Result<control_persistence::api_platform::VersionedPlatformMutationOutcome, PlatformError> {
-    require_permission(scope, PlatformPermission::OperateFleet)?;
-    store
-        .preflight_release(
-            scope.principal().user_id,
-            release_id,
-            &command.idempotency_key,
-            command.expected_version,
-            command.correlation_id,
-            command.trace_context,
-        )
-        .await
-        .map_err(|error| match error {
-            control_persistence::api_platform::PlatformMutationError::Forbidden => {
-                PlatformError::Forbidden
-            }
-            control_persistence::api_platform::PlatformMutationError::NotFound => {
-                PlatformError::NotFound
-            }
-            control_persistence::api_platform::PlatformMutationError::Gone(message) => {
-                PlatformError::Gone(message)
-            }
-            control_persistence::api_platform::PlatformMutationError::PreconditionFailed(
-                message,
-            ) => PlatformError::PreconditionFailed(message),
-            control_persistence::api_platform::PlatformMutationError::Validation(message) => {
-                PlatformError::Validation(message)
-            }
-            control_persistence::api_platform::PlatformMutationError::Conflict(message) => {
-                PlatformError::Conflict(message)
-            }
-            control_persistence::api_platform::PlatformMutationError::StoredContract => {
-                PlatformError::StoredContract
-            }
-            control_persistence::api_platform::PlatformMutationError::Command(
-                control_persistence::api_commands::CommandError::PayloadMismatch,
-            ) => PlatformError::Conflict("Idempotency-Key was already used for another request"),
-            control_persistence::api_platform::PlatformMutationError::Command(
-                control_persistence::api_commands::CommandError::InvalidIdempotencyKey,
-            ) => PlatformError::Validation("Idempotency-Key contains invalid characters"),
-            control_persistence::api_platform::PlatformMutationError::Command(
-                control_persistence::api_commands::CommandError::Persistence(error),
-            )
-            | control_persistence::api_platform::PlatformMutationError::Persistence(error) => {
-                PlatformError::Persistence(error)
-            }
-            control_persistence::api_platform::PlatformMutationError::Command(_) => {
-                PlatformError::StoredContract
-            }
-        })
-}
-
-/// Rejects release retry with the exact repair-policy disposition observed
-/// under current fleet authority.
-pub async fn retry_failed_release(
-    store: &control_persistence::api_platform::PlatformMutationStore,
-    scope: &PlatformAuthority,
-    release_id: &str,
-) -> Result<(), PlatformError> {
-    require_permission(scope, PlatformPermission::OperateFleet)?;
-    store
-        .retry_failed_release(scope.principal().user_id, release_id)
-        .await
-        .map_err(|error| match error {
-            control_persistence::api_platform::PlatformMutationError::Forbidden => {
-                PlatformError::Forbidden
-            }
-            control_persistence::api_platform::PlatformMutationError::Conflict(message) => {
-                PlatformError::Conflict(message)
-            }
-            control_persistence::api_platform::PlatformMutationError::Persistence(error) => {
-                PlatformError::Persistence(error)
-            }
-            control_persistence::api_platform::PlatformMutationError::NotFound => {
-                PlatformError::NotFound
-            }
-            control_persistence::api_platform::PlatformMutationError::Gone(message) => {
-                PlatformError::Gone(message)
-            }
-            control_persistence::api_platform::PlatformMutationError::PreconditionFailed(
-                message,
-            ) => PlatformError::PreconditionFailed(message),
-            control_persistence::api_platform::PlatformMutationError::Validation(message) => {
-                PlatformError::Validation(message)
-            }
-            control_persistence::api_platform::PlatformMutationError::StoredContract
-            | control_persistence::api_platform::PlatformMutationError::Command(_) => {
-                PlatformError::StoredContract
-            }
-        })
 }
 
 /// Checks step-up evidence and the exact deletion confirmation before request
@@ -3875,19 +3543,6 @@ pub async fn users(
         .collect()
 }
 
-/// Returns bounded operator guidance without exposing raw worker errors.
-fn readiness_failure(state: Option<&str>) -> Option<&'static str> {
-    match state {
-        Some("dead_letter") => Some(
-            "Readiness checks failed. Review the release operation in platform operations and resolve the reported issue before deploying.",
-        ),
-        Some("awaiting_reconciliation") => Some(
-            "Readiness checks need reconciliation. Review the release operation in platform operations before deploying.",
-        ),
-        _ => None,
-    }
-}
-
 /// Lists application releases after exact platform-view authorization.
 pub async fn releases(
     store: &PlatformOverviewStore,
@@ -3899,30 +3554,29 @@ pub async fn releases(
         .await
         .map_err(PlatformError::Persistence)?
         .into_iter()
-        .map(|row| {
-            Ok(ApplicationReleaseResponse {
-                runtime_availability: row.runtime_availability,
-                id: row.id,
-                status: row.status,
-                affected_workshops: row.affected_workshops,
-                fleet_state: row.fleet_state,
-                fleet_operation_state: row.fleet_operation_state,
-                readiness_failure: readiness_failure(row.readiness_state.as_deref())
-                    .map(str::to_owned),
-                readiness_state: row.readiness_state,
-                source_commit: row.source_commit,
-                odoo_subject_digest: row.odoo_subject_digest,
-                extension_subject_digest: row.extension_subject_digest,
-                change_class: row.change_class,
-                odoo_version: row.odoo_version,
-                version: row.version,
-                published_at: crate::timestamp::format_api_timestamp(row.published_at)
-                    .map_err(|_| PlatformError::Timestamp)?,
-                updated_at: crate::timestamp::format_api_timestamp(row.updated_at)
-                    .map_err(|_| PlatformError::Timestamp)?,
-            })
-        })
+        .map(release_response)
         .collect()
+}
+
+fn release_response(
+    row: control_persistence::api_platform::ApplicationReleaseRow,
+) -> Result<ApplicationReleaseResponse, PlatformError> {
+    let timestamp =
+        |value| crate::timestamp::format_api_timestamp(value).map_err(|_| PlatformError::Timestamp);
+    Ok(ApplicationReleaseResponse {
+        id: row.id,
+        odoo_image: row.odoo_image,
+        source_commit: row.source_commit,
+        capability_registry_version: row.capability_registry_version,
+        status: row.status,
+        failure: row.failure,
+        affected_workshops: row.affected_workshops,
+        operation_state: row.operation_state,
+        version: row.version,
+        published_at: timestamp(row.published_at)?,
+        activated_at: row.activated_at.map(timestamp).transpose()?,
+        updated_at: timestamp(row.updated_at)?,
+    })
 }
 
 /// Lists bounded mail-delivery projections after platform-view authorization.
@@ -4116,97 +3770,20 @@ pub async fn status(
     })
 }
 
-/// Reads and projects one release detail after exact authorization.
+/// Reads one release after exact authorization.
 pub async fn release(
     store: &PlatformOverviewStore,
     scope: &PlatformAuthority,
     id: &str,
 ) -> Result<ApplicationReleaseDetailResponse, PlatformError> {
     require_permission(scope, PlatformPermission::ViewPlatform)?;
-    let row = store
-        .release(id)
-        .await
-        .map_err(PlatformError::Persistence)?
-        .ok_or(PlatformError::NotFound)?;
-    Ok(ApplicationReleaseDetailResponse {
-        runtime_availability: row.runtime_availability,
-        id: row.id,
-        status: row.status,
-        affected_workshops: row.affected_workshops,
-        fleet_state: row.fleet_state,
-        fleet_operation_state: row.fleet_operation_state,
-        readiness_failure: readiness_failure(row.readiness_state.as_deref()).map(str::to_owned),
-        readiness_state: row.readiness_state,
-        source_commit: row.source_commit,
-        odoo_subject_digest: row.odoo_subject_digest,
-        extension_subject_digest: row.extension_subject_digest,
-        manifest_digest: row.manifest_digest,
-        change_class: row.change_class,
-        addon_versions: row.addon_versions,
-        compatibility: row.compatibility,
-        bridge_contract: row.bridge_contract,
-        schema_epoch: row.schema_epoch,
-        required_postconditions: row.required_postconditions,
-        manifest: row.manifest,
-        version: row.version,
-        published_at: crate::timestamp::format_api_timestamp(row.published_at)
-            .map_err(|_| PlatformError::Timestamp)?,
-        updated_at: crate::timestamp::format_api_timestamp(row.updated_at)
-            .map_err(|_| PlatformError::Timestamp)?,
-        runtime_slots: row
-            .runtime_slots
-            .into_iter()
-            .map(|slot| RuntimeReleaseSlotResponse {
-                runtime_key: slot.runtime_key,
-                slot: slot.slot,
-                release_id: slot.release_id,
-                state: slot.state,
-                odoo_subject_digest: slot.odoo_subject_digest,
-                extension_subject_digest: slot.extension_subject_digest,
-                extension_volume: slot.extension_volume,
-                pair_qualification_digest: slot.pair_qualification_digest,
-                version: slot.version,
-                evidence: slot.evidence,
-            })
-            .collect(),
-    })
-}
-
-/// Lists tenant adoption state for one existing release.
-pub async fn release_tenants(
-    store: &PlatformOverviewStore,
-    scope: &PlatformAuthority,
-    id: &str,
-) -> Result<Vec<TenantReleaseAdoptionResponse>, PlatformError> {
-    require_permission(scope, PlatformPermission::ViewPlatform)?;
-    let snapshot = store
-        .release_tenants(id)
-        .await
-        .map_err(PlatformError::Persistence)?;
-    if !snapshot.exists {
-        return Err(PlatformError::NotFound);
-    }
-    snapshot
-        .tenants
-        .into_iter()
-        .map(|row| {
-            Ok(TenantReleaseAdoptionResponse {
-                workshop_id: row.workshop_id,
-                workshop_name: row.workshop_name,
-                database_id: row.database_id,
-                release_id: row.release_id,
-                source_release_id: row.source_release_id,
-                state: row.state,
-                operation_id: row.operation_id,
-                backup_recovery_id: row.backup_recovery_id,
-                failure_class: row.failure_class,
-                evidence: row.evidence,
-                version: row.version,
-                updated_at: crate::timestamp::format_api_timestamp(row.updated_at)
-                    .map_err(|_| PlatformError::Timestamp)?,
-            })
-        })
-        .collect()
+    release_response(
+        store
+            .release(id)
+            .await
+            .map_err(PlatformError::Persistence)?
+            .ok_or(PlatformError::NotFound)?,
+    )
 }
 
 /// Lists bounded newest-first audit events after exact authorization.
@@ -4242,20 +3819,6 @@ pub async fn audit_events(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn readiness_failures_are_bounded_and_only_report_blocking_states() {
-        for state in [None, Some("pending"), Some("in_flight"), Some("succeeded")] {
-            assert_eq!(super::readiness_failure(state), None);
-        }
-        for state in ["dead_letter", "awaiting_reconciliation"] {
-            assert!(
-                super::readiness_failure(Some(state))
-                    .unwrap()
-                    .contains("platform operations")
-            );
-        }
-    }
-
     use crate::authentication::{PlatformPermission, Principal};
     use crate::router::{PublicRouteSpec, RouteAccess};
     use uuid::Uuid;

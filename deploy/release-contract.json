@@ -8,8 +8,8 @@
     "sha256": "a6d49252dd8a990409c270c5b492c3922dbc95ae112fdddc77e60bf481f13273"
   },
   "release": "0.1.0",
-  "schema_release": "0082_release_execution_contract",
-  "schema_compatibility": "=0082_release_execution_contract",
+  "schema_release": "0083_simple_routes_and_releases",
+  "schema_compatibility": "=0083_simple_routes_and_releases",
   "staging_qualification": {
     "builder": "podman/qualification.py",
     "environment": "synthetic-only staging",
@@ -241,7 +241,7 @@
     },
     "docker_driver": {
       "command": [
-        "/usr/local/bin/control-container-driver"
+        "/usr/local/bin/control-driver"
       ],
       "port": 8080,
       "live": "/health/live",
@@ -447,7 +447,6 @@
     ],
     "docker_driver": [
       "DRIVER_ENVIRONMENT",
-      "DRIVER_BACKEND",
       "DRIVER_WORKSPACE_NAMESPACE",
       "DRIVER_LISTEN",
       "DRIVER_TOKEN",
@@ -458,8 +457,8 @@
       "DRIVER_POSTGRES_PORT",
       "DRIVER_ODOO_POSTGRES_PASSWORD",
       "DRIVER_ODOO_BRIDGE_TOKEN",
-      "DRIVER_EXTENSION_HELPER_IMAGE",
       "DRIVER_POSTGRES_IMAGE",
+      "DRIVER_REDIS_IMAGE",
       "DRIVER_RUNTIME_NETWORK",
       "DRIVER_ODOO_VOLUME",
       "DRIVER_ODOO_UID",
@@ -467,8 +466,6 @@
       "DRIVER_BACKUP_VOLUME",
       "DRIVER_ODOO_DATA_ROOT",
       "DRIVER_BACKUP_ROOT",
-      "DRIVER_REDIS_ADDRESS",
-      "DRIVER_REDIS_ADMIN_ADDRESS",
       "DRIVER_SECRET_ROOT",
       "DRIVER_ODOO_CLIENT_SECRET_ROOT",
       "DRIVER_PAPERLESS_CLIENT_SECRET_ROOT",
@@ -556,12 +553,7 @@
       "CONTROL_DATABASE_URL",
       "CONTROL_RELEASE_ID",
       "CONTROL_DEPLOYMENT_DRIVER_URL",
-      "CONTROL_DEPLOYMENT_DRIVER_TOKEN",
-      "CONTROL_RELEASE_COSIGN_EXECUTABLE",
-      "CONTROL_RELEASE_ORAS_EXECUTABLE",
-      "CONTROL_RELEASE_COSIGN_OIDC_ISSUER",
-      "CONTROL_RELEASE_COSIGN_IDENTITY",
-      "CONTROL_RELEASE_COSIGN_REPOSITORY"
+      "CONTROL_DEPLOYMENT_DRIVER_TOKEN"
     ],
     "privacy_worker": [
       "CONTROL_DATABASE_URL",
@@ -576,27 +568,8 @@
     ]
   },
   "optional_environment": {
-    "local_release_builds": [
-      "CONTROL_LOCAL_RELEASE_BUILDS_ENABLED",
-      "CONTROL_WORKSPACE",
-      "CONTROL_LOCAL_RELEASE_REGISTRY_PREFIX",
-      "CONTROL_LOCAL_RELEASE_PUBLIC_KEY"
-    ],
-    "release_ci": [
-      "CONTROL_RELEASE_GITHUB_TOKEN",
-      "CONTROL_RELEASE_GITHUB_REPOSITORY",
-      "CONTROL_RELEASE_GITHUB_WORKFLOW",
-      "CONTROL_RELEASE_GITHUB_BRANCH"
-    ],
     "deployment_driver_socket": [
       "CONTROL_DEPLOYMENT_DRIVER_SOCKET"
-    ],
-    "quadlet_driver": [
-      "DRIVER_QUADLET_ROOT",
-      "DRIVER_SYSTEMD_RUNTIME_DIR",
-      "DRIVER_IMAGE_GRANT_ROOT",
-      "DRIVER_ALLOW_RAW_PODMAN_MIGRATION",
-      "DRIVER_UNIX_SOCKET"
     ],
     "tenant_public_port": [
       "CONTROL_TENANT_PUBLIC_PORT"
@@ -822,7 +795,7 @@
     ]
   },
   "rollback": {
-    "application": "requires an application release for control-plane schema epoch 0082_release_execution_contract",
+    "application": "requires an application release for control-plane schema epoch 0083_simple_routes_and_releases",
     "database": "no cross-epoch rollback; destroy the disposable topology and recreate a blank database with one matching code epoch"
   },
   "postgresql_recovery": {

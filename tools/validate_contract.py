@@ -510,13 +510,7 @@ def validate() -> list[str]:
         errors.append("optional_environment drift between config spec and release contract")
 
     release_images = contract.get("images", {})
-    third_party_path = ROOT / ".github/release-third-party-images.json"
     workflow_path = ROOT / ".github/workflows/release.yml"
-    try:
-        third_party = load_json(third_party_path)
-    except ValueError as error:
-        errors.append(str(error))
-        third_party = {}
     workflow_text = workflow_path.read_text(encoding="utf-8")
     built_images = set(
         re.findall(r"(?m)^\s+build_image ([a-z0-9-]+)\s", workflow_text)
@@ -548,26 +542,6 @@ def validate() -> list[str]:
             f"extra={sorted(built_images - owned)}"
         )
 
-    # The mirrored operational-support images are still declared here as runtime
-    # requirements even though mb-infra builds them, so the set must stay whole.
-    if set(third_party) - set(release_images):
-        errors.append(
-            "third-party images not in the release contract: "
-            f"{sorted(set(third_party) - set(release_images))}"
-        )
-    for name, source in third_party.items():
-        if not isinstance(source, str) or not re.fullmatch(r"\S+@sha256:[a-f0-9]{64}", source):
-            errors.append(f"third-party image {name} is not digest pinned")
-            continue
-        contract_source = (
-            release_images.get(name, {}).get("upstream_source")
-            if isinstance(release_images, dict)
-            and isinstance(release_images.get(name), dict)
-            else None
-        )
-        if contract_source != source:
-            errors.append(f"third-party image {name} drifts from the release contract")
-
     # The qualification builder lives in mb-infra now, so this can no longer
     # read it. The direction inverts: this repository *declares* the mandatory
     # checks and infra proves its implementation matches, against the contract
@@ -585,7 +559,7 @@ def validate() -> list[str]:
     startup_entrypoints = {
         "src/bin/control-api.rs": ["api"],
         "src/bin/control-migrate.rs": ["migration"],
-        "src/bin/control-container-driver.rs": ["docker_driver"],
+        "src/bin/control-driver.rs": ["docker_driver"],
         "src/bin/control-backup-scheduler.rs": ["backup_scheduler"],
         "src/bin/document-extraction-broker.rs": ["document_extraction_broker"],
         "src/bin/control-mail-gateway.rs": ["mail_gateway"],
@@ -730,7 +704,6 @@ def validate() -> list[str]:
 
     for document in (
         ROOT / "docs/CONTROL-PLANE-ARCHITECTURE.md",
-        ROOT / "docs/CONTROL-PLANE-ROADMAP.md",
         CONTROL / "README.md",
     ):
         for target in local_markdown_links(document):

@@ -164,12 +164,6 @@ pub fn requires_custom_hostname_provider(queue: &str) -> bool {
     queue == "tenant-reconciliation"
 }
 
-/// Whether `queue` verifies immutable release provenance.
-#[must_use]
-pub fn requires_release_provenance(queue: &str) -> bool {
-    queue == "release-adoption"
-}
-
 /// Whether `queue` encrypts or decrypts privacy lookup subjects.
 #[must_use]
 pub fn requires_privacy_lookup_crypto(queue: &str) -> bool {
@@ -377,10 +371,6 @@ mod tests {
     #[test]
     fn sensitive_worker_capabilities_are_queue_minimal() {
         for queue in WORKER_QUEUES {
-            assert_eq!(
-                requires_release_provenance(queue),
-                queue == "release-adoption"
-            );
             assert_eq!(
                 requires_privacy_lookup_crypto(queue),
                 matches!(queue, "tenant-lifecycle" | "privacy-operations")

@@ -119,7 +119,7 @@ pub fn route_states(
     let domains = Arc::new(domains::DomainsState::new(
         control_persistence::api_domains::DomainPersistence::new(tenant_store.clone()),
         tenant_domain.to_owned(),
-        transport.dns_client.clone(),
+        transport.dns_client,
     ));
     let webshop = Arc::new(webshop::WebshopState::new(
         control_persistence::api_webshop::WebshopPersistence::new(tenant_store.clone()),
@@ -152,15 +152,11 @@ pub fn route_states(
         ),
         Arc::new(crate::trace_context::current_trace_context),
     ));
-    let platform_release_mutation = Arc::new(
-        ReleaseMutationState::new(
-            control_persistence::api_platform::PlatformOverviewStore::new(store.clone()),
-            control_persistence::api_platform::PlatformMutationStore::new(store, tenant_store),
-            Arc::new(crate::trace_context::current_trace_context),
-        )
-        .with_ci(transport.release_ci.clone())
-        .with_local_builds(transport.local_release_builds),
-    );
+    let platform_release_mutation = Arc::new(ReleaseMutationState::new(
+        control_persistence::api_platform::PlatformOverviewStore::new(store.clone()),
+        control_persistence::api_platform::PlatformMutationStore::new(store, tenant_store),
+        Arc::new(crate::trace_context::current_trace_context),
+    ));
     RouteStates {
         identity_link,
         operations,

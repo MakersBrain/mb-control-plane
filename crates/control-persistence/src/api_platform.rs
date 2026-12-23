@@ -411,40 +411,37 @@ pub struct PrivacyRequestsSnapshot {
     pub exports: Vec<PrivacyRequestExportRow>,
 }
 
-/// One application release in the platform release listing.
+/// One Odoo release image.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct ApplicationReleaseRow {
-    /// Shared runtime maintenance/quarantine state; identity is not a health probe.
-    pub runtime_availability: String,
-    /// Immutable release identifier.
+    /// Release identifier.
     pub id: String,
-    /// Durable release state.
+    /// Odoo image with the MakersBrain addons baked in.
+    pub odoo_image: String,
+    /// Source commit, when the build recorded one.
+    pub source_commit: Option<String>,
+    /// Capability registry the release implements.
+    pub capability_registry_version: i32,
+    /// `published`, `upgrading`, `active`, `retained` or `failed`.
     pub status: String,
-    /// Frozen deployment scope, or the current eligible fleet before deployment.
+    /// Failure reason of the last adoption attempt.
+    pub failure: Option<String>,
+    /// Workshops an adoption upgrades.
     pub affected_workshops: i64,
-    /// Latest fleet deployment state, when deployment has begun.
-    pub fleet_state: Option<String>,
-    /// Latest deployment operation state, including reconciliation or terminal failure.
-    pub fleet_operation_state: Option<String>,
-    /// Latest automatic readiness operation state.
-    pub readiness_state: Option<String>,
-    /// Source commit identifier.
-    pub source_commit: String,
-    /// Odoo image subject digest.
-    pub odoo_subject_digest: String,
-    /// Extension image subject digest.
-    pub extension_subject_digest: String,
-    /// Release change class.
-    pub change_class: String,
-    /// Odoo version.
-    pub odoo_version: String,
+    /// State of the newest adoption operation.
+    pub operation_state: Option<String>,
     /// Optimistic-concurrency version.
     pub version: i64,
     /// Publication timestamp.
     pub published_at: OffsetDateTime,
+    /// Activation timestamp.
+    pub activated_at: Option<OffsetDateTime>,
     /// Last update timestamp.
     pub updated_at: OffsetDateTime,
 }
+
+/// Release detail: the same projection as the listing.
+pub type ApplicationReleaseDetailRow = ApplicationReleaseRow;
 
 /// One bounded transactional-mail delivery projection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -592,118 +589,6 @@ pub struct PlatformStatusSnapshot {
     pub latest_rehearsal: Option<RehearsalStatusRow>,
     /// Known worker heartbeats.
     pub workers: Vec<WorkerStatusRow>,
-}
-
-/// One runtime slot associated with a release.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RuntimeReleaseSlotRow {
-    /// Runtime key.
-    pub runtime_key: String,
-    /// Runtime slot name.
-    pub slot: String,
-    /// Release identifier.
-    pub release_id: String,
-    /// Durable slot state.
-    pub state: String,
-    /// Odoo image digest.
-    pub odoo_subject_digest: String,
-    /// Extension image digest.
-    pub extension_subject_digest: String,
-    /// Extension volume.
-    pub extension_volume: String,
-    /// Pair qualification digest.
-    pub pair_qualification_digest: String,
-    /// Optimistic-concurrency version.
-    pub version: i64,
-    /// Slot evidence.
-    pub evidence: Value,
-}
-
-/// Complete release detail and its runtime slots.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ApplicationReleaseDetailRow {
-    /// Shared runtime maintenance/quarantine state.
-    pub runtime_availability: String,
-    /// Release identifier.
-    pub id: String,
-    /// Durable release state.
-    pub status: String,
-    /// Frozen deployment scope, or the current eligible fleet before deployment.
-    pub affected_workshops: i64,
-    /// Latest fleet deployment state, when deployment has begun.
-    pub fleet_state: Option<String>,
-    /// Latest deployment operation state, including reconciliation or terminal failure.
-    pub fleet_operation_state: Option<String>,
-    /// Latest automatic readiness operation state.
-    pub readiness_state: Option<String>,
-    /// Source commit.
-    pub source_commit: String,
-    /// Odoo image digest.
-    pub odoo_subject_digest: String,
-    /// Extension image digest.
-    pub extension_subject_digest: String,
-    /// Canonical manifest digest.
-    pub manifest_digest: String,
-    /// Release change class.
-    pub change_class: String,
-    /// Add-on versions.
-    pub addon_versions: Value,
-    /// Compatibility declaration.
-    pub compatibility: Value,
-    /// Bridge contract identifier.
-    pub bridge_contract: String,
-    /// Schema epoch.
-    pub schema_epoch: i64,
-    /// Required postconditions.
-    pub required_postconditions: Value,
-    /// Canonical manifest.
-    pub manifest: Value,
-    /// Optimistic-concurrency version.
-    pub version: i64,
-    /// Publication timestamp.
-    pub published_at: OffsetDateTime,
-    /// Last update timestamp.
-    pub updated_at: OffsetDateTime,
-    /// Runtime slots for this release.
-    pub runtime_slots: Vec<RuntimeReleaseSlotRow>,
-}
-
-/// One tenant's adoption state for a release.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TenantReleaseAdoptionRow {
-    /// Workshop identifier.
-    pub workshop_id: Uuid,
-    /// Workshop display name.
-    pub workshop_name: String,
-    /// Tenant database identifier.
-    pub database_id: Uuid,
-    /// Target release identifier.
-    pub release_id: String,
-    /// Source release identifier.
-    pub source_release_id: Option<String>,
-    /// Durable adoption state.
-    pub state: String,
-    /// Adoption operation identifier.
-    pub operation_id: Option<Uuid>,
-    /// Required backup recovery point.
-    pub backup_recovery_id: Option<Uuid>,
-    /// Bounded failure class.
-    pub failure_class: Option<String>,
-    /// Adoption evidence.
-    pub evidence: Value,
-    /// Optimistic-concurrency version.
-    pub version: i64,
-    /// Last update timestamp.
-    pub updated_at: OffsetDateTime,
-}
-
-/// Release existence plus its tenant adoption rows.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReleaseTenantsSnapshot {
-    /// Whether the release exists.
-    pub exists: bool,
-    /// Ordered tenant adoption rows.
-    pub tenants: Vec<TenantReleaseAdoptionRow>,
 }
 
 /// One immutable platform audit event.
@@ -893,57 +778,23 @@ pub struct VersionedPlatformMutationOutcome {
     pub body: Value,
 }
 
-/// Fully validated application-release publication record.
+/// Validated release publication from CI.
 pub struct NewApplicationRelease {
-    /// Stable release identity from the signed manifest.
+    /// Release identifier.
     pub id: String,
-    /// Source revision used to build the release.
-    pub source_commit: String,
-    /// Supported Odoo release series.
-    pub odoo_version: String,
-    /// Immutable Odoo image subject digest.
-    pub odoo_subject_digest: String,
-    /// Immutable extension image subject digest.
-    pub extension_subject_digest: String,
-    /// Signed Odoo runtime descriptor.
-    pub odoo_runtime: Value,
-    /// Signed extension bundle descriptor.
-    pub extension_bundle: Value,
-    /// Signed qualification evidence for the paired images.
-    pub pair_qualifications: Value,
-    /// Digest of the canonical signed manifest.
-    pub manifest_digest: String,
-    /// Addon version map extracted from the manifest.
-    pub addon_versions: Value,
-    /// Compatibility constraints extracted from the manifest.
-    pub compatibility: Value,
-    /// Required bridge contract version.
-    pub bridge_contract: String,
-    /// Target database schema epoch.
-    pub schema_epoch: i64,
-    /// Classified release change type.
-    pub change_class: String,
-    /// Required postcondition identifiers.
-    pub required_postconditions: Value,
-    /// Complete signed manifest value.
-    pub manifest: Value,
-    /// Reference to the Odoo signature bundle.
-    pub signature_bundle_ref: String,
-    /// Reference to the extension signature bundle.
-    pub extension_signature_ref: String,
-    /// Reference to the release software bill of materials.
-    pub sbom_ref: String,
-    /// Manifest build time used as the publication time.
-    pub published_at: OffsetDateTime,
+    /// Odoo image reference, digest-pinned outside development.
+    pub odoo_image: String,
+    /// Source commit, when known.
+    pub source_commit: Option<String>,
+    /// Capability registry the release implements.
+    pub capability_registry_version: i32,
     /// Validated publication idempotency key.
     pub idempotency_key: String,
-    /// Digest of publication request semantics.
-    pub request_digest: [u8; 32],
     /// Correlation identity recorded in the publication audit event.
     pub correlation_id: Uuid,
 }
 
-/// Trusted inputs for one atomic fleet release-adoption workflow.
+/// Trusted inputs for adopting one release.
 pub struct ReleaseAdoptionCommand<'a> {
     /// Current platform actor whose durable roles must be revalidated.
     pub actor: Uuid,
@@ -955,12 +806,6 @@ pub struct ReleaseAdoptionCommand<'a> {
     pub idempotency_key: &'a str,
     /// Optimistic release version supplied by the caller.
     pub expected_version: i64,
-    /// Maximum fleet snapshot accepted by the synchronous transaction.
-    pub max_fleet_tenants: usize,
-    /// Identity allocated for the fleet operation.
-    pub operation_id: Uuid,
-    /// Identity allocated for the fleet run.
-    pub fleet_run_id: Uuid,
     /// Request correlation identity.
     pub correlation_id: Uuid,
     /// Validated current trace context.
@@ -1257,7 +1102,7 @@ impl PlatformMutationStore {
         .map_err(PersistenceError::from)
     }
 
-    /// Atomically publishes or exactly replays an application release.
+    /// Publishes a release image, or replays an identical publication.
     pub async fn publish_release(
         &self,
         release: NewApplicationRelease,
@@ -1265,83 +1110,55 @@ impl PlatformMutationStore {
         let mut tx = self.store.begin().await?;
         let inserted = sqlx::query(
             "insert into control.application_releases(
-              id,source_commit,odoo_version,odoo_subject_digest,extension_subject_digest,
-              odoo_runtime,extension_bundle,pair_qualifications,manifest_digest,addon_versions,
-              compatibility,bridge_contract,schema_epoch,change_class,required_postconditions,
-              manifest,signature_bundle_ref,extension_signature_ref,sbom_ref,published_at,
-              publication_idempotency_key,publication_request_digest
-            ) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
-            on conflict do nothing",
+               id,odoo_image,source_commit,capability_registry_version,publication_idempotency_key)
+             values($1,$2,$3,$4,$5) on conflict do nothing",
         )
         .bind(&release.id)
+        .bind(&release.odoo_image)
         .bind(&release.source_commit)
-        .bind(&release.odoo_version)
-        .bind(&release.odoo_subject_digest)
-        .bind(&release.extension_subject_digest)
-        .bind(&release.odoo_runtime)
-        .bind(&release.extension_bundle)
-        .bind(&release.pair_qualifications)
-        .bind(&release.manifest_digest)
-        .bind(&release.addon_versions)
-        .bind(&release.compatibility)
-        .bind(&release.bridge_contract)
-        .bind(release.schema_epoch)
-        .bind(&release.change_class)
-        .bind(&release.required_postconditions)
-        .bind(&release.manifest)
-        .bind(&release.signature_bundle_ref)
-        .bind(&release.extension_signature_ref)
-        .bind(&release.sbom_ref)
-        .bind(release.published_at)
+        .bind(release.capability_registry_version)
         .bind(&release.idempotency_key)
-        .bind(release.request_digest.as_slice())
         .execute(&mut *tx)
         .await
         .map_err(PersistenceError::from)?
         .rows_affected()
             == 1;
-        let stored = sqlx::query_as::<_, (String, Vec<u8>, i64, String)>(
-            "select id,publication_request_digest,version,status from control.application_releases where id=$1 or publication_idempotency_key=$2 for update",
+        let stored = sqlx::query_as::<_, (String, Option<String>, i32, i64, String)>(
+            "select odoo_image,source_commit,capability_registry_version,version,status
+               from control.application_releases where id=$1",
         )
         .bind(&release.id)
-        .bind(&release.idempotency_key)
-        .fetch_all(&mut *tx)
+        .fetch_one(&mut *tx)
         .await
         .map_err(PersistenceError::from)?;
-        if stored.len() != 1
-            || stored[0].0 != release.id
-            || stored[0].1.as_slice() != release.request_digest
+        if stored.0 != release.odoo_image
+            || stored.1 != release.source_commit
+            || stored.2 != release.capability_registry_version
         {
             return Err(PlatformMutationError::Conflict(
-                "release identity or idempotency key was already used for another manifest",
+                "release id was already published with another image",
             ));
         }
         if inserted {
-            sqlx::query("insert into control.audit_events(id,actor_audit_subject_id,workshop_id,action,target_type,target_id,correlation_id,outcome) values($1,null,null,'release.publish','application_release',$2,$3,'accepted')")
-                .bind(Uuid::new_v4()).bind(&release.id).bind(release.correlation_id)
-                .execute(&mut *tx).await.map_err(PersistenceError::from)?;
+            sqlx::query(
+                "insert into control.audit_events(id,action,target_type,target_id,correlation_id,outcome,detail)
+                 values($1,'release.publish','application_release',$2,$3,'accepted',jsonb_build_object('odoo_image',$4::text))",
+            )
+            .bind(Uuid::new_v4())
+            .bind(&release.id)
+            .bind(release.correlation_id)
+            .bind(&release.odoo_image)
+            .execute(&mut *tx)
+            .await
+            .map_err(PersistenceError::from)?;
         }
-        let scheduled_version = crate::worker_release::enqueue_candidate_preflight(
-            &mut tx,
-            &release.id,
-            release.correlation_id,
-            W3cTraceContext::default(),
-        )
-        .await?;
-        let version = scheduled_version.unwrap_or(stored[0].2);
-        let status = if scheduled_version.is_some() {
-            "preflighting"
-        } else {
-            &stored[0].3
-        };
         tx.commit()
             .await
             .map_err(|_| PersistenceError::AmbiguousCommit)?;
-        let body = json!({"id":release.id,"manifest_digest":release.manifest_digest,"status":status,"version":version,"replayed":!inserted});
         Ok(VersionedPlatformMutationOutcome {
             status: if inserted { 201 } else { 200 },
-            version,
-            body,
+            version: stored.3,
+            body: json!({"id":release.id,"odoo_image":stored.0,"status":stored.4,"version":stored.3}),
         })
     }
 
@@ -2549,7 +2366,8 @@ impl PlatformMutationStore {
         })
     }
 
-    /// Atomically admits and prepares an application release for fleet adoption.
+    /// Queues adoption of a release: the release worker upgrades every
+    /// workshop, or rolls all of them back.
     pub async fn adopt_release(
         &self,
         command: ReleaseAdoptionCommand<'_>,
@@ -2616,8 +2434,8 @@ impl PlatformMutationStore {
                 });
             }
         };
-        let release = sqlx::query_as::<_, (String, i64, i64, i32)>(
-            "select status,version,schema_epoch,(manifest->>'capability_registry_version')::integer from control.application_releases where id=$1 for update",
+        let release = sqlx::query_as::<_, (String, i64)>(
+            "select status,version from control.application_releases where id=$1 for update",
         )
         .bind(command.release_id)
         .fetch_optional(&mut *tx)
@@ -2629,396 +2447,37 @@ impl PlatformMutationStore {
                 "If-Match is stale",
             ));
         }
-        if release.0 != "prepared" {
-            return Err(PlatformMutationError::Conflict(
-                "release preflight must be prepared before adoption",
-            ));
-        }
         if command.confirmation != command.release_id {
             return Err(PlatformMutationError::Validation(
                 "confirmation must exactly match the release id",
             ));
         }
-        let existing_run = sqlx::query_scalar::<_, bool>(
-            "select exists(select 1 from control.release_fleet_runs where release_id=$1)",
+        if !matches!(release.0.as_str(), "published" | "retained" | "failed") {
+            return Err(PlatformMutationError::Conflict(
+                "only a published, retained or failed release can be adopted",
+            ));
+        }
+        let upgrading = sqlx::query_scalar::<_, bool>(
+            "select exists(select 1 from control.application_releases where status='upgrading')",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(PersistenceError::from)?;
+        if upgrading {
+            return Err(PlatformMutationError::Conflict(
+                "another release is being adopted",
+            ));
+        }
+        let version = sqlx::query_scalar::<_, i64>(
+            "update control.application_releases
+                set status='upgrading',failure=null,version=version+1,updated_at=now()
+              where id=$1 returning version",
         )
         .bind(command.release_id)
         .fetch_one(&mut *tx)
         .await
         .map_err(PersistenceError::from)?;
-        if existing_run {
-            return Err(PlatformMutationError::Conflict(
-                "deployment has already started; inspect its progress or recovery requirements",
-            ));
-        }
-        let fleet_limit = i64::try_from(command.max_fleet_tenants.saturating_add(1))
-            .map_err(|_| PlatformMutationError::StoredContract)?;
-        let tenants = sqlx::query_as::<_, (Uuid, Uuid, String, bool)>(
-            "select w.id,d.id,d.database_ref,exists(select 1 from control.workshop_modules m where m.workshop_id=w.id and m.module_key='documents' and m.state='enabled') from control.workshops w join control.odoo_databases d on d.workshop_id=w.id where w.status<>'deleted' and d.kind='primary' and d.deleted_at is null and not control.initial_release_bootstrap_eligible() order by w.created_at,w.id limit $1 for share of w,d",
-        )
-        .bind(fleet_limit)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(PersistenceError::from)?;
-        if tenants.len() > command.max_fleet_tenants {
-            return Err(PlatformMutationError::Conflict(
-                "fleet release exceeds the bounded tenant snapshot; chunked adoption is required",
-            ));
-        }
-        for tenant in &tenants {
-            sqlx::query("select pg_advisory_xact_lock(hashtextextended($1,0))")
-                .bind(tenant.0.to_string())
-                .execute(&mut *tx)
-                .await
-                .map_err(PersistenceError::from)?;
-            let active = sqlx::query_scalar::<_, bool>("select exists(select 1 from control.operations where workshop_id=$1 and kind='tenant.lifecycle' and state in ('pending','in_flight','awaiting_reconciliation')) or exists(select 1 from control.tenant_release_adoptions where workshop_id=$1 and state in ('pending','isolating','backing_up','upgrading','verifying','prepared','failed','restoring'))")
-                .bind(tenant.0).fetch_one(&mut *tx).await.map_err(PersistenceError::from)?;
-            if active {
-                return Err(PlatformMutationError::Conflict(
-                    "another database operation is already running",
-                ));
-            }
-            let module_change = sqlx::query_scalar::<_, bool>(
-                "select exists(select 1 from control.workshop_modules where workshop_id=$1 and state='requested')",
-            )
-            .bind(tenant.0)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(PersistenceError::from)?;
-            if module_change {
-                return Err(PlatformMutationError::Conflict(
-                    "a capability activation is already running for a fleet tenant",
-                ));
-            }
-        }
-        let readiness_inputs: Value =
-            sqlx::query_scalar("select control.release_readiness_inputs()")
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(PersistenceError::from)?;
-        let latest_check = sqlx::query_as::<_, (String, Option<Value>)>(
-            "select state,checkpoint->'readiness_inputs' from control.operations
-             where kind='odoo.release.adopt' and payload->>'release_id'=$1
-               and payload->>'phase'='preflight'
-             order by created_at desc,id desc limit 1",
-        )
-        .bind(command.release_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(PersistenceError::from)?;
-        if latest_check
-            .as_ref()
-            .is_some_and(|(state, _)| state != "succeeded")
-        {
-            return Err(PlatformMutationError::Conflict(
-                "readiness checks have not completed; inspect progress before deploying",
-            ));
-        }
-        let checked_inputs = latest_check.and_then(|(_, inputs)| inputs);
-        let selected_tenants = tenants
-            .iter()
-            .map(|tenant| (tenant.0, tenant.1, tenant.2.as_str(), tenant.3))
-            .collect::<Vec<_>>();
-        let current_tenants: Vec<crate::worker_release::ReleaseTenant> =
-            serde_json::from_value(readiness_inputs["tenants"].clone())
-                .map_err(|_| PlatformMutationError::StoredContract)?;
-        let current_tenants = current_tenants
-            .iter()
-            .enumerate()
-            .map(|(index, tenant)| {
-                (
-                    tenant.workshop_id,
-                    tenant.database_id,
-                    tenant.database_ref.as_str(),
-                    readiness_inputs["tenants"][index]["modules"]
-                        .as_array()
-                        .is_some_and(|modules| {
-                            modules.iter().any(|module| {
-                                module["key"] == "documents" && module["state"] == "enabled"
-                            })
-                        }),
-                )
-            })
-            .collect::<Vec<_>>();
-        if checked_inputs.as_ref() != Some(&readiness_inputs) || selected_tenants != current_tenants
-        {
-            let payload = json!({"release_id":command.release_id,"phase":"preflight"});
-            let operation_id = Store::enqueue(
-                &mut tx,
-                NewOperation {
-                    kind: OperationKind::OdooReleaseAdopt,
-                    workshop_id: None,
-                    target_user_id: None,
-                    desired_epoch: None,
-                    payload: &payload,
-                    requested_by: Some(command.actor),
-                    correlation_id: command.correlation_id,
-                    idempotency_key: &format!("command:{command_id}"),
-                },
-                command.trace_context,
-            )
-            .await?;
-            let version = sqlx::query_scalar::<_, i64>(
-                "update control.application_releases set status='preflighting',version=version+1 where id=$1 returning version",
-            ).bind(command.release_id).fetch_one(&mut *tx).await.map_err(PersistenceError::from)?;
-            let body = json!({"operation_id":operation_id,"status":"preflighting","version":version,
-                "tenant_count":readiness_inputs["tenants"].as_array().map_or(0, Vec::len),
-                "message":"Fleet inputs changed. Readiness checks are running again; confirm deployment when ready."});
-            sqlx::query("insert into control.audit_events(id,actor_audit_subject_id,action,target_type,target_id,correlation_id,outcome,detail) values($1,(select audit_subject_id from control.users where id=$2),'release.readiness_refresh','application_release',$3,$4,'accepted',jsonb_build_object('command_id',$5::uuid,'operation_id',$6::uuid))")
-                .bind(Uuid::new_v4()).bind(command.actor).bind(command.release_id)
-                .bind(command.correlation_id).bind(command_id).bind(operation_id)
-                .execute(&mut *tx).await.map_err(PersistenceError::from)?;
-            tx.complete_command(
-                command_id,
-                CommandResult {
-                    operation_id: Some(operation_id),
-                    response_status: 202,
-                    response_body: Some(&body),
-                    result_ref: None,
-                },
-            )
-            .await?;
-            tx.commit()
-                .await
-                .map_err(|_| PersistenceError::AmbiguousCommit)?;
-            return Ok(VersionedPlatformMutationOutcome {
-                status: 202,
-                version,
-                body,
-            });
-        }
-        if tenants.is_empty() {
-            let activation = crate::activate_initial_release(&mut tx, command.release_id)
-                .await
-                .map_err(|error| match error {
-                    crate::InitialReleaseActivationError::Conflict(message) => {
-                        PlatformMutationError::Conflict(message)
-                    }
-                    crate::InitialReleaseActivationError::Database(error) => {
-                        PlatformMutationError::Persistence(error)
-                    }
-                })?;
-            sqlx::query("insert into control.audit_events(id,actor_audit_subject_id,workshop_id,action,target_type,target_id,correlation_id,outcome,detail) select $1,(select audit_subject_id from control.users where id=$2),null,'release.activate_initial','application_release',$3,$4,'accepted',jsonb_build_object('command_id',$5,'request_digest',encode(c.request_digest,'hex'),'result_class','accepted') from control.commands c where c.id=$5")
-                .bind(Uuid::new_v4()).bind(command.actor).bind(command.release_id)
-                .bind(command.correlation_id).bind(command_id).execute(&mut *tx).await
-                .map_err(PersistenceError::from)?;
-            let body = json!({"release_id":command.release_id,"runtime_key":"shared-odoo","slot":activation.slot,"tenant_count":0,"status":"active","version":activation.version});
-            tx.complete_command(
-                command_id,
-                CommandResult {
-                    operation_id: None,
-                    response_status: 200,
-                    response_body: Some(&body),
-                    result_ref: None,
-                },
-            )
-            .await?;
-            tx.commit()
-                .await
-                .map_err(|_| PersistenceError::AmbiguousCommit)?;
-            return Ok(VersionedPlatformMutationOutcome {
-                status: 200,
-                version: activation.version,
-                body,
-            });
-        }
-        sqlx::query("insert into control.operations(id,kind,queue,payload,requested_by,correlation_id,idempotency_key,trace_parent,trace_state) values($1,'odoo.release.adopt','release-adoption',$2,$3,$4,$5,$6,$7)")
-            .bind(command.operation_id).bind(&semantic).bind(command.actor)
-            .bind(command.correlation_id).bind(format!("command:{command_id}"))
-            .bind(command.trace_context.trace_parent).bind(command.trace_context.trace_state)
-            .execute(&mut *tx).await.map_err(PersistenceError::from)?;
-        let generation = sqlx::query_scalar::<_, i64>(
-            "select coalesce(max(fleet_generation),0)+1 from control.release_fleet_runs",
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(PersistenceError::from)?;
-        let mut snapshot_tenants = tenants.iter().collect::<Vec<_>>();
-        snapshot_tenants.sort_by_key(|tenant| (tenant.0, tenant.1));
-        let snapshot = Value::Array(
-            snapshot_tenants
-                .into_iter()
-                .map(|tenant| json!({"workshop_id":tenant.0,"database_id":tenant.1,"database_ref":tenant.2,"paperless_enabled":tenant.3}))
-                .collect(),
-        );
-        sqlx::query("insert into control.release_fleet_runs(id,release_id,operation_id,fleet_generation,state,tenant_snapshot,canary_workshop_id) values($1,$2,$3,$4,'preparing',$5,$6)")
-            .bind(command.fleet_run_id).bind(command.release_id).bind(command.operation_id)
-            .bind(generation).bind(&snapshot).bind(tenants[0].0).execute(&mut *tx).await
-            .map_err(PersistenceError::from)?;
-        for tenant in &tenants {
-            let adoption_id = Uuid::new_v4();
-            let recovery_id = Uuid::new_v4();
-            let inserted_recovery = sqlx::query_as::<_, (Uuid, Option<String>)>(
-                "select recovery_id,source_release_id from control.insert_platform_release_recovery_point($1,$2,$3,$4,$5,$6)",
-            )
-            .bind(recovery_id).bind(command.fleet_run_id).bind(tenant.0).bind(tenant.1)
-            .bind(command.operation_id).bind(command.release_id).fetch_one(&mut *tx).await
-            .map_err(PersistenceError::from)?;
-            if inserted_recovery.0 != recovery_id {
-                return Err(PlatformMutationError::StoredContract);
-            }
-            sqlx::query("insert into control.tenant_release_adoptions(id,workshop_id,database_id,release_id,source_release_id,registry_version,state,operation_id,backup_recovery_id,target_schema_epoch) values($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9)")
-                .bind(adoption_id).bind(tenant.0).bind(tenant.1).bind(command.release_id)
-                .bind(inserted_recovery.1).bind(release.3).bind(command.operation_id)
-                .bind(recovery_id).bind(release.2).execute(&mut *tx).await
-                .map_err(PersistenceError::from)?;
-        }
-        sqlx::query("insert into control.audit_events(id,actor_audit_subject_id,workshop_id,action,target_type,target_id,correlation_id,outcome,detail) select $1,(select audit_subject_id from control.users where id=$2),null,'release.adopt','application_release',$3,$4,'accepted',jsonb_build_object('command_id',$5,'request_digest',encode(c.request_digest,'hex'),'result_class','accepted') from control.commands c where c.id=$5")
-            .bind(Uuid::new_v4()).bind(command.actor).bind(command.release_id)
-            .bind(command.correlation_id).bind(command_id).execute(&mut *tx).await
-            .map_err(PersistenceError::from)?;
-        let body = json!({"operation_id":command.operation_id,"fleet_run_id":command.fleet_run_id,"tenant_count":tenants.len(),"status":"prepared","version":command.expected_version});
-        tx.complete_command(
-            command_id,
-            CommandResult {
-                operation_id: Some(command.operation_id),
-                response_status: 202,
-                response_body: Some(&body),
-                result_ref: None,
-            },
-        )
-        .await?;
-        tx.commit()
-            .await
-            .map_err(|_| PersistenceError::AmbiguousCommit)?;
-        Ok(VersionedPlatformMutationOutcome {
-            status: 202,
-            version: command.expected_version,
-            body,
-        })
-    }
-
-    /// Observes failed tenant adoptions under current fleet authority.
-    ///
-    /// Retry is deliberately closed until restore or forward-repair policy is
-    /// implemented, so every successful observation produces a bounded
-    /// conflict after the read transaction commits.
-    pub async fn retry_failed_release(
-        &self,
-        actor: Uuid,
-        release_id: &str,
-    ) -> Result<(), PlatformMutationError> {
-        let mut tx = self.store.begin().await?;
-        let roles = sqlx::query_scalar::<_, String>(
-            "select role from control.platform_role_assignments where user_id=$1 and revoked_at is null order by role for share",
-        )
-        .bind(actor)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(PersistenceError::from)?;
-        if !roles
-            .iter()
-            .any(|role| role == "technical_admin" || role == "release_operator")
-        {
-            return Err(PlatformMutationError::Forbidden);
-        }
-        let failed = sqlx::query_scalar::<_, i64>(
-            "select count(*) from control.tenant_release_adoptions where release_id=$1 and state='failed'",
-        )
-        .bind(release_id)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(PersistenceError::from)?;
-        tx.commit()
-            .await
-            .map_err(|_| PersistenceError::AmbiguousCommit)?;
-        if failed == 0 {
-            return Err(PlatformMutationError::Conflict(
-                "release has no failed tenant adoptions",
-            ));
-        }
-        Err(PlatformMutationError::Conflict(
-            "failed tenants must be restored or explicitly forward-repaired before retry",
-        ))
-    }
-
-    /// Atomically admits a release-preflight command, queues its operation,
-    /// advances the release, records its audit event, and completes the command.
-    pub async fn preflight_release(
-        &self,
-        actor: Uuid,
-        release_id: &str,
-        idempotency_key: &str,
-        expected_version: i64,
-        correlation_id: Uuid,
-        trace_context: W3cTraceContext,
-    ) -> Result<VersionedPlatformMutationOutcome, PlatformMutationError> {
-        let semantic = json!({"release_id":release_id,"phase":"preflight"});
-        let command_scope = format!("platform:release:{release_id}");
-        let mut tx = self.store.begin().await?;
-        let roles = sqlx::query_scalar::<_, String>(
-            "select role from control.platform_role_assignments where user_id=$1 and revoked_at is null order by role for share",
-        )
-        .bind(actor)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(PersistenceError::from)?;
-        if !roles
-            .iter()
-            .any(|role| role == "technical_admin" || role == "release_operator")
-        {
-            return Err(PlatformMutationError::Forbidden);
-        }
-        let command_id = match tx
-            .admit_command(NewCommand {
-                actor_user_id: actor,
-                scope: &command_scope,
-                command_kind: "release.preflight",
-                idempotency_key,
-                semantic_request: &semantic,
-                expected_version: Some(expected_version),
-            })
-            .await?
-        {
-            CommandAdmission::New { command_id } => command_id,
-            CommandAdmission::Replay {
-                response_status,
-                response_body,
-                ..
-            } => {
-                let body = response_body.unwrap_or_else(|| json!({"replayed":true}));
-                let version = body["version"].as_i64().unwrap_or(expected_version);
-                tx.commit()
-                    .await
-                    .map_err(|_| PersistenceError::AmbiguousCommit)?;
-                return Ok(VersionedPlatformMutationOutcome {
-                    status: response_status,
-                    version,
-                    body,
-                });
-            }
-            CommandAdmission::InProgress {
-                command_id,
-                operation_id,
-            } => {
-                tx.commit()
-                    .await
-                    .map_err(|_| PersistenceError::AmbiguousCommit)?;
-                return Ok(VersionedPlatformMutationOutcome {
-                    status: 202,
-                    version: expected_version,
-                    body: json!({"command_id":command_id,"operation_id":operation_id,"in_progress":true}),
-                });
-            }
-        };
-        let release = sqlx::query_as::<_, (String, i64)>(
-            "select status,version from control.application_releases where id=$1 for update",
-        )
-        .bind(release_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(PersistenceError::from)?
-        .ok_or(PlatformMutationError::NotFound)?;
-        if release.1 != expected_version {
-            return Err(PlatformMutationError::PreconditionFailed(
-                "If-Match is stale",
-            ));
-        }
-        if release.0 != "candidate" {
-            return Err(PlatformMutationError::Conflict(
-                "only a candidate release can be preflighted",
-            ));
-        }
+        let payload = json!({"release_id":command.release_id});
         let operation_id = Store::enqueue(
             &mut tx,
             NewOperation {
@@ -3026,33 +2485,19 @@ impl PlatformMutationStore {
                 workshop_id: None,
                 target_user_id: None,
                 desired_epoch: None,
-                payload: &semantic,
-                requested_by: Some(actor),
-                correlation_id,
+                payload: &payload,
+                requested_by: Some(command.actor),
+                correlation_id: command.correlation_id,
                 idempotency_key: &format!("command:{command_id}"),
             },
-            trace_context,
+            command.trace_context,
         )
         .await?;
-        let changed = sqlx::query(
-            "update control.application_releases set status='preflighting',version=version+1 where id=$1 and version=$2 and status='candidate'",
-        )
-        .bind(release_id)
-        .bind(expected_version)
-        .execute(&mut *tx)
-        .await
-        .map_err(PersistenceError::from)?
-        .rows_affected();
-        if changed != 1 {
-            return Err(PlatformMutationError::PreconditionFailed(
-                "If-Match is stale",
-            ));
-        }
-        let version = expected_version + 1;
-        sqlx::query("insert into control.audit_events(id,actor_audit_subject_id,workshop_id,action,target_type,target_id,correlation_id,outcome,detail) select $1,(select audit_subject_id from control.users where id=$2),null,'release.preflight','application_release',$3,$4,'accepted',jsonb_build_object('command_id',$5,'request_digest',encode(c.request_digest,'hex'),'result_class','accepted') from control.commands c where c.id=$5")
-            .bind(Uuid::new_v4()).bind(actor).bind(release_id).bind(correlation_id).bind(command_id)
+        let body = json!({"operation_id":operation_id,"status":"upgrading","version":version});
+        sqlx::query("insert into control.audit_events(id,actor_audit_subject_id,action,target_type,target_id,correlation_id,outcome,detail) values($1,(select audit_subject_id from control.users where id=$2),'release.adopt','application_release',$3,$4,'accepted',jsonb_build_object('command_id',$5::uuid,'operation_id',$6::uuid))")
+            .bind(Uuid::new_v4()).bind(command.actor).bind(command.release_id)
+            .bind(command.correlation_id).bind(command_id).bind(operation_id)
             .execute(&mut *tx).await.map_err(PersistenceError::from)?;
-        let body = json!({"operation_id":operation_id,"status":"preflighting","version":version});
         tx.complete_command(
             command_id,
             CommandResult {
@@ -3186,7 +2631,7 @@ impl PlatformMutationStore {
             "Odoo database is not provisioned",
         ))?;
         let lifecycle_active = sqlx::query_scalar::<_, bool>(
-            "select exists(select 1 from control.operations where workshop_id=$1 and kind='tenant.lifecycle' and state in ('pending','in_flight','awaiting_reconciliation')) or exists(select 1 from control.tenant_release_adoptions where workshop_id=$1 and state in ('pending','isolating','backing_up','upgrading','verifying','prepared','failed','restoring'))",
+            "select exists(select 1 from control.operations where workshop_id=$1 and kind='tenant.lifecycle' and state in ('pending','in_flight','awaiting_reconciliation')) or exists(select 1 from control.application_releases where status='upgrading')",
         )
         .bind(workshop_id)
         .fetch_one(&mut *tx)
@@ -3743,11 +3188,18 @@ impl PlatformOverviewStore {
         Ok(PrivacyRequestsSnapshot { requests, exports })
     }
 
-    /// Lists all application releases in stable newest-first order.
+    /// Lists all releases, newest first.
     pub async fn releases(&self) -> Result<Vec<ApplicationReleaseRow>, PersistenceError> {
-        sqlx::query_as::<_, ApplicationReleaseRow>(
-            "select control.shared_runtime_availability() as runtime_availability,r.id,r.status,r.source_commit,r.odoo_subject_digest,r.extension_subject_digest,r.change_class,r.odoo_version,r.version,r.published_at,r.updated_at,coalesce(jsonb_array_length(f.tenant_snapshot)::bigint,(select count(*) from control.workshops w join control.odoo_databases d on d.workshop_id=w.id where w.status<>'deleted' and d.kind='primary' and d.deleted_at is null)) as affected_workshops,f.state as fleet_state,p.state as readiness_state,o.state as fleet_operation_state from control.application_releases r left join lateral (select state,tenant_snapshot,operation_id from control.release_fleet_runs where release_id=r.id order by created_at desc,id desc limit 1) f on true left join control.operations o on o.id=f.operation_id left join lateral (select state from control.operations where kind='odoo.release.adopt' and payload->>'release_id'=r.id and payload->>'phase'='preflight' order by created_at desc,id desc limit 1) p on true order by r.published_at desc,r.id desc",
-        )
+        sqlx::query_as::<_, ApplicationReleaseRow>(sqlx::AssertSqlSafe(format!(
+            "{} order by r.published_at desc,r.id desc",
+            "select r.id,r.odoo_image,r.source_commit,r.capability_registry_version,r.status,r.failure,
+                    (select count(*) from control.workshops w join control.odoo_databases d on d.workshop_id=w.id
+                      where w.status not in ('provisioning','deleting','deleted') and d.kind='primary' and d.deleted_at is null) as affected_workshops,
+                    (select o.state from control.operations o where o.kind='odoo.release.adopt' and o.payload->>'release_id'=r.id
+                      order by o.created_at desc,o.id desc limit 1) as operation_state,
+                    r.version,r.published_at,r.activated_at,r.updated_at
+               from control.application_releases r"
+        )))
         .fetch_all(self.store.pool())
         .await
         .map_err(PersistenceError::from)
@@ -3874,82 +3326,25 @@ impl PlatformOverviewStore {
         })
     }
 
-    /// Reads one release and all of its runtime slots.
+    /// Reads one release.
     pub async fn release(
         &self,
         id: &str,
     ) -> Result<Option<ApplicationReleaseDetailRow>, PersistenceError> {
-        let row = sqlx::query_as::<_, (String,String,String,String,String,String,String,Value,Value,String,i64,Value,Value,i64,OffsetDateTime,OffsetDateTime)>(
-            "select id,status,source_commit,odoo_subject_digest,extension_subject_digest,manifest_digest,change_class,addon_versions,compatibility,bridge_contract,schema_epoch,required_postconditions,manifest,version,published_at,updated_at from control.application_releases where id=$1",
-        ).bind(id).fetch_optional(self.store.pool()).await.map_err(PersistenceError::from)?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let summary = sqlx::query_as::<_, (i64, Option<String>, Option<String>, Option<String>)>(
-            "select coalesce(jsonb_array_length(f.tenant_snapshot)::bigint,(select count(*) from control.workshops w join control.odoo_databases d on d.workshop_id=w.id where w.status<>'deleted' and d.kind='primary' and d.deleted_at is null)) as affected_workshops,f.state as fleet_state,p.state as readiness_state,o.state as fleet_operation_state from control.application_releases r left join lateral (select state,tenant_snapshot,operation_id from control.release_fleet_runs where release_id=r.id order by created_at desc,id desc limit 1) f on true left join control.operations o on o.id=f.operation_id left join lateral (select state from control.operations where kind='odoo.release.adopt' and payload->>'release_id'=r.id and payload->>'phase'='preflight' order by created_at desc,id desc limit 1) p on true where r.id=$1",
-        )
+        sqlx::query_as::<_, ApplicationReleaseRow>(sqlx::AssertSqlSafe(format!(
+            "{} where r.id=$1",
+            "select r.id,r.odoo_image,r.source_commit,r.capability_registry_version,r.status,r.failure,
+                    (select count(*) from control.workshops w join control.odoo_databases d on d.workshop_id=w.id
+                      where w.status not in ('provisioning','deleting','deleted') and d.kind='primary' and d.deleted_at is null) as affected_workshops,
+                    (select o.state from control.operations o where o.kind='odoo.release.adopt' and o.payload->>'release_id'=r.id
+                      order by o.created_at desc,o.id desc limit 1) as operation_state,
+                    r.version,r.published_at,r.activated_at,r.updated_at
+               from control.application_releases r"
+        )))
         .bind(id)
-        .fetch_one(self.store.pool())
+        .fetch_optional(self.store.pool())
         .await
-        .map_err(PersistenceError::from)?;
-        let runtime_availability: String =
-            sqlx::query_scalar("select control.shared_runtime_availability()")
-                .fetch_one(self.store.pool())
-                .await
-                .map_err(PersistenceError::from)?;
-        let slots = sqlx::query_as::<_, (String,String,String,String,String,String,String,String,i64,Value)>(
-            "select runtime_key,slot,release_id,state,odoo_subject_digest,extension_subject_digest,extension_volume,pair_qualification_digest,version,evidence from control.runtime_release_slots where release_id=$1 order by runtime_key,slot",
-        ).bind(id).fetch_all(self.store.pool()).await.map_err(PersistenceError::from)?
-            .into_iter().map(|s| RuntimeReleaseSlotRow { runtime_key:s.0, slot:s.1, release_id:s.2, state:s.3, odoo_subject_digest:s.4, extension_subject_digest:s.5, extension_volume:s.6, pair_qualification_digest:s.7, version:s.8, evidence:s.9 }).collect();
-        Ok(Some(ApplicationReleaseDetailRow {
-            runtime_availability,
-            id: row.0,
-            status: row.1,
-            affected_workshops: summary.0,
-            fleet_state: summary.1,
-            fleet_operation_state: summary.3,
-            readiness_state: summary.2,
-            source_commit: row.2,
-            odoo_subject_digest: row.3,
-            extension_subject_digest: row.4,
-            manifest_digest: row.5,
-            change_class: row.6,
-            addon_versions: row.7,
-            compatibility: row.8,
-            bridge_contract: row.9,
-            schema_epoch: row.10,
-            required_postconditions: row.11,
-            manifest: row.12,
-            version: row.13,
-            published_at: row.14,
-            updated_at: row.15,
-            runtime_slots: slots,
-        }))
-    }
-
-    /// Reads release existence before its ordered tenant adoption projection.
-    pub async fn release_tenants(
-        &self,
-        id: &str,
-    ) -> Result<ReleaseTenantsSnapshot, PersistenceError> {
-        let exists = sqlx::query_scalar::<_, bool>(
-            "select exists(select 1 from control.application_releases where id=$1)",
-        )
-        .bind(id)
-        .fetch_one(self.store.pool())
-        .await
-        .map_err(PersistenceError::from)?;
-        if !exists {
-            return Ok(ReleaseTenantsSnapshot {
-                exists,
-                tenants: Vec::new(),
-            });
-        }
-        let tenants = sqlx::query_as::<_, (Uuid,String,Uuid,String,Option<String>,String,Option<Uuid>,Option<Uuid>,Option<String>,Value,i64,OffsetDateTime)>(
-            "select a.workshop_id,w.display_name,a.database_id,a.release_id,a.source_release_id,a.state,a.operation_id,a.backup_recovery_id,a.failure_class,a.evidence,a.version,a.updated_at from control.tenant_release_adoptions a join control.workshops w on w.id=a.workshop_id where a.release_id=$1 order by w.created_at,w.id",
-        ).bind(id).fetch_all(self.store.pool()).await.map_err(PersistenceError::from)?
-            .into_iter().map(|r| TenantReleaseAdoptionRow { workshop_id:r.0, workshop_name:r.1, database_id:r.2, release_id:r.3, source_release_id:r.4, state:r.5, operation_id:r.6, backup_recovery_id:r.7, failure_class:r.8, evidence:r.9, version:r.10, updated_at:r.11 }).collect();
-        Ok(ReleaseTenantsSnapshot { exists, tenants })
+        .map_err(PersistenceError::from)
     }
 
     /// Lists newest audit events with a caller-bounded limit.
@@ -4032,81 +3427,5 @@ impl PrivacyProductionGateStore {
         .fetch_one(self.store.pool())
         .await
         .map_err(PersistenceError::from)
-    }
-}
-
-/// Durable build-dispatch admission. Only the inserted caller may contact CI.
-impl PlatformMutationStore {
-    /// Atomically claims a build dispatch before any external effect.
-    pub async fn claim_release_build(
-        &self,
-        id: Uuid,
-        key: &str,
-        repository: &str,
-        workflow: &str,
-        branch: &str,
-        actor: Uuid,
-    ) -> Result<bool, PersistenceError> {
-        let result=sqlx::query("insert into control.release_build_requests(id,idempotency_key,repository,workflow,branch,actor_id,status) values($1,$2,$3,$4,$5,$6,'dispatching') on conflict do nothing")
-            .bind(id).bind(key).bind(repository).bind(workflow).bind(branch).bind(actor).execute(self.store.pool()).await?;
-        Ok(result.rows_affected() == 1)
-    }
-    /// Reads a durable dispatch by idempotency key.
-    pub async fn release_build_request(
-        &self,
-        key: &str,
-    ) -> Result<Option<Value>, PersistenceError> {
-        Ok(sqlx::query_scalar("select to_jsonb(r) - 'idempotency_key' from control.release_build_requests r where idempotency_key=$1")
-            .bind(key).fetch_optional(self.store.pool()).await?)
-    }
-    /// Lists recent build dispatch receipts.
-    pub async fn release_build_requests(&self) -> Result<Vec<Value>, PersistenceError> {
-        Ok(sqlx::query_scalar("select to_jsonb(r) - 'idempotency_key' from control.release_build_requests r order by created_at desc limit 100")
-            .fetch_all(self.store.pool()).await?)
-    }
-    /// Records a dispatch result or reconciled run identity.
-    pub async fn update_release_build(
-        &self,
-        id: Uuid,
-        status: &str,
-        run_id: Option<i64>,
-        error: Option<&str>,
-    ) -> Result<(), PersistenceError> {
-        sqlx::query("update control.release_build_requests set status=$2,run_id=coalesce($3,run_id),error=$4,updated_at=now() where id=$1 and status<>'linked'")
-            .bind(id).bind(status).bind(run_id).bind(error).execute(self.store.pool()).await?;
-        Ok(())
-    }
-}
-
-/// API-only admission and progress reads for the separate development build runner.
-impl PlatformMutationStore {
-    /// Inserts a durable build without updating a previously admitted command.
-    pub async fn enqueue_local_release_build(
-        &self,
-        id: Uuid,
-        key: &str,
-        workspace: &str,
-        actor: Uuid,
-    ) -> Result<(), PersistenceError> {
-        sqlx::query("insert into control.local_release_builds(id,idempotency_key,workspace,actor_id) values($1,$2,$3,$4) on conflict do nothing")
-            .bind(id).bind(key).bind(workspace).bind(actor).execute(self.store.pool()).await?;
-        Ok(())
-    }
-    /// Returns only public build fields for this workspace and idempotency key.
-    pub async fn local_release_build(
-        &self,
-        key: &str,
-        workspace: &str,
-    ) -> Result<Option<Value>, PersistenceError> {
-        Ok(sqlx::query_scalar("select (to_jsonb(b)-'idempotency_key'-'actor_id') || jsonb_build_object('source','local') from control.local_release_builds b where idempotency_key=$1 and workspace=$2")
-            .bind(key).bind(workspace).fetch_optional(self.store.pool()).await?)
-    }
-    /// Lists at most one hundred recent builds for the fixed configured workspace.
-    pub async fn local_release_builds(
-        &self,
-        workspace: &str,
-    ) -> Result<Vec<Value>, PersistenceError> {
-        Ok(sqlx::query_scalar("select (to_jsonb(b)-'idempotency_key'-'actor_id') || jsonb_build_object('source','local') from control.local_release_builds b where workspace=$1 order by created_at desc,id desc limit 100")
-            .bind(workspace).fetch_all(self.store.pool()).await?)
     }
 }

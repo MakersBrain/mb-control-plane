@@ -140,7 +140,6 @@ mod tests {
             statuses("/v1/invitations/{id}", "delete"),
             BTreeSet::from(["202".into(), "204".into()])
         );
-        assert!(statuses("/v1/platform/releases/{id}/retry-failed-tenants", "post").is_empty());
         let serialized = serde_json::to_string(&contract).unwrap();
         assert!(!serialized.contains("Reserved compatibility response"));
     }
@@ -192,11 +191,6 @@ mod tests {
                 .get("requestBody")
                 .is_none(),
             "bodyless commands must not advertise a generic JSON body"
-        );
-        assert!(
-            contract["paths"]["/v1/platform/releases/{id}/preflight"]["post"]
-                .get("requestBody")
-                .is_none()
         );
     }
 

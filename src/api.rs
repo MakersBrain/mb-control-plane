@@ -228,8 +228,6 @@ impl AppState {
         control_persistence::migrate_embedded_registry(&store).await?;
         let tenant_store = TenantStore::connect(database_url).await?;
         let config = control_api::config::ApiStateConfig {
-            release_ci: None,
-            local_release_builds: Default::default(),
             public_origin: "https://app.example.test"
                 .parse()
                 .expect("test public origin"),
@@ -294,7 +292,7 @@ impl AppState {
         auth: Arc<Authenticator>,
         invitation_verifier: Arc<InvitationVerifier>,
     ) -> anyhow::Result<Self> {
-        let mut transport = control_api::transport::ApiTransportConfig::from_startup_inputs(
+        let transport = control_api::transport::ApiTransportConfig::from_startup_inputs(
             config.deployment_driver_url.clone(),
             config.deployment_driver_socket.as_deref(),
             config.deployment_driver_token,
@@ -302,12 +300,6 @@ impl AppState {
             config.extraction_broker_token,
             config.request_timeout,
         )?;
-        transport.local_release_builds = config.local_release_builds;
-        transport.release_ci = config
-            .release_ci
-            .map(control_api::release_ci::ReleaseCi::new)
-            .transpose()
-            .map_err(anyhow::Error::msg)?;
         Ok(Self {
             store,
             tenant_store,

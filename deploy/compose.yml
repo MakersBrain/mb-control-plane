@@ -378,7 +378,7 @@ services:
     image: mb-control:local
     build: {context: ..}
     user: "0:0"
-    command: ["/usr/local/bin/control-container-driver"]
+    command: ["/usr/local/bin/control-driver"]
     environment:
       DRIVER_LISTEN: 0.0.0.0:8080
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
@@ -386,7 +386,6 @@ services:
       OTEL_TRACES_SAMPLER_ARG: ${OTEL_TRACES_SAMPLER_ARG:-0.1}
       DRIVER_TOKEN: "@/run/secrets/deployment_driver_token"
       DRIVER_PRIVACY_TOKEN: "@/run/secrets/privacy_driver_token"
-      DRIVER_BACKEND: docker
       DRIVER_RUNTIME_SOCKET: /var/run/docker.sock
       DRIVER_DATABASE_URL: "@/run/secrets/control_driver_database_url"
       DRIVER_POSTGRES_ADMIN_URL: "@/run/secrets/postgres_admin_database_url"
@@ -395,7 +394,6 @@ services:
       DRIVER_POSTGRES_CA_SOURCE: ${DRIVER_POSTGRES_CA_SOURCE:-}
       DRIVER_ODOO_POSTGRES_PASSWORD: "@/run/secrets/odoo_postgres_password"
       DRIVER_ODOO_BRIDGE_TOKEN: "@/run/secrets/odoo_bridge_token"
-      DRIVER_EXTENSION_HELPER_IMAGE: mb-control:local
       DRIVER_POSTGRES_IMAGE: postgres:17-alpine@sha256:742f40ea20b9ff2ff31db5458d127452988a2164df9e17441e191f3b72252193
       DRIVER_PAPERLESS_IMAGE: mb-control-paperless:local
       DRIVER_WORKSPACE_NAMESPACE: ${WORKSPACE_DOCKER_NAMESPACE:-mb-control}
@@ -418,8 +416,8 @@ services:
       BACKUP_AGE_IDENTITY_FILE: ${BACKUP_AGE_IDENTITY_FILE:-}
       BACKUP_ENCRYPTION_KEY_ID: ${BACKUP_ENCRYPTION_KEY_ID:-}
       BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-}
-      DRIVER_REDIS_ADDRESS: redis:6379
-      DRIVER_REDIS_ADMIN_ADDRESS: redis:6379
+      # Each workshop with Paperless gets its own Redis container from this image.
+      DRIVER_REDIS_IMAGE: redis:7-alpine
       DRIVER_SECRET_ROOT: /run/mb-secrets
       DRIVER_ODOO_CLIENT_SECRET_ROOT: /run/mb-odoo-client-secrets
       DRIVER_PAPERLESS_CLIENT_SECRET_ROOT: /run/mb-paperless-client-secrets
@@ -465,8 +463,6 @@ services:
     depends_on:
       postgres: {condition: service_healthy}
       control-migrate: {condition: service_completed_successfully}
-      odoo: {condition: service_started}
-      redis: {condition: service_healthy}
       tenant-gateway: {condition: service_started}
       rauthy: {condition: service_started}
       backup-image: {condition: service_completed_successfully}
@@ -594,11 +590,6 @@ services:
       CONTROL_DATABASE_URL: "@/run/secrets/control_release_database_url"
       CONTROL_DEPLOYMENT_DRIVER_URL: ${DEPLOYMENT_DRIVER_URL}
       CONTROL_DEPLOYMENT_DRIVER_TOKEN: "@/run/secrets/deployment_driver_token"
-      CONTROL_RELEASE_COSIGN_EXECUTABLE: /usr/local/bin/cosign
-      CONTROL_RELEASE_ORAS_EXECUTABLE: /usr/local/bin/oras
-      CONTROL_RELEASE_COSIGN_OIDC_ISSUER: https://token.actions.githubusercontent.com
-      CONTROL_RELEASE_COSIGN_IDENTITY: https://github.com/MakersBrain/mb-odoo-addons/.github/workflows/release.yml@refs/heads/main
-      CONTROL_RELEASE_COSIGN_REPOSITORY: MakersBrain/mb-odoo-addons
     secrets: [control_release_database_url, deployment_driver_token]
 
   worker-privacy:
@@ -634,44 +625,6 @@ services:
       CONTROL_BACKUP_SCHEDULER_ENABLED: ${CONTROL_BACKUP_SCHEDULER_ENABLED:-false}
     secrets: [control_backup_database_url, deployment_driver_token]
 
-  odoo:
-    # Development-only raw-addon fixture. PASSWORD_FILE is accepted here even
-    # though the official entrypoint expands it into argv; release runtimes use
-    # the driver's protected complete ODOO_RC instead.
-    image: odoo:19@sha256:94a4f480b8039dc9ca2bca9e77e59f97d3311f66e2aad663cf2670be9c66d4ea
-    container_name: ${WORKSPACE_DOCKER_NAMESPACE:-mb-control}-shared-odoo
-    read_only: true
-    environment:
-      HOST: postgres
-      PORT: "5432"
-      USER: odoo
-      PASSWORD_FILE: /run/secrets/odoo_postgres_password
-      MB_CONTROL_BRIDGE_TOKEN_FILE: /run/secrets/odoo_bridge_token
-      MB_CONTROL_API_URL: http://control-api:8080
-      MB_ODOO_CLIENT_TOKEN_ROOT: /run/mb-odoo-client-secrets
-      MB_CARRIER_CONTROL_TOKEN_ROOT: /run/mb-odoo-client-secrets
-      PYTHONPATH: /opt/mb-extension/python
-    command: ["odoo", "--no-database-list", "--addons-path=/opt/mb-extension/addons,/usr/lib/python3/dist-packages/odoo/addons", "--load=base,web,mb_dbfilter_gateway", "--proxy-mode"]
-    volumes:
-      - odoo-data:/var/lib/odoo
-      - odoo-client-secrets:/run/mb-odoo-client-secrets:ro
-      - ../../mb-odoo-addons/addons:/opt/mb-extension/addons:ro
-    tmpfs:
-      - /tmp:rw,noexec,nosuid,size=64m
-      - /var/run/odoo:rw,noexec,nosuid,size=16m
-    secrets: [odoo_postgres_password, odoo_bridge_token]
-    depends_on:
-      postgres: {condition: service_healthy}
-      control-migrate: {condition: service_completed_successfully}
-    restart: unless-stopped
-
-  redis:
-    image: redis:7-alpine
-    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory-policy", "noeviction"]
-    volumes: ["shared-redis:/data"]
-    healthcheck: {test: ["CMD", "redis-cli", "ping"], interval: 5s, timeout: 3s, retries: 20}
-    restart: unless-stopped
-
   gateway-route-reset:
     image: nginx:1.29-alpine
     entrypoint: ["/bin/sh", "/usr/local/bin/gateway-route-reset.sh"]
@@ -689,7 +642,6 @@ services:
     ports: ["127.0.0.1:${ODOO_HTTP_PORT:-8169}:8080"]
     depends_on:
       gateway-route-reset: {condition: service_completed_successfully}
-      odoo: {condition: service_started}
       control-migrate: {condition: service_completed_successfully}
     restart: unless-stopped
 
@@ -775,8 +727,6 @@ volumes:
     name: ${WORKSPACE_DOCKER_NAMESPACE:-mb-control}-rauthy-bootstrap
   odoo-data:
     name: ${WORKSPACE_DOCKER_NAMESPACE:-mb-control}-odoo-data
-  shared-redis:
-    name: ${WORKSPACE_DOCKER_NAMESPACE:-mb-control}-redis-data
   tenant-routes:
     name: ${WORKSPACE_DOCKER_NAMESPACE:-mb-control}-tenant-routes
   tenant-secrets:

@@ -7,7 +7,7 @@ use super::{LeasedOperation, PersistenceError, WorkshopTransaction, service_inst
 
 /// One durable route projection prepared within a tenant transaction.
 pub struct RouteProjection {
-    /// Driver request payload containing generation evidence.
+    /// Driver request payload describing the projection.
     pub payload: Value,
     /// Monotonic route generation.
     pub generation: i64,
@@ -60,32 +60,12 @@ pub async fn lock_current_operation(
     current.map(|_| ()).ok_or(IntegrationError::UnknownOutcome)
 }
 
-/// Locks the exact operation followed by its route-projection head.
+/// Locks the exact operation that is about to change this workshop's route.
 pub async fn lock_authority(
     transaction: &mut WorkshopTransaction<'_>,
     operation: &LeasedOperation,
 ) -> Result<(), IntegrationError> {
-    lock_current_operation(transaction, operation).await?;
-    match sqlx::query_scalar::<_, i64>("select control.lock_workshop_route_projection($1,$2,$3,$4)")
-        .bind(operation.id)
-        .bind(operation.attempt)
-        .bind(&operation.leased_by)
-        .bind(transaction.workshop_id())
-        .fetch_one(&mut **transaction)
-        .await
-    {
-        Ok(_) => Ok(()),
-        Err(error)
-            if error
-                .as_database_error()
-                .and_then(|error| error.code())
-                .as_deref()
-                == Some("55000") =>
-        {
-            Err(IntegrationError::UnknownOutcome)
-        }
-        Err(_) => Err(IntegrationError::Unavailable),
-    }
+    lock_current_operation(transaction, operation).await
 }
 
 /// Materializes a present route projection under the held route authority.
@@ -128,45 +108,33 @@ pub async fn materialize_tombstone(
 
 async fn persist_projection(
     transaction: &mut WorkshopTransaction<'_>,
-    operation: &LeasedOperation,
+    _operation: &LeasedOperation,
     projection: Value,
     tombstone: bool,
     odoo: Option<super::service_instances::ServiceEndpoint>,
 ) -> Result<RouteProjection, IntegrationError> {
-    let digest = format!(
+    let projection_digest = format!(
         "sha256:{:x}",
         Sha256::digest(
             serde_jcs::to_vec(&projection).map_err(|_| IntegrationError::ContractDrift)?
         )
     );
-    let function = if tombstone {
-        "select outcome,generation,projection_digest,projection from control.materialize_workshop_route_tombstone($1,$2,$3,$4,$5,$6)"
-    } else {
-        "select outcome,generation,projection_digest,projection from control.materialize_workshop_route_projection($1,$2,$3,$4,$5,$6)"
-    };
-    let row = sqlx::query_as::<_, (String, Option<i64>, Option<String>, Option<Value>)>(function)
-        .bind(operation.id)
-        .bind(operation.attempt)
-        .bind(&operation.leased_by)
-        .bind(transaction.workshop_id())
-        .bind(&projection)
-        .bind(&digest)
-        .fetch_one(&mut **transaction)
-        .await
-        .map_err(|_| IntegrationError::Unavailable)?;
-    let (generation, projection_digest, mut stored) = match row.0.as_str() {
-        "created" | "reused" => (
-            row.1.ok_or(IntegrationError::ContractDrift)?,
-            row.2.ok_or(IntegrationError::ContractDrift)?,
-            row.3.ok_or(IntegrationError::ContractDrift)?,
-        ),
-        "upstream_lease_lost" | "digest_conflict" => return Err(IntegrationError::UnknownOutcome),
-        _ => return Err(IntegrationError::ContractDrift),
-    };
-    if generation <= 0 || projection_digest != digest || stored != projection {
-        return Err(IntegrationError::ContractDrift);
-    }
-    let object = stored
+    // The gateway renders every present route from control.gateway_routes; this
+    // row only records whether the workshop is routed at all. The generation
+    // keeps driver idempotency keys distinct across successive changes.
+    let generation = sqlx::query_scalar::<_, i64>(
+        "insert into control.workshop_routes(workshop_id,present) values($1,$2)
+         on conflict(workshop_id) do update
+            set present=excluded.present,generation=control.workshop_routes.generation+1,updated_at=now()
+         returning generation",
+    )
+    .bind(transaction.workshop_id())
+    .bind(!tombstone)
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(|_| IntegrationError::Unavailable)?;
+    let mut payload = projection;
+    let object = payload
         .as_object_mut()
         .ok_or(IntegrationError::ContractDrift)?;
     object.insert("route_generation".into(), json!(generation));
@@ -181,7 +149,7 @@ async fn persist_projection(
         "present"
     };
     Ok(RouteProjection {
-        payload: stored,
+        payload,
         generation,
         projection_digest,
         disposition,

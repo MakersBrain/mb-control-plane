@@ -6,8 +6,7 @@ schema, Rauthy verification, Paperless/Azure/Odoo adapters, container builds,
 and the machine-readable deployment contract. It does not import source code
 or runtime files from sibling repositories.
 
-See the [current architecture](docs/CONTROL-PLANE-ARCHITECTURE.md), the
-[gated roadmap](docs/CONTROL-PLANE-ROADMAP.md), and the
+See the [current architecture](docs/CONTROL-PLANE-ARCHITECTURE.md) and the
 [database identity runbook](docs/database-identities.md). The reconstructed
 [hardening baseline and tenant-isolation threat model](docs/CONTROL-PLANE-HARDENING-BASELINE.md)
 links the drift-checked public/internal route inventory.
@@ -304,6 +303,4 @@ Paperless for manual handling and do not consume an Azure request.
 
 See [BACKUP-RESTORE.md](docs/BACKUP-RESTORE.md) for paired recovery,
 [`CONTROL-PLANE-ARCHITECTURE.md`](docs/CONTROL-PLANE-ARCHITECTURE.md) for
-verified current state and
-[`CONTROL-PLANE-ROADMAP.md`](docs/CONTROL-PLANE-ROADMAP.md) for incomplete
-capabilities and release gates.
+verified current state.

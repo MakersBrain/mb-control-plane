@@ -45,12 +45,6 @@ pub mod api_workshops;
 pub mod backup_scheduler;
 /// Webshop custom-domain reconciliation persistence workflows.
 pub mod domains;
-/// Read-only PostgreSQL executor-quiescence observations.
-pub mod driver_executor_quiescence;
-/// Durable forward-only fleet-release reconciliation workflows.
-pub mod driver_fleet_reconciliation;
-/// Read-only fleet reconciliation state and fenced completion.
-pub mod driver_fleet_reconciliation_state;
 /// Composed persistence capabilities retained by driver application state.
 pub mod driver_persistence;
 /// Administrative PostgreSQL workflows owned by the deployment driver.
@@ -61,31 +55,8 @@ pub mod driver_privacy_export;
 pub mod driver_recovery;
 /// Restore fencing and restored-database content checks for the driver.
 pub mod driver_recovery_content;
-/// Read-only Odoo database identity verification for release workflows.
-pub mod driver_release_database_identity;
-/// Durable shared-runtime release operation authority.
-pub mod driver_release_operation;
-/// Certified pre-upgrade abort and prior database access restoration.
-pub mod driver_release_preupgrade_abort;
-pub mod driver_release_publication;
-/// Immutable fleet-release overlay retention claims and completion.
-pub mod driver_release_retention;
-/// Durable interrupted immutable release-route recovery.
-pub mod driver_release_route_recovery;
-/// Read-only fleet-release runtime observation queries.
-pub mod driver_release_runtime_observation;
-/// Full verified backup restoration for failed release upgrades.
-pub mod driver_release_verified_restore;
-/// Durable normal route-set publication workflow.
-pub mod driver_route_set_publication;
-/// Durable recovery claims and decisions for interrupted route-set publication.
-pub mod driver_route_set_recovery;
-/// Durable recovery route-set publication admission and completion.
-pub mod driver_route_set_recovery_publication;
-/// Immutable route-set generation retention claims and completion.
-pub mod driver_route_set_retention;
-/// Durable startup route-set publication and interrupted recovery.
-pub mod driver_route_set_startup_publication;
+/// Gateway routes, maintenance flags and Odoo release lookups for the driver.
+pub mod driver_routes;
 /// Durable service-runtime facts used by deployment orchestration.
 pub mod driver_services;
 /// Durable email-delivery persistence workflows.
@@ -159,7 +130,7 @@ pub struct W3cTraceContext {
 }
 
 /// Identifier of the newest migration embedded in this crate.
-pub const EMBEDDED_SCHEMA_RELEASE: &str = "0082_release_execution_contract";
+pub const EMBEDDED_SCHEMA_RELEASE: &str = "0083_simple_routes_and_releases";
 
 #[derive(Clone)]
 /// Unscoped control-plane database capability.
@@ -376,185 +347,6 @@ pub enum MigrationError {
     /// Stored entries do not exactly match the supplied registry.
     #[error("capability registry entries do not match the supplied registry")]
     RegistryContentMismatch,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-/// Result of activating the first application release in an empty fleet.
-pub struct InitialReleaseActivation {
-    /// Runtime slot activated for the release.
-    pub slot: String,
-    /// New release row version.
-    pub version: i64,
-    /// Whether an already-active release was validated and returned.
-    pub replayed: bool,
-}
-
-#[derive(Debug, Error)]
-/// Failure to activate the first application release.
-pub enum InitialReleaseActivationError {
-    /// Preconditions or compare-and-set state did not match.
-    #[error("{0}")]
-    Conflict(&'static str),
-    /// The bounded persistence request failed.
-    #[error(transparent)]
-    Database(#[from] PersistenceError),
-}
-
-/// Atomically activates a prepared initial release after validating evidence.
-pub async fn activate_initial_release(
-    tx: &mut Transaction<'_, Postgres>,
-    release_id: &str,
-) -> Result<InitialReleaseActivation, InitialReleaseActivationError> {
-    let release = sqlx::query_as::<_, (String, i64, i32, String, String, String)>(
-        "select status,version,(manifest->>'capability_registry_version')::integer,
-                odoo_subject_digest,extension_subject_digest,manifest_digest
-         from control.application_releases where id=$1 for update",
-    )
-    .bind(release_id)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(PersistenceError::from)?
-    .ok_or(InitialReleaseActivationError::Conflict(
-        "initial application release was not found",
-    ))?;
-    if release.0 == "active" {
-        let active_slot = sqlx::query_as::<_, (String, String, String, String, Value)>(
-            "select slot,odoo_subject_digest,extension_subject_digest,pair_qualification_digest,evidence from control.runtime_release_slots
-             where runtime_key='shared-odoo' and release_id=$1 and state='active'
-               and activated_at is not null",
-        )
-        .bind(release_id)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(PersistenceError::from)?
-        .ok_or(InitialReleaseActivationError::Conflict(
-            "active initial release has no active runtime slot",
-        ))?;
-        validate_initial_slot_evidence(
-            release_id,
-            &release.3,
-            &release.4,
-            &release.5,
-            &active_slot,
-        )?;
-        return Ok(InitialReleaseActivation {
-            slot: active_slot.0,
-            version: release.1,
-            replayed: true,
-        });
-    }
-    if release.0 != "prepared" {
-        return Err(InitialReleaseActivationError::Conflict(
-            "release preflight must be prepared before initial activation",
-        ));
-    }
-    let empty_fleet =
-        sqlx::query_scalar::<_, bool>("select control.lock_initial_release_bootstrap()")
-            .fetch_one(&mut **tx)
-            .await
-            .map_err(PersistenceError::from)?;
-    if !empty_fleet {
-        return Err(InitialReleaseActivationError::Conflict(
-            "initial release activation requires a completely empty fleet",
-        ));
-    }
-    let active_registry =
-        sqlx::query_scalar::<_, Option<i32>>("select control.lock_active_capability_registry()")
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(PersistenceError::from)?
-            .ok_or(InitialReleaseActivationError::Conflict(
-                "there is no active capability registry",
-            ))?;
-    let active_registry = active_registry.ok_or(InitialReleaseActivationError::Conflict(
-        "there is no active capability registry",
-    ))?;
-    if active_registry != release.2 {
-        return Err(InitialReleaseActivationError::Conflict(
-            "release capability registry does not match the active registry",
-        ));
-    }
-    let prepared_slot = sqlx::query_as::<_, (String, String, String, String, Value)>(
-        "select slot,odoo_subject_digest,extension_subject_digest,pair_qualification_digest,evidence from control.runtime_release_slots
-         where runtime_key='shared-odoo' and release_id=$1 and state='prepared'
-           and started_at is not null and verified_at is not null",
-    )
-    .bind(release_id)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(PersistenceError::from)?
-    .ok_or(InitialReleaseActivationError::Conflict(
-        "initial release has no verified prepared runtime slot",
-    ))?;
-    validate_initial_slot_evidence(
-        release_id,
-        &release.3,
-        &release.4,
-        &release.5,
-        &prepared_slot,
-    )?;
-    let slot_changed =
-        sqlx::query_scalar::<_, i64>("select control.activate_prepared_initial_slot($1,$2)")
-            .bind(release_id)
-            .bind(&prepared_slot.0)
-            .fetch_one(&mut **tx)
-            .await
-            .map_err(PersistenceError::from)?;
-    let release_changed = sqlx::query(
-        "update control.application_releases set status='active',version=version+1
-         where id=$1 and status='prepared'",
-    )
-    .bind(release_id)
-    .execute(&mut **tx)
-    .await
-    .map_err(PersistenceError::from)?
-    .rows_affected();
-    if slot_changed != 1 || release_changed != 1 {
-        return Err(InitialReleaseActivationError::Conflict(
-            "initial release activation lost its compare-and-set",
-        ));
-    }
-    Ok(InitialReleaseActivation {
-        slot: prepared_slot.0,
-        version: release.1 + 1,
-        replayed: false,
-    })
-}
-
-fn validate_initial_slot_evidence(
-    release_id: &str,
-    odoo_subject_digest: &str,
-    extension_subject_digest: &str,
-    manifest_digest: &str,
-    slot: &(String, String, String, String, Value),
-) -> Result<(), InitialReleaseActivationError> {
-    if slot.1 != odoo_subject_digest
-        || slot.2 != extension_subject_digest
-        || slot.4.get("release_id").and_then(Value::as_str) != Some(release_id)
-        || slot.4.get("odoo_subject_digest").and_then(Value::as_str) != Some(odoo_subject_digest)
-        || slot
-            .4
-            .get("extension_subject_digest")
-            .and_then(Value::as_str)
-            != Some(extension_subject_digest)
-        || slot
-            .4
-            .get("pair_qualification_digest")
-            .and_then(Value::as_str)
-            != Some(slot.3.as_str())
-        || slot.4.get("manifest_digest").and_then(Value::as_str) != Some(manifest_digest)
-        || slot.4.get("provenance_verified").and_then(Value::as_bool) != Some(true)
-        || slot
-            .4
-            .get("runtime_inspection_verified")
-            .and_then(Value::as_bool)
-            != Some(true)
-    {
-        return Err(InitialReleaseActivationError::Conflict(
-            "prepared runtime slot is missing release-integrity evidence",
-        ));
-    }
-    Ok(())
 }
 
 impl TenantStore {
@@ -1217,14 +1009,6 @@ mod tests {
         assert!(!error.to_string().contains(SENTINEL));
         assert!(!format!("{error:?}").contains(SENTINEL));
 
-        let activation = InitialReleaseActivationError::Database(error);
-        assert!(!activation.to_string().contains(SENTINEL));
-        assert!(!format!("{activation:?}").contains(SENTINEL));
-        let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&activation);
-        while let Some(error) = source {
-            assert!(!error.to_string().contains(SENTINEL));
-            source = error.source();
-        }
         for error in [
             MigrationError::Persistence(PersistenceError::Unavailable),
             MigrationError::EmbeddedMigration,

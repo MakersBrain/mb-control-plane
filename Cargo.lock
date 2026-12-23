@@ -624,7 +624,6 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "control-domain",
- "control-driver-os",
  "control-extraction-client",
  "control-http-client",
  "control-odoo-client",

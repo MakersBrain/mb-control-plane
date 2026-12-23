@@ -1165,11 +1165,10 @@ impl WorkshopPersistence {
         .map_err(Into::into)
     }
 
-    /// Returns whether fleet activation currently fences workshop creation.
+    /// Returns whether a release upgrade currently fences workshop creation.
     async fn creation_is_fenced(&self) -> Result<bool, PersistenceError> {
         sqlx::query_scalar(
-            "select exists(select 1 from control.release_fleet_runs
-             where state in ('preflighting','preparing','paused','activating'))",
+            "select exists(select 1 from control.application_releases where status='upgrading')",
         )
         .fetch_one(self.store.pool())
         .await
@@ -1391,7 +1390,7 @@ impl WorkshopPersistence {
         let lifecycle_active = sqlx::query_scalar::<_, bool>(
             "select
                exists(select 1 from control.operations where workshop_id=$1 and kind='tenant.lifecycle' and state in ('pending','in_flight','awaiting_reconciliation'))
-               or exists(select 1 from control.tenant_release_adoptions where workshop_id=$1 and state in ('pending','isolating','backing_up','upgrading','verifying','prepared','failed','restoring'))",
+               or exists(select 1 from control.application_releases where status='upgrading')",
         )
         .bind(input.workshop_id)
         .fetch_one(&mut *tx)
@@ -2047,20 +2046,7 @@ async fn insert_workshop(
     .bind(time_zone)
     .fetch_optional(tx)
     .await
-    .map_err(|error| {
-        // The trigger holds the publication lock across the insert, so it also
-        // catches authority acquired after the request's fleet precheck.
-        if let sqlx::Error::Database(database) = &error
-            && database.code().as_deref() == Some("55000")
-            && database.message()
-                == "fleet membership is fenced by route-set publication authority"
-        {
-            return WorkshopWorkflowError::Conflict(
-                "new workshops are temporarily unavailable while platform routing is updating or awaiting recovery",
-            );
-        }
-        WorkshopWorkflowError::Persistence(PersistenceError::from(error))
-    })
+    .map_err(|error| WorkshopWorkflowError::Persistence(PersistenceError::from(error)))
 }
 
 /// Inserts the initial owner and returns its authority epoch.

@@ -376,24 +376,10 @@ async fn module_enable_is_atomic_replayable_and_revalidates_authority() {
     .await
     .expect("insert registry entries");
     sqlx::query(
-        "insert into control.application_releases(
-           id,source_commit,odoo_version,odoo_subject_digest,extension_subject_digest,
-           odoo_runtime,extension_bundle,pair_qualifications,manifest_digest,addon_versions,
-           compatibility,bridge_contract,schema_epoch,change_class,required_postconditions,
-           manifest,signature_bundle_ref,extension_signature_ref,sbom_ref,published_at,status,
-           publication_idempotency_key,publication_request_digest)
-         values($1,$2,'19.0',$3,$4,'{}','{}','[{}]',$5,'{}','{}','mb_control/v1',1,'A',
-                '[]',$6,'oci://signature','oci://extension-signature','oci://sbom',now(),
-                'active',$7,$8)",
+        "insert into control.application_releases(id,odoo_image,capability_registry_version,status)
+         values($1,'mb-odoo:test',1,'active')",
     )
     .bind(&release_id)
-    .bind("a".repeat(40))
-    .bind(digest('2'))
-    .bind(digest('3'))
-    .bind(digest('4'))
-    .bind(serde_json::json!({"release_id":release_id,"capability_registry_version":1}))
-    .bind(format!("publish-{release_id}"))
-    .bind(vec![8_u8; 32])
     .execute(fixture.store.pool())
     .await
     .expect("insert active release");
@@ -412,9 +398,8 @@ async fn module_enable_is_atomic_replayable_and_revalidates_authority() {
     .expect("insert database");
     sqlx::query(
         "insert into control.tenant_release_adoptions(
-           id,workshop_id,database_id,release_id,registry_version,state,target_schema_epoch,
-           activated_at)
-         values($1,$2,$3,$4,1,'active',1,now())",
+           id,workshop_id,database_id,release_id,registry_version)
+         values($1,$2,$3,$4,1)",
     )
     .bind(Uuid::new_v4())
     .bind(workshop_id)
@@ -1320,9 +1305,13 @@ async fn production_invite_revalidates_authority_then_replays_without_repeating_
 
 async fn creation_release_fixture(store: &Store, status: &str) -> String {
     let id = format!("odoo-2026.09.14-{}", Uuid::new_v4().simple());
-    let digest = format!("sha256:{}", Uuid::new_v4().simple().to_string().repeat(2));
-    sqlx::query("insert into control.application_releases(id,source_commit,odoo_version,odoo_subject_digest,extension_subject_digest,odoo_runtime,extension_bundle,pair_qualifications,manifest_digest,addon_versions,compatibility,bridge_contract,schema_epoch,change_class,required_postconditions,manifest,signature_bundle_ref,extension_signature_ref,sbom_ref,published_at,publication_idempotency_key,publication_request_digest,status,version) values($1,repeat('a',40),'19.0',$2,$2,'{}','{}','[{}]',$2,'{}','{}','mb_control/v1',1,'A','[]','{}','oci://signature','oci://extension-signature','oci://sbom',now(),$1,$3,$4,1)")
-        .bind(&id).bind(&digest).bind(vec![7_u8;32]).bind(status).execute(store.pool()).await.unwrap();
+    sqlx::query("insert into control.capability_registry_versions(version,source_digest,active) values(1,$1,true) on conflict do nothing")
+        .bind(format!("sha256:{}", "1".repeat(64)))
+        .execute(store.pool())
+        .await
+        .unwrap();
+    sqlx::query("insert into control.application_releases(id,odoo_image,capability_registry_version,status) values($1,'mb-odoo:test',1,$2)")
+        .bind(&id).bind(status).execute(store.pool()).await.unwrap();
     id
 }
 
@@ -1344,8 +1333,8 @@ async fn production_create_replays_exact_response_without_duplicate_tenant_or_op
         country_code: Some("FR".into()),
         time_zone: "Europe/Paris".into(),
     };
-    // Missing or merely prepared releases must leave no tenant or command behind.
-    for release_status in [None, Some("prepared")] {
+    // Missing or merely published releases must leave no tenant or command behind.
+    for release_status in [None, Some("published")] {
         if let Some(status) = release_status {
             creation_release_fixture(&fixture.store, status).await;
         }
@@ -1418,27 +1407,13 @@ async fn production_create_replays_exact_response_without_duplicate_tenant_or_op
 
 #[tokio::test]
 #[ignore = "requires CONTROL_TEST_ADMIN_URL with control_api role and creates a disposable database"]
-async fn workshop_creation_reports_route_publication_fence_and_rolls_back_command() {
+async fn workshop_creation_waits_for_a_release_upgrade_and_rolls_back_command() {
     use axum::response::IntoResponse;
 
     let fixture = fixture().await;
     creation_release_fixture(&fixture.store, "active").await;
     let actor = user(&fixture.store, "fenced-creator").await;
-    sqlx::raw_sql(
-        "insert into control.deployment_driver_operations
-             (idempotency_key,action,request_digest,safe_error)
-         values ('workshop-fence-test','release',repeat('a',64),'runtime_outcome_unknown');
-         update control.deployment_driver_resource_leases
-         set state='quarantined',authority_kind='release',fence_token=1,
-             driver_operation_id=(select id from control.deployment_driver_operations
-                                  where idempotency_key='workshop-fence-test'),
-             lease_owner=gen_random_uuid(),heartbeat_at=now(),quarantined_at=now(),
-             safe_error='runtime_outcome_unknown'
-         where resource_key='runtime/shared-odoo';",
-    )
-    .execute(fixture.store.pool())
-    .await
-    .expect("seed routing quarantine");
+    let upgrading = creation_release_fixture(&fixture.store, "upgrading").await;
 
     let admin_url = std::env::var("CONTROL_TEST_ADMIN_URL").expect("admin URL");
     let slash = admin_url.rfind('/').expect("database path");
@@ -1475,10 +1450,10 @@ async fn workshop_creation_reports_route_publication_fence_and_rolls_back_comman
     .await
     {
         Err(error) => error,
-        Ok(_) => panic!("quarantined routing must block creation"),
+        Ok(_) => panic!("a release upgrade in progress must block creation"),
     };
     assert!(
-        matches!(error, WorkshopError::Conflict(message) if message.contains("platform routing"))
+        matches!(error, WorkshopError::Conflict(message) if message.contains("active fleet release"))
     );
     assert_eq!(
         error.into_response().status(),
@@ -1493,15 +1468,11 @@ async fn workshop_creation_reports_route_publication_fence_and_rolls_back_comman
     .expect("check rollback");
     assert_eq!(counts, (0, 0));
 
-    sqlx::query(
-        "update control.deployment_driver_resource_leases
-         set state='idle',authority_kind=null,driver_operation_id=null,lease_owner=null,
-             heartbeat_at=null,quarantined_at=null,safe_error=null
-         where resource_key='runtime/shared-odoo'",
-    )
-    .execute(fixture.store.pool())
-    .await
-    .expect("finish routing recovery");
+    sqlx::query("update control.application_releases set status='failed' where id=$1")
+        .bind(&upgrading)
+        .execute(fixture.store.pool())
+        .await
+        .expect("finish the release upgrade");
     let result = create_workshop(
         &state,
         actor,

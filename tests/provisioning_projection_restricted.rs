@@ -36,14 +36,13 @@ async fn provisioning_role_records_routes_and_finalizes_owner_reconciliation() {
         .unwrap();
     assert_eq!(role, "control_provisioning_worker");
     let release = "odoo-2026.09.14-aaaaaaaaaaaa";
-    let digest = format!("sha256:{}", "a".repeat(64));
     let registry: i32 =
         sqlx::query_scalar("select version from control.capability_registry_versions where active")
             .fetch_one(store.pool())
             .await
             .unwrap();
-    sqlx::query("insert into control.application_releases(id,source_commit,odoo_version,odoo_subject_digest,extension_subject_digest,odoo_runtime,extension_bundle,pair_qualifications,manifest_digest,addon_versions,compatibility,bridge_contract,schema_epoch,change_class,required_postconditions,manifest,signature_bundle_ref,extension_signature_ref,sbom_ref,published_at,publication_idempotency_key,publication_request_digest,status) values($1,repeat('a',40),'19.0',$2,$2,'{}','{}','[{}]',$2,'{}','{}','mb_control/v1',1,'A','[]',$3,'oci://signature','oci://extension-signature','oci://sbom',now(),$1,$4,'active')")
-        .bind(release).bind(&digest).bind(json!({"capability_registry_version":registry})).bind(vec![7_u8;32]).execute(store.pool()).await.unwrap();
+    sqlx::query("insert into control.application_releases(id,odoo_image,capability_registry_version,status) values($1,'mb-odoo:test',$2,'active')")
+        .bind(release).bind(registry).execute(store.pool()).await.unwrap();
     let workshop = Uuid::new_v4();
     let other = Uuid::new_v4();
     let owner = Uuid::new_v4();
@@ -107,7 +106,6 @@ async fn provisioning_role_records_routes_and_finalizes_owner_reconciliation() {
         .expect("record verified driver service");
         worker_application::record_provisioned_database(
             &mut transaction,
-            &operation,
             &database_ref,
             hostname,
             &response,
