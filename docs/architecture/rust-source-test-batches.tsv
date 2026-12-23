@@ -1,4 +1,0 @@
-# File-exclusive partition of every owner remaining in rust-source-scan-allowlist.tsv.
-# Classes: E effects, P PostgreSQL, T tracing, D dependency/module, B behavior,
-# F filesystem, C compiler capability, R retirement.
-source	classes	owner	replacement_tranche

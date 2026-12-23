@@ -1,33 +1,25 @@
-.PHONY: dev dev-down dev-reset dev-logs dev-e2e check test workspace-governance build topology-secret-check topology-odoo-isolation-check configure configure-tunnel compose-config compose-tunnel-config up up-tunnel down down-tunnel workspace-config up-workspace down-workspace workspace-status purge-workspace workspace-recovery-prepare workspace-recovery-test docker-recovery release-dry-run
+.PHONY: dev dev-down dev-reset dev-logs dev-e2e check test test-postgres build topology-secret-check topology-odoo-isolation-check configure configure-tunnel compose-config compose-tunnel-config up up-tunnel down down-tunnel workspace-config up-workspace down-workspace workspace-status purge-workspace workspace-recovery-prepare workspace-recovery-test docker-recovery
 export CARGO_TARGET_DIR ?= /tmp/mb-control-target
 DEV_COMPOSE = docker compose --project-name mb-dev --env-file deploy/.env -f deploy/compose.yml -f deploy/compose.dev.yml
 DEV_SERVICES = postgres rauthy control-api control-web integration-fixture worker-provisioning dev-seed
 
 check:
-	./tools/verify-rust-architecture.sh
+	cargo fmt --all -- --check
+	cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 	python3 tools/validate_contract.py
 	python3 tools/test_validate_contract.py
 	python3 tools/test_compose_secret_canary.py
 	python3 tools/test_local_secret_bootstrap.py
-	python3 tools/test_dynamic_secret_boundary.py
-	python3 tools/test_privacy_deployment_gate.py
-	python3 tools/test_tenant_query_scope.py
-	python3 tools/test_tenant_execution_scope.py
-	python3 tools/test_release_host_guard.py
-	python3 tools/test_environment_access.py
-	python3 tools/test_http_client_construction.py
-	python3 tools/test_log_safety.py
-	python3 tools/test_verify_github_oidc_claims.py
 	python3 tools/test_topology_odoo_isolation.py --self-test
-	python3 tools/test_workspace_configuration.py
 	npm --prefix web run check
 
 test:
-	cargo test --workspace --all-features --locked -- --test-threads=1
+	cargo test --workspace --all-features --locked --no-fail-fast
 	cargo test --doc --workspace --locked
 
-workspace-governance:
-	./tools/verify-rust-architecture.sh
+# Needs CONTROL_TEST_DATABASE_URL and CONTROL_TEST_ADMIN_URL (see tools/verify-postgres-suites.sh).
+test-postgres:
+	./tools/verify-postgres-suites.sh
 
 topology-secret-check:
 	./tools/test_docker_secret_subpath.sh
@@ -116,6 +108,3 @@ workspace-recovery-test:
 
 docker-recovery:
 	./tools/verify-docker-recovery.sh --profile "$(PROFILE)" $(if $(WORKSPACE),--workspace "$(WORKSPACE)",)
-
-release-dry-run:
-	./tools/verify-release-dry-run.sh

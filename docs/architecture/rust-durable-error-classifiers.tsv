@@ -1,6 +1,0 @@
-# Each row binds a closed durable error enum to the source block that must classify every variant.
-# classifier_anchor is an exact, stable prefix; the checker follows it to the next balanced brace block.
-enum	definition	classifier	classifier_anchor
-OperationStoreError	crates/control-persistence/src/lib.rs	crates/control-worker/src/operation_policy.rs	impl From<OperationStoreError> for OperationExecutionError
-CheckpointSaveError	crates/control-persistence/src/lib.rs	crates/control-worker/src/operation_policy.rs	impl From<CheckpointSaveError> for OperationExecutionError
-OperationExecutionError	crates/control-worker/src/operation_policy.rs	crates/control-worker/src/operation_policy.rs	pub fn operation_disposition(

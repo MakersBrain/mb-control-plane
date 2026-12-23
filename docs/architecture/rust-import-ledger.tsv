@@ -1,9 +1,0 @@
-# Exact lexical crate::<root> imports in the three application families.
-# Application-owned destinations deliberately avoid inventing a generic common crate.
-application	root_import	destination	prerequisite	scope	class
-control-api	api	control-api	R2	production	process-composition
-control-api	api_error	control-api	R2	production	process-composition
-control-api	error_reporting	control-api	R2	production	application-integration-adapter
-control-api	openapi	control-api	R2	production	application-integration-adapter
-control-api	telemetry	control-api	R2	production	application-integration-adapter
-control-api	test_tracing	control-api	R2	development-only	test-infrastructure

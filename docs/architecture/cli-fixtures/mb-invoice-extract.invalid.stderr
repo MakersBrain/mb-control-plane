@@ -1,5 +1,0 @@
-error: unexpected argument '--definitely-invalid' found
-
-Usage: mb-invoice-extract [OPTIONS] <COMMAND>
-
-For more information, try '--help'.

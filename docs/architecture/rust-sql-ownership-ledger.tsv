@@ -1,4 +1,0 @@
-# File-level upper-bound inventory. Each row is exact: the checker detects sqlx query constructors.
-# "mixed" means inline fixtures must be separated from production capability SQL during extraction.
-source	destination	vertical	tranche	scope
-src/api/routes.rs	control-persistence	api-route-fixtures	R2	mixed
