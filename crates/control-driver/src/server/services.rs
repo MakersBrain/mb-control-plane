@@ -151,6 +151,7 @@ pub(super) async fn ensure_odoo_database(
     state: &DriverState,
     database_ref: &str,
     tenant_key: &str,
+    progress: OperationProgress,
 ) -> Result<(), DriverError> {
     let bridge_token = secret_value(&state.config.odoo_bridge_token_path, 65_536)
         .map_err(DriverError::internal)?;
@@ -163,30 +164,31 @@ pub(super) async fn ensure_odoo_database(
     if docker_container_exists(state, &container).await? {
         let _ = docker_delete_container(state, &container).await;
     }
-    run_docker_job_with_secrets(
-        state,
-        &container,
-        json!({
-            "Image":image,
-            "Cmd":["odoo","--database",database_ref,"--stop-after-init","--no-http","--no-database-list",super::release::ODOO_ADDONS_PATH_ARG,"--init=mb_control_bridge,mb_brand,mb_workshop_pos,l10n_fr_micro_enterprise","--update=mb_control_bridge","--without-demo=all"],
-            "Env":[
-                format!("MB_ODOO_DATABASE={database_ref}"),
-                format!("HOST={}",state.config.postgres_host),
-                format!("PORT={}",state.config.postgres_port),
-                "USER=odoo",
-                "ODOO_RC=/run/mb-job-secrets/odoo.conf",
-                "MB_CONTROL_BRIDGE_TOKEN_FILE=/run/mb-job-secrets/bridge-token"
-            ],
-            "Labels":{"mb.kind":"odoo-init"},
-            "HostConfig":{"NetworkMode":state.config.docker_network,"ReadonlyRootfs":true,"CapDrop":["ALL"],"Tmpfs":{"/tmp":"rw,noexec,nosuid,size=64m","/var/run/odoo":"rw,noexec,nosuid,size=16m"},"Binds":[format!("{}:/var/lib/odoo",state.config.odoo_volume)]}
-        }),
-        &[
-            ("odoo.conf", &super::release::odoo_configuration(state, "odoo", &odoo_postgres_password)?),
-            ("bridge-token", bridge_token.as_str()),
+    let configuration = super::release::odoo_configuration(state, "odoo", &odoo_postgres_password)?;
+    let secrets = [
+        ("odoo.conf", configuration.as_str()),
+        ("bridge-token", bridge_token.as_str()),
+    ];
+    let body = json!({
+        "Image":image,
+        "Cmd":["odoo","--database",database_ref,"--stop-after-init","--no-http","--no-database-list",super::release::ODOO_ADDONS_PATH_ARG,"--init=mb_control_bridge,mb_brand,mb_workshop_pos,l10n_fr_micro_enterprise","--update=mb_control_bridge","--without-demo=all"],
+        "Env":[
+            format!("MB_ODOO_DATABASE={database_ref}"),
+            format!("HOST={}",state.config.postgres_host),
+            format!("PORT={}",state.config.postgres_port),
+            "USER=odoo",
+            "ODOO_RC=/run/mb-job-secrets/odoo.conf",
+            "MB_CONTROL_BRIDGE_TOKEN_FILE=/run/mb-job-secrets/bridge-token"
         ],
-    )
-    .await?;
-    Ok(())
+        "Labels":{"mb.kind":"odoo-init"},
+        "HostConfig":{"NetworkMode":state.config.docker_network,"ReadonlyRootfs":true,"CapDrop":["ALL"],"Tmpfs":{"/tmp":"rw,noexec,nosuid,size=64m","/var/run/odoo":"rw,noexec,nosuid,size=16m"},"Binds":[format!("{}:/var/lib/odoo",state.config.odoo_volume)]}
+    });
+    let job = run_docker_job_with_secrets(state, &container, body, &secrets);
+    // The job decides the outcome; following its log only ends with it.
+    tokio::select! {
+        result = job => result,
+        never = progress.follow_odoo(state, &container) => match never {},
+    }
 }
 
 pub(super) async fn ensure_odoo_break_glass(

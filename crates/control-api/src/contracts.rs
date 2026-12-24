@@ -44,6 +44,8 @@ pub struct WorkshopSummaryResponse {
     #[schema(value_type = WorkshopRoleSchema)]
     pub role: WorkshopRole,
     pub authority_epoch: i32,
+    /// The operation building the workshop, until it is ready.
+    pub provisioning_operation_id: Option<Uuid>,
 }
 
 #[derive(Deserialize, Serialize, ToSchema)]

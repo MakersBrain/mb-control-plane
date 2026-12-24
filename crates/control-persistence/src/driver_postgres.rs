@@ -8,7 +8,7 @@ use sqlx::{AssertSqlSafe, PgPool, Row as _};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::{PersistenceError, Store};
+use crate::{PersistenceError, Store, TenantStore};
 
 /// A failure from an administrative deployment-driver database workflow.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
@@ -399,6 +399,39 @@ pub async fn finish_driver_operation(
     .map_err(PersistenceError::from)?
     .rows_affected()
         == 1)
+}
+
+/// Records how far the leased operation is, for the people waiting on it. An
+/// attempt that no longer holds the operation changes nothing.
+pub async fn record_operation_progress(
+    store: &TenantStore,
+    workshop: Uuid,
+    operation: Uuid,
+    attempt: i32,
+    percent: i16,
+    phase: &str,
+    message: &str,
+) -> Result<bool, DriverPostgresError> {
+    let mut transaction = store.begin(workshop).await?;
+    let recorded = sqlx::query(
+        "update control.operations
+            set progress_percent=$4,progress_phase=$5,progress_message=$6,
+                progress_updated_at=now()
+          where id=$1 and workshop_id=$2 and attempt=$3 and state='in_flight'",
+    )
+    .bind(operation)
+    .bind(workshop)
+    .bind(attempt)
+    .bind(percent)
+    .bind(phase)
+    .bind(message)
+    .execute(&mut *transaction)
+    .await
+    .map_err(PersistenceError::from)?
+    .rows_affected()
+        == 1;
+    transaction.commit().await?;
+    Ok(recorded)
 }
 
 /// Ensures that a login role and its owned database exist.

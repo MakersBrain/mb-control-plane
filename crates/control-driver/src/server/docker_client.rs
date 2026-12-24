@@ -540,6 +540,31 @@ where
     }
 }
 
+/// Reads the last lines a container wrote. The Engine's stream framing is left
+/// in place: callers search the text and never show it.
+pub(super) async fn docker_log_tail(
+    state: &DriverState,
+    name: &str,
+) -> Result<String, DriverError> {
+    let path = format!("/containers/{name}/logs?stdout=1&stderr=1&tail=40");
+    let response = state
+        .transport
+        .runtime
+        .client
+        .get(state.transport.runtime.endpoint(&path))
+        .send()
+        .await
+        .map_err(DriverError::internal)?;
+    if !response.status().is_success() {
+        return Err(DriverError::internal(format!(
+            "Docker logs returned {}",
+            response.status()
+        )));
+    }
+    let bytes = response.bytes().await.map_err(DriverError::internal)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 pub(super) async fn docker_delete_container(
     state: &DriverState,
     name: &str,

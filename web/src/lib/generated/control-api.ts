@@ -118,7 +118,7 @@ export type WorkshopCreateCommandResponse = { id: string; operation_id: string }
 export type WorkshopDeletionCommandResponse = { operation_id: string; recovery_point_id: string; retention_days: number; version: number };
 export type WorkshopDeletionResponse = { failure_class?: string | null; final_recovery_point_id: string; operation_id: string; purge_after: string; quarantined_at?: string | null; requested_at: string; state: string };
 export type WorkshopRole = "viewer" | "artisan" | "accountant" | "studio_manager" | "owner";
-export type WorkshopSummaryResponse = { authority_epoch: number; display_name: string; id: string; plan: string; role: WorkshopRole; slug: string; status: string; version: number };
+export type WorkshopSummaryResponse = { authority_epoch: number; display_name: string; id: string; plan: string; provisioning_operation_id?: string | null; role: WorkshopRole; slug: string; status: string; version: number };
 export const controlApiOperations = {
   "deleteV1InvitationsId": {
     "method": "DELETE",
