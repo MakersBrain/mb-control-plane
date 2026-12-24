@@ -39,6 +39,7 @@ use crate::recovery_contracts::{
 };
 use control_domain::odoo_client::{ErasureReplayCommand, OdooClient, TenantBootstrapCommand};
 use control_persistence::driver_persistence::DriverPersistence;
+use control_persistence::driver_postgres::{FLEET_ACTION, LEDGER_ACTIONS};
 use control_persistence::{Store, TenantStore};
 
 mod docker_client;
@@ -146,21 +147,6 @@ async fn recover_database_connection_limits(state: &DriverState) -> Result<(), D
     Ok(())
 }
 
-const ACTIONS: &[&str] = &[
-    "provision",
-    "reconcile",
-    "lifecycle",
-    "download",
-    "release",
-    "erasure",
-    "restrict",
-    "carrier-secret",
-    "carrier-secret-delete",
-    "route-project",
-    "route-maintenance-enter",
-    "route-maintenance-exit",
-];
-
 /// Actions that run Odoo or its jobs, and so wait while a release runs.
 const RUNTIME_ACTIONS: &[&str] = &["provision", "reconcile", "lifecycle", "erasure"];
 
@@ -177,11 +163,12 @@ async fn tenant(
     {
         return Err(DriverError(StatusCode::UNAUTHORIZED, "unauthorized".into()));
     }
-    if !ACTIONS.contains(&action.as_str()) {
-        return Err(DriverError(StatusCode::NOT_FOUND, "unknown action".into()));
-    }
+    // A download changes nothing, so it is not recorded in the ledger.
     if action == "download" {
         return download_backup(&state, workshop, &payload).await.map(Json);
+    }
+    if !LEDGER_ACTIONS.contains(&action.as_str()) {
+        return Err(DriverError(StatusCode::NOT_FOUND, "unknown action".into()));
     }
     let idempotency_key = headers
         .get("idempotency-key")
@@ -192,7 +179,7 @@ async fn tenant(
         "{:x}",
         Sha256::digest(serde_json::to_vec(&payload).map_err(DriverError::internal)?)
     );
-    let fleet = action == "release";
+    let fleet = action == FLEET_ACTION;
     let _release_guard = if fleet {
         Some(state.fleet.clone().write_owned().await)
     } else {
