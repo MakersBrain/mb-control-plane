@@ -132,7 +132,7 @@ pub struct W3cTraceContext {
 }
 
 /// Identifier of the newest migration embedded in this crate.
-pub const EMBEDDED_SCHEMA_RELEASE: &str = "0001_control_plane_base";
+pub const EMBEDDED_SCHEMA_RELEASE: &str = "0002_driver_ledger_actions";
 
 #[derive(Clone)]
 /// Unscoped control-plane database capability.

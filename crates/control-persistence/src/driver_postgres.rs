@@ -269,6 +269,25 @@ pub async fn role_is_unprivileged_login(
     .map_err(PersistenceError::from)?)
 }
 
+/// Driver action that covers every workshop, and so records none.
+pub const FLEET_ACTION: &str = "release";
+
+/// Every action the driver records in its operation ledger. The table's action
+/// check must allow each one; `driver_ledger_postgres` proves that it does.
+pub const LEDGER_ACTIONS: &[&str] = &[
+    "provision",
+    "reconcile",
+    "lifecycle",
+    FLEET_ACTION,
+    "erasure",
+    "restrict",
+    "carrier-secret",
+    "carrier-secret-delete",
+    "route-project",
+    "route-maintenance-enter",
+    "route-maintenance-exit",
+];
+
 /// Existing idempotent driver-operation state returned by admission.
 pub struct DriverOperationRecord {
     /// Original request digest.
