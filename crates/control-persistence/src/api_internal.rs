@@ -111,7 +111,7 @@ impl InternalPersistence {
         let outbox_id = if let Some(id) = inserted {
             id
         } else {
-            let existing = sqlx::query_as::<_, (Uuid, String, Value)>("select id,recipient,payload from control.outbox where workshop_id=$1 and source_key=$2 for update")
+            let existing = sqlx::query_as::<_, (Uuid, String, Value)>("select id,recipient,payload from control.outbox where workshop_id=$1 and source_key=$2")
                 .bind(workshop_id).bind(source_key).fetch_one(&mut *tx).await?;
             if existing.1 != recipient || existing.2 != *payload {
                 return Ok(TransactionalMailAdmission::Conflict);

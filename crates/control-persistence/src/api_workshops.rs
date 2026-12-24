@@ -1296,7 +1296,7 @@ impl WorkshopPersistence {
                     or coalesce(e.limits->'capabilities','[]'::jsonb) ? '*')
              order by a.activated_at desc,a.id
              limit 1
-             for share of e,a,c",
+             for share of e,a",
         )
         .bind(input.workshop_id)
         .bind(input.module_key)
