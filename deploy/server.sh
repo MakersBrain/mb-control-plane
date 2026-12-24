@@ -43,6 +43,35 @@ pinned() {
   printf '%s\n' "$reference"
 }
 
+# Compose recreates a container when its configuration changes, but not when a
+# mounted secret does: the service would keep using the old one. Restart the
+# services that started before one of their secrets was written. PostgreSQL is
+# left alone, because it reads its files only on first boot.
+restart_on_new_secrets() {
+  recovery=$(setting WORKSPACE_RECOVERY_SECRET_SOURCE)
+  services=
+  for container in $(compose ps --quiet); do
+    service=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}}' "$container")
+    [ "$service" != postgres ] || continue
+    started=$(docker inspect --format '{{.State.StartedAt}}' "$container")
+    for source in $(docker inspect --format '{{range .Mounts}}{{println .Source}}{{end}}' "$container"); do
+      case "$source" in
+        "$PWD"/deploy/secrets/runtime/*|"$PWD"/deploy/secrets/invitation/*|"$recovery") ;;
+        *) continue ;;
+      esac
+      newer=$(find "$source" -type f -newermt "$started")
+      if [ -n "$newer" ]; then
+        services="$services $service"
+        break
+      fi
+    done
+  done
+  [ -n "$services" ] || return 0
+  echo "restarting services whose secrets changed:$services"
+  # shellcheck disable=SC2086 # one word per service
+  compose restart --no-deps $services
+}
+
 wait_ready() {
   port=$(setting CONTROL_API_PORT)
   attempt=0
@@ -77,6 +106,7 @@ up() {
   ./deploy/generate-local-config.sh deploy/.env
   compose pull --quiet --ignore-buildable
   compose up --detach --no-build --remove-orphans
+  restart_on_new_secrets
   wait_ready
   # A service that crashes on startup shows up as restarting shortly after.
   sleep 30

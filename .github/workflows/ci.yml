@@ -113,6 +113,7 @@ jobs:
       - run: python3 tools/validate_contract.py
       - run: python3 tools/test_validate_contract.py
       - run: python3 tools/test_compose_secret_canary.py
+      - run: ./tests/server-secret-restart.sh
       - run: python3 tools/test_local_secret_bootstrap.py
       - run: python3 tools/test_topology_odoo_isolation.py --self-test
       - name: PostgreSQL tests

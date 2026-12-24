@@ -16,6 +16,10 @@ priority over the normal overlap sequence.
 6. If verification fails, restore the previous reference only while it remains
    valid; otherwise keep the owning queue stopped and follow the queue runbook.
 
+On a server, store the new value in Infisical and deploy the running SHA again:
+`deploy/server.sh up` restarts every Compose service whose mounted secret
+changed.
+
 Do not rotate by giving a worker a migration owner, another queue's credential,
 or a shared provider administrator key.
 
