@@ -2,6 +2,7 @@
 	import { page } from '$app/state';
 	import OperationCard from '$lib/components/OperationCard.svelte';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
+	import StepUp from '$lib/components/StepUp.svelte';
 	import WorkshopNav from '$lib/components/WorkshopNav.svelte';
 	import { formatBytes, formatInstant, isPending } from '$lib/format';
 	import { request } from '$lib/session.svelte';
@@ -100,9 +101,11 @@
 		</form>
 		<form class="card form" onsubmit={(event) => { event.preventDefault(); void duplicate(); }}>
 			<h2>Duplicate database</h2><p class="muted">Creates an isolated copy with no public hostname. It cannot receive customer traffic.</p>
-			<label>Copy label<input bind:value={duplicateLabel} maxlength="120" required /></label>
-			<label>Type <code>{workshop?.slug}</code> to confirm<input bind:value={duplicateConfirmation} required /></label>
-			<button class="danger" disabled={busy || duplicateConfirmation !== workshop?.slug}>Create isolated copy</button>
+			<StepUp action="copy this workshop">
+				<label>Copy label<input bind:value={duplicateLabel} maxlength="120" required /></label>
+				<label>Type <code>{workshop?.slug}</code> to confirm<input bind:value={duplicateConfirmation} required /></label>
+				<button class="danger" disabled={busy || duplicateConfirmation !== workshop?.slug}>Create isolated copy</button>
+			</StepUp>
 		</form>
 	</section>
 {/if}
@@ -113,7 +116,7 @@
 		<article class="card recovery-row"><div><strong>{point.label}</strong><div class="muted">{point.kind} · {(point.component_scope || ['odoo']).join(' + ')} · {point.storage_location} · {formatInstant(point.created_at)} · {formatBytes(point.archive_size_bytes ?? point.size_bytes ?? undefined)}</div>{#if point.expires_at}<div class="muted">Retained until {formatInstant(point.expires_at)}</div>{/if}</div><StatusBadge state={point.operation_state || point.state} label={point.verified_at ? `${point.operation_state || point.state} · verified` : undefined} />
 			{#if point.operation_id && (isPending(point.operation_state) || point.operation_state === 'dead_letter')}<div class="recovery-operation"><OperationCard id={point.operation_id} compact onsettled={load} /></div>{/if}
 			{#if point.downloadable}<div class="actions"><button class="secondary" disabled={busy} onclick={() => void download(point)}>Download encrypted archive</button></div>{/if}
-			{#if database?.can_manage && workshop && point.state === 'ready' && point.verified_at}<div class="restore"><label>Type <code>{workshop.slug}</code> to restore<input bind:value={restoreConfirmation} /></label><button class="danger" disabled={busy || restoreConfirmation !== workshop.slug} onclick={() => void restore(point)}>Restore complete workshop</button></div>{/if}
+			{#if database?.can_manage && workshop && point.state === 'ready' && point.verified_at}<div class="restore"><StepUp action="restore this recovery point"><label>Type <code>{workshop.slug}</code> to restore<input bind:value={restoreConfirmation} /></label><button class="danger" disabled={busy || restoreConfirmation !== workshop?.slug} onclick={() => void restore(point)}>Restore complete workshop</button></StepUp></div>{/if}
 		</article>
 	{/each}
 </section>
