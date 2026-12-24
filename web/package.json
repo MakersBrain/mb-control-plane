@@ -11,7 +11,8 @@
     "build": "vite build",
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
     "test:releases": "node --test scripts/releases.test.mjs",
-    "test:session": "node --test scripts/session.test.mjs"
+    "test:session": "node --test scripts/session.test.mjs",
+    "test:webshop": "node --test scripts/webshop.test.mjs"
   },
   "devDependencies": {
     "@sveltejs/adapter-static": "^3.0.8",
