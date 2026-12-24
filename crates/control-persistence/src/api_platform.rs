@@ -2187,7 +2187,7 @@ impl PlatformMutationStore {
             }
         };
         let policy_status = sqlx::query_scalar::<_, String>(
-            "select status from control.retention_policy_versions where version=$1 for share",
+            "select status from control.retention_policy_versions where version=$1",
         )
         .bind(command.policy_version)
         .fetch_optional(&mut *tx)

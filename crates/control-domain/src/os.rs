@@ -860,6 +860,9 @@ mod systemd_socket {
 
     #[cfg(test)]
     mod tests {
+        // A closed descriptor is proved from the other end of its socket: a test
+        // on another thread may reuse the number as soon as it is free.
+        use std::io::Read as _;
         use std::os::fd::IntoRawFd as _;
         use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
         use std::path::PathBuf;
@@ -867,7 +870,6 @@ mod systemd_socket {
 
         use super::{
             InheritedSocketError, activation_matches_current_process, adopt_unix_listener,
-            ensure_descriptor_open,
         };
 
         static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
@@ -939,7 +941,10 @@ mod systemd_socket {
                     .unwrap_err();
 
             assert!(matches!(error, InheritedSocketError::PathMismatch));
-            assert!(ensure_descriptor_open(raw_fd).is_err());
+            assert_eq!(
+                UnixStream::connect(&fixture.socket).unwrap_err().kind(),
+                std::io::ErrorKind::ConnectionRefused
+            );
         }
 
         #[test]
@@ -953,7 +958,11 @@ mod systemd_socket {
             let error = adopt_unix_listener(raw_fd, &fixture.socket, &adopted).unwrap_err();
 
             assert!(matches!(error, InheritedSocketError::WrongSocketKind));
-            assert!(ensure_descriptor_open(raw_fd).is_err());
+            let sender = UnixDatagram::unbound().unwrap();
+            assert_eq!(
+                sender.send_to(b"x", &fixture.socket).unwrap_err().kind(),
+                std::io::ErrorKind::ConnectionRefused
+            );
         }
 
         #[test]
@@ -967,8 +976,8 @@ mod systemd_socket {
                 .unwrap_err();
 
             assert!(matches!(error, InheritedSocketError::NotListening));
-            assert!(ensure_descriptor_open(raw_fd).is_err());
-            drop(peer);
+            peer.set_nonblocking(true).unwrap();
+            assert_eq!((&peer).read(&mut [0]).unwrap(), 0, "the peer sees the end");
         }
     }
 }
