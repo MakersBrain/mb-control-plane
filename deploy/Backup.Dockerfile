@@ -7,6 +7,9 @@ RUN --mount=type=cache,id=control-backup-apk,target=/var/cache/apk,sharing=locke
 
 RUN adduser -S -u 10001 backup
 
+# The platform-backup service in compose.backup.yml.
+COPY --chmod=0755 platform-backup.sh /usr/local/bin/platform-backup.sh
+
 USER 10001:10001
 ENTRYPOINT []
 CMD ["sh"]

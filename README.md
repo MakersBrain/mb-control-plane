@@ -178,7 +178,9 @@ while the selected workshop receives maintenance responses.
 
 The worker's backup scheduler queues one full workshop backup per 24-hour
 window. Restoring a real backup by hand is a quarterly drill
-([docs/runbooks/backup-drill.md](docs/runbooks/backup-drill.md)).
+([docs/runbooks/backup-drill.md](docs/runbooks/backup-drill.md)). The control
+and Rauthy databases are backed up daily by the `platform-backup` service
+([docs/runbooks/restore-platform-databases.md](docs/runbooks/restore-platform-databases.md)).
 Portable backups require the complete `BACKUP_S3_*`, `RESTORE_S3_*`, and
 `BACKUP_AGE_*` configuration declared in `deploy/.env.example`; snapshots remain
 available without S3. The dedicated helper image performs streaming zstd + age
