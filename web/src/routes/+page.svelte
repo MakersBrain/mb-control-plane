@@ -9,8 +9,8 @@
 	let error = $state('');
 	let loading = $state(true);
 	let creating = $state(false);
-	let operationId = $state('');
-	let createdWorkshopId = $state('');
+	// Kept after the workshop is ready, so its last state stays on the page.
+	let builds = $state<{ workshopId: string; name: string; operationId: string }[]>([]);
 	let createKey = crypto.randomUUID();
 	let form = $state({ slug: '', display_name: '', country_code: 'FR', time_zone: 'Europe/Paris' });
 
@@ -19,12 +19,18 @@
 	async function load() {
 		try {
 			workshops = await request<WorkshopSummary[]>('/v1/workshops');
+			for (const workshop of workshops) follow(workshop.id, workshop.display_name, workshop.provisioning_operation_id);
 			error = '';
 		} catch (cause) {
 			error = cause instanceof Error ? cause.message : String(cause);
 		} finally {
 			loading = false;
 		}
+	}
+
+	function follow(workshopId: string, name: string, operationId?: string | null) {
+		if (!operationId || builds.some((build) => build.operationId === operationId)) return;
+		builds.push({ workshopId, name, operationId });
 	}
 
 	async function create() {
@@ -36,8 +42,7 @@
 				headers: { 'idempotency-key': createKey },
 				body: JSON.stringify({ ...form, slug: form.slug.trim().toLowerCase(), display_name: form.display_name.trim() })
 			});
-			createdWorkshopId = result.id;
-			operationId = result.operation_id;
+			follow(result.id, form.display_name.trim(), result.operation_id);
 			createKey = crypto.randomUUID();
 			form = { slug: '', display_name: '', country_code: 'FR', time_zone: 'Europe/Paris' };
 			await load();
@@ -57,13 +62,13 @@
 </header>
 
 {#if error}<p class="error" role="alert">{error}</p>{/if}
-{#if operationId}
-	<section class="section" aria-labelledby="provisioning-title">
-		<div class="section-header"><div><h2 id="provisioning-title">Preparing your workshop</h2><p class="muted">You can leave this page; provisioning continues safely.</p></div><a class="button secondary" href={`/operations/${operationId}`}>Full details</a></div>
-		<OperationCard id={operationId} onsettled={load} />
-		{#if createdWorkshopId}<p><a href={`/workshops/${createdWorkshopId}/members`}>Open the workshop control centre →</a></p>{/if}
+{#each builds as build (build.operationId)}
+	<section class="section" aria-label={`Preparing ${build.name}`}>
+		<div class="section-header"><div><h2>Preparing {build.name}</h2><p class="muted">This takes about two minutes. You can leave this page; provisioning continues safely.</p></div><a class="button secondary" href={`/operations/${build.operationId}`}>Full details</a></div>
+		<OperationCard id={build.operationId} onsettled={load} />
+		<p><a href={`/workshops/${build.workshopId}/members`}>Open the workshop control centre →</a></p>
 	</section>
-{/if}
+{/each}
 
 <section class="section" aria-labelledby="workshop-list-title">
 	<div class="section-header"><h2 id="workshop-list-title">Workshops</h2><span class="muted">{workshops.length} available</span></div>

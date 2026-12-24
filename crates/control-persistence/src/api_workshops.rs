@@ -1154,7 +1154,11 @@ impl WorkshopPersistence {
     /// Returns workshops visible to one authenticated user.
     pub async fn workshops(&self, user: Uuid) -> Result<Vec<WorkshopSummaryRow>, PersistenceError> {
         sqlx::query_as::<_, WorkshopSummaryRow>(
-            "select w.id,w.slug,w.display_name,w.status,w.plan,w.version,m.role,m.authority_epoch
+            "select w.id,w.slug,w.display_name,w.status,w.plan,w.version,m.role,m.authority_epoch,
+                    (select o.id from control.operations o
+                     where o.workshop_id=w.id and o.kind='tenant.provision'
+                       and w.status='provisioning'
+                     order by o.created_at desc limit 1) provisioning_operation_id
              from control.workshops w join control.memberships m on m.workshop_id=w.id
              where m.user_id=$1 and m.status='active' and w.status<>'deleted'
              order by w.display_name,w.id",
@@ -1184,7 +1188,12 @@ impl WorkshopPersistence {
         let mut tx = self.tenant_store.begin(id).await?;
         require_claim(&mut tx, claim, WorkshopPermission::ViewWorkshop).await?;
         let row = sqlx::query_as(
-            "select slug,display_name,status,plan,version from control.workshops where id=$1",
+            "select w.slug,w.display_name,w.status,w.plan,w.version,
+                    (select o.id from control.operations o
+                     where o.workshop_id=w.id and o.kind='tenant.provision'
+                       and w.status='provisioning'
+                     order by o.created_at desc limit 1) provisioning_operation_id
+             from control.workshops w where w.id=$1",
         )
         .bind(id)
         .fetch_one(&mut *tx)
@@ -1849,6 +1858,8 @@ pub struct WorkshopSummaryRow {
     pub role: String,
     /// Current authority epoch.
     pub authority_epoch: i32,
+    /// The operation building the workshop, until it is ready.
+    pub provisioning_operation_id: Option<Uuid>,
 }
 
 /// Tenant-scoped workshop row.
@@ -1864,6 +1875,8 @@ pub struct WorkshopRow {
     pub plan: String,
     /// Optimistic version.
     pub version: i64,
+    /// The operation building the workshop, until it is ready.
+    pub provisioning_operation_id: Option<Uuid>,
 }
 
 /// One durable workshop-module state joined to its current operation projection.

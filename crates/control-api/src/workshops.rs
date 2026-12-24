@@ -981,6 +981,7 @@ pub async fn workshops(
                 version: row.version,
                 role: role(&row.role)?,
                 authority_epoch: row.authority_epoch,
+                provisioning_operation_id: row.provisioning_operation_id,
             })
         })
         .collect()
@@ -1008,6 +1009,7 @@ pub async fn workshop(
         version: row.version,
         role,
         authority_epoch,
+        provisioning_operation_id: row.provisioning_operation_id,
     })
 }
 

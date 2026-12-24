@@ -46,6 +46,7 @@ mod docker_client;
 mod gateway;
 mod postgres;
 mod privacy;
+mod progress;
 mod recovery;
 mod release;
 mod services;
@@ -53,6 +54,7 @@ mod services;
 use docker_client::*;
 use gateway::*;
 use postgres::*;
+use progress::OperationProgress;
 use recovery::*;
 use services::*;
 
@@ -214,7 +216,10 @@ async fn tenant(
         return Ok(Json(response));
     }
     let result = match action.as_str() {
-        "provision" | "reconcile" => provision(&state, workshop, &payload).await,
+        "provision" | "reconcile" => {
+            let progress = OperationProgress::from_headers(workshop, &headers);
+            provision(&state, workshop, &payload, progress).await
+        }
         "lifecycle" => lifecycle(&state, workshop, &payload).await,
         "release" => release::release(&state, &payload).await,
         "erasure" => apply_restored_erasure(&state, workshop, &payload).await,
@@ -335,7 +340,11 @@ async fn provision(
     state: &DriverState,
     workshop: Uuid,
     payload: &Value,
+    progress: OperationProgress,
 ) -> Result<Value, DriverError> {
+    progress
+        .report(state, 2, "preparing", "Preparing the workshop")
+        .await;
     let release_id = active_platform_release(state).await?;
     release::ensure_odoo_runtime(state, &release::current_odoo_image(state).await?).await?;
     let database_id = payload_uuid(payload, "database_id")?;
@@ -384,7 +393,13 @@ async fn provision(
     ensure_database(&state.persistence, database_ref, "odoo", None).await?;
     let (odoo_client_id, paperless_oidc) =
         ensure_oidc_clients(state, &compact, odoo_hostname, paperless_hostname).await?;
-    ensure_odoo_database(state, database_ref, &compact).await?;
+    progress
+        .report(state, 8, "odoo", "Starting Odoo for the workshop")
+        .await;
+    ensure_odoo_database(state, database_ref, &compact, progress).await?;
+    progress
+        .report(state, 88, "connecting", "Connecting Odoo to MakersBrain")
+        .await;
     let (tenant_bridge_token, tenant_credential_created) =
         tenant_bridge_secret(&tenant_secret_dir.join("odoo")).map_err(DriverError::internal)?;
     write_secret(
@@ -469,6 +484,9 @@ async fn provision(
     if let (Some(paperless_hostname), Some((paperless_client_id, paperless_oidc_secret))) =
         (paperless_hostname, paperless_oidc)
     {
+        progress
+            .report(state, 93, "documents", "Starting the document archive")
+            .await;
         let paperless_database = format!("pl_{compact}");
         let paperless_role = paperless_database.clone();
         let paperless_container = state.config.docker_resource(format!("paperless-{compact}"));
