@@ -133,11 +133,19 @@ pub fn init(service_name: &'static str) -> anyhow::Result<TelemetryGuard> {
             }))
     });
     tracing_subscriber::registry()
-        .with(tracing_subscriber::EnvFilter::from_default_env())
+        .with(log_filter())
         .with(tracing_subscriber::fmt::layer().json())
         .with(otel_layer)
         .try_init()?;
     Ok(TelemetryGuard(provider))
+}
+
+/// `RUST_LOG` when it is set, else warnings and errors. The library default is
+/// errors only, which hid every failed operation from the container logs.
+fn log_filter() -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::builder()
+        .with_default_directive(tracing_subscriber::filter::LevelFilter::WARN.into())
+        .from_env_lossy()
 }
 
 /// CLI telemetry always writes diagnostics to stderr so stdout can remain a
@@ -168,7 +176,7 @@ pub fn init_cli(service_name: &'static str, json: bool) -> anyhow::Result<Teleme
                 }))
         });
         tracing_subscriber::registry()
-            .with(tracing_subscriber::EnvFilter::from_default_env())
+            .with(log_filter())
             .with(
                 tracing_subscriber::fmt::layer()
                     .json()
@@ -185,7 +193,7 @@ pub fn init_cli(service_name: &'static str, json: bool) -> anyhow::Result<Teleme
                 }))
         });
         tracing_subscriber::registry()
-            .with(tracing_subscriber::EnvFilter::from_default_env())
+            .with(log_filter())
             .with(
                 tracing_subscriber::fmt::layer()
                     .compact()
