@@ -603,11 +603,13 @@ impl RecoveryPersistence {
             "Odoo database is not provisioned",
         ))?;
         ensure_recovery_lifecycle_idle(&mut transaction, authority.workshop_id).await?;
+        // Read without a row lock, which this role may not take: only a lifecycle
+        // operation changes a recovery point, and none runs at this point.
         let recovery = sqlx::query_as::<_, (Vec<String>, OffsetDateTime)>(
             "select component_scope,created_at from control.workshop_recovery_points
              where id=$1 and workshop_id=$2 and database_id=$3 and state='ready'
                and verification_state='verified' and storage_ref is not null
-               and (expires_at is null or expires_at > now()) for share",
+               and (expires_at is null or expires_at > now())",
         )
         .bind(command.recovery_point_id)
         .bind(authority.workshop_id)
@@ -619,12 +621,13 @@ impl RecoveryPersistence {
             "recovery point is not ready and verified",
         ))?;
         let recovery_scope = recovery.0;
+        // Tombstones are never changed, so they need no lock either.
         let tombstones = sqlx::query_as::<_, (Uuid, Vec<String>, bool)>(
             "select t.id,t.required_locations,control.erasure_lookup_available(t.id)
              from control.erasure_tombstones t
              where t.workshop_id=$1 and t.applies_before>$2
                and 'backups'=any(t.required_locations)
-             order by t.sequence for share",
+             order by t.sequence",
         )
         .bind(authority.workshop_id)
         .bind(recovery.1)
