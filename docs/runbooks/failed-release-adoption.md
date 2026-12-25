@@ -54,7 +54,7 @@ database. Recover on the host:
      "drop database if exists mb_<id> with (force)" -c \
      "alter database mb_<id>_pre_<hash> rename to mb_<id>"
    docker compose ... exec docker-driver sh -c \
-     'rm -rf /odoo-data/filestore/mb_<id> && mv /odoo-data/filestore/mb_<id>_pre_<hash> /odoo-data/filestore/mb_<id>'
+     'cd /odoo-data/.local/share/Odoo/filestore && test -d mb_<id>_pre_<hash> && rm -rf mb_<id> && mv mb_<id>_pre_<hash> mb_<id>'
    ```
 
    A database without a `_pre_` copy was never snapshotted, so it was never

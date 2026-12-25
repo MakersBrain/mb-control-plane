@@ -526,10 +526,11 @@ fn recovery_receipt(value: &Value) -> Result<lifecycle::RecoveryReceipt<'_>, Int
                 .and_then(Value::as_str)
                 .filter(|value| !value.is_empty() && value.len() <= 1024)
                 .ok_or(IntegrationError::UnknownOutcome)?;
+            // A folder component is empty when the workshop stored nothing in it.
             let size_bytes = component
                 .get("size_bytes")
                 .and_then(Value::as_i64)
-                .filter(|value| *value > 0)
+                .filter(|value| *value >= 0)
                 .ok_or(IntegrationError::UnknownOutcome)?;
             let component_digest = component
                 .get("sha256")
@@ -1223,7 +1224,8 @@ mod tests {
             "source_release":"release-1",
             "retention_days":35,
             "components":[
-                {"name":"odoo-database","path":"db.dump","size_bytes":42,"sha256":digest}
+                {"name":"odoo-database","path":"db.dump","size_bytes":42,"sha256":digest},
+                {"name":"paperless-consume","path":"paperless/consume","size_bytes":0,"sha256":digest}
             ]
         });
         assert!(recovery_receipt(&receipt).is_ok());

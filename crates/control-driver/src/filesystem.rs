@@ -10,8 +10,8 @@ use std::path::Path;
 ///
 /// # Errors
 ///
-/// Returns the underlying filesystem error, or an error when an unsupported
-/// filesystem object is encountered.
+/// Returns the underlying filesystem error, including when `source` does not
+/// exist, or an error when an unsupported filesystem object is encountered.
 pub fn copy_directory(
     source: &Path,
     target: &Path,
@@ -19,14 +19,12 @@ pub fn copy_directory(
 ) -> std::io::Result<()> {
     use std::os::unix::fs::chown;
 
+    let entries = std::fs::read_dir(source)?;
     std::fs::create_dir_all(target)?;
-    if !source.exists() {
-        return Ok(());
-    }
     if let Some((uid, gid)) = ownership {
         chown(target, Some(uid), Some(gid))?;
     }
-    for entry in std::fs::read_dir(source)? {
+    for entry in entries {
         let entry = entry?;
         let file_type = entry.file_type()?;
         let destination = target.join(entry.file_name());
@@ -44,6 +42,22 @@ pub fn copy_directory(
         }
     }
     Ok(())
+}
+
+/// Reports whether a directory tree holds at least one regular file.
+///
+/// # Errors
+///
+/// Returns the underlying filesystem error while reading the tree.
+pub fn holds_files(path: &Path) -> std::io::Result<bool> {
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_file() || (file_type.is_dir() && holds_files(&entry.path())?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Computes a saturating byte size for a regular-file directory tree.
