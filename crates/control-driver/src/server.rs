@@ -23,10 +23,10 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::application::{
-    DriverError, DriverTransport, ResourceLockRegistry,
+    CONTROL_SERVICE_UID, DriverError, DriverTransport, ResourceLockRegistry,
     delete_carrier_secret as delete_carrier_secret_package, payload_uuid,
     postgres_ca_mount as build_postgres_ca_mount, prepare_startup_files, runtime_secret_root,
-    safe_component_path, secret_mount_payload, secret_value, secure_directory,
+    safe_component_path, secret_mount_payload, secret_value, secure_directory, share_with_control,
     tenant_bridge_secret, tenant_key, valid_job_secret_name, valid_sha256_hex,
     validate_s3_storage_ref, validate_secret_relative_path, validate_storage_ref,
     validated_hostname, write_carrier_secret as write_carrier_secret_package,
@@ -235,9 +235,12 @@ async fn tenant(
             )
             .await
         }
-        "carrier-secret" => {
-            write_carrier_secret_package(&state.config.secret_root, workshop, &payload)
-        }
+        "carrier-secret" => write_carrier_secret_package(
+            &state.config.secret_root,
+            workshop,
+            &payload,
+            CONTROL_SERVICE_UID,
+        ),
         "carrier-secret-delete" => {
             delete_carrier_secret_package(&state.config.secret_root, workshop, &payload)
         }
@@ -383,6 +386,7 @@ async fn provision(
         .join("docker")
         .join(workshop.to_string());
     secure_directory(&tenant_secret_dir).map_err(DriverError::internal)?;
+    share_with_control(&tenant_secret_dir, CONTROL_SERVICE_UID).map_err(DriverError::internal)?;
     let odoo_runtime = runtime_secret_root(&state.config.job_secret_root)
         .expect("validated job-secret root has a parent")
         .join("odoo")
@@ -402,6 +406,8 @@ async fn provision(
         .await;
     let (tenant_bridge_token, tenant_credential_created) =
         tenant_bridge_secret(&tenant_secret_dir.join("odoo")).map_err(DriverError::internal)?;
+    share_with_control(&tenant_secret_dir.join("odoo"), CONTROL_SERVICE_UID)
+        .map_err(DriverError::internal)?;
     write_secret(
         &state
             .config
@@ -982,7 +988,7 @@ mod tests {
         std::fs::set_permissions(&paperless_secret, std::fs::Permissions::from_mode(0o600))
             .unwrap();
 
-        normalize_secret_permissions(&root).unwrap();
+        normalize_secret_permissions(&root, None).unwrap();
 
         assert_eq!(
             std::fs::metadata(&tenant).unwrap().permissions().mode() & 0o777,
@@ -1005,6 +1011,74 @@ mod tests {
             0o640
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn control_services_own_only_the_credentials_they_read() {
+        use std::os::unix::fs::MetadataExt;
+
+        // Only root can give a file away. Any other user can still prove which
+        // paths are shared: changing the owner of exactly those must fail.
+        let root = std::env::temp_dir().join(format!("mb-secrets-{}", Uuid::new_v4()));
+        let workshop = Uuid::parse_str("00000000-0000-0000-0000-000000000201").unwrap();
+        let tenant = root.join("docker").join(workshop.to_string());
+        std::fs::create_dir_all(tenant.join("carrier")).unwrap();
+        std::fs::create_dir_all(tenant.join("paperless-runtime")).unwrap();
+        let carrier = tenant.join("carrier/00000000-0000-0000-0000-000000000301");
+        for file in [
+            tenant.join("odoo"),
+            carrier.clone(),
+            tenant.join("paperless-runtime/database-password"),
+            root.join("postgres-admin-password"),
+        ] {
+            std::fs::write(file, "sensitive").unwrap();
+        }
+        let owner = |path: &std::path::Path| std::fs::metadata(path).unwrap().uid();
+        let writer = owner(&root);
+        let outcome = normalize_secret_permissions(&root, Some(CONTROL_SERVICE_UID));
+        if writer == 0 {
+            outcome.unwrap();
+            for shared in [
+                &root.join("docker"),
+                &tenant,
+                &tenant.join("odoo"),
+                &tenant.join("carrier"),
+                &carrier,
+            ] {
+                assert_eq!(owner(shared), CONTROL_SERVICE_UID, "{}", shared.display());
+            }
+            for private in [
+                &root,
+                &root.join("postgres-admin-password"),
+                &tenant.join("paperless-runtime"),
+                &tenant.join("paperless-runtime/database-password"),
+            ] {
+                assert_eq!(owner(private), 0, "{}", private.display());
+            }
+        } else {
+            assert_eq!(
+                outcome.unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            normalize_secret_permissions(&root, Some(writer)).unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn control_services_run_as_the_user_the_driver_shares_with() {
+        let dockerfile = include_str!("../../../Dockerfile");
+        assert!(dockerfile.contains(&format!("USER {CONTROL_SERVICE_UID}:")));
+        let compose = include_str!("../../../deploy/compose.yml");
+        assert!(compose.contains(&format!("user: \"{CONTROL_SERVICE_UID}:0\"")));
+    }
+
+    #[test]
+    fn odoo_receives_the_private_address_its_sign_in_accepts() {
+        // The addons send identity tokens over plain HTTP to this exact address
+        // only (`PRIVATE_API_URL` in mb_control_bridge). Change both together.
+        let compose = include_str!("../../../deploy/compose.yml");
+        assert!(compose.contains("DRIVER_CONTROL_INTERNAL_URL: http://control-api:8080\n"));
     }
 
     #[test]

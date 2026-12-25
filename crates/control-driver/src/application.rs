@@ -170,6 +170,7 @@ pub fn write_carrier_secret(
     secret_root: &Path,
     workshop: Uuid,
     payload: &Value,
+    service_uid: u32,
 ) -> Result<Value, DriverError> {
     let object = payload
         .as_object()
@@ -222,12 +223,27 @@ pub fn write_carrier_secret(
         .parent()
         .ok_or_else(|| DriverError::bad("carrier secret path is invalid"))?;
     secure_directory(parent).map_err(DriverError::internal)?;
+    share_with_control(parent, service_uid).map_err(DriverError::internal)?;
     let serialized = serde_json::to_string(credentials).map_err(DriverError::internal)?;
     write_secret(&path, &serialized).map_err(DriverError::internal)?;
+    share_with_control(&path, service_uid).map_err(DriverError::internal)?;
     Ok(json!({
         "secret_ref": format!("docker/{workshop}/carrier/{id}"),
         "stored": true
     }))
+}
+
+/// User the control API and the workers run as (`USER` in the Dockerfile).
+pub const CONTROL_SERVICE_UID: u32 = 10_001;
+
+/// Makes the control services the owner of one workshop credential, or of a
+/// directory leading to one.
+///
+/// The secret root also holds the database administrator password. Ownership
+/// is therefore given path by path: the Internet-facing API must never join
+/// the root group that can read the whole tree.
+pub fn share_with_control(path: &Path, service_uid: u32) -> std::io::Result<()> {
+    std::os::unix::fs::chown(path, Some(service_uid), None)
 }
 
 /// Creates a private directory with the driver's standard mode.
@@ -238,12 +254,19 @@ pub fn secure_directory(path: &Path) -> std::io::Result<()> {
 }
 
 /// Normalizes the mounted tenant-secret tree to the driver’s expected modes.
-pub fn normalize_secret_permissions(root: &Path) -> std::io::Result<()> {
+///
+/// With a `service_uid`, the Odoo bridge and carrier credentials are also
+/// handed to the control services; everything else keeps its owner.
+pub fn normalize_secret_permissions(root: &Path, service_uid: Option<u32>) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
+    let share = |path: &Path| {
+        service_uid.map_or(Ok(()), |service_uid| share_with_control(path, service_uid))
+    };
     let tenants = root.join("docker");
     std::fs::create_dir_all(&tenants)?;
     std::fs::set_permissions(&tenants, std::fs::Permissions::from_mode(0o750))?;
+    share(&tenants)?;
     for tenant in std::fs::read_dir(&tenants)? {
         let tenant = tenant?;
         let file_type = tenant.file_type()?;
@@ -259,6 +282,7 @@ pub fn normalize_secret_permissions(root: &Path) -> std::io::Result<()> {
             ));
         }
         std::fs::set_permissions(tenant.path(), std::fs::Permissions::from_mode(0o750))?;
+        share(&tenant.path())?;
         for secret in std::fs::read_dir(tenant.path())? {
             let secret = secret?;
             let file_type = secret.file_type()?;
@@ -278,6 +302,7 @@ pub fn normalize_secret_permissions(root: &Path) -> std::io::Result<()> {
                 }
             } else if file_type.is_dir() && secret.file_name() == "carrier" {
                 std::fs::set_permissions(secret.path(), std::fs::Permissions::from_mode(0o750))?;
+                share(&secret.path())?;
                 for carrier_secret in std::fs::read_dir(secret.path())? {
                     let carrier_secret = carrier_secret?;
                     if !carrier_secret.file_type()?.is_file()
@@ -291,9 +316,13 @@ pub fn normalize_secret_permissions(root: &Path) -> std::io::Result<()> {
                         carrier_secret.path(),
                         std::fs::Permissions::from_mode(0o640),
                     )?;
+                    share(&carrier_secret.path())?;
                 }
             } else if file_type.is_file() {
                 std::fs::set_permissions(secret.path(), std::fs::Permissions::from_mode(0o640))?;
+                if secret.file_name() == "odoo" {
+                    share(&secret.path())?;
+                }
             } else {
                 return Err(std::io::Error::other(
                     "tenant secret directory contains a non-file entry",
@@ -467,7 +496,7 @@ pub fn prepare_startup_files(
     config: &mut crate::config::DriverStartupConfig,
 ) -> std::io::Result<()> {
     std::fs::create_dir_all(&config.secret_root)?;
-    normalize_secret_permissions(&config.secret_root)?;
+    normalize_secret_permissions(&config.secret_root, Some(CONTROL_SERVICE_UID))?;
     let bridge_token = config
         .odoo_bridge_token
         .take()
@@ -486,14 +515,14 @@ pub fn prepare_startup_files(
     )?;
 
     std::fs::create_dir_all(&config.odoo_client_secret_root)?;
-    normalize_secret_permissions(&config.odoo_client_secret_root)?;
+    normalize_secret_permissions(&config.odoo_client_secret_root, None)?;
     std::os::unix::fs::chown(
         &config.odoo_client_secret_root,
         Some(config.odoo_uid),
         Some(config.odoo_gid),
     )?;
     std::fs::create_dir_all(&config.paperless_client_secret_root)?;
-    normalize_secret_permissions(&config.paperless_client_secret_root)?;
+    normalize_secret_permissions(&config.paperless_client_secret_root, None)?;
     secure_directory(&config.job_secret_root)?;
     clear_stale_job_secrets(&config.job_secret_root)?;
     secure_directory(
