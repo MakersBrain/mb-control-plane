@@ -47,6 +47,9 @@ age -d -i /run/age-identity /tmp/r/odoo/filestore.tar.zst.enc | zstd -d | tar -t
 dropdb "$drill"
 ```
 
+The archive must list about as many files as there are attachments. Odoo stores
+identical files once, so it can be somewhat lower, but never close to zero.
+
 For a workshop with Documents, repeat the dump and archive checks for the
 `paperless/` components.
 

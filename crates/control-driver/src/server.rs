@@ -33,7 +33,7 @@ use crate::application::{
     write_protected_configuration, write_secret,
 };
 use crate::config::{DriverStartupConfig, scrub_postgres_admin_url};
-use crate::filesystem::{copy_directory, directory_size, write_job_secret};
+use crate::filesystem::{copy_directory, directory_size, holds_files, write_job_secret};
 use crate::recovery_contracts::{
     RECOVERY_FORMAT_V2, RecoveryComponent, RecoveryManifest, S3BackupConfig, StoredRecovery,
 };
@@ -1140,6 +1140,19 @@ mod tests {
             std::fs::read_to_string(target.join("ab/attachment")).unwrap(),
             "asset"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn copying_files_that_are_not_there_fails_instead_of_saving_nothing() {
+        let root = std::env::temp_dir().join(format!("mb-filestore-{}", Uuid::new_v4()));
+        let target = root.join("target");
+        assert!(copy_directory(&root.join("missing"), &target, None).is_err());
+        assert!(!target.exists());
+        std::fs::create_dir_all(root.join("empty/ab")).unwrap();
+        assert!(!holds_files(&root.join("empty")).unwrap());
+        std::fs::write(root.join("empty/ab/attachment"), "asset").unwrap();
+        assert!(holds_files(&root.join("empty")).unwrap());
         std::fs::remove_dir_all(root).unwrap();
     }
 

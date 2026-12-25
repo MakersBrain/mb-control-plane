@@ -1,3 +1,4 @@
+use super::release::ODOO_DATA_DIR;
 use super::*;
 use control_domain::paperless_client::PaperlessClient;
 
@@ -779,11 +780,7 @@ pub(super) async fn create_recovery_set(
         ],
     )
     .await?;
-    let source_filestore = state
-        .config
-        .odoo_data_root
-        .join("filestore")
-        .join(database_ref);
+    let source_filestore = super::release::filestore(state, database_ref);
     let target_filestore = odoo_directory.join("filestore");
     copy_directory(&source_filestore, &target_filestore, None).map_err(DriverError::internal)?;
     let mut components = vec![
@@ -959,20 +956,20 @@ pub(super) async fn restore_recovery_set(
         ],
     )
     .await?;
-    let target_filestore = state
-        .config
-        .odoo_data_root
-        .join("filestore")
-        .join(target_database);
-    if target_filestore.exists() {
-        std::fs::remove_dir_all(&target_filestore).map_err(DriverError::internal)?;
+    // The first backups hold no files: keep the current ones then.
+    let saved_filestore = resolved.join("odoo/filestore");
+    if holds_files(&saved_filestore).map_err(DriverError::internal)? {
+        let target_filestore = super::release::filestore(state, target_database);
+        if target_filestore.exists() {
+            std::fs::remove_dir_all(&target_filestore).map_err(DriverError::internal)?;
+        }
+        copy_directory(
+            &saved_filestore,
+            &target_filestore,
+            Some((state.config.odoo_uid, state.config.odoo_gid)),
+        )
+        .map_err(DriverError::internal)?;
     }
-    copy_directory(
-        &resolved.join("odoo/filestore"),
-        &target_filestore,
-        Some((state.config.odoo_uid, state.config.odoo_gid)),
-    )
-    .map_err(DriverError::internal)?;
     if manifest
         .component_scope
         .iter()
@@ -981,6 +978,23 @@ pub(super) async fn restore_recovery_set(
         restore_paperless(state, workshop, &relative, &resolved).await?;
     }
     validate_restored_databases(state, workshop, target_database, &manifest.component_scope).await
+}
+
+/// Shell for the backup job: writes the files of `$ODOO_DATABASE` as a tar
+/// stream. A backup without them would look complete, so it fails instead.
+fn read_filestore_script(data_root: &str) -> String {
+    format!(
+        "files=\"{data_root}/{ODOO_DATA_DIR}/filestore/$ODOO_DATABASE\"; test -n \"$(find \"$files\" -type f -print -quit)\" || {{ echo \"no Odoo files at $files\" >&2; exit 1; }}; reject_special \"$files\"; tar -C \"$files\" -cf - ."
+    )
+}
+
+/// Shell for the restore job: replaces the files of `$ODOO_DATABASE` with a
+/// tar stream. The first backups hold no files, so an empty archive leaves the
+/// current ones in place.
+fn replace_filestore_script(data_root: &str) -> String {
+    format!(
+        "{{ target=\"{data_root}/{ODOO_DATA_DIR}/filestore/$ODOO_DATABASE\"; incoming=\"$target.incoming\"; rm -rf -- \"$incoming\"; mkdir -p \"$incoming\"; tar -xf - -C \"$incoming\"; if [ -n \"$(find \"$incoming\" -type f -print -quit)\" ]; then chown -R \"$ODOO_UID:$ODOO_GID\" \"$incoming\"; rm -rf -- \"$target\"; mv \"$incoming\" \"$target\"; else rm -rf -- \"$incoming\"; fi; }}"
+    )
 }
 
 async fn create_remote_recovery_set(
@@ -1032,8 +1046,9 @@ async fn create_remote_recovery_set(
     );
     let pgpass = postgres_admin_pgpass(state)?;
     let mut command = format!(
-        "set -eu; set -o pipefail; umask 077; export PGPASSFILE=/run/mb-job-secrets/pgpass; AGE_RECIPIENT=$(cat /run/mb-job-secrets/age-recipient); reject_special() {{ test ! -d \"$1\" || test -z \"$(find \"$1\" -mindepth 1 ! -type d ! -type f -print -quit)\"; }}; encrypt_stream() {{ output=$1; checksum=$2; fifo=\"${{checksum}}.fifo\"; mkfifo \"$fifo\"; sha256sum <\"$fifo\" | cut -d' ' -f1 >\"$checksum\" & hash_pid=$!; tee \"$fifo\" | zstd -q -T0 | age -r \"$AGE_RECIPIENT\" -o \"$output\"; wait \"$hash_pid\"; rm -f \"$fifo\"; }}; out=/backups/{}; mkdir -p \"$out/odoo\"; pg_dump --format=custom --no-owner --no-acl --host=\"$PGHOST\" --port=\"$PGPORT\" --username=\"$PGUSER\" \"$ODOO_DATABASE\" | encrypt_stream \"$out/odoo/database.dump.enc\" \"$out/odoo/database.dump.plain.sha256\"; reject_special \"/odoo/filestore/$ODOO_DATABASE\"; if [ -d \"/odoo/filestore/$ODOO_DATABASE\" ]; then tar -C \"/odoo/filestore/$ODOO_DATABASE\" -cf - .; else tar -cf - --files-from /dev/null; fi | encrypt_stream \"$out/odoo/filestore.tar.zst.enc\" \"$out/odoo/filestore.plain.sha256\"",
-        relative.to_string_lossy()
+        "set -eu; set -o pipefail; umask 077; export PGPASSFILE=/run/mb-job-secrets/pgpass; AGE_RECIPIENT=$(cat /run/mb-job-secrets/age-recipient); reject_special() {{ test ! -d \"$1\" || test -z \"$(find \"$1\" -mindepth 1 ! -type d ! -type f -print -quit)\"; }}; encrypt_stream() {{ output=$1; checksum=$2; fifo=\"${{checksum}}.fifo\"; mkfifo \"$fifo\"; sha256sum <\"$fifo\" | cut -d' ' -f1 >\"$checksum\" & hash_pid=$!; tee \"$fifo\" | zstd -q -T0 | age -r \"$AGE_RECIPIENT\" -o \"$output\"; wait \"$hash_pid\"; rm -f \"$fifo\"; }}; out=/backups/{}; mkdir -p \"$out/odoo\"; pg_dump --format=custom --no-owner --no-acl --host=\"$PGHOST\" --port=\"$PGPORT\" --username=\"$PGUSER\" \"$ODOO_DATABASE\" | encrypt_stream \"$out/odoo/database.dump.enc\" \"$out/odoo/database.dump.plain.sha256\"; {} | encrypt_stream \"$out/odoo/filestore.tar.zst.enc\" \"$out/odoo/filestore.plain.sha256\"",
+        relative.to_string_lossy(),
+        read_filestore_script("/odoo")
     );
     if includes_paperless {
         command.push_str("; mkdir -p \"$out/paperless\"; pg_dump --format=custom --no-owner --no-acl --host=\"$PGHOST\" --port=\"$PGPORT\" --username=\"$PGUSER\" \"$PAPERLESS_DATABASE\" | encrypt_stream \"$out/paperless/database.dump.enc\" \"$out/paperless/database.dump.plain.sha256\"; for part in data media consume; do reject_special /paperless/$part; tar -C /paperless/$part -cf - . | encrypt_stream \"$out/paperless/$part.tar.zst.enc\" \"$out/paperless/$part.plain.sha256\"; done");
@@ -1732,8 +1747,9 @@ async fn restore_remote_recovery_inner(
         }
     }
     let mut restore = format!(
-        "set -eu; set -o pipefail; root=/backups/{}; age -d -i \"$AGE_IDENTITY\" \"$root/odoo/database.dump.enc\" | zstd -q -d | pg_restore --exit-on-error --no-owner --no-acl --role=odoo --host=\"$PGHOST\" --port=\"$PGPORT\" --username=\"$PGUSER\" --dbname=\"$ODOO_DATABASE\"; target=\"/odoo/filestore/$ODOO_DATABASE\"; mkdir -p \"$target\"; find \"$target\" -mindepth 1 -maxdepth 1 -exec rm -rf -- {{}} +; age -d -i \"$AGE_IDENTITY\" \"$root/odoo/filestore.tar.zst.enc\" | zstd -q -d | tar -xf - -C \"$target\"; chown -R \"$ODOO_UID:$ODOO_GID\" \"$target\"",
-        relative.to_string_lossy()
+        "set -eu; set -o pipefail; root=/backups/{}; age -d -i \"$AGE_IDENTITY\" \"$root/odoo/database.dump.enc\" | zstd -q -d | pg_restore --exit-on-error --no-owner --no-acl --role=odoo --host=\"$PGHOST\" --port=\"$PGPORT\" --username=\"$PGUSER\" --dbname=\"$ODOO_DATABASE\"; age -d -i \"$AGE_IDENTITY\" \"$root/odoo/filestore.tar.zst.enc\" | zstd -q -d | {}",
+        relative.to_string_lossy(),
+        replace_filestore_script("/odoo")
     );
     if restore_scope.iter().any(|item| item == "paperless") {
         restore.push_str("; age -d -i \"$AGE_IDENTITY\" \"$root/paperless/database.dump.enc\" | zstd -q -d | pg_restore --exit-on-error --no-owner --no-acl --role=\"$PAPERLESS_DATABASE\" --host=\"$PGHOST\" --port=\"$PGPORT\" --username=\"$PGUSER\" --dbname=\"$PAPERLESS_DATABASE\"; for part in data media consume; do find /paperless/$part -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; age -d -i \"$AGE_IDENTITY\" \"$root/paperless/$part.tar.zst.enc\" | zstd -q -d | tar -xf - -C /paperless/$part; done");
@@ -2291,7 +2307,71 @@ async fn validate_local_dump(
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::MetadataExt;
+
     use super::*;
+
+    /// Runs one of the job scripts against folders below `root`.
+    fn run_job_script(root: &Path, script: &str) -> std::process::Output {
+        let owner = std::fs::metadata(root).unwrap();
+        std::process::Command::new("sh")
+            .args(["-ec", script])
+            .env("ODOO_DATABASE", "mb_test")
+            .env("ODOO_UID", owner.uid().to_string())
+            .env("ODOO_GID", owner.gid().to_string())
+            .output()
+            .unwrap()
+    }
+
+    #[test]
+    fn backup_jobs_save_odoo_files_and_restores_put_them_back() {
+        let root = std::env::temp_dir().join(format!("mb-files-{}", Uuid::new_v4()));
+        let data = root.to_string_lossy();
+        let archive = root.join("files.tar");
+        let files = root.join(ODOO_DATA_DIR).join("filestore/mb_test");
+        std::fs::create_dir_all(&root).unwrap();
+        let backup = format!(
+            "reject_special() {{ :; }}; {} > {}",
+            read_filestore_script(&data),
+            archive.display()
+        );
+        let restore = format!(
+            "cat {} | {}",
+            archive.display(),
+            replace_filestore_script(&data)
+        );
+
+        let missing = run_job_script(&root, &backup);
+        assert!(!missing.status.success());
+        assert!(String::from_utf8_lossy(&missing.stderr).contains("no Odoo files"));
+
+        std::fs::create_dir_all(files.join("ab")).unwrap();
+        std::fs::write(files.join("ab/photo"), "photo").unwrap();
+        assert!(run_job_script(&root, &backup).status.success());
+        std::fs::write(files.join("ab/later"), "added after the backup").unwrap();
+        std::fs::remove_file(files.join("ab/photo")).unwrap();
+        assert!(run_job_script(&root, &restore).status.success());
+        assert_eq!(
+            std::fs::read_to_string(files.join("ab/photo")).unwrap(),
+            "photo"
+        );
+        assert!(!files.join("ab/later").exists());
+
+        // The first backups hold an empty archive: the files must survive it.
+        let empty = format!(
+            "tar -cf - --files-from /dev/null | {}",
+            replace_filestore_script(&data)
+        );
+        assert!(run_job_script(&root, &empty).status.success());
+        assert!(files.join("ab/photo").exists());
+        assert!(
+            !root
+                .join(ODOO_DATA_DIR)
+                .join("filestore/mb_test.incoming")
+                .exists()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn tenant_validation_retains_authenticated_connection_options() {

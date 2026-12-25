@@ -45,6 +45,22 @@ pub(super) async fn current_odoo_image(state: &DriverState) -> Result<String, Dr
     })
 }
 
+/// Odoo's data folder below its volume: sessions and every uploaded file.
+///
+/// Odoo falls back to this folder when its configuration names none. Name it,
+/// so that Odoo and the backups cannot disagree about where the files are.
+pub(super) const ODOO_DATA_DIR: &str = ".local/share/Odoo";
+
+/// The uploaded files of one Odoo database, as the driver sees them.
+pub(super) fn filestore(state: &DriverState, database_ref: &str) -> PathBuf {
+    state
+        .config
+        .odoo_data_root
+        .join(ODOO_DATA_DIR)
+        .join("filestore")
+        .join(database_ref)
+}
+
 pub(super) fn odoo_configuration(
     state: &DriverState,
     runtime_role: &str,
@@ -67,7 +83,7 @@ pub(super) fn odoo_configuration(
         }
     }
     Ok(format!(
-        "[options]\ndb_host = {}\ndb_port = {}\ndb_user = {}\ndb_password = {}\n",
+        "[options]\ndata_dir = /var/lib/odoo/{ODOO_DATA_DIR}\ndb_host = {}\ndb_port = {}\ndb_user = {}\ndb_password = {}\n",
         state.config.postgres_host, state.config.postgres_port, runtime_role, runtime_password
     ))
 }
@@ -239,14 +255,6 @@ fn snapshot_name(database_ref: &str, release_id: &str) -> String {
     format!("{database_ref}_pre_{}", &digest[..8])
 }
 
-fn filestore(state: &DriverState, database_ref: &str) -> PathBuf {
-    state
-        .config
-        .odoo_data_root
-        .join("filestore")
-        .join(database_ref)
-}
-
 /// Copies the filestore, then the database. The database snapshot is taken
 /// last, so its existence marks a complete snapshot.
 async fn snapshot(
@@ -266,14 +274,12 @@ async fn snapshot(
     if target.exists() {
         std::fs::remove_dir_all(&target).map_err(DriverError::internal)?;
     }
-    if source.exists() {
-        copy_directory(
-            &source,
-            &target,
-            Some((state.config.odoo_uid, state.config.odoo_gid)),
-        )
-        .map_err(DriverError::internal)?;
-    }
+    copy_directory(
+        &source,
+        &target,
+        Some((state.config.odoo_uid, state.config.odoo_gid)),
+    )
+    .map_err(DriverError::internal)?;
     control_persistence::driver_postgres::snapshot_database_on_pool(
         &state.persistence.postgres,
         &database.database_ref,
@@ -299,10 +305,11 @@ async fn restore(
     .map_err(DriverError::internal)?;
     let current = filestore(state, &database.database_ref);
     let saved = filestore(state, &snapshot);
-    if current.exists() {
-        std::fs::remove_dir_all(&current).map_err(DriverError::internal)?;
-    }
+    // Without a saved copy an interrupted attempt already put it back.
     if saved.exists() {
+        if current.exists() {
+            std::fs::remove_dir_all(&current).map_err(DriverError::internal)?;
+        }
         std::fs::rename(&saved, &current).map_err(DriverError::internal)?;
     }
     Ok(())
