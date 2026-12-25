@@ -138,11 +138,30 @@ fn is_statement(literal: &str) -> bool {
         })
 }
 
+/// Blanks the test modules, which may stand anywhere in a file, and keeps the
+/// line numbers of the code around them.
+fn without_tests(source: &str) -> String {
+    let mut code = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(start) = rest.find("\n#[cfg(test)]\nmod ") {
+        let module = &rest[start + 1..];
+        let first_line = module.find("\nmod ").expect("module") + 1;
+        let declaration = module[first_line..].lines().next().unwrap_or_default();
+        let end = if declaration.ends_with(';') {
+            first_line + declaration.len()
+        } else {
+            module.find("\n}\n").expect("the test module ends") + 2
+        };
+        code.push_str(&rest[..=start]);
+        code.extend(module[..end].matches('\n'));
+        rest = &module[end..];
+    }
+    code.push_str(rest);
+    code
+}
+
 fn statements(file: &Path, source: &str) -> Vec<Statement> {
-    let source = source
-        .split("\n#[cfg(test)]\nmod ")
-        .next()
-        .unwrap_or_default();
+    let source = &without_tests(source);
     let mut functions = Vec::new();
     let mut offset = 0;
     for line in source.split_inclusive('\n') {
@@ -216,6 +235,22 @@ async fn plan(connection: &mut sqlx::PgConnection, role: &str, sql: &str) -> Res
         Some("42P01") if !sql.contains("control.") => Ok(false),
         _ => Err(format!("{role}: {}", database.message())),
     }
+}
+
+#[test]
+fn statements_after_a_test_module_are_found() {
+    let source = "fn first() {\n    q(\"select 1\");\n}\n\n#[cfg(test)]\nmod tests {\n    fn t() {\n        q(\"select 2\");\n    }\n}\n\nfn last() {\n    q(\"select 3\");\n}\n";
+    let found = statements(Path::new("api_x.rs"), source)
+        .into_iter()
+        .map(|statement| (statement.function, statement.line, statement.sql))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        found,
+        [
+            ("first".to_owned(), 2, "select 1".to_owned()),
+            ("last".to_owned(), 13, "select 3".to_owned()),
+        ]
+    );
 }
 
 #[tokio::test]

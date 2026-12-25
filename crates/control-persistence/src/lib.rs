@@ -132,7 +132,7 @@ pub struct W3cTraceContext {
 }
 
 /// Identifier of the newest migration embedded in this crate.
-pub const EMBEDDED_SCHEMA_RELEASE: &str = "0003_runtime_role_rights";
+pub const EMBEDDED_SCHEMA_RELEASE: &str = "0004_restore_rights";
 
 #[derive(Clone)]
 /// Unscoped control-plane database capability.
