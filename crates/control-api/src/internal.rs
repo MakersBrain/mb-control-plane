@@ -268,7 +268,16 @@ pub async fn authorize_tenant_bridge(
         .reference(workshop_id)
         .await?
         .ok_or(TenantBridgeAuthorizationError::Unauthenticated)?;
-    let expected = resolve(&reference).ok_or(TenantBridgeAuthorizationError::Unauthenticated)?;
+    let Some(expected) = resolve(&reference) else {
+        // The caller only sees "unauthenticated"; without this line a file the
+        // API cannot open looks exactly like a wrong credential.
+        tracing::error!(
+            %workshop_id,
+            error_class = "workshop_credential_unavailable",
+            "the workshop credential could not be read"
+        );
+        return Err(TenantBridgeAuthorizationError::Unauthenticated);
+    };
     if exact_tenant_bridge_bearer(supplied.as_bytes(), expected.as_bytes()) {
         Ok(())
     } else {

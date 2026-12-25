@@ -215,12 +215,15 @@ seven-day export expiry. A suspected compromise never uses this overlap: the
 affected key is revoked and outstanding exports are recorded and reissued.
 
 The driver is the only process that mounts the container socket and the only
-writer of tenant secret files, in development, staging and production alike. A
-separate privacy-driver credential exposes only the authenticated
-subject-export route. Tenant bootstrap runs inside the idempotent provisioning
-driver operation, so the worker receives only its driver token. The backup
-helper receives portable-backup credentials and age material; application
-processes do not.
+writer of tenant secret files, in development, staging and production alike. It
+makes the control services' user the owner of the Odoo bridge and carrier
+credentials, which the API compares or resolves. Everything else in that volume,
+the database administrator password included, is readable by the root group
+only, and the API never joins that group. A separate privacy-driver credential
+exposes only the authenticated subject-export route. Tenant bootstrap runs
+inside the idempotent provisioning driver operation, so the worker receives only
+its driver token. The backup helper receives portable-backup credentials and age
+material; application processes do not.
 
 Inside the driver, raw Docker Engine calls live in `docker_client`, PostgreSQL
 administration and short-lived PostgreSQL jobs in `postgres`, releases in
