@@ -48,6 +48,19 @@ async fn fixture() -> Fixture {
         .connect(&admin_url)
         .await
         .expect("connect PostgreSQL administrator");
+    // Runtime roles are cluster-wide; grants in the schema need them to exist.
+    sqlx::raw_sql(
+        "do $$ declare role_name text; begin
+           foreach role_name in array array['control_app','control_tenant_api','control_driver'] loop
+             if not exists(select 1 from pg_roles where rolname=role_name) then
+               execute format('create role %I nologin nosuperuser nobypassrls', role_name);
+             end if;
+           end loop;
+         end $$;",
+    )
+    .execute(&admin)
+    .await
+    .expect("ensure runtime roles");
     let database_name = format!("api_recovery_{}", Uuid::new_v4().simple());
     sqlx::query(AssertSqlSafe(format!(
         "create database \"{database_name}\""
@@ -60,15 +73,18 @@ async fn fixture() -> Fixture {
     let store = Store::connect(&database_url)
         .await
         .expect("connect recovery test database");
-    let tenant_store = TenantStore::connect(&database_url)
-        .await
-        .expect("connect tenant recovery test database");
     let mut migrator = sqlx::migrate!("../../migrations");
     migrator.dangerous_set_table_name("public._sqlx_migrations");
     migrator
         .run(store.pool())
         .await
         .expect("migrate recovery test database");
+    // As on a server: the schema owner would hide a missing right.
+    let tenant_store = TenantStore::connect(&format!(
+        "{database_url}?options=-c%20role%3Dcontrol_tenant_api"
+    ))
+    .await
+    .expect("connect the tenant API role");
     Fixture {
         store,
         tenant_store,
