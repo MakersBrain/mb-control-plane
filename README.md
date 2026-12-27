@@ -99,6 +99,8 @@ a few minutes the first time.
 `make dev-e2e [SLUG=name]` does the same through a headless browser and fails
 unless the workshop reaches `trial`. It needs `CHROME=/path/to/chromium` on
 systems where the Playwright-managed browser cannot run (for example NixOS).
+[docs/runbooks/restore-test.md](docs/runbooks/restore-test.md) backs up and
+restores a workshop on staging the same way.
 
 No mail gateway runs locally, so the worker leaves the email-delivery queue off:
 messages wait in the outbox and the operator console lists them under email
