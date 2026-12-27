@@ -83,7 +83,7 @@ async fn main() -> ExitCode {
         bootstrap.state.oidc_audience.clone(),
         bootstrap.state.oidc_discovery_url.clone(),
     ) {
-        Ok(auth) => std::sync::Arc::new(auth),
+        Ok(auth) => std::sync::Arc::new(auth.require_mfa(bootstrap.state.require_mfa)),
         Err(_) => {
             tracing::error!(
                 error_class = "oidc_client_invalid",

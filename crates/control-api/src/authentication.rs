@@ -398,6 +398,7 @@ pub struct Authenticator {
     discovery_url: Url,
     http: reqwest::Client,
     cache: RwLock<KeyCache>,
+    require_mfa: bool,
 }
 
 impl Authenticator {
@@ -420,7 +421,16 @@ impl Authenticator {
             discovery_url,
             http,
             cache: RwLock::new(KeyCache::default()),
+            require_mfa: true,
         })
+    }
+
+    /// Sets whether sensitive actions need a second factor. Without it, a
+    /// sign-in with only a password counts too, as long as it is recent.
+    #[must_use]
+    pub fn require_mfa(mut self, required: bool) -> Self {
+        self.require_mfa = required;
+        self
     }
 
     /// Warms and validates the OIDC discovery and signing-key cache.
@@ -601,6 +611,7 @@ impl Authenticator {
             &claims.amr,
             Some(claims.auth_time),
             time::OffsetDateTime::now_utc().unix_timestamp(),
+            self.require_mfa,
         ))
     }
 
@@ -641,6 +652,7 @@ impl Authenticator {
             &claims.amr,
             claims.auth_time,
             time::OffsetDateTime::now_utc().unix_timestamp(),
+            self.require_mfa,
         );
         Ok(VerifiedToken {
             issuer: claims.iss,
@@ -821,7 +833,12 @@ fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
     difference == 0
 }
 
-fn recent_strong_authentication(amr: &[String], auth_time: Option<i64>, now: i64) -> bool {
+fn recent_strong_authentication(
+    amr: &[String],
+    auth_time: Option<i64>,
+    now: i64,
+    require_mfa: bool,
+) -> bool {
     const MAX_AGE_SECONDS: i64 = 10 * 60;
     let Some(auth_time) = auth_time else {
         return false;
@@ -836,7 +853,7 @@ fn recent_strong_authentication(amr: &[String], auth_time: Option<i64>, now: i64
         || has("webauthn")
         || has("passkey")
         || has("fido2")
-        || ((has("otp") || has("totp")) && has("pwd"))
+        || (has("pwd") && (has("otp") || has("totp") || !require_mfa))
 }
 
 #[cfg(test)]
@@ -1088,31 +1105,20 @@ mod tests {
                 .map(|value| (*value).to_owned())
                 .collect::<Vec<_>>()
         };
-        assert!(recent_strong_authentication(
-            &methods(&["pwd", "mfa"]),
-            Some(1_000),
-            1_300
-        ));
-        assert!(recent_strong_authentication(
-            &methods(&["webauthn"]),
-            Some(1_000),
-            1_300
-        ));
-        assert!(!recent_strong_authentication(
-            &methods(&["pwd"]),
-            Some(1_000),
-            1_300
-        ));
-        assert!(!recent_strong_authentication(
-            &methods(&["pwd", "mfa"]),
-            Some(1_000),
-            1_601
-        ));
-        assert!(!recent_strong_authentication(
-            &methods(&["pwd", "mfa"]),
-            None,
-            1_300
-        ));
+        let check = |values: &[&str], auth_time, now, require_mfa| {
+            recent_strong_authentication(&methods(values), auth_time, now, require_mfa)
+        };
+        for require_mfa in [true, false] {
+            assert!(check(&["pwd", "mfa"], Some(1_000), 1_300, require_mfa));
+            assert!(check(&["webauthn"], Some(1_000), 1_300, require_mfa));
+            assert!(!check(&["pwd", "mfa"], Some(1_000), 1_601, require_mfa));
+            assert!(!check(&["pwd", "mfa"], None, 1_300, require_mfa));
+            assert!(!check(&[], Some(1_000), 1_300, require_mfa));
+        }
+        // Without the second factor a password counts, but only a recent one.
+        assert!(!check(&["pwd"], Some(1_000), 1_300, true));
+        assert!(check(&["pwd"], Some(1_000), 1_300, false));
+        assert!(!check(&["pwd"], Some(1_000), 1_601, false));
     }
 
     #[test]
