@@ -39,6 +39,10 @@ enum RestoreFault {
     None,
     Maintenance,
     Effect,
+    /// The safety backup is stored and marked ready, then the restore fails.
+    AfterSafetyBackup,
+    /// The restore failed and the workshop is back as it was.
+    Undone,
     Erasure,
     Exit,
 }
@@ -88,7 +92,7 @@ impl LifecycleEffects for RestoreEffects {
             .fetch_one(self.store.pool())
             .await
             .map_err(|_| IntegrationError::Unavailable)?;
-        if !finalized {
+        if !finalized && !matches!(self.fault, RestoreFault::Undone) {
             return Err(IntegrationError::ContractDrift);
         }
         self.events.lock().unwrap().push("exit");
@@ -100,8 +104,32 @@ impl LifecycleEffects for RestoreEffects {
         )
     }
 
-    async fn execute(&self, _: &LeasedOperation, _: Uuid) -> Result<Value, IntegrationError> {
+    async fn execute(
+        &self,
+        operation: &LeasedOperation,
+        _: Uuid,
+    ) -> Result<Value, IntegrationError> {
         self.events.lock().unwrap().push("restore_effect");
+        if matches!(
+            self.fault,
+            RestoreFault::AfterSafetyBackup | RestoreFault::Undone
+        ) {
+            // The driver does this itself, before it touches the workshop.
+            sqlx::query("update control.workshop_recovery_points set state='ready',storage_ref='opaque/ref',ready_at=now(),verification_state='verified',verified_at=now(),manifest_digest=$2,format_version='mb-workshop-recovery-v2',storage_location='local' where operation_id=$1")
+                .bind(operation.id)
+                .bind("a".repeat(64))
+                .execute(self.store.pool())
+                .await
+                .unwrap();
+        }
+        if matches!(self.fault, RestoreFault::AfterSafetyBackup) {
+            return Err(IntegrationError::Unavailable);
+        }
+        if matches!(self.fault, RestoreFault::Undone) {
+            return Ok(
+                json!({"action":"restore","restore_status":"rolled_back","safe_error":"restore_failed_rolled_back","safety_recovery_point":receipt()}),
+            );
+        }
         if matches!(self.fault, RestoreFault::Effect) {
             return Err(IntegrationError::Unavailable);
         }
@@ -433,6 +461,23 @@ async fn restore_runs_real_maintenance_erasure_and_exit_path_with_failure_short_
         .unwrap();
         if matches!(fault, RestoreFault::Exit) {
             assert_eq!(durable, ("ready".into(), true));
+            // Only leaving maintenance is left to do: nothing is restored twice.
+            let events = Arc::new(Mutex::new(Vec::new()));
+            control_worker::lifecycle::run(
+                &store.worker_tenant_scope(),
+                workshop,
+                &operation,
+                &RestoreEffects {
+                    store: store.clone(),
+                    database,
+                    events: events.clone(),
+                    fault: RestoreFault::None,
+                    effect: Uuid::new_v4(),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(*events.lock().unwrap(), ["maintenance", "exit"]);
         } else {
             assert_eq!(durable, ("restoring".into(), false));
             assert!(!events.lock().unwrap().contains(&"exit"));
@@ -473,6 +518,111 @@ async fn restore_runs_real_maintenance_erasure_and_exit_path_with_failure_short_
     .await
     .unwrap();
     assert_eq!(durable, ("ready".into(), true));
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable CONTROL_TEST_DATABASE_URL"]
+async fn a_failed_restore_is_never_reported_as_done() {
+    let url = std::env::var("CONTROL_TEST_DATABASE_URL").expect("disposable database URL");
+    let store = Store::connect(&url).await.unwrap();
+    let mut migrator = sqlx::migrate!("../../migrations");
+    migrator.dangerous_set_table_name("public._sqlx_migrations");
+    migrator.run(store.pool()).await.unwrap();
+    let run = async |fault, workshop, database, operation: &LeasedOperation| {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let result = control_worker::lifecycle::run(
+            &store.worker_tenant_scope(),
+            workshop,
+            operation,
+            &RestoreEffects {
+                store: store.clone(),
+                database,
+                events: events.clone(),
+                fault,
+                effect: Uuid::new_v4(),
+            },
+        )
+        .await;
+        let events = events.lock().unwrap().clone();
+        (result, events)
+    };
+    let restored_during = async |database, operation: Uuid| {
+        sqlx::query_as::<_, (String, bool)>("select state,coalesce(last_restored_at>=(select created_at from control.operations where id=$2),false) from control.odoo_databases where id=$1")
+            .bind(database)
+            .bind(operation)
+            .fetch_one(store.pool())
+            .await
+            .unwrap()
+    };
+
+    // The same outcome for a first restore and for a workshop restored before.
+    for earlier_restore in [false, true] {
+        let (workshop, database, operation) = restore_fixture(&store).await;
+        if earlier_restore {
+            sqlx::query("update control.odoo_databases set last_restored_at=now()-interval '1 day' where id=$1")
+                .bind(database)
+                .execute(store.pool())
+                .await
+                .unwrap();
+        }
+        for _ in 0..2 {
+            let (result, events) = run(
+                RestoreFault::AfterSafetyBackup,
+                workshop,
+                database,
+                &operation,
+            )
+            .await;
+            assert_eq!(result, Err(IntegrationError::UnknownOutcome));
+            assert_eq!(events, ["maintenance", "restore_effect"]);
+            assert_eq!(
+                restored_during(database, operation.id).await,
+                ("restoring".into(), false)
+            );
+        }
+        let (result, events) = run(RestoreFault::None, workshop, database, &operation).await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(events[..2], ["maintenance", "restore_effect"]);
+        assert_eq!(
+            restored_during(database, operation.id).await,
+            ("ready".into(), true)
+        );
+
+        let (workshop, database, operation) = restore_fixture(&store).await;
+        if earlier_restore {
+            sqlx::query("update control.odoo_databases set last_restored_at=now()-interval '1 day' where id=$1")
+                .bind(database)
+                .execute(store.pool())
+                .await
+                .unwrap();
+        }
+        // An undone restore ends as a failure and opens the workshop again.
+        for _ in 0..2 {
+            let (result, events) = run(RestoreFault::Undone, workshop, database, &operation).await;
+            assert_eq!(result, Err(IntegrationError::Rejected));
+            assert_eq!(events, ["maintenance", "restore_effect", "exit"]);
+            assert_eq!(
+                restored_during(database, operation.id).await,
+                ("ready".into(), false)
+            );
+        }
+        let phase: String =
+            sqlx::query_scalar("select progress_phase from control.operations where id=$1")
+                .bind(operation.id)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(phase, "restore_undone");
+
+        // A later restore of the same workshop does not make this one succeed.
+        sqlx::query("update control.odoo_databases set last_restored_at=now()+interval '1 minute' where id=$1")
+            .bind(database)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let (result, _) = run(RestoreFault::Undone, workshop, database, &operation).await;
+        assert_eq!(result, Err(IntegrationError::Rejected));
+    }
 }
 
 #[tokio::test]

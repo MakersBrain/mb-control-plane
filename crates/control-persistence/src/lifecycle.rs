@@ -177,7 +177,8 @@ pub async fn validate_restore_ownership(
     transaction.commit().await.map_err(Into::into)
 }
 
-/// Reports whether a replayed restore is already durably finalized.
+/// Reports whether this operation already restored the workshop. The restore
+/// date of the database is no proof: a later restore changes it too.
 pub async fn restore_is_finalized(
     store: &TenantStore,
     workshop: Uuid,
@@ -197,7 +198,7 @@ pub async fn restore_is_finalized(
     route_projection::lock_current_operation(&mut transaction, operation)
         .await
         .map_err(route_error)?;
-    let finalized = sqlx::query_scalar::<_, bool>("select exists(select 1 from control.odoo_databases database where database.id=$1 and database.workshop_id=$2 and database.kind='primary' and database.state='ready' and database.last_restored_at is not null) and exists(select 1 from control.workshop_recovery_points recovery where recovery.id=$3 and recovery.workshop_id=$2 and recovery.operation_id=$4 and recovery.state='ready' and recovery.verification_state='verified') and ($5=false or not exists(select 1 from control.erasure_restore_replays replay where replay.operation_id=$4 and replay.state<>'complete'))")
+    let finalized = sqlx::query_scalar::<_, bool>("select exists(select 1 from control.odoo_databases database where database.id=$1 and database.workshop_id=$2 and database.kind='primary' and database.state='ready') and exists(select 1 from control.operations operation where operation.id=$4 and operation.progress_phase='restored') and exists(select 1 from control.workshop_recovery_points recovery where recovery.id=$3 and recovery.workshop_id=$2 and recovery.operation_id=$4 and recovery.state='ready' and recovery.verification_state='verified') and ($5=false or not exists(select 1 from control.erasure_restore_replays replay where replay.operation_id=$4 and replay.state<>'complete'))")
         .bind(database).bind(workshop).bind(safety_recovery).bind(operation.id).bind(replay_erasures).fetch_one(&mut *transaction).await.map_err(PersistenceError::from)?;
     transaction.commit().await?;
     Ok(finalized)
@@ -236,10 +237,9 @@ pub async fn receipt_is_ready(
         LifecycleTarget::Snapshot { recovery, .. }
         | LifecycleTarget::Backup { recovery, .. }
         | LifecycleTarget::Delete { recovery, .. } => recovery,
-        LifecycleTarget::Restore {
-            safety_recovery, ..
-        } => safety_recovery,
-        LifecycleTarget::Duplicate { .. } => return Ok(false),
+        // The driver marks the safety backup ready before it restores anything,
+        // so that says nothing about the restore. Only the driver knows.
+        LifecycleTarget::Restore { .. } | LifecycleTarget::Duplicate { .. } => return Ok(false),
     };
     let mut tx = store.begin(workshop).await?;
     route_projection::lock_current_operation(&mut tx, operation)
@@ -369,9 +369,28 @@ pub async fn finalize_resources(
             sqlx::query("update control.service_instances set health='suspended',safe_error_class=null,last_observed_at=now() where workshop_id=$1").bind(workshop).execute(&mut *tx).await.map_err(PersistenceError::from)?;
             sqlx::query("update control.carrier_secrets set state='deleted',deleted_at=now(),cleanup_pending_ref=null,version=version+1 where workshop_id=$1 and state<>'deleted'").bind(workshop).execute(&mut *tx).await.map_err(PersistenceError::from)?;
         }
-        LifecycleCommand::Restore { database, .. } => map_changed(sqlx::query("update control.odoo_databases set state='ready',last_restored_at=coalesce(last_restored_at,now()) where id=$1 and workshop_id=$2 and state in ('restoring','ready')").bind(database).bind(workshop).execute(&mut *tx).await.map_err(PersistenceError::from)?.rows_affected())?,
+        LifecycleCommand::Restore { database, .. } => {
+            map_changed(sqlx::query("update control.odoo_databases set state='ready',last_restored_at=now() where id=$1 and workshop_id=$2 and state='restoring'").bind(database).bind(workshop).execute(&mut *tx).await.map_err(PersistenceError::from)?.rows_affected())?;
+            map_changed(sqlx::query("update control.operations set progress_phase='restored',progress_updated_at=now() where id=$1 and workshop_id=$2").bind(operation.id).bind(workshop).execute(&mut *tx).await.map_err(PersistenceError::from)?.rows_affected())?;
+        }
         LifecycleCommand::Duplicate { target_database, .. } => map_changed(sqlx::query("update control.odoo_databases set state='ready' where id=$1 and workshop_id=$2 and kind='duplicate' and routable=false and state in ('duplicating','ready')").bind(target_database).bind(workshop).execute(&mut *tx).await.map_err(PersistenceError::from)?.rows_affected())?,
     }
+    tx.commit().await.map_err(Into::into)
+}
+
+/// Opens a workshop again after its restore failed and was undone.
+pub async fn record_restore_undone(
+    store: &TenantStore,
+    workshop: Uuid,
+    operation: &LeasedOperation,
+    database: Uuid,
+) -> Result<(), LifecyclePersistenceError> {
+    let mut tx = store.begin(workshop).await?;
+    route_projection::lock_current_operation(&mut tx, operation)
+        .await
+        .map_err(route_error)?;
+    map_changed(sqlx::query("update control.odoo_databases set state='ready' where id=$1 and workshop_id=$2 and state in ('restoring','ready')").bind(database).bind(workshop).execute(&mut *tx).await.map_err(PersistenceError::from)?.rows_affected())?;
+    map_changed(sqlx::query("update control.operations set progress_phase='restore_undone',progress_message='The restore failed. The workshop is as it was before. Start a new restore to try again.',progress_updated_at=now() where id=$1 and workshop_id=$2").bind(operation.id).bind(workshop).execute(&mut *tx).await.map_err(PersistenceError::from)?.rows_affected())?;
     tx.commit().await.map_err(Into::into)
 }
 

@@ -124,7 +124,12 @@ compression-tests all components before replacing live data.
 Odoo and Paperless databases and files are cut over while the workshop remains
 in maintenance. If a failure happens after replacement begins, the driver
 automatically restores the verified safety backup. The workshop route is not
-reopened until the selected restore or rollback finishes. A failed rollback
+reopened until the selected restore or rollback finishes.
+
+A restore that failed before replacing anything, or that was undone, ends as
+failed: the workshop reopens as it was and the owner is told to start a new
+restore. The ready safety backup proves nothing about the restore itself; only
+the driver's own answer completes the operation. A failed rollback
 leaves the database in `restoring` state and the crash-safe maintenance route in
 place for operator intervention; driver startup does not reopen such a route.
 

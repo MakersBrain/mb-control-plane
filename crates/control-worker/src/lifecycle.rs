@@ -127,15 +127,6 @@ impl LifecycleCommand {
     }
 }
 
-/// Validated route-maintenance entry outcome.
-#[derive(Debug, PartialEq, Eq)]
-pub enum MaintenanceEntry {
-    /// Maintenance mode is active under this effect-run identifier.
-    Active(MaintenanceSession),
-    /// A replay observed that maintenance had already been restored.
-    AlreadyRestored,
-}
-
 /// Opaque restore-maintenance session minted only from validated driver evidence.
 ///
 /// It carries only identities and a fence; it has no API capable of reading or
@@ -173,7 +164,7 @@ fn is_raw_sha256_digest(value: &str) -> bool {
 pub fn confirm_maintenance_entry(
     response: &Value,
     workshop: Uuid,
-) -> Result<MaintenanceEntry, IntegrationError> {
+) -> Result<MaintenanceSession, IntegrationError> {
     let effect_run_id = response
         .get("effect_run_id")
         .and_then(Value::as_str)
@@ -186,10 +177,7 @@ pub fn confirm_maintenance_entry(
         return Err(IntegrationError::UnknownOutcome);
     }
     match response.get("outcome").and_then(Value::as_str) {
-        Some("maintenance") => Ok(MaintenanceEntry::Active(MaintenanceSession {
-            effect_run_id,
-        })),
-        Some("restored") => Ok(MaintenanceEntry::AlreadyRestored),
+        Some("maintenance") => Ok(MaintenanceSession { effect_run_id }),
         _ => Err(IntegrationError::UnknownOutcome),
     }
 }
@@ -789,6 +777,23 @@ async fn replay_erasures(
     Ok(())
 }
 
+async fn leave_maintenance(
+    operation: &LeasedOperation,
+    workshop: Uuid,
+    effects: &impl LifecycleEffects,
+    session: MaintenanceSession,
+) -> Result<(), IntegrationError> {
+    let exit = session.after_erasure_phase();
+    confirm_maintenance_exit(
+        &effects
+            .exit_maintenance(operation, workshop, exit.effect_run_id)
+            .await
+            .map_err(reconciliation_error)?,
+        workshop,
+        exit.effect_run_id,
+    )
+}
+
 /// Runs one lifecycle operation with persistence/effect ordering enforced here.
 pub async fn run(
     store: &TenantStore,
@@ -845,7 +850,11 @@ async fn run_observed(
         lifecycle::receipt_is_ready(store, workshop, operation, command.persistence())
             .await
             .map_err(persistence_error)?;
-    if !receipt_ready {
+    let restored =
+        lifecycle::restore_is_finalized(store, workshop, operation, command.persistence())
+            .await
+            .map_err(persistence_error)?;
+    if !receipt_ready && !restored {
         lifecycle::prepare(store, workshop, operation, command.persistence())
             .await
             .map_err(persistence_error)?;
@@ -879,38 +888,17 @@ async fn run_observed(
         lifecycle::validate_restore_ownership(store, workshop, operation, command.persistence())
             .await
             .map_err(persistence_error)?;
-        match confirm_maintenance_entry(
+        let session = confirm_maintenance_entry(
             &effects
                 .enter_maintenance(operation, workshop)
                 .await
                 .map_err(reconciliation_error)?,
             workshop,
-        )? {
-            MaintenanceEntry::Active(session) => {
-                if lifecycle::restore_is_finalized(
-                    store,
-                    workshop,
-                    operation,
-                    command.persistence(),
-                )
-                .await
-                .map_err(reconciliation_error)?
-                {
-                    let exit = session.after_erasure_phase();
-                    confirm_maintenance_exit(
-                        &effects
-                            .exit_maintenance(operation, workshop, exit.effect_run_id)
-                            .await
-                            .map_err(reconciliation_error)?,
-                        workshop,
-                        exit.effect_run_id,
-                    )?;
-                    return Ok(());
-                }
-                Some(session)
-            }
-            MaintenanceEntry::AlreadyRestored => return Ok(()),
+        )?;
+        if restored {
+            return leave_maintenance(operation, workshop, effects, session).await;
         }
+        Some(session)
     } else {
         None
     };
@@ -927,33 +915,12 @@ async fn run_observed(
             .map_err(reconciliation_error)?;
     }
     if response.is_none() {
-        if let LifecycleCommand::Restore {
-            source_recovery,
-            replay_erasures: true,
-            ..
-        } = command
-        {
-            replay_erasures(store, workshop, source_recovery, operation, effects)
-                .await
-                .map_err(reconciliation_error)?;
-        }
         lifecycle::finalize_resources(store, workshop, operation, command.persistence())
             .await
             .map_err(reconciliation_error)?;
         observer
             .reached(LifecycleBoundary::Finalized)
             .map_err(reconciliation_error)?;
-        if let Some(session) = maintenance {
-            let exit = session.after_erasure_phase();
-            confirm_maintenance_exit(
-                &effects
-                    .exit_maintenance(operation, workshop, exit.effect_run_id)
-                    .await
-                    .map_err(reconciliation_error)?,
-                workshop,
-                exit.effect_run_id,
-            )?;
-        }
         return Ok(());
     }
     let response = response.ok_or(IntegrationError::UnknownOutcome)?;
@@ -973,10 +940,10 @@ async fn run_observed(
         }
         (
             LifecycleCommand::Restore {
+                database,
                 source_recovery,
                 safety_recovery,
                 replay_erasures: required,
-                ..
             },
             LifecycleResponse::Restore {
                 receipt,
@@ -990,11 +957,15 @@ async fn run_observed(
                 .reached(LifecycleBoundary::ReceiptRecorded)
                 .map_err(reconciliation_error)?;
             if rolled_back {
-                // The driver completed an externally observable restore attempt and
-                // produced a durable safety receipt. Keep maintenance and prepared
-                // state intact so the next attempt can reconcile the exact outcome;
-                // terminal cleanup would destroy that evidence.
-                return Err(IntegrationError::UnknownOutcome);
+                // Nothing is unclear here: the restore failed and the workshop is
+                // as it was. Open it again and end the operation as a failure.
+                lifecycle::record_restore_undone(store, workshop, operation, database)
+                    .await
+                    .map_err(reconciliation_error)?;
+                if let Some(session) = maintenance {
+                    leave_maintenance(operation, workshop, effects, session).await?;
+                }
+                return Err(IntegrationError::Rejected);
             }
             if required {
                 replay_erasures(store, workshop, source_recovery, operation, effects)
@@ -1012,15 +983,7 @@ async fn run_observed(
         .reached(LifecycleBoundary::Finalized)
         .map_err(reconciliation_error)?;
     if let Some(session) = maintenance {
-        let exit = session.after_erasure_phase();
-        confirm_maintenance_exit(
-            &effects
-                .exit_maintenance(operation, workshop, exit.effect_run_id)
-                .await
-                .map_err(reconciliation_error)?,
-            workshop,
-            exit.effect_run_id,
-        )?;
+        leave_maintenance(operation, workshop, effects, session).await?;
     }
     Ok(())
 }
@@ -1436,7 +1399,7 @@ mod tests {
         let entry = json!({"outcome":"maintenance","workshop_id":workshop,"effect_run_id":effect,"route_present":true,"route_evidence":{"outcome":"applied","routes":1}});
         assert!(matches!(
             confirm_maintenance_entry(&entry, workshop),
-            Ok(MaintenanceEntry::Active(session)) if session.effect_run_id == effect
+            Ok(session) if session.effect_run_id == effect
         ));
         let mut stale = entry;
         stale["workshop_id"] = json!(Uuid::new_v4());
@@ -1452,10 +1415,7 @@ mod tests {
         let effect = Uuid::new_v4();
         let entry = json!({"outcome":"maintenance","workshop_id":workshop,"effect_run_id":effect,"route_present":true,"route_evidence":{"outcome":"applied","routes":1}});
         let mut events = vec!["maintenance"];
-        let session = match confirm_maintenance_entry(&entry, workshop).unwrap() {
-            MaintenanceEntry::Active(session) => session,
-            MaintenanceEntry::AlreadyRestored => panic!("fresh entry unexpectedly restored"),
-        };
+        let session = confirm_maintenance_entry(&entry, workshop).unwrap();
         events.push("erasure");
         let exit = session.after_erasure_phase();
         let response = json!({"outcome":"restored","workshop_id":workshop,"effect_run_id":effect,"route_present":true,"route_evidence":{"outcome":"applied","routes":1}});

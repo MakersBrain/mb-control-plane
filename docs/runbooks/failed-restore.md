@@ -1,5 +1,9 @@
 # Failed restore
 
+An operation that ended as failed with "The workshop is as it was before" needs
+no repair: read the driver's log for the reason, fix that, and start a new
+restore. The steps below are for a restore that stays in maintenance.
+
 1. Keep the workshop route in maintenance and confirm the safety recovery point
    reached verified storage before the selected restore began.
 2. Distinguish corrupt/wrong-key input, download interruption, database restore,
