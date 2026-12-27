@@ -60,6 +60,8 @@ pub struct ApiStateConfig {
     pub request_timeout: Duration,
     /// Whether synthetic data mode is enabled.
     pub synthetic_data_only: bool,
+    /// Whether sensitive actions need a second factor.
+    pub require_mfa: bool,
 }
 
 /// Process-bootstrap values handed to the API binary composition boundary.
@@ -111,6 +113,7 @@ impl ApiProcessConfig {
         let platform_database_url = database_url("CONTROL_DATABASE_URL")?;
         let tenant_database_url = database_url("CONTROL_TENANT_DATABASE_URL")?;
         distinct_database_login(&platform_database_url, &tenant_database_url)?;
+        let synthetic_data_only = data_mode(&required("CONTROL_DATA_MODE")?)?;
         Ok(ApiBootstrapParts {
             listen: required("CONTROL_LISTEN")?.parse().map_err(|error| {
                 ApiConfigError::Invalid {
@@ -158,7 +161,11 @@ impl ApiProcessConfig {
                     .filter(|value| !value.is_empty())
                     .collect(),
                 request_timeout: Duration::from_secs(20),
-                synthetic_data_only: data_mode(&required("CONTROL_DATA_MODE")?)?,
+                synthetic_data_only,
+                require_mfa: require_mfa(
+                    std::env::var("CONTROL_REQUIRE_MFA").ok().as_deref(),
+                    synthetic_data_only,
+                )?,
             },
         })
     }
@@ -412,6 +419,22 @@ fn data_mode_with(
     }
 }
 
+/// The second factor is required unless a test server with synthetic data turns it off.
+fn require_mfa(value: Option<&str>, synthetic_data_only: bool) -> Result<bool, ApiConfigError> {
+    let invalid = |reason: &str| ApiConfigError::Invalid {
+        name: "CONTROL_REQUIRE_MFA",
+        reason: reason.into(),
+    };
+    match value {
+        None | Some("" | "true") => Ok(true),
+        Some("false") if synthetic_data_only => Ok(false),
+        Some("false") => Err(invalid(
+            "can only be false with CONTROL_DATA_MODE=synthetic",
+        )),
+        Some(_) => Err(invalid("must be true or false")),
+    }
+}
+
 /// Opaque startup secret consumed only while constructing a runtime client.
 pub struct ApiSecret(Box<str>);
 
@@ -452,6 +475,17 @@ impl ApiSecret {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mfa_can_only_be_turned_off_with_synthetic_data() {
+        for value in [None, Some(""), Some("true")] {
+            assert!(require_mfa(value, true).unwrap());
+            assert!(require_mfa(value, false).unwrap());
+        }
+        assert!(!require_mfa(Some("false"), true).unwrap());
+        assert!(require_mfa(Some("false"), false).is_err());
+        assert!(require_mfa(Some("no"), true).is_err());
+    }
 
     #[test]
     fn service_urls_reject_credentials_and_non_http_origins() {

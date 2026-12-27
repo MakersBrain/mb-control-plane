@@ -207,6 +207,7 @@
         "CONTROL_PRIVACY_EXPORT_KEY",
         "CONTROL_PRIVACY_EXPORT_ROOT",
         "CONTROL_ALLOW_SELF_SIGNUP",
+        "CONTROL_REQUIRE_MFA",
         "CONTROL_OPERATOR_EMAILS",
         "CONTROL_SECRET_ROOT",
         "OTEL_EXPORTER_OTLP_ENDPOINT",
@@ -633,6 +634,7 @@
     "CONTROL_API_PORT",
     "CONTROL_WEB_PORT",
     "CONTROL_DATA_MODE",
+    "CONTROL_REQUIRE_MFA",
     "CONTROL_PRIVACY_CONTROLLER_REF",
     "CONTROL_PRIVACY_PROCESSING_RECORD_REF",
     "CONTROL_PRIVACY_RETENTION_APPROVAL_REF",
@@ -928,6 +930,7 @@
     "placeholders_forbidden_at_startup": true,
     "production_forbids": [
       "CONTROL_ALLOW_SELF_SIGNUP=true",
+      "CONTROL_REQUIRE_MFA=false",
       "fixture mail provider",
       "Docker socket driver"
     ],

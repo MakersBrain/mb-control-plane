@@ -266,6 +266,7 @@ impl AppState {
             operator_emails: std::collections::HashSet::new(),
             request_timeout: Duration::from_secs(2),
             synthetic_data_only: true,
+            require_mfa: true,
         };
         let auth = Arc::new(Authenticator::new(
             config.oidc_issuer.clone(),
