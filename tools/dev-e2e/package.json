@@ -2,7 +2,7 @@
   "name": "mb-dev-e2e",
   "private": true,
   "type": "module",
-  "description": "Headless-browser check of workshop creation against `make dev`.",
+  "description": "Headless-browser checks: workshop creation against `make dev`, backup and restore against staging.",
   "dependencies": {
     "playwright-core": "1.57.0"
   }

@@ -75,17 +75,19 @@ the new identity has succeeded. Only then remove the old identity. Never put a
 private identity or S3 secret in control-plane PostgreSQL, an operation payload,
 an image layer, or an application-worker environment.
 
-Production restore credentials are deliberately time-bounded. Add a temporary
-infrastructure `reader_grants` entry for the selected immutable recovery prefix,
-inject that identity into the driver for the maintenance window, perform the
-restore, then remove the grant and secret. The routine writer is
+Owners restore their workshop themselves, at any time, so the restore
+credential reads every backup below `workshops/` permanently: set
+`reader_application_id` for the environment in `mb-infra`'s
+`shared/backup-buckets`. It can write and delete nothing. The routine writer is
 not a substitute live-restore credential.
 
 The worker's backup scheduler queues one portable backup for every due workshop
 in each 24-hour window. Owners can create additional snapshots or backups before
 upgrades and destructive maintenance. Once a quarter an operator restores one
 real backup by hand into a scratch database, following
-[runbooks/backup-drill.md](runbooks/backup-drill.md).
+[runbooks/backup-drill.md](runbooks/backup-drill.md). On staging,
+[runbooks/restore-test.md](runbooks/restore-test.md) restores a workshop
+through the control panel with one command.
 
 The scheduler parses its complete immutable configuration before telemetry,
 PostgreSQL, or deployment-driver initialization. Scheduling is disabled by

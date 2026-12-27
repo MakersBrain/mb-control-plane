@@ -10,9 +10,7 @@ in this procedure touches a live workshop.
    status page shows the newest verified backup, and the workshop's database
    page lists its recovery points. Note the workshop ID and recovery point ID.
 2. Fetch the age identity from escrow onto the host, readable only by you. In
-   production, also add a temporary `reader_grants` entry for the recovery
-   prefix `workshops/<workshop>/recovery/<recovery>/` (see
-   [BACKUP-RESTORE.md](../BACKUP-RESTORE.md)) and use that reader credential.
+   production, use the restore reader's credential, which only reads.
 
 ## Restore
 
@@ -64,5 +62,5 @@ error, the counts are plausible next to the live workshop, and the filestore
 archive lists without error.
 
 Afterwards drop the scratch database, delete `/tmp/r`, remove the identity from
-the host and revoke the temporary reader grant. Record the date, workshop,
+the host. Record the date, workshop,
 recovery point, result and anything that went wrong in the operations log.
