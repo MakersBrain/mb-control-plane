@@ -351,6 +351,15 @@ async fn lifecycle_quiesced(
                 recovery_id,
             )
             .await?;
+            // Exists from the moment this restore starts to replace data until
+            // the workshop is whole again, also across attempts.
+            let marker = state
+                .config
+                .backup_root
+                .join("docker-restore")
+                .join(workshop.to_string())
+                .join(format!("{safety}.replacing"));
+            let undone = json!({"action":"restore","restore_status":"rolled_back","safe_error":"restore_failed_rolled_back","safety_recovery_point":safety_recovery_point});
             let restored = restore_recovery_set(
                 state,
                 workshop,
@@ -358,12 +367,25 @@ async fn lifecycle_quiesced(
                 &stored.storage_ref,
                 &stored.component_scope,
                 &stored.format_version,
+                Some(&marker),
             )
             .await;
             match restored {
-                Ok(()) => Ok(
-                    json!({"action":"restore","restore_status":"restored","safety_recovery_point":safety_recovery_point}),
-                ),
+                Ok(()) => {
+                    clear_replacing(&marker)?;
+                    Ok(
+                        json!({"action":"restore","restore_status":"restored","safety_recovery_point":safety_recovery_point}),
+                    )
+                }
+                Err(error) if matches!(marker.try_exists(), Ok(false)) => {
+                    tracing::error!(
+                        workshop=%workshop,
+                        recovery=%recovery_id,
+                        error_class=error.safe_class(),
+                        "restore failed before it changed the workshop"
+                    );
+                    Ok(undone)
+                }
                 Err(original_error) => {
                     let safety_storage = safety_recovery_point
                         .get("storage_ref")
@@ -378,10 +400,12 @@ async fn lifecycle_quiesced(
                         safety_storage,
                         &safety_scope,
                         RECOVERY_FORMAT_V2,
+                        Some(&marker),
                     )
                     .await
                     {
                         Ok(()) => {
+                            clear_replacing(&marker)?;
                             control_persistence::driver_recovery::mark_database_ready(
                                 &state.persistence.tenant_ledger,
                                 workshop,
@@ -395,9 +419,7 @@ async fn lifecycle_quiesced(
                                 other => DriverError::internal(other),
                             })?;
                             tracing::error!(recovery=%recovery_id,"restore failed and was rolled back to the verified safety backup");
-                            Ok(
-                                json!({"action":"restore","restore_status":"rolled_back","safe_error":"restore_failed_rolled_back","safety_recovery_point":safety_recovery_point}),
-                            )
+                            Ok(undone)
                         }
                         Err(rollback_error) => {
                             tracing::error!(
@@ -439,6 +461,7 @@ async fn lifecycle_quiesced(
                     .ok_or_else(|| DriverError::internal("duplicate storage reference missing"))?,
                 &["odoo".to_owned()],
                 RECOVERY_FORMAT_V2,
+                None,
             )
             .await?;
             neutralize_duplicate_carriers(state, target_ref).await?;
@@ -895,6 +918,7 @@ pub(super) async fn restore_recovery_set(
     storage_ref: &str,
     expected_scope: &[String],
     format_version: &str,
+    marker: Option<&Path>,
 ) -> Result<(), DriverError> {
     if !control_persistence::driver_postgres::safe_identifier(target_database) {
         return Err(DriverError::bad("unsafe target database reference"));
@@ -909,6 +933,7 @@ pub(super) async fn restore_recovery_set(
             target_database,
             storage_ref,
             expected_scope,
+            marker,
         )
         .await;
     }
@@ -935,6 +960,7 @@ pub(super) async fn restore_recovery_set(
         )
         .await?;
     }
+    mark_replacing(marker)?;
     replace_database(state, target_database).await?;
     run_postgres_job(
         state,
@@ -978,6 +1004,29 @@ pub(super) async fn restore_recovery_set(
         restore_paperless(state, workshop, &relative, &resolved).await?;
     }
     validate_restored_databases(state, workshop, target_database, &manifest.component_scope).await
+}
+
+/// Records, before the first change, that a restore is replacing the workshop's data.
+fn mark_replacing(marker: Option<&Path>) -> Result<(), DriverError> {
+    let Some(marker) = marker else {
+        return Ok(());
+    };
+    if let Some(parent) = marker.parent() {
+        secure_directory(parent).map_err(DriverError::internal)?;
+    }
+    std::fs::File::create(marker)
+        .and_then(|file| file.sync_all())
+        .map_err(DriverError::internal)
+}
+
+/// Forgets that record once the workshop's data is whole again.
+fn clear_replacing(marker: &Path) -> Result<(), DriverError> {
+    match std::fs::remove_file(marker) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(DriverError::internal(error))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Shell for the backup job: writes the files of `$ODOO_DATABASE` as a tar
@@ -1509,6 +1558,7 @@ async fn restore_remote_recovery_set(
     target_database: &str,
     storage_ref: &str,
     expected_scope: &[String],
+    marker: Option<&Path>,
 ) -> Result<(), DriverError> {
     let s3 = state
         .config
@@ -1540,6 +1590,7 @@ async fn restore_remote_recovery_set(
         expected_scope,
         image,
         s3,
+        marker,
     )
     .await;
     let cleanup = std::fs::remove_dir_all(&directory).map_err(DriverError::internal);
@@ -1561,6 +1612,7 @@ async fn restore_remote_recovery_inner(
     expected_scope: &[String],
     image: &str,
     s3: &S3BackupConfig,
+    marker: Option<&Path>,
 ) -> Result<(), DriverError> {
     // Restores use the separately granted, prefix-scoped reader identity.
     let mut environment = s3_environment(s3, prefix);
@@ -1725,6 +1777,7 @@ async fn restore_remote_recovery_inner(
     validate_remote_database_dumps(state, workshop, relative, expected_scope, image, s3).await?;
 
     let restore_scope = expected_scope;
+    mark_replacing(marker)?;
     replace_database(state, target_database).await?;
     let compact = tenant_key(workshop);
     let paperless_database = format!("pl_{compact}");
@@ -2310,6 +2363,23 @@ mod tests {
     use std::os::unix::fs::MetadataExt;
 
     use super::*;
+
+    #[test]
+    fn a_started_replacement_is_remembered_until_the_workshop_is_whole() {
+        let root = std::env::temp_dir().join(format!("mb-replacing-{}", Uuid::new_v4()));
+        let marker = root.join("docker-restore/workshop/safety.replacing");
+        mark_replacing(None).unwrap();
+        assert!(!marker.exists());
+        for _ in 0..2 {
+            mark_replacing(Some(&marker)).unwrap();
+            assert!(marker.exists());
+        }
+        for _ in 0..2 {
+            clear_replacing(&marker).unwrap();
+            assert!(!marker.exists());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     /// Runs one of the job scripts against folders below `root`.
     fn run_job_script(root: &Path, script: &str) -> std::process::Output {

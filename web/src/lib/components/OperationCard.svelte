@@ -68,6 +68,8 @@
 		{:else if isPending(operation.state)}
 			<ProgressBar value={operation.progress_percent ?? 0} />
 			<p class="muted operation-message">{operation.progress_message ?? sentence(operation.progress_phase ?? 'Waiting for a worker')} · {operation.progress_percent ?? 0}%</p>
+		{:else if operation.state === 'dead_letter' && operation.progress_phase === 'restore_undone'}
+			<p class="notice" role="status">{operation.progress_message}</p>
 		{:else if operation.state === 'dead_letter'}
 			<div class="row operation-failure">
 				<p><strong>Safe failure:</strong> {sentence(operation.failure_class ?? 'operation failed')}</p>
