@@ -11,6 +11,7 @@
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { chromium } from 'playwright-core';
+import { prepareSignIn, signIn } from './sign-in.mjs';
 
 const root = new URL('../../', import.meta.url);
 const envUrl = process.env.ENV_FILE
@@ -36,12 +37,11 @@ const browser = await chromium.launch({
 try {
 	const page = await browser.newPage();
 	page.setDefaultTimeout(60_000);
+	await prepareSignIn(page);
 	await page.goto(base);
-	await page.locator('input[type=email], input[name=email]').fill(email);
-	await page.keyboard.press('Enter');
-	await page.locator('input[type=password]').fill(password);
-	await page.keyboard.press('Enter');
-	await page.waitForURL(`${base}/`);
+	await page.locator('input[name=email]:visible').waitFor();
+	const auth = new URL(page.url()).origin;
+	await signIn(page, { auth, email, password, arrived: (url) => url.href === `${base}/` });
 
 	await page.getByLabel('Workshop name').fill(`Dev ${slug}`);
 	await page.getByLabel('Permanent address').fill(slug);
