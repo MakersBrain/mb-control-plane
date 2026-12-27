@@ -11,6 +11,7 @@
 // remote debugging, instead of starting one.
 import { readFileSync } from 'node:fs';
 import { chromium } from 'playwright-core';
+import { prepareSignIn, signIn } from './sign-in.mjs';
 
 const required = (name) => {
 	if (!process.env[name]) throw new Error(`${name} is required`);
@@ -40,24 +41,9 @@ const context = browser.contexts()[0] ?? (await browser.newContext());
 const page = context.pages()[0] ?? (await context.newPage());
 page.setDefaultTimeout(30_000);
 
-/** Answers the sign-in server until the browser is back where `arrived` says. */
-async function signIn(arrived) {
-	const mail = page.locator('input[name=email]:visible');
-	const secret = page.locator('input[type=password]:visible');
-	for (const end = Date.now() + minutes(1); Date.now() < end; await page.waitForTimeout(500)) {
-		const url = new URL(page.url());
-		if (arrived(url)) return;
-		if (url.origin !== auth) continue;
-		if (await secret.count()) {
-			if (await secret.inputValue()) continue;
-			await secret.fill(password);
-		} else if ((await mail.count()) && (await mail.isEditable())) {
-			await mail.fill(email);
-		} else continue;
-		await page.keyboard.press('Enter');
-	}
-	throw new Error(`sign-in did not finish at ${page.url().split('?')[0]}`);
-}
+await prepareSignIn(page);
+
+const arriveAt = (arrived) => signIn(page, { auth, email, password, arrived });
 
 async function openControlPanel(path = '/') {
 	await page.goto(web + path);
@@ -65,14 +51,14 @@ async function openControlPanel(path = '/') {
 	const login = page.locator('input[name=email]:visible');
 	await ready.or(login).first().waitFor();
 	if (await login.count()) {
-		await signIn((url) => url.origin === web && !url.pathname.startsWith('/oauth/'));
+		await arriveAt((url) => url.origin === web && !url.pathname.startsWith('/oauth/'));
 		await ready.waitFor();
 	}
 }
 
 async function openOdoo() {
 	await page.goto(`${odoo}/odoo`);
-	await signIn((url) => url.origin === odoo && url.pathname.startsWith('/odoo'));
+	await arriveAt((url) => url.origin === odoo && url.pathname.startsWith('/odoo'));
 }
 
 /** Calls one Odoo model method as the signed-in owner. */
@@ -188,7 +174,7 @@ try {
 	if (await again.count()) {
 		await again.click();
 		await page.locator('input[name=email]:visible, input[type=password]:visible').first().waitFor();
-		await signIn((url) => url.origin === web && url.pathname === recovery);
+		await arriveAt((url) => url.origin === web && url.pathname === recovery);
 		await confirmation.waitFor();
 		log('confirmed the sign-in again');
 	}
