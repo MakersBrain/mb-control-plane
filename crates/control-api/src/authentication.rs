@@ -348,8 +348,8 @@ struct Claims {
     auth_time: Option<i64>,
 }
 
-/// Rauthy 0.36.1 emits authentication evidence on ID tokens, not access tokens.
-/// https://github.com/sebadob/rauthy/blob/v0.36.1/src/jwt/src/claims.rs
+/// Rauthy 0.37.2 emits authentication evidence on ID tokens, not access tokens.
+/// https://github.com/sebadob/rauthy/blob/v0.37.2/src/jwt/src/claims.rs
 #[derive(Debug, Deserialize)]
 struct AuthenticationProofClaims {
     sub: String,
@@ -594,7 +594,7 @@ impl Authenticator {
         }
         // Access-token signature was already verified above. Pinned Rauthy derives
         // at_hash from its access-token algorithm, including SHA-512 for EdDSA:
-        // https://github.com/sebadob/rauthy/blob/v0.36.1/src/service/src/token_set.rs
+        // https://github.com/sebadob/rauthy/blob/v0.37.2/src/service/src/token_set.rs
         let access_header =
             decode_header(access_token).map_err(|_| AuthenticationError::Unauthenticated)?;
         let hash = match access_header.alg {

@@ -154,7 +154,7 @@ services:
     restart: "no"
 
   rauthy:
-    image: ghcr.io/sebadob/rauthy:0.36.1@sha256:6f35e2e41753e973336d476c9593b4c1e41ac597803adf6ccaec08c7d8818cd0
+    image: ghcr.io/sebadob/rauthy:0.37.2@sha256:d733b7580f53c1601c286b5504853b2774e70245f5f9427d9bcda32496b753ee
     environment:
       HIQLITE: "false"
       PG_HOST: postgres

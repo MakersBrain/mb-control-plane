@@ -57,7 +57,7 @@ services:
     environment:
       SMTP_URL: smtp.tem.scaleway.com
       SMTP_PORT: "587"
-      SMTP_STARTTLS_ONLY: "true"
+      SMTP_TLS_MODE: starttls
       SMTP_USERNAME: ${CONTROL_MAIL_SCW_PROJECT_ID:?CONTROL_MAIL_SCW_PROJECT_ID is required on a server}
       SMTP_FROM: ${MAIL_FROM_NAME:-MakersBrain} <${MAIL_FROM_EMAIL:?MAIL_FROM_EMAIL is required on a server}>
       EMAIL_SUB_PREFIX: ${MAIL_FROM_NAME:-MakersBrain}
