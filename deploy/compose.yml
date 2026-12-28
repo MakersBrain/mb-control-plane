@@ -175,6 +175,9 @@ services:
       RP_ID: rauthy.localhost
       RP_ORIGIN: http://rauthy.localhost:${RAUTHY_HTTP_PORT:-8092}
       RP_NAME: MakersBrain
+      # Hides the sign-in page's "Passkey" button: it finds only passkeys stored
+      # as resident keys, and members' passkeys are not. They enter their email.
+      WEBAUTHN_PASSKEY_REG_TYPE: default
       SWAGGER_UI_ENABLE: "false"
     volumes:
       - rauthy-bootstrap:/bootstrap:ro
