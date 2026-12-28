@@ -132,7 +132,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - run: npm ci
         working-directory: web
-      - run: npm run check && npm run build
+      - run: npm run check && node --test scripts/*.test.mjs && npm run build
         working-directory: web
       - name: Save the Rust build cache
         if: github.ref == 'refs/heads/main'

@@ -39,3 +39,29 @@ test('login clears renewal state and fences old requests and refreshes', async (
   await assert.rejects(auth.request('/v1/me'));assert.equal(auth.session.lost,true);
  } finally {globalThis.fetch=savedFetch;globalThis.sessionStorage=savedStorage;await server.close()}
 });
+
+// Rauthy 0.38 ends the whole sign-in when a refresh token is used before its nbf,
+// and a reloaded page always starts without an access token.
+test('a reloaded page renews only once the refresh token is due', async (context) => {
+ const server=await createServer({configFile:false,plugins:[svelte()],server:{middlewareMode:true},appType:'custom'});
+ const savedFetch=globalThis.fetch,savedStorage=globalThis.sessionStorage,entries=new Map();
+ globalThis.sessionStorage={getItem:k=>entries.get(k)??null,setItem:(k,v)=>entries.set(k,String(v)),removeItem:k=>entries.delete(k)};
+ context.mock.timers.enable({apis:['Date'],now:1_800_000_000_000});
+ try {
+  const oidc=await server.ssrLoadModule('/src/lib/oidc.ts');
+  // The server's clock is an hour ahead: only the distance from iat to nbf counts.
+  const part=(value)=>Buffer.from(JSON.stringify(value)).toString('base64url');
+  const issued=1_800_003_600,jwt=(claims)=>`${part({alg:'EdDSA'})}.${part(claims)}.signature`;
+  let sent=0;
+  globalThis.fetch=async()=>{sent++;return new Response('{"access_token":"renewed","expires_in":300}',{status:200})};
+  oidc.remember({access_token:'a',expires_in:300,refresh_token:jwt({iat:issued,nbf:issued+150,note:'\u00ff\u00fe?>'})});
+  assert.equal(await oidc.refresh(),null);
+  context.mock.timers.tick(149_000);
+  assert.equal(await oidc.refresh(),null);assert.equal(sent,0);
+  context.mock.timers.tick(1_000);
+  assert.equal((await oidc.refresh()).access_token,'renewed');assert.equal(sent,1);
+  oidc.forget();assert.equal(entries.size,0);
+  for(const token of ['opaque',jwt({iat:issued})]){oidc.remember({access_token:'a',expires_in:300,refresh_token:token});await oidc.refresh()}
+  assert.equal(sent,3);
+ } finally {globalThis.fetch=savedFetch;globalThis.sessionStorage=savedStorage;await server.close()}
+});

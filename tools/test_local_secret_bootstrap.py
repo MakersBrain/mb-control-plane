@@ -90,7 +90,7 @@ def main() -> int:
                 "-e", "RP_ORIGIN=http://rauthy.localhost:8093",
                 "-e", "RP_NAME=MakersBrain",
                 "-v", f"{rauthy_config}:/app/config.toml:ro",
-                "ghcr.io/sebadob/rauthy:0.37.2",
+                "ghcr.io/sebadob/rauthy:0.38.5",
                 "validate-config", "--path", "/app/config.toml",
             ],
             check=True,
