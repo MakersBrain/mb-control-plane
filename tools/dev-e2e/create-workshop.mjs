@@ -38,8 +38,14 @@ try {
 	const page = await browser.newPage();
 	page.setDefaultTimeout(60_000);
 	await prepareSignIn(page);
-	await page.goto(base);
-	await page.locator('input[name=email]:visible').waitFor();
+	// On an empty database Rauthy first makes its signing keys, which takes a random
+	// few seconds. Until then the panel leads to a page that cannot load, so open it again.
+	const form = page.locator('input[name=email]:visible');
+	for (const end = Date.now() + 90_000; !(await form.count()); ) {
+		if (Date.now() > end) throw new Error(`no sign-in form at ${page.url().split('?')[0]}`);
+		await page.goto(base).catch(() => {});
+		await form.waitFor({ timeout: 5_000 }).catch(() => {});
+	}
 	const auth = new URL(page.url()).origin;
 	await signIn(page, { auth, email, password, arrived: (url) => url.href === `${base}/` });
 
